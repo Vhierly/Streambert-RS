@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: dark;
   --bg-void: #060709;
   --bg-surface: #101216;
   --bg-elevated: #181b21;

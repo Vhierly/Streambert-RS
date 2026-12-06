@@ -1491,7 +1491,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Subtitle controls"
-              className="absolute right-12 bottom-12 z-40 [transform:translateZ(0)] flex max-h-[70vh] w-80 flex-col gap-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="absolute right-12 bottom-12 z-40 [transform:translateZ(0)] max-h-[70vh] w-80 space-y-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div className="flex items-center justify-between">
                 <span className="font-display text-[14px] font-semibold text-ink">Subtitles</span>
@@ -1518,7 +1518,7 @@ export function VideoPlayerModal({
                 </div>
               ) : null}
 
-              <div className="flex flex-col gap-1">
+              <div className="space-y-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -1527,7 +1527,7 @@ export function VideoPlayerModal({
                     setEmbeddedStreaming(false);
                     setSelectedSubId("off");
                   }}
-                  className={`rounded-[4px] px-2.5 py-1.5 text-left ${
+                  className={`block w-full rounded-[4px] px-2.5 py-1.5 text-left ${
                     selectedSubId === "off"
                       ? "bg-brass text-void font-medium"
                       : "text-ink-muted hover:bg-surface hover:text-ink"
@@ -1540,7 +1540,7 @@ export function VideoPlayerModal({
                     key={track.id}
                     type="button"
                     onClick={() => setSelectedSubId(track.id)}
-                    className={`truncate rounded-[4px] px-2.5 py-1.5 text-left ${
+                    className={`block w-full truncate rounded-[4px] px-2.5 py-1.5 text-left ${
                       selectedSubId === track.id
                         ? "bg-brass text-void font-medium"
                         : "text-ink-muted hover:bg-surface hover:text-ink"
@@ -1599,7 +1599,7 @@ export function VideoPlayerModal({
                     No online subtitles match this language filter.
                   </p>
                 ) : (
-                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
+                  <div className="cinema-rail max-h-40 space-y-1 overflow-y-auto pr-1">
                     {filteredOnlineSubs.map((sub) => {
                       const tid = `online-${sub.id}`;
                       return (
@@ -1608,7 +1608,7 @@ export function VideoPlayerModal({
                           type="button"
                           disabled={loadingSubId === sub.id}
                           onClick={() => void handleSelectOnlineSub(sub)}
-                          className={`flex items-center justify-between gap-2 rounded-[4px] px-2.5 py-1.5 text-left ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-[4px] px-2.5 py-1.5 text-left ${
                             selectedSubId === tid
                               ? "bg-brass text-void font-medium"
                               : "bg-surface text-ink-muted hover:text-ink"
@@ -1630,7 +1630,7 @@ export function VideoPlayerModal({
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
                     Embedded Tracks ({embeddedSubs.length})
                   </span>
-                  <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
+                  <div className="cinema-rail max-h-40 space-y-1 overflow-y-auto pr-1">
                     {embeddedSubs.map((sub) => {
                       const tid = `emb-${sub.sub_idx}`;
                       return (
@@ -1639,7 +1639,7 @@ export function VideoPlayerModal({
                           type="button"
                           disabled={loadingSubId === tid}
                           onClick={() => void handleSelectEmbeddedSub(sub.sub_idx, sub.label)}
-                          className={`truncate rounded-[4px] px-2.5 py-1.5 text-left ${
+                          className={`block w-full truncate rounded-[4px] px-2.5 py-1.5 text-left leading-snug ${
                             selectedSubId === tid
                               ? "bg-brass text-void font-medium"
                               : "bg-surface text-ink-muted hover:text-ink"
@@ -1705,7 +1705,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Playback settings panel"
-              className="absolute right-0 bottom-12 z-40 [transform:translateZ(0)] flex w-72 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="cinema-rail absolute right-0 bottom-12 z-40 [transform:translateZ(0)] max-h-[70vh] w-72 space-y-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div>
                 <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">

@@ -404,7 +404,17 @@ fn write_and_read(
 ) -> std::result::Result<(), String> {
     let encoded = encode_ipc_frame(opcode, payload).map_err(|e| e.to_string())?;
     tx.write_all(&encoded).map_err(|e| e.to_string())?;
-    let _ = tx.read_frame().map_err(|e| e.to_string())?;
+    let (_op, resp) = tx.read_frame().map_err(|e| e.to_string())?;
+    let is_error =
+        resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR") || resp.get("code").is_some();
+    if is_error {
+        let msg = resp
+            .pointer("/data/message")
+            .or_else(|| resp.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Discord rejected IPC request");
+        return Err(format!("Discord IPC error: {msg}"));
+    }
     Ok(())
 }
 

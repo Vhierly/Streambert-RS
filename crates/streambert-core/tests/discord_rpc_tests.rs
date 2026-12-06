@@ -158,3 +158,42 @@ fn test_discord_rpc_manager_lifecycle_and_unavailable_fallback() {
     assert!(!offline_status.connected);
     assert!(offline_status.last_error.is_some());
 }
+
+#[test]
+fn test_discord_rpc_surfaces_invalid_client_id_error() {
+    let err_state = Arc::new(Mutex::new(MockState {
+        sent_frames: Vec::new(),
+        responses: VecDeque::from([(
+            1,
+            json!({
+                "evt": "ERROR",
+                "data": { "code": 4000, "message": "Invalid Client ID" }
+            }),
+        )]),
+    }));
+    let mgr = DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "000000".to_owned(),
+        show_timestamps: true,
+    });
+    let res = mgr.update_activity_with_connector(
+        DiscordActivity {
+            details: "Test Show".to_owned(),
+            state: None,
+            large_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        },
+        || {
+            Ok(Box::new(MockTransport {
+                state: Arc::clone(&err_state),
+            }))
+        },
+    );
+    assert!(!res.connected);
+    assert!(res
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Invalid Client ID"));
+}

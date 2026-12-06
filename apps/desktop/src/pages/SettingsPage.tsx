@@ -395,6 +395,31 @@ export function SettingsPage({
     }
   }
 
+  async function handleTestDiscord() {
+    setDiscordBusy(true);
+    setPrivacyError(null);
+    try {
+      await api.setDiscordRpcSettings({
+        enabled: true,
+        client_id: discordClientIdInput,
+        show_timestamps: discordStatus.show_timestamps,
+      });
+      const tested = await api.updateDiscordActivity({
+        details: "Browsing Streambert-RS",
+        state: "Connected via Discord Rich Presence",
+        large_text: "Streambert-RS",
+        start_timestamp: Math.floor(Date.now() / 1000),
+        end_timestamp: null,
+      });
+      setDiscordStatus(tested);
+      setDiscordClientIdInput(tested.client_id);
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscordBusy(false);
+    }
+  }
+
   function handleToggleGamepad(next: boolean) {
     setGamepadEnabledState(next);
     persistGamepadEnabled(next);
@@ -925,7 +950,28 @@ export function SettingsPage({
               >
                 Save Client ID
               </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={discordBusy}
+                onClick={() => void handleTestDiscord()}
+              >
+                Test Discord
+              </Button>
             </div>
+            <p className="text-[12px] text-ink-muted">
+              Create a free Discord Application at{" "}
+              <a
+                href="https://discord.com/developers/applications"
+                target="_blank"
+                rel="noreferrer"
+                className="text-brass underline-offset-2 hover:underline"
+              >
+                discord.com/developers/applications
+              </a>{" "}
+              and paste its Application ID above while Discord Desktop is running.
+            </p>
           </div>
 
           <div className="flex items-center justify-between gap-4">
