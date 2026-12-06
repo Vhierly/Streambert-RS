@@ -1,0 +1,457 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use streambert_core::catalog::anilist::{
+    build_anilist_seasons, AniListClient, AniListDate, AniListMedia, AniListTitle,
+    ANILIST_CACHE_TTL_SECS,
+};
+use streambert_core::catalog::tmdb::{
+    img_url, TmdbClient, EPISODE_GROUP_TTL_SECS, TMDB_IMG_BASE, TMDB_MAX_INFLIGHT,
+};
+use streambert_core::discover::{DiscoverMode, ExploreFilters};
+use streambert_core::error::CoreError;
+use streambert_core::secrets::SecretString;
+use streambert_core::storage::Storage;
+use tokio::task::JoinSet;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+struct RecordingDelayedResponder {
+    arrivals: Arc<Mutex<Vec<Instant>>>,
+    delay: Duration,
+}
+
+impl Respond for RecordingDelayedResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        self.arrivals.lock().unwrap().push(Instant::now());
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "ok": true }))
+            .set_delay(self.delay)
+    }
+}
+
+#[tokio::test]
+async fn test_tmdb_auth_error_and_concurrency_cap() {
+    let server = MockServer::start().await;
+    let secret = SecretString::from("super-secret-tmdb-token-xyz");
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        format!("{}/", server.uri()),
+        secret,
+        "en-US",
+    );
+
+    // Token must never leak in Debug output.
+    let debug_str = format!("{client:?}");
+    assert!(!debug_str.contains("super-secret-tmdb-token-xyz"));
+
+    // 401 -> CoreError::Unauthorized(401)
+    Mock::given(method("GET"))
+        .and(path("/movie/unauthorized"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("bad token"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_401 = client
+        .fetch_value("/movie/unauthorized")
+        .await
+        .expect_err("401 should fail");
+    assert!(matches!(err_401, CoreError::Unauthorized(401)));
+    assert!(!err_401.to_string().contains("super-secret-tmdb-token-xyz"));
+
+    // 403 -> CoreError::Unauthorized(403)
+    Mock::given(method("GET"))
+        .and(path("/movie/forbidden"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_403 = client
+        .fetch_value("/movie/forbidden")
+        .await
+        .expect_err("403 should fail");
+    assert!(matches!(err_403, CoreError::Unauthorized(403)));
+
+    // 500 -> CoreError::HttpStatus
+    Mock::given(method("GET"))
+        .and(path("/movie/boom"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err_500 = client
+        .fetch_value("/movie/boom")
+        .await
+        .expect_err("500 should fail");
+    assert!(matches!(
+        err_500,
+        CoreError::HttpStatus { status: 500, ref body } if body == "upstream error"
+    ));
+
+    // Concurrency cap: TMDB_MAX_INFLIGHT (4) permits max across 8 concurrent requests.
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let delay = Duration::from_millis(120);
+    for idx in 0..(TMDB_MAX_INFLIGHT * 2) {
+        Mock::given(method("GET"))
+            .and(path(format!("/movie/{idx}")))
+            .respond_with(RecordingDelayedResponder {
+                arrivals: Arc::clone(&arrivals),
+                delay,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let client = Arc::new(client);
+    let mut set = JoinSet::new();
+    for idx in 0..(TMDB_MAX_INFLIGHT * 2) {
+        let c = Arc::clone(&client);
+        set.spawn(async move { c.fetch_value(&format!("/movie/{idx}")).await });
+    }
+    while let Some(res) = set.join_next().await {
+        let val = res.unwrap().unwrap();
+        assert_eq!(val["ok"], true);
+    }
+
+    let recorded = arrivals.lock().unwrap();
+    assert_eq!(recorded.len(), TMDB_MAX_INFLIGHT * 2);
+    // The 5th request could not start until at least one of the first 4 received its response.
+    let delta = recorded[TMDB_MAX_INFLIGHT].duration_since(recorded[0]);
+    assert!(
+        delta >= Duration::from_millis(90),
+        "expected semaphore gating between first and second wave, got {delta:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_tmdb_discover_and_episode_group_sqlite_cache() {
+    assert_eq!(
+        img_url(Some("/abc.jpg"), "w500").as_deref(),
+        Some(format!("{TMDB_IMG_BASE}/w500/abc.jpg").as_str())
+    );
+    assert_eq!(img_url(Some(""), "w500"), None);
+    assert_eq!(img_url(None, "w500"), None);
+
+    let server = MockServer::start().await;
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-read-token"),
+        "en-US",
+    );
+
+    // Discover (en-US) - expect(1) proves second call hits in-memory cache.
+    Mock::given(method("GET"))
+        .and(path("/discover/movie"))
+        .and(header("authorization", "Bearer tmdb-read-token"))
+        .and(query_param("language", "en-US"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 2,
+            "results": [{ "id": 101 }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let filters = ExploreFilters {
+        mode: DiscoverMode::Movie,
+        ..Default::default()
+    };
+    let first = client
+        .discover(&filters, 2, "US", "2026-01-01")
+        .await
+        .unwrap();
+    assert_eq!(first["results"][0]["id"], 101);
+
+    let cached = client
+        .discover(&filters, 2, "US", "2026-01-01")
+        .await
+        .unwrap();
+    assert_eq!(cached, first);
+
+    // Changing language clears in-memory cache and sends new language query param.
+    client.set_language("ja-JP");
+    Mock::given(method("GET"))
+        .and(path("/discover/movie"))
+        .and(query_param("language", "ja-JP"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "page": 2,
+            "results": [{ "id": 202 }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ja_res = client
+        .discover(&filters, 2, "US", "2026-01-01")
+        .await
+        .unwrap();
+    assert_eq!(ja_res["results"][0]["id"], 202);
+
+    // search_multi encodes query and clamps page >= 1.
+    Mock::given(method("GET"))
+        .and(path("/search/multi"))
+        .and(query_param("query", "cowboy bebop"))
+        .and(query_param("page", "1"))
+        .and(query_param("language", "ja-JP"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 303 }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let search_res = client.search_multi("cowboy bebop", 0).await.unwrap();
+    assert_eq!(search_res["results"][0]["id"], 303);
+
+    // Episode group SQLite persistent cache.
+    let storage = Storage::open_in_memory().unwrap();
+    Mock::given(method("GET"))
+        .and(path("/tv/episode_group/grp-99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "grp-99",
+            "name": "Story Arcs"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let base_now = 1_700_000_000_i64;
+    let eg1 = client
+        .fetch_episode_group("grp-99", &storage, base_now)
+        .await
+        .unwrap();
+    assert_eq!(eg1["name"], "Story Arcs");
+
+    // A fresh client with empty in-memory cache still gets the SQLite cached result before TTL.
+    let fresh_client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-read-token"),
+        "ja-JP",
+    );
+    let eg2 = fresh_client
+        .fetch_episode_group("grp-99", &storage, base_now + 60)
+        .await
+        .unwrap();
+    assert_eq!(eg2, eg1);
+
+    // After EPISODE_GROUP_TTL_SECS, cache expires and refetches.
+    let eg3 = fresh_client
+        .fetch_episode_group("grp-99", &storage, base_now + EPISODE_GROUP_TTL_SECS)
+        .await
+        .unwrap();
+    assert_eq!(eg3["id"], "grp-99");
+}
+
+#[tokio::test]
+async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    // Seed SQLite cache with a mismatched title under the tmdb_42 key.
+    let wrong_media = AniListMedia {
+        id: 999,
+        title: AniListTitle {
+            romaji: Some("Totally Wrong Anime".to_owned()),
+            english: Some("Wrong Show".to_owned()),
+            native: None,
+        },
+        episodes: Some(12),
+        start_date: Some(AniListDate {
+            year: Some(2020),
+            month: Some(1),
+        }),
+        season_year: Some(2020),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist:ANIME:tmdb_42",
+            &serde_json::to_string(&wrong_media).unwrap(),
+            now + ANILIST_CACHE_TTL_SECS,
+        )
+        .unwrap();
+
+    // Mock GraphQL endpoint returning the real media with GraphQL edges wrapper.
+    let graphql_payload = json!({
+        "data": {
+            "Media": {
+                "id": 16498,
+                "title": {
+                    "romaji": "Shingeki no Kyojin",
+                    "english": "Attack on Titan",
+                    "native": "進撃の巨人"
+                },
+                "episodes": 25,
+                "startDate": { "year": 2013, "month": 4 },
+                "seasonYear": 2013,
+                "relations": {
+                    "edges": [
+                        {
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 20958,
+                                "type": "ANIME",
+                                "format": "TV",
+                                "title": {
+                                    "romaji": "Shingeki no Kyojin Season 2",
+                                    "english": "Attack on Titan Season 2",
+                                    "native": null
+                                },
+                                "episodes": 12,
+                                "startDate": { "year": 2017, "month": 4 },
+                                "seasonYear": 2017
+                            }
+                        },
+                        {
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 99147,
+                                "type": "ANIME",
+                                "format": "TV_SHORT",
+                                "title": {
+                                    "romaji": "Shingeki no Kyojin Season 3",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": 12,
+                                "startDate": null,
+                                "seasonYear": 2018
+                            }
+                        },
+                        {
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 50001,
+                                "type": "ANIME",
+                                "format": "OVA",
+                                "title": {
+                                    "romaji": "Excluded OVA",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": 3,
+                                "startDate": { "year": 2014, "month": 12 },
+                                "seasonYear": 2014
+                            }
+                        },
+                        {
+                            "relationType": "PREQUEL",
+                            "node": {
+                                "id": 50002,
+                                "type": "ANIME",
+                                "format": "TV",
+                                "title": {
+                                    "romaji": "Excluded Prequel",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": 1,
+                                "startDate": { "year": 2012, "month": 1 },
+                                "seasonYear": 2012
+                            }
+                        },
+                        {
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 50003,
+                                "type": "MANGA",
+                                "format": "MANGA",
+                                "title": {
+                                    "romaji": "Excluded Manga",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": null,
+                                "startDate": { "year": 2013, "month": 1 },
+                                "seasonYear": 2013
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(graphql_payload))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+
+    // Mismatch causes eviction and refetch.
+    let fetched = client
+        .fetch_media("Attack on Titan", "ANIME", Some(42), &storage, now)
+        .await
+        .unwrap()
+        .expect("media should be returned");
+    assert_eq!(fetched.id, 16498);
+
+    // Second fetch hits SQLite cache (which stores relations as a JSON array) without hitting server.
+    let cached = client
+        .fetch_media("attack on titan", "ANIME", Some(42), &storage, now + 120)
+        .await
+        .unwrap()
+        .expect("cached media should be returned");
+    assert_eq!(cached, fetched);
+
+    // Build seasons: main + TV/TV_SHORT ANIME SEQUELs sorted ascending by (year, month).
+    let seasons = build_anilist_seasons(&fetched);
+    assert_eq!(seasons.len(), 3);
+
+    assert_eq!(seasons[0].season_num, 1);
+    assert_eq!(seasons[0].id, 16498);
+    assert_eq!(seasons[0].title, "Attack on Titan");
+    assert_eq!(seasons[0].episodes, Some(25));
+    assert_eq!(seasons[0].year, 2013);
+    assert_eq!(seasons[0].month, 4);
+
+    assert_eq!(seasons[1].season_num, 2);
+    assert_eq!(seasons[1].id, 20958);
+    assert_eq!(seasons[1].title, "Attack on Titan Season 2");
+    assert_eq!(seasons[1].year, 2017);
+    assert_eq!(seasons[1].month, 4);
+
+    assert_eq!(seasons[2].season_num, 3);
+    assert_eq!(seasons[2].id, 99147);
+    assert_eq!(seasons[2].title, "Shingeki no Kyojin Season 3");
+    assert_eq!(seasons[2].year, 2018);
+    assert_eq!(seasons[2].month, 0);
+
+    // Null Media returns Ok(None) and uses title-based cache key when tmdb_id is None.
+    let null_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": null }
+        })))
+        .expect(1)
+        .mount(&null_server)
+        .await;
+
+    let null_client = AniListClient::new(reqwest::Client::new(), null_server.uri());
+    let missing = null_client
+        .fetch_media("No Such Anime", "ANIME", None, &storage, now)
+        .await
+        .unwrap();
+    assert_eq!(missing, None);
+    assert_eq!(
+        storage
+            .get_cache("anilist:ANIME:no such anime", now)
+            .unwrap(),
+        None
+    );
+}

@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod discover;
 pub mod doh;
 pub mod error;
