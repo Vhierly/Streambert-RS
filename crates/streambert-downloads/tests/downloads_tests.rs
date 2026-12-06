@@ -579,3 +579,40 @@ async fn test_magnet_enqueue_and_fast_cancel() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(!dl_dir.join(".p2p").join(&job.id).exists());
 }
+
+#[test]
+fn test_enqueue_outside_tokio_runtime_returns_error_without_panic() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("save settings");
+
+    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
+        .expect("manager");
+    let err = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "No Runtime Guard".to_owned(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=NoRuntime"
+                .to_owned(),
+            referer: None,
+            filename: None,
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(888),
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect_err("enqueue outside Tokio runtime must fail cleanly instead of panicking");
+
+    assert!(matches!(err, streambert_downloads::DownloadError::InvalidInput(_)));
+    let snap = manager.snapshot().expect("snapshot");
+    assert_eq!(snap.jobs.len(), 1);
+    assert_eq!(snap.jobs[0].status, DownloadStatus::Queued);
+}

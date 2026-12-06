@@ -333,6 +333,9 @@ impl DownloadManager {
             let Some(mut job) = self.store.next_queued_job()? else {
                 break;
             };
+            let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+                DownloadError::InvalidInput("async download runtime is not active".to_owned())
+            })?;
 
             job.status = DownloadStatus::Downloading;
             job.error_message = None;
@@ -358,7 +361,7 @@ impl DownloadManager {
             let p2p_session = Arc::clone(&self.p2p_session);
             let data_dir_for_job = self.data_dir.clone();
 
-            tokio::spawn(async move {
+            runtime.spawn(async move {
                 let job_id = job.id.clone();
                 let outcome = match job.kind {
                     DownloadKind::Http => {
