@@ -1,0 +1,17 @@
+pub mod error;
+pub mod hls;
+pub mod http_dl;
+pub mod manager;
+pub mod quota;
+pub mod store;
+pub mod tools;
+pub mod types;
+
+pub use error::{DownloadError, Result};
+pub use manager::DownloadManager;
+pub use store::DownloadStore;
+pub use tools::detect_download_tools;
+pub use types::{
+    DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,
+    DownloadToolsStatus, EnqueueDownloadRequest,
+};
