@@ -140,7 +140,10 @@ impl SubtitleSearchClient {
         let resp = self
             .http
             .get(parsed)
-            .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+            )
             .timeout(SUBTITLE_REQUEST_TIMEOUT)
             .send()
             .await
@@ -169,7 +172,10 @@ async fn fetch_subtitles_endpoint(
     };
     let Ok(resp) = http
         .get(validated_url)
-        .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+        )
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(SUBTITLE_REQUEST_TIMEOUT)
         .send()

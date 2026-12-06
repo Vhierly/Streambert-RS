@@ -109,6 +109,19 @@ pub async fn download_magnet_job(
         session: Some(Arc::clone(&session)),
     };
 
+    if *signal_rx.borrow() == ControlSignal::Cancel {
+        drop(session_guard);
+        drop(session);
+        tokio::task::yield_now().await;
+        let _ = fs::remove_dir_all(&work_dir).await;
+        job.status = DownloadStatus::Cancelled;
+        job.peers = 0;
+        job.speed_bps = 0;
+        job.updated_at = Utc::now().timestamp();
+        store.update_job_async(job.clone()).await?;
+        return Ok(DownloadStatus::Cancelled);
+    }
+
     if let Some(early) = check_early_signal(&signal_rx, store, &mut job, &work_dir).await? {
         return Ok(early);
     }
@@ -117,57 +130,76 @@ pub async fn download_magnet_job(
     let handle = if let Some(h) = existing_handle {
         h
     } else {
-        let add_fut = tokio::time::timeout(
-            MAGNET_METADATA_TIMEOUT,
-            session.add_torrent(
-                AddTorrent::from_url(enriched),
-                Some(AddTorrentOptions {
-                    paused: true,
-                    output_folder: Some(work_dir.to_string_lossy().into_owned()),
-                    overwrite: true,
-                    ..Default::default()
-                }),
-            ),
-        );
-        tokio::pin!(add_fut);
+        enum AddOutcome {
+            Added(Box<librqbit::AddTorrentResponse>),
+            Signal(ControlSignal),
+        }
 
-        let add_resp = loop {
-            tokio::select! {
-                _ = signal_rx.changed() => {
-                    let sig = *signal_rx.borrow();
-                    if sig == ControlSignal::Pause {
-                        job.status = DownloadStatus::Paused;
-                        job.peers = 0;
-                        job.speed_bps = 0;
-                        job.updated_at = Utc::now().timestamp();
-                        store.update_job_async(job.clone()).await?;
-                        return Ok(DownloadStatus::Paused);
-                    }
-                    if sig == ControlSignal::Cancel {
-                        drop(session_guard);
-                        let _ = fs::remove_dir_all(&work_dir).await;
-                        job.status = DownloadStatus::Cancelled;
-                        job.peers = 0;
-                        job.speed_bps = 0;
-                        job.updated_at = Utc::now().timestamp();
-                        store.update_job_async(job.clone()).await?;
-                        return Ok(DownloadStatus::Cancelled);
-                    }
-                }
-                res = &mut add_fut => {
-                    match res {
-                        Ok(Ok(resp)) => break resp,
-                        Ok(Err(err)) => {
-                            return Err(DownloadError::Http(format!("magnet add failed: {err}")));
-                        }
-                        Err(_) => {
-                            return Err(DownloadError::Http(
-                                "Timed out waiting for P2P peers and magnet metadata (60s)"
-                                    .to_owned(),
-                            ));
+        let add_outcome = {
+            let add_fut = tokio::time::timeout(
+                MAGNET_METADATA_TIMEOUT,
+                session.add_torrent(
+                    AddTorrent::from_url(enriched),
+                    Some(AddTorrentOptions {
+                        paused: true,
+                        output_folder: Some(work_dir.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                ),
+            );
+            tokio::pin!(add_fut);
+
+            loop {
+                tokio::select! {
+                    _ = signal_rx.changed() => {
+                        let sig = *signal_rx.borrow();
+                        if sig == ControlSignal::Pause || sig == ControlSignal::Cancel {
+                            break AddOutcome::Signal(sig);
                         }
                     }
+                    res = &mut add_fut => {
+                        match res {
+                            Ok(Ok(resp)) => break AddOutcome::Added(Box::new(resp)),
+                            Ok(Err(err)) => {
+                                return Err(DownloadError::Http(format!("magnet add failed: {err}")));
+                            }
+                            Err(_) => {
+                                return Err(DownloadError::Http(
+                                    "Timed out waiting for P2P peers and magnet metadata (60s)"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
                 }
+            }
+        };
+
+        let add_resp = match add_outcome {
+            AddOutcome::Added(resp) => *resp,
+            AddOutcome::Signal(ControlSignal::Pause) => {
+                job.status = DownloadStatus::Paused;
+                job.peers = 0;
+                job.speed_bps = 0;
+                job.updated_at = Utc::now().timestamp();
+                store.update_job_async(job.clone()).await?;
+                return Ok(DownloadStatus::Paused);
+            }
+            AddOutcome::Signal(ControlSignal::Cancel) => {
+                drop(session_guard);
+                drop(session);
+                tokio::task::yield_now().await;
+                let _ = fs::remove_dir_all(&work_dir).await;
+                job.status = DownloadStatus::Cancelled;
+                job.peers = 0;
+                job.speed_bps = 0;
+                job.updated_at = Utc::now().timestamp();
+                store.update_job_async(job.clone()).await?;
+                return Ok(DownloadStatus::Cancelled);
+            }
+            AddOutcome::Signal(ControlSignal::Run) => {
+                unreachable!("only Pause or Cancel signals exit add loop")
             }
         };
 
@@ -228,6 +260,8 @@ pub async fn download_magnet_job(
                 let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
                 drop(handle);
                 drop(session_guard);
+                drop(session);
+                tokio::task::yield_now().await;
                 let _ = fs::remove_dir_all(&work_dir).await;
                 job.status = DownloadStatus::Cancelled;
                 job.peers = 0;

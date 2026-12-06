@@ -885,8 +885,18 @@ async fn cleanup_partial_files_async(output_path: &Path, p2p_dir: Option<&Path>)
         let _ = tokio::fs::remove_file(&part_path).await;
     }
     if let Some(dir) = p2p_dir {
-        if tokio::fs::try_exists(dir).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_dir_all(dir).await;
+        for attempt in 0..8 {
+            if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
+                break;
+            }
+            match tokio::fs::remove_dir_all(dir).await {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(_) => break,
+            }
         }
     }
 }

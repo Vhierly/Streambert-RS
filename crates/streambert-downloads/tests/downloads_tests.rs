@@ -672,8 +672,14 @@ async fn test_magnet_enqueue_and_fast_cancel() {
 
     let cancelled = manager.cancel(&job.id).expect("cancel magnet");
     assert_eq!(cancelled.status, DownloadStatus::Cancelled);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!dl_dir.join(".p2p").join(&job.id).exists());
+    let p2p_dir = dl_dir.join(".p2p").join(&job.id);
+    for _ in 0..80 {
+        if !p2p_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!p2p_dir.exists());
 }
 
 #[test]

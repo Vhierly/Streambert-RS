@@ -1498,7 +1498,7 @@ export function SettingsPage({
               About & Credits
             </h2>
             <span className="text-[13px] text-ink-muted tabular-nums">
-              v{bootstrap?.app_version ?? "0.2.0"}
+              v{bootstrap?.app_version ?? "0.5.0"}
             </span>
           </div>
 

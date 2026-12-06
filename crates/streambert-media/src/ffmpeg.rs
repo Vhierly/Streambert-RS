@@ -154,7 +154,10 @@ pub async fn ensure_ffmpeg_from_url(
     let download_result: Result<()> = async {
         let mut response = http
             .get(download_url)
-            .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+            )
             .timeout(Duration::from_secs(180))
             .send()
             .await
