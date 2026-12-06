@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   Calendar,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
+import type { MediaItem } from "@/types/catalog";
 import type {
   AiringCalendarItem,
   CustomCollection,
@@ -34,7 +35,11 @@ const STATUS_OPTIONS: Array<{ value: LibraryStatus; label: string }> = [
   { value: "dropped", label: "Dropped" },
 ];
 
-export function LibraryPage() {
+interface LibraryPageProps {
+  onOpenDetail?: (item: MediaItem) => void;
+}
+
+export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
   const [tab, setTab] = useState<LibraryTab>("shelf");
   const [statusFilter, setStatusFilter] = useState<LibraryStatus | "all">("all");
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
@@ -60,8 +65,23 @@ export function LibraryPage() {
   const [authUrlNotice, setAuthUrlNotice] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [busyProvider, setBusyProvider] = useState<SyncProvider | null>(null);
+  const [pendingOAuthProvider, setPendingOAuthProvider] = useState<SyncProvider | null>(null);
+  const [oauthCodes, setOauthCodes] = useState<Record<SyncProvider, string>>({
+    anilist: "",
+    trakt: "",
+  });
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [allEntries, allCols, calItems, libStats, statuses] = await Promise.all([
         api.listLibraryEntries(null),
@@ -70,18 +90,44 @@ export function LibraryPage() {
         api.getLibraryStats(),
         api.getSyncStatuses(),
       ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current) {
+        return;
+      }
       setEntries(allEntries);
       setCollections(allCols);
       setCalendar(calItems);
       setStats(libStats);
       setSyncStatuses(statuses);
       setError(null);
+      if (pendingOAuthProvider && statuses.find((s) => s.provider === pendingOAuthProvider)?.connected) {
+        setPendingOAuthProvider(null);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [pendingOAuthProvider]);
+
+  useEffect(() => {
+    if (!pendingOAuthProvider) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadAll();
+    }, 2000);
+    const timeout = window.setTimeout(() => {
+      setPendingOAuthProvider(null);
+    }, 180_000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(timeout);
+    };
+  }, [pendingOAuthProvider, loadAll]);
 
   useEffect(() => {
     void loadAll();
@@ -176,10 +222,19 @@ export function LibraryPage() {
     if (!file) {
       return;
     }
-    const text = await file.text();
-    setImportPayload(text);
-    if (file.name.toLowerCase().endsWith(".xml")) {
-      setImportFormat("mal_xml");
+    try {
+      const text = await file.text();
+      setImportPayload(text);
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".xml")) {
+        setImportFormat("mal_xml");
+      } else if (lower.endsWith(".csv") && importFormat === "mal_xml") {
+        setImportFormat("imdb_csv");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      event.target.value = "";
     }
   }
 
@@ -198,8 +253,31 @@ export function LibraryPage() {
         `OAuth PKCE ready for ${provider}. Authorize URL: ${res.authorize_url}`,
       );
       if (typeof window !== "undefined" && res.authorize_url.startsWith("https://")) {
-        window.open?.(res.authorize_url, "_blank", "noopener");
+        window.open?.(res.authorize_url, "_blank", "noopener,noreferrer");
       }
+      setPendingOAuthProvider(provider);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleCompleteOAuthCode(provider: SyncProvider) {
+    const code = oauthCodes[provider].trim();
+    if (!code) {
+      setError(`Paste the authorization code returned by ${provider === "anilist" ? "AniList" : "Trakt"}.`);
+      return;
+    }
+    setBusyProvider(provider);
+    setError(null);
+    try {
+      await api.completeOAuthCode(provider, code);
+      setOauthCodes((prev) => ({ ...prev, [provider]: "" }));
+      setPendingOAuthProvider(null);
+      setAuthUrlNotice(null);
+      setSyncNotice(`Connected ${provider}. Ready to sync.`);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -351,9 +429,28 @@ export function LibraryPage() {
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate font-display text-[15px] font-semibold text-ink">
-                        {entry.title}
-                      </span>
+                      {onOpenDetail && entry.tmdb_id ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenDetail({
+                              id: entry.tmdb_id!,
+                              media_type: entry.media_kind === "Tv" ? "tv" : "movie",
+                              title: entry.media_kind === "Movie" ? entry.title : undefined,
+                              name: entry.media_kind === "Tv" ? entry.title : undefined,
+                              poster_path: entry.poster_path,
+                              backdrop_path: entry.backdrop_path,
+                            })
+                          }
+                          className="truncate text-left font-display text-[15px] font-semibold text-ink transition-colors hover:text-brass focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[2px]"
+                        >
+                          {entry.title}
+                        </button>
+                      ) : (
+                        <span className="truncate font-display text-[15px] font-semibold text-ink">
+                          {entry.title}
+                        </span>
+                      )}
                       <span className="rounded-[4px] border border-white/10 bg-surface px-1.5 py-0.5 text-[11px] uppercase text-ink-muted">
                         {entry.media_kind}
                       </span>
@@ -421,11 +518,20 @@ export function LibraryPage() {
                         type="button"
                         variant="secondary"
                         size="sm"
-                        onClick={() =>
-                          void handleUpdateEntry(entry, {
-                            episodes_watched: entry.episodes_watched + 1,
-                          })
+                        disabled={
+                          entry.total_episodes !== null &&
+                          entry.total_episodes > 0 &&
+                          entry.episodes_watched >= entry.total_episodes
                         }
+                        onClick={() => {
+                          const nextEp =
+                            entry.total_episodes !== null && entry.total_episodes > 0
+                              ? Math.min(entry.total_episodes, entry.episodes_watched + 1)
+                              : entry.episodes_watched + 1;
+                          void handleUpdateEntry(entry, {
+                            episodes_watched: nextEp,
+                          });
+                        }}
                       >
                         <Plus size={12} aria-hidden="true" />
                         <span>+1 Ep</span>
@@ -818,16 +924,61 @@ export function LibraryPage() {
 
                     <div className="flex flex-wrap gap-2">
                       {!st.connected ? (
-                        <Button
-                          type="button"
-                          variant="primary"
-                          size="sm"
-                          disabled={busyProvider !== null}
-                          onClick={() => void handleStartOAuth(provider)}
-                        >
-                          <Cloud size={14} aria-hidden="true" />
-                          <span>Connect PKCE</span>
-                        </Button>
+                        <div className="flex w-full flex-col gap-2">
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="sm"
+                              disabled={busyProvider !== null}
+                              onClick={() => void handleStartOAuth(provider)}
+                            >
+                              <Cloud size={14} aria-hidden="true" />
+                              <span>
+                                {pendingOAuthProvider === provider
+                                  ? "Waiting for Auth..."
+                                  : "Connect PKCE"}
+                              </span>
+                            </Button>
+                            {pendingOAuthProvider === provider ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => void loadAll()}
+                              >
+                                <RefreshCw size={14} aria-hidden="true" />
+                                <span>Check Status</span>
+                              </Button>
+                            ) : null}
+                          </div>
+                          {pendingOAuthProvider === provider ? (
+                            <div className="flex gap-2">
+                              <input
+                                type="text"
+                                aria-label={`${label} manual OAuth code`}
+                                placeholder="Paste manual OAuth code (if browser didn't redirect)"
+                                value={oauthCodes[provider]}
+                                onChange={(e) =>
+                                  setOauthCodes((prev) => ({
+                                    ...prev,
+                                    [provider]: e.target.value,
+                                  }))
+                                }
+                                className={inputClass}
+                              />
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={busyProvider !== null}
+                                onClick={() => void handleCompleteOAuthCode(provider)}
+                              >
+                                Complete
+                              </Button>
+                            </div>
+                          ) : null}
+                        </div>
                       ) : (
                         <>
                           <Button

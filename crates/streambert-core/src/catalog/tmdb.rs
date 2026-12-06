@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use url::form_urlencoded::Serializer;
 
+use crate::catalog::parse_retry_after;
 use crate::discover::{build_discover_path, ExploreFilters};
 use crate::error::{CoreError, Result};
 use crate::secrets::SecretString;
 use crate::storage::Storage;
+use crate::url_guard::read_bounded_bytes;
 
 /// Default TMDB v3 API base URL.
 pub const DEFAULT_TMDB_BASE: &str = "https://api.themoviedb.org/3";
@@ -28,6 +30,9 @@ pub const TMDB_CACHE_TTL_SECS: u64 = 300;
 pub const EPISODE_GROUP_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
 const MAX_CACHE_ENTRIES: usize = 80;
+const MAX_TMDB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 2048;
+const MAX_RETRY_ATTEMPTS: usize = 2;
 
 /// Builds a full TMDB image URL for the given path and size segment.
 pub fn img_url(path: Option<&str>, size: &str) -> Option<String> {
@@ -35,7 +40,11 @@ pub fn img_url(path: Option<&str>, size: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(format!("{TMDB_IMG_BASE}/{size}{trimmed}"))
+    if trimmed.starts_with('/') {
+        Some(format!("{TMDB_IMG_BASE}/{size}{trimmed}"))
+    } else {
+        Some(format!("{TMDB_IMG_BASE}/{size}/{trimmed}"))
+    }
 }
 
 /// Async TMDB API v3 client with concurrency limiting and in-memory TTL caching.
@@ -128,45 +137,67 @@ impl TmdbClient {
             }
         }
 
-        let permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Network("TMDB concurrency semaphore closed".to_owned()))?;
-
         let url = format!("{}{localized_path}", self.base_url);
-        let response = self
-            .http
-            .get(&url)
-            .bearer_auth(self.token.expose())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|err| CoreError::Network(err.to_string()))?;
+        let mut attempt = 0_usize;
+        let response = loop {
+            let permit =
+                self.semaphore.acquire().await.map_err(|_| {
+                    CoreError::Network("TMDB concurrency semaphore closed".to_owned())
+                })?;
 
-        // Release concurrency slot before reading and parsing the response body.
-        drop(permit);
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(self.token.expose())
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|err| CoreError::Network(err.to_string()))?;
+
+            // Release concurrency slot before reading, sleeping, or parsing.
+            drop(permit);
+
+            let status = resp.status().as_u16();
+            let retryable = status == 429 || matches!(status, 502..=504);
+            if retryable && attempt < MAX_RETRY_ATTEMPTS {
+                let delay = parse_retry_after(resp.headers(), attempt);
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break resp;
+        };
 
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             return Err(CoreError::Unauthorized(status));
         }
         if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let raw = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw).into_owned();
             return Err(CoreError::HttpStatus { status, body });
         }
 
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| CoreError::Parse(err.to_string()))?;
+        let bytes = read_bounded_bytes(response, MAX_TMDB_RESPONSE_BYTES).await?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
 
         {
             let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(localized_path, (value.clone(), Instant::now()));
-            if guard.len() > MAX_CACHE_ENTRIES {
-                guard.retain(|_, (_, inserted_at)| inserted_at.elapsed() < ttl);
+            guard.retain(|_, (_, inserted_at)| inserted_at.elapsed() < ttl);
+            while guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&localized_path) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, inserted_at))| *inserted_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
+            guard.insert(localized_path, (value.clone(), Instant::now()));
         }
 
         Ok(value)
@@ -201,7 +232,15 @@ impl TmdbClient {
         now_unix_secs: i64,
     ) -> Result<serde_json::Value> {
         let cache_key = format!("tmdb:episode_group:{group_id}");
-        if let Some(cached) = storage.get_cache(&cache_key, now_unix_secs)? {
+        let storage_read = storage.clone();
+        let key_read = cache_key.clone();
+        let cached_opt =
+            tokio::task::spawn_blocking(move || storage_read.get_cache(&key_read, now_unix_secs))
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("storage cache read task failed: {err}"))
+                })??;
+        if let Some(cached) = cached_opt {
             let value: serde_json::Value = serde_json::from_str(&cached)?;
             return Ok(value);
         }
@@ -210,11 +249,13 @@ impl TmdbClient {
             .fetch_value(&format!("/tv/episode_group/{group_id}"))
             .await?;
         let serialized = serde_json::to_string(&value)?;
-        storage.set_cache(
-            &cache_key,
-            &serialized,
-            now_unix_secs + EPISODE_GROUP_TTL_SECS,
-        )?;
+        let storage_write = storage.clone();
+        let expires_at = now_unix_secs.saturating_add(EPISODE_GROUP_TTL_SECS);
+        tokio::task::spawn_blocking(move || {
+            storage_write.set_cache(&cache_key, &serialized, expires_at)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
         Ok(value)
     }
 }

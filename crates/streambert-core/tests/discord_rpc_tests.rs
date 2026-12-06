@@ -54,7 +54,10 @@ fn test_activity_payload_timestamps_and_clear() {
         state: Some("S1 E1 - The Journey's End".to_owned()),
         large_text: Some("Streambert-RS".to_owned()),
         large_image: Some("https://image.tmdb.org/t/p/w500/frieren.jpg".to_owned()),
-        small_image: Some("https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png".to_owned()),
+        small_image: Some(
+            "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png"
+                .to_owned(),
+        ),
         small_text: Some("Streambert-RS".to_owned()),
         start_timestamp: Some(1_700_000_000),
         end_timestamp: None,
@@ -223,4 +226,105 @@ fn test_discord_rpc_surfaces_invalid_client_id_error() {
         .as_deref()
         .unwrap_or_default()
         .contains("Invalid Client ID"));
+}
+
+#[test]
+fn test_discord_rpc_nonblocking_status_op_close_and_shutdown() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use streambert_core::discord_rpc::OP_CLOSE;
+
+    struct BlockingTransport {
+        entered_tx: mpsc::Sender<()>,
+        release_rx: mpsc::Receiver<()>,
+    }
+
+    impl DiscordIpcTransport for BlockingTransport {
+        fn write_all(&mut self, _buf: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+            let _ = self.entered_tx.send(());
+            let _ = self.release_rx.recv_timeout(Duration::from_secs(2));
+            Ok((1, json!({ "evt": "READY" })))
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mgr = Arc::new(DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    }));
+
+    let mgr_bg = Arc::clone(&mgr);
+    let handle = std::thread::spawn(move || {
+        mgr_bg.update_activity_with_connector(
+            DiscordActivity {
+                details: "Slow Handshake".to_owned(),
+                state: None,
+                large_text: None,
+                large_image: None,
+                small_image: None,
+                small_text: None,
+                start_timestamp: None,
+                end_timestamp: None,
+            },
+            move || {
+                Ok(Box::new(BlockingTransport {
+                    entered_tx,
+                    release_rx,
+                }))
+            },
+        )
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    // status() must return immediately even while IPC I/O is blocked.
+    let start = std::time::Instant::now();
+    let st = mgr.status();
+    assert!(start.elapsed() < Duration::from_millis(150));
+    assert!(st.enabled);
+
+    let _ = release_tx.send(());
+    let _ = handle.join().unwrap();
+
+    let shut = mgr.shutdown();
+    assert!(!shut.connected);
+    assert!(shut.current_activity.is_none());
+
+    // OP_CLOSE frame without ERROR must still surface an error.
+    let close_state = Arc::new(Mutex::new(MockState {
+        sent_frames: Vec::new(),
+        responses: VecDeque::from([(OP_CLOSE, json!({ "message": "bye" }))]),
+    }));
+    let close_mgr = DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    });
+    let close_res = close_mgr.update_activity_with_connector(
+        DiscordActivity {
+            details: "Close Check".to_owned(),
+            state: None,
+            large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        },
+        || {
+            Ok(Box::new(MockTransport {
+                state: Arc::clone(&close_state),
+            }))
+        },
+    );
+    assert!(!close_res.connected);
+    assert!(close_res
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("closed"));
 }

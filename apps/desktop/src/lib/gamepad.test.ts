@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findNextFocusable, readGamepadAction } from "./gamepad";
+import { collectVisibleFocusables, findNextFocusable, readGamepadAction } from "./gamepad";
 
 function makeRectEl(x: number, y: number, w = 100, h = 40): HTMLElement {
   const el = document.createElement("button");
@@ -67,5 +67,31 @@ describe("Gamepad Spatial Focus & Input Mapping", () => {
     expect(pressA.action).toBe("activate");
     const holdA = readGamepadAction(padA, pressA.pressed, 0, 2500);
     expect(holdA.action).toBeNull();
+  });
+
+  it("scopes collectVisibleFocusables to the active player or topmost dialog", () => {
+    const bgBtn = makeRectEl(10, 10);
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const dlgBtn = makeRectEl(20, 20);
+    dialog.appendChild(dlgBtn);
+
+    const player = document.createElement("div");
+    player.setAttribute("data-streambert-player", "true");
+    const playerBtn = makeRectEl(30, 30);
+    player.appendChild(playerBtn);
+
+    document.body.append(bgBtn, dialog, player);
+    try {
+      expect(collectVisibleFocusables()).toEqual([playerBtn]);
+      player.remove();
+      expect(collectVisibleFocusables()).toEqual([dlgBtn]);
+      dialog.remove();
+      expect(collectVisibleFocusables()).toEqual([bgBtn]);
+    } finally {
+      bgBtn.remove();
+      dialog.remove();
+      player.remove();
+    }
   });
 });

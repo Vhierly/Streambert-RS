@@ -3,19 +3,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use reqwest::header::{RANGE, REFERER};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, REFERER};
 use reqwest::StatusCode;
+use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::error::{DownloadError, Result};
-use crate::quota::{calculate_dir_usage, check_quota_allows};
+use crate::quota::{calculate_dir_usage_async, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
+const QUOTA_RECHECK_BYTES: u64 = 512 * 1024;
+const MAX_HTTP_ATTEMPTS: usize = 3;
 
 /// Cooperative control signal sent from [`crate::manager::DownloadManager`] to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,172 +33,585 @@ pub fn part_path_for(output_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", output_path.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedContentRange {
+    start: Option<u64>,
+    end: Option<u64>,
+    total: Option<u64>,
+}
+
 /// Executes or resumes a single HTTP Range-capable download job.
 pub async fn download_http_job(
+    http: &reqwest::Client,
+    store: &Arc<DownloadStore>,
+    job: DownloadJob,
+    download_dir: &Path,
+    quota_bytes: Option<u64>,
+    signal_rx: watch::Receiver<ControlSignal>,
+) -> Result<DownloadStatus> {
+    download_http_job_with_policy(
+        http,
+        store,
+        job,
+        download_dir,
+        quota_bytes,
+        signal_rx,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+}
+
+/// Executes or resumes a single HTTP Range-capable download job enforcing [`UrlPolicy`].
+pub async fn download_http_job_with_policy(
     http: &reqwest::Client,
     store: &Arc<DownloadStore>,
     mut job: DownloadJob,
     download_dir: &Path,
     quota_bytes: Option<u64>,
-    signal_rx: watch::Receiver<ControlSignal>,
+    mut signal_rx: watch::Receiver<ControlSignal>,
+    url_policy: UrlPolicy,
 ) -> Result<DownloadStatus> {
+    validate_http_url(&job.url, false, url_policy)?;
     let output_path = PathBuf::from(&job.output_path);
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).await?;
     }
     let part_path = part_path_for(&output_path);
-    let existing_len = match fs::metadata(&part_path).await {
-        Ok(meta) => meta.len(),
-        Err(_) => 0,
-    };
 
-    let mut req = http.get(&job.url);
-    if existing_len > 0 {
-        req = req.header(RANGE, format!("bytes={existing_len}-"));
-    }
-    if let Some(referer) = job.referer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header(REFERER, referer);
-    }
-
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| DownloadError::Http(e.to_string()))?;
-
-    let status = resp.status();
-    if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
-        return Err(DownloadError::Http(format!("HTTP {status} from {}", job.url)));
-    }
-
-    let content_range_total = resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range_total);
-    let content_length = resp.content_length();
-
-    let (mut written, total_bytes, append_mode) = if status == StatusCode::PARTIAL_CONTENT {
-        let total = content_range_total.or_else(|| content_length.map(|cl| existing_len + cl));
-        (existing_len, total, true)
-    } else {
-        (0u64, content_length, false)
-    };
-
-    let disk_used_at_start = calculate_dir_usage(download_dir);
-    let baseline_other_bytes = disk_used_at_start.saturating_sub(existing_len);
-
-    if let Some(total) = total_bytes {
-        let needed_total = baseline_other_bytes.saturating_add(total);
-        if let Some(limit) = quota_bytes {
-            if needed_total > limit {
-                let _ = fs::remove_file(&part_path).await;
-                return Err(DownloadError::QuotaExceeded {
-                    required_bytes: total.saturating_sub(existing_len),
-                    available_bytes: limit.saturating_sub(disk_used_at_start),
-                });
-            }
-        }
-    }
-
-    let mut file = if append_mode {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_path)
-            .await?
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await?
-    };
-
-    job.bytes_downloaded = written;
-    job.total_bytes = total_bytes;
-    job.updated_at = Utc::now().timestamp();
-    let _ = store.update_job(&job);
-
-    let mut last_flush = Instant::now();
-    let mut bytes_since_flush = 0u64;
+    let mut force_restart = false;
+    let mut attempt: usize = 0;
 
     loop {
-        let signal = *signal_rx.borrow();
-        match signal {
-            ControlSignal::Pause => {
-                file.flush().await?;
-                job.status = DownloadStatus::Paused;
-                job.bytes_downloaded = written;
-                job.updated_at = Utc::now().timestamp();
-                store.update_job(&job)?;
-                return Ok(DownloadStatus::Paused);
-            }
-            ControlSignal::Cancel => {
-                drop(file);
-                let _ = fs::remove_file(&part_path).await;
-                job.status = DownloadStatus::Cancelled;
-                job.updated_at = Utc::now().timestamp();
-                store.update_job(&job)?;
-                return Ok(DownloadStatus::Cancelled);
-            }
-            ControlSignal::Run => {}
+        if let Some(early) = handle_early_signal(&signal_rx, store, &mut job, &part_path).await? {
+            return Ok(early);
         }
 
-        let maybe_chunk = resp
-            .chunk()
-            .await
-            .map_err(|e| DownloadError::Http(e.to_string()))?;
+        if force_restart {
+            let _ = fs::remove_file(&part_path).await;
+            job.bytes_downloaded = 0;
+            job.total_bytes = None;
+            job.etag = None;
+            job.last_modified = None;
+            force_restart = false;
+        }
 
-        let Some(chunk) = maybe_chunk else {
-            break;
+        let existing_len = match fs::metadata(&part_path).await {
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
         };
 
-        let next_total_dir = baseline_other_bytes
-            .saturating_add(written)
-            .saturating_add(chunk.len() as u64);
-        if let Err(err) = check_quota_allows(next_total_dir.saturating_sub(chunk.len() as u64), chunk.len() as u64, quota_bytes) {
-            drop(file);
-            let _ = fs::remove_file(&part_path).await;
+        let mut req = http.get(&job.url);
+        if existing_len > 0 {
+            req = req.header(RANGE, format!("bytes={existing_len}-"));
+            if let Some(etag) = job.etag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.header(IF_RANGE, etag);
+            } else if let Some(lm) = job
+                .last_modified
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req = req.header(IF_RANGE, lm);
+            }
+        }
+        if let Some(referer) = job
+            .referer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header(REFERER, referer);
+        }
+
+        let resp = tokio::select! {
+            _ = signal_rx.changed() => {
+                if let Some(sig) = handle_early_signal(&signal_rx, store, &mut job, &part_path).await? {
+                    return Ok(sig);
+                }
+                continue;
+            }
+            res = req.send() => {
+                match res {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if !err.is_redirect() {
+                            attempt += 1;
+                            if attempt < MAX_HTTP_ATTEMPTS {
+                                if let Some(sig) = wait_backoff_or_signal(
+                                    attempt,
+                                    &mut signal_rx,
+                                    store,
+                                    &mut job,
+                                    &part_path,
+                                )
+                                .await?
+                                {
+                                    return Ok(sig);
+                                }
+                                continue;
+                            }
+                        }
+                        return Err(DownloadError::from_reqwest(&err));
+                    }
+                }
+            }
+        };
+
+        validate_http_url(resp.url().as_str(), false, url_policy)?;
+        let status = resp.status();
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+            let cr = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            if let Some(parsed) = cr {
+                if parsed.total == Some(existing_len) {
+                    return finalize_completed(
+                        &part_path,
+                        &output_path,
+                        store,
+                        &mut job,
+                        existing_len,
+                    )
+                    .await;
+                }
+            }
+            force_restart = true;
+            continue;
+        }
+
+        if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE;
+            if retryable && attempt + 1 < MAX_HTTP_ATTEMPTS {
+                attempt += 1;
+                if let Some(sig) =
+                    wait_backoff_or_signal(attempt, &mut signal_rx, store, &mut job, &part_path)
+                        .await?
+                {
+                    return Ok(sig);
+                }
+                continue;
+            }
+            return Err(DownloadError::Http(format!(
+                "HTTP {status} from {}",
+                job.url
+            )));
+        }
+
+        let resp_etag = header_str(resp.headers(), ETAG);
+        let resp_last_modified = header_str(resp.headers(), LAST_MODIFIED);
+        let content_range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
+        let content_length = resp.content_length();
+
+        let (mut written, total_bytes, append_mode) = if status == StatusCode::PARTIAL_CONTENT {
+            if existing_len == 0 {
+                return Err(DownloadError::Http(format!(
+                    "unexpected HTTP 206 Partial Content without Range request from {}",
+                    job.url
+                )));
+            }
+            let Some(cr) = content_range else {
+                // Server returned 206 without a valid Content-Range; restart cleanly from byte 0.
+                force_restart = true;
+                continue;
+            };
+            if cr.start != Some(existing_len) {
+                force_restart = true;
+                continue;
+            }
+            if let Some(t) = cr.total {
+                if existing_len > t {
+                    force_restart = true;
+                    continue;
+                }
+            }
+            if let (Some(prev_etag), Some(new_etag)) = (job.etag.as_deref(), resp_etag.as_deref()) {
+                if prev_etag != new_etag {
+                    force_restart = true;
+                    continue;
+                }
+            } else if job.etag.is_none() {
+                if let (Some(prev_lm), Some(new_lm)) =
+                    (job.last_modified.as_deref(), resp_last_modified.as_deref())
+                {
+                    if prev_lm != new_lm {
+                        force_restart = true;
+                        continue;
+                    }
+                }
+            }
+            let total = cr
+                .total
+                .or_else(|| content_length.map(|cl| existing_len + cl));
+            if let (Some(prev_total), Some(new_total)) = (job.total_bytes, total) {
+                if prev_total != new_total {
+                    force_restart = true;
+                    continue;
+                }
+            }
+            (existing_len, total, true)
+        } else {
+            (0u64, content_length, false)
+        };
+        let expected_response_bytes = content_length.or_else(|| {
+            if append_mode {
+                content_range.and_then(|cr| match (cr.start, cr.end) {
+                    (Some(s), Some(e)) if e >= s => Some(e - s + 1),
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        });
+
+        let disk_used_at_start = calculate_dir_usage_async(download_dir.to_path_buf()).await;
+        let baseline_other_bytes = if append_mode {
+            disk_used_at_start.saturating_sub(existing_len)
+        } else {
+            disk_used_at_start
+        };
+
+        if let Some(total) = total_bytes {
+            let needed_total = baseline_other_bytes.saturating_add(total);
+            if let Some(limit) = quota_bytes {
+                if needed_total > limit {
+                    if written == 0 {
+                        let _ = fs::remove_file(&part_path).await;
+                    }
+                    job.bytes_downloaded = written;
+                    job.speed_bps = 0;
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = store.update_job_async(job.clone()).await;
+                    return Err(DownloadError::QuotaExceeded {
+                        required_bytes: total.saturating_sub(written),
+                        available_bytes: limit.saturating_sub(disk_used_at_start),
+                    });
+                }
+            }
+        }
+
+        let mut file = if append_mode {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await?
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await?
+        };
+
+        if let Some(etag) = resp_etag {
+            job.etag = Some(etag);
+        }
+        if let Some(lm) = resp_last_modified {
+            job.last_modified = Some(lm);
+        }
+        job.bytes_downloaded = written;
+        job.total_bytes = total_bytes;
+        job.speed_bps = 0;
+        job.updated_at = Utc::now().timestamp();
+        let _ = store.update_job_async(job.clone()).await;
+
+        let mut resp = resp;
+        let mut last_flush = Instant::now();
+        let mut bytes_since_flush = 0u64;
+        let mut bytes_since_quota_check = 0u64;
+        let mut response_bytes_written = 0u64;
+        let mut speed_window_start = Instant::now();
+        let mut speed_window_bytes = 0u64;
+        let mut stream_err: Option<DownloadError> = None;
+
+        loop {
+            if let Some(sig) = check_signal_nonblocking(&signal_rx) {
+                match sig {
+                    ControlSignal::Pause => {
+                        file.flush().await?;
+                        drop(file);
+                        job.status = DownloadStatus::Paused;
+                        job.bytes_downloaded = written;
+                        job.speed_bps = 0;
+                        job.peers = 0;
+                        job.updated_at = Utc::now().timestamp();
+                        store.update_job_async(job.clone()).await?;
+                        return Ok(DownloadStatus::Paused);
+                    }
+                    ControlSignal::Cancel => {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path).await;
+                        job.status = DownloadStatus::Cancelled;
+                        job.speed_bps = 0;
+                        job.peers = 0;
+                        job.updated_at = Utc::now().timestamp();
+                        store.update_job_async(job.clone()).await?;
+                        return Ok(DownloadStatus::Cancelled);
+                    }
+                    ControlSignal::Run => {}
+                }
+            }
+
+            let maybe_chunk = tokio::select! {
+                _ = signal_rx.changed() => {
+                    continue;
+                }
+                chunk_res = resp.chunk() => {
+                    match chunk_res {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            stream_err = Some(DownloadError::Http(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk) = maybe_chunk else {
+                break;
+            };
+
+            let chunk_len = chunk.len() as u64;
+            if let Some(limit) = quota_bytes {
+                let current_dir_used = if bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
+                    bytes_since_quota_check = 0;
+                    calculate_dir_usage_async(download_dir.to_path_buf()).await
+                } else {
+                    baseline_other_bytes.saturating_add(written)
+                };
+                if let Err(err) = check_quota_allows(current_dir_used, chunk_len, Some(limit)) {
+                    file.flush().await?;
+                    drop(file);
+                    if written == 0 {
+                        let _ = fs::remove_file(&part_path).await;
+                    }
+                    job.bytes_downloaded = written;
+                    job.speed_bps = 0;
+                    job.updated_at = Utc::now().timestamp();
+                    let _ = store.update_job_async(job.clone()).await;
+                    return Err(err);
+                }
+            }
+
+            file.write_all(&chunk).await?;
+            written = written.saturating_add(chunk_len);
+            response_bytes_written = response_bytes_written.saturating_add(chunk_len);
+            bytes_since_flush = bytes_since_flush.saturating_add(chunk_len);
+            bytes_since_quota_check = bytes_since_quota_check.saturating_add(chunk_len);
+            speed_window_bytes = speed_window_bytes.saturating_add(chunk_len);
+
+            if bytes_since_flush >= PROGRESS_FLUSH_BYTES
+                || last_flush.elapsed() >= PROGRESS_FLUSH_INTERVAL
+            {
+                let elapsed_secs = speed_window_start.elapsed().as_secs_f64();
+                if elapsed_secs >= 0.05 {
+                    job.speed_bps = (speed_window_bytes as f64 / elapsed_secs) as u64;
+                    speed_window_start = Instant::now();
+                    speed_window_bytes = 0;
+                }
+                job.bytes_downloaded = written;
+                job.updated_at = Utc::now().timestamp();
+                let _ = store.update_job_async(job.clone()).await;
+                bytes_since_flush = 0;
+                last_flush = Instant::now();
+            }
+        }
+
+        file.flush().await?;
+        drop(file);
+        job.bytes_downloaded = written;
+        job.speed_bps = 0;
+        job.updated_at = Utc::now().timestamp();
+        let _ = store.update_job_async(job.clone()).await;
+
+        if let Some(err) = stream_err {
+            attempt += 1;
+            if attempt < MAX_HTTP_ATTEMPTS {
+                if let Some(sig) =
+                    wait_backoff_or_signal(attempt, &mut signal_rx, store, &mut job, &part_path)
+                        .await?
+                {
+                    return Ok(sig);
+                }
+                continue;
+            }
             return Err(err);
         }
 
-        file.write_all(&chunk).await?;
-        written = written.saturating_add(chunk.len() as u64);
-        bytes_since_flush = bytes_since_flush.saturating_add(chunk.len() as u64);
-
-        if bytes_since_flush >= PROGRESS_FLUSH_BYTES || last_flush.elapsed() >= PROGRESS_FLUSH_INTERVAL
-        {
-            job.bytes_downloaded = written;
-            job.updated_at = Utc::now().timestamp();
-            let _ = store.update_job(&job);
-            bytes_since_flush = 0;
-            last_flush = Instant::now();
+        if let Some(expected_resp) = expected_response_bytes {
+            if response_bytes_written != expected_resp {
+                attempt += 1;
+                if attempt < MAX_HTTP_ATTEMPTS && response_bytes_written < expected_resp {
+                    if let Some(sig) =
+                        wait_backoff_or_signal(attempt, &mut signal_rx, store, &mut job, &part_path)
+                            .await?
+                    {
+                        return Ok(sig);
+                    }
+                    continue;
+                }
+                return Err(DownloadError::Http(format!(
+                    "HTTP response truncated: received {response_bytes_written} of {expected_resp} bytes"
+                )));
+            }
         }
+
+        if let Some(expected) = total_bytes {
+            if written != expected {
+                attempt += 1;
+                if attempt < MAX_HTTP_ATTEMPTS && written < expected {
+                    if let Some(sig) =
+                        wait_backoff_or_signal(attempt, &mut signal_rx, store, &mut job, &part_path)
+                            .await?
+                    {
+                        return Ok(sig);
+                    }
+                    continue;
+                }
+                return Err(DownloadError::Http(format!(
+                    "HTTP download truncated: received {written} of {expected} bytes"
+                )));
+            }
+        }
+
+        return finalize_completed(&part_path, &output_path, store, &mut job, written).await;
     }
+}
 
-    file.flush().await?;
-    drop(file);
-
+async fn finalize_completed(
+    part_path: &Path,
+    output_path: &Path,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    written: u64,
+) -> Result<DownloadStatus> {
     if output_path.exists() {
-        let _ = fs::remove_file(&output_path).await;
+        let _ = fs::remove_file(output_path).await;
     }
-    fs::rename(&part_path, &output_path).await?;
+    fs::rename(part_path, output_path).await?;
 
     job.status = DownloadStatus::Completed;
     job.bytes_downloaded = written;
     job.total_bytes = Some(written);
+    job.speed_bps = 0;
+    job.peers = 0;
     job.error_message = None;
     job.updated_at = Utc::now().timestamp();
-    store.update_job(&job)?;
+    store.update_job_async(job.clone()).await?;
     Ok(DownloadStatus::Completed)
 }
 
-fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    let (_, total_part) = header_value.rsplit_once('/')?;
-    let trimmed = total_part.trim();
-    if trimmed == "*" {
+async fn handle_early_signal(
+    signal_rx: &watch::Receiver<ControlSignal>,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    part_path: &Path,
+) -> Result<Option<DownloadStatus>> {
+    let sig = *signal_rx.borrow();
+    match sig {
+        ControlSignal::Pause => {
+            job.status = DownloadStatus::Paused;
+            job.speed_bps = 0;
+            job.peers = 0;
+            job.updated_at = Utc::now().timestamp();
+            store.update_job_async(job.clone()).await?;
+            Ok(Some(DownloadStatus::Paused))
+        }
+        ControlSignal::Cancel => {
+            let _ = fs::remove_file(part_path).await;
+            job.status = DownloadStatus::Cancelled;
+            job.speed_bps = 0;
+            job.peers = 0;
+            job.updated_at = Utc::now().timestamp();
+            store.update_job_async(job.clone()).await?;
+            Ok(Some(DownloadStatus::Cancelled))
+        }
+        ControlSignal::Run => Ok(None),
+    }
+}
+
+fn check_signal_nonblocking(signal_rx: &watch::Receiver<ControlSignal>) -> Option<ControlSignal> {
+    let sig = *signal_rx.borrow();
+    if sig == ControlSignal::Run {
+        None
+    } else {
+        Some(sig)
+    }
+}
+
+async fn wait_backoff_or_signal(
+    attempt: usize,
+    signal_rx: &mut watch::Receiver<ControlSignal>,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    part_path: &Path,
+) -> Result<Option<DownloadStatus>> {
+    let delay = Duration::from_millis(300 * (attempt as u64));
+    tokio::select! {
+        _ = signal_rx.changed() => {
+            handle_early_signal(signal_rx, store, job, part_path).await
+        }
+        _ = tokio::time::sleep(delay) => Ok(None),
+    }
+}
+
+fn header_str(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_content_range(header_value: &str) -> Option<ParsedContentRange> {
+    let trimmed = header_value.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("bytes ").then(|| &trimmed[6..])
+        })?
+        .trim();
+
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = match total_part.trim() {
+        "*" => None,
+        v => Some(v.parse::<u64>().ok()?),
+    };
+
+    let range_trimmed = range_part.trim();
+    if range_trimmed == "*" {
+        return Some(ParsedContentRange {
+            start: None,
+            end: None,
+            total,
+        });
+    }
+
+    let (start_s, end_s) = range_trimmed.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
         return None;
     }
-    trimmed.parse::<u64>().ok()
+
+    Some(ParsedContentRange {
+        start: Some(start),
+        end: Some(end),
+        total,
+    })
 }

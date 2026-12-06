@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
+use streambert_core::url_guard::{read_bounded_bytes, validate_http_url, UrlPolicy};
 use tokio::task::JoinSet;
 use url::{form_urlencoded, Url};
 
@@ -15,6 +16,7 @@ use crate::error::{MediaError, Result};
 pub const STREMIO_ADDONS_KEY: &str = "stremio_addons";
 
 const ADDON_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_ADDON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Installed Stremio Addon Protocol v1 manifest metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +69,11 @@ pub fn normalize_addon_url(input: &str) -> Result<(String, String)> {
             "addon URL cannot be empty".to_owned(),
         ));
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err(MediaError::InvalidUrl(
+            "addon URL cannot contain control characters".to_owned(),
+        ));
+    }
 
     let replaced = if let Some(rest) = trimmed.strip_prefix("stremio://") {
         format!("https://{rest}")
@@ -81,6 +88,11 @@ pub fn normalize_addon_url(input: &str) -> Result<(String, String)> {
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err(MediaError::InvalidUrl(
             "addon URL must use https://, http://, or stremio://".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MediaError::InvalidUrl(
+            "addon URL must not contain embedded credentials".to_owned(),
         ));
     }
 
@@ -220,8 +232,8 @@ pub fn build_stream_url(
             "series",
             format!(
                 "{trimmed_imdb}:{}:{}",
-                season.unwrap_or(1).max(1),
-                episode.unwrap_or(1).max(1)
+                season.unwrap_or(1),
+                episode.unwrap_or(1)
             ),
         ),
     };
@@ -272,14 +284,19 @@ pub fn extract_stream_seeds(seeds_field: Option<u64>, text: &str) -> u32 {
     0
 }
 
-/// Formats a safe magnet URI from a hex `infoHash` and optional tracker list.
+/// Formats a safe magnet URI from a hex (40) or Base32 (32) `infoHash` and optional tracker list.
 pub fn build_magnet_uri(
     info_hash: &str,
     fallback_title: &str,
     sources: &[String],
 ) -> Option<String> {
     let hash = info_hash.trim();
-    if !(32..=40).contains(&hash.len()) || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    let valid_hex = hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
+    let valid_base32 = hash.len() == 32
+        && hash
+            .chars()
+            .all(|c| matches!(c.to_ascii_uppercase(), 'A'..='Z' | '2'..='7'));
+    if !valid_hex && !valid_base32 {
         return None;
     }
 
@@ -301,14 +318,26 @@ pub fn build_magnet_uri(
     for tr in sources
         .iter()
         .filter_map(|s| s.strip_prefix("tracker:"))
+        .map(str::trim)
+        .filter(|tr| is_valid_tracker_url(tr))
         .take(12)
     {
-        let encoded: String = form_urlencoded::byte_serialize(tr.trim().as_bytes()).collect();
+        let encoded: String = form_urlencoded::byte_serialize(tr.as_bytes()).collect();
         magnet.push_str("&tr=");
         magnet.push_str(&encoded);
     }
 
     Some(magnet)
+}
+
+fn is_valid_tracker_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "udp" | "http" | "https" | "wss")
 }
 
 /// Strips control characters and caps HTTP header length before storage or process launch.
@@ -364,20 +393,28 @@ pub fn toggle_addon(storage: &Storage, addon_id: &str, enabled: bool) -> Result<
 #[derive(Clone)]
 pub struct StremioClient {
     http: Client,
+    url_policy: UrlPolicy,
 }
 
 impl StremioClient {
     /// Creates a new [`StremioClient`] backed by the shared DoH-aware `reqwest::Client`.
     pub fn new(http: Client) -> Self {
-        Self { http }
+        Self::with_url_policy(http, UrlPolicy::PublicOnly)
+    }
+
+    /// Creates a [`StremioClient`] with an explicit SSRF [`UrlPolicy`].
+    pub fn with_url_policy(http: Client, url_policy: UrlPolicy) -> Self {
+        Self { http, url_policy }
     }
 
     /// Fetches and validates a Stremio addon manifest from a user-supplied URL.
     pub async fn fetch_manifest(&self, input_url: &str) -> Result<StremioAddon> {
         let (manifest_url, base_url) = normalize_addon_url(input_url)?;
+        let validated = validate_http_url(&manifest_url, false, self.url_policy)
+            .map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
         let response = self
             .http
-            .get(&manifest_url)
+            .get(validated)
             .timeout(ADDON_REQUEST_TIMEOUT)
             .send()
             .await
@@ -389,19 +426,27 @@ impl StremioClient {
             return Err(MediaError::HttpStatus { status, body });
         }
 
-        let json: Value = response
-            .json()
-            .await
-            .map_err(|err| MediaError::Parse(err.to_string()))?;
+        let json = read_bounded_json(response, MAX_ADDON_RESPONSE_BYTES).await?;
         validate_manifest(&json, &manifest_url, &base_url)
     }
 
     /// Checks whether a Stremio addon manifest endpoint responds cleanly and measures latency.
     pub async fn ping_addon(&self, addon: &StremioAddon) -> AddonHealthResult {
         let started = Instant::now();
+        let validated = match validate_http_url(&addon.manifest_url, false, self.url_policy) {
+            Ok(url) => url,
+            Err(err) => {
+                return AddonHealthResult {
+                    addon_id: addon.id.clone(),
+                    ok: false,
+                    latency_ms: 0,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
         let res = self
             .http
-            .get(&addon.manifest_url)
+            .get(validated)
             .timeout(ADDON_REQUEST_TIMEOUT)
             .send()
             .await;
@@ -440,17 +485,24 @@ impl StremioClient {
     ) -> Result<Vec<ResolvedStream>> {
         let mut join_set = JoinSet::new();
 
-        for addon in addons.iter().filter(|a| a.enabled) {
+        for addon in addons
+            .iter()
+            .filter(|a| a.enabled && addon_supports_kind(a, media_kind))
+        {
             let Ok(stream_url) =
                 build_stream_url(&addon.base_url, media_kind, imdb_id, season, episode)
             else {
                 continue;
             };
+            let Ok(validated_url) = validate_http_url(&stream_url, false, self.url_policy) else {
+                continue;
+            };
             let client = self.http.clone();
             let addon_clone = addon.clone();
+            let policy = self.url_policy;
 
             join_set.spawn(async move {
-                fetch_streams_for_addon(&client, &addon_clone, &stream_url).await
+                fetch_streams_for_addon(&client, &addon_clone, validated_url, policy).await
             });
         }
 
@@ -469,7 +521,8 @@ impl StremioClient {
 async fn fetch_streams_for_addon(
     http: &Client,
     addon: &StremioAddon,
-    stream_url: &str,
+    stream_url: reqwest::Url,
+    url_policy: UrlPolicy,
 ) -> Result<Vec<ResolvedStream>> {
     let response = http
         .get(stream_url)
@@ -482,10 +535,7 @@ async fn fetch_streams_for_addon(
         return Ok(Vec::new());
     }
 
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|err| MediaError::Parse(err.to_string()))?;
+    let payload = read_bounded_json(response, MAX_ADDON_RESPONSE_BYTES).await?;
 
     let raw_streams = payload
         .get("streams")
@@ -495,26 +545,27 @@ async fn fetch_streams_for_addon(
 
     let mut results = Vec::new();
     for (idx, item) in raw_streams.into_iter().enumerate() {
-        if let Some(resolved) = parse_stremio_stream(addon, idx, &item) {
+        if let Some(resolved) = parse_stremio_stream(addon, idx, &item, url_policy) {
             results.push(resolved);
         }
     }
     Ok(results)
 }
 
-fn parse_stremio_stream(addon: &StremioAddon, idx: usize, item: &Value) -> Option<ResolvedStream> {
+fn parse_stremio_stream(
+    addon: &StremioAddon,
+    idx: usize,
+    item: &Value,
+    url_policy: UrlPolicy,
+) -> Option<ResolvedStream> {
     let url = item
         .get("url")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-        .map(ToOwned::to_owned);
+        .and_then(|raw| parse_safe_http_url(raw, url_policy));
     let external_url = item
         .get("externalUrl")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-        .map(ToOwned::to_owned);
+        .and_then(|raw| parse_safe_http_url(raw, url_policy));
     let info_hash = item
         .get("infoHash")
         .and_then(Value::as_str)
@@ -573,8 +624,11 @@ fn parse_stremio_stream(addon: &StremioAddon, idx: usize, item: &Value) -> Optio
         .and_then(Value::as_object)
     {
         for (k, v) in req_headers {
-            if let Some(val_str) = v.as_str() {
-                headers.insert(k.clone(), sanitize_header_value(val_str));
+            let clean_key = k.trim();
+            if is_valid_header_name(clean_key) {
+                if let Some(val_str) = v.as_str() {
+                    headers.insert(clean_key.to_owned(), sanitize_header_value(val_str));
+                }
             }
         }
     }
@@ -620,4 +674,56 @@ fn parse_stremio_stream(addon: &StremioAddon, idx: usize, item: &Value) -> Optio
         seeds,
         score: playable_bonus + quality_bonus + hls_bonus + seed_bonus,
     })
+}
+
+fn addon_supports_kind(addon: &StremioAddon, media_kind: MediaKind) -> bool {
+    if addon.types.is_empty() {
+        return true;
+    }
+    match media_kind {
+        MediaKind::Movie => addon
+            .types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("movie") || t.eq_ignore_ascii_case("anime")),
+        MediaKind::Tv => addon
+            .types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("series") || t.eq_ignore_ascii_case("anime")),
+    }
+}
+
+fn parse_safe_http_url(raw: &str, policy: UrlPolicy) -> Option<String> {
+    validate_http_url(raw, false, policy)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+async fn read_bounded_json(response: reqwest::Response, max_bytes: usize) -> Result<Value> {
+    let buf = read_bounded_bytes(response, max_bytes).await?;
+    serde_json::from_slice(&buf).map_err(|err| MediaError::Parse(err.to_string()))
 }

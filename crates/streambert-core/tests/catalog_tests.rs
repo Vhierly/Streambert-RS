@@ -554,3 +554,66 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
         None
     );
 }
+
+#[tokio::test]
+async fn test_tmdb_429_retry_cache_cap_and_anilist_graphql_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        img_url(Some("no-slash.jpg"), "w500").as_deref(),
+        Some(format!("{TMDB_IMG_BASE}/w500/no-slash.jpg").as_str())
+    );
+
+    struct Retry429Responder {
+        hits: AtomicUsize,
+    }
+    impl Respond for Retry429Responder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let n = self.hits.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(429).insert_header("retry-after", "0")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({ "ok": true }))
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/movie/retry"))
+        .respond_with(Retry429Responder {
+            hits: AtomicUsize::new(0),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let tmdb = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tok"),
+        "en-US",
+    );
+    let val = tmdb.fetch_value("/movie/retry").await.unwrap();
+    assert_eq!(val["ok"], true);
+    server.verify().await;
+
+    // AniList GraphQL error payload returns CoreError::Parse rather than silent Ok(None).
+    let gql_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "message": "Too Many Requests" }],
+            "data": { "Media": null }
+        })))
+        .mount(&gql_server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let anilist = AniListClient::new(reqwest::Client::new(), gql_server.uri());
+    let gql_err = anilist
+        .fetch_media("Frieren", "ANIME", None, &storage, 1_700_000_000)
+        .await
+        .expect_err("GraphQL errors must surface");
+    assert!(matches!(gql_err, CoreError::Parse(_)));
+}

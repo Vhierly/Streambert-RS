@@ -56,6 +56,12 @@ import type {
   PrivacyBlockStats,
   PrivacyFilterSettings,
 } from "../types/privacy";
+import type {
+  AppBackupExport,
+  AppBackupPreview,
+  AppBackupRestoreResult,
+  LocalBackupEntry,
+} from "../types/backup";
 import { srtToVttClient } from "./subtitles";
 import {
   DEMO_ALL_MEDIA,
@@ -77,6 +83,13 @@ const DOH_PRESET_URLS: Record<Exclude<DohProvider, "custom">, string> = {
   adguard: "https://94.140.14.14/dns-query",
 };
 
+interface DemoBackupRecord {
+  file_name: string;
+  size_bytes: number;
+  modified_at: string;
+  backup_json: string;
+}
+
 interface DemoRuntimeState {
   hasTmdbToken: boolean;
   tmdbLanguage: string;
@@ -90,6 +103,7 @@ interface DemoRuntimeState {
   syncStatuses: SyncProviderStatus[];
   privacyStats: PrivacyBlockStats;
   discordStatus: DiscordRpcStatus;
+  localBackups: DemoBackupRecord[];
 }
 
 function hasDemoQueryFlag(): boolean {
@@ -248,10 +262,12 @@ function createInitialDemoState(): DemoRuntimeState {
       current_activity: null,
       last_error: null,
     },
+    localBackups: [],
   };
 }
 
 let demoState: DemoRuntimeState = createInitialDemoState();
+let demoPreviewEnabled = false;
 
 export function isTauriRuntime(): boolean {
   if (typeof window === "undefined") {
@@ -265,11 +281,20 @@ export function isLiveProxyMode(): boolean {
   return !isTauriRuntime() && hasLiveProxyQueryFlag();
 }
 
+export function isDemoPreviewEnabled(): boolean {
+  return demoPreviewEnabled;
+}
+
+export function setDemoPreview(enabled: boolean): void {
+  demoPreviewEnabled = enabled;
+}
+
 export function isDemoMode(): boolean {
-  return hasDemoQueryFlag() || isLiveProxyMode() || !isTauriRuntime();
+  return demoPreviewEnabled || hasDemoQueryFlag() || isLiveProxyMode() || !isTauriRuntime();
 }
 
 export function resetDemoState(): void {
+  demoPreviewEnabled = false;
   demoState = createInitialDemoState();
 }
 
@@ -278,7 +303,7 @@ function cloneBootstrapStatus(): BootstrapStatus {
     has_tmdb_token: demoState.hasTmdbToken,
     tmdb_language: demoState.tmdbLanguage,
     doh: { ...demoState.doh },
-    app_version: "0.1.0-demo",
+    app_version: "0.2.0-demo",
   };
 }
 
@@ -657,6 +682,124 @@ async function fetchProxyAnilistSeasons(title: string): Promise<AniListSeason[]>
   }
 }
 
+async function computeSha256Hex(text: string): Promise<string> {
+  const subtle = typeof globalThis !== "undefined" ? globalThis.crypto?.subtle : undefined;
+  if (subtle && typeof TextEncoder !== "undefined") {
+    const data = new TextEncoder().encode(text);
+    const digest = await subtle.digest("SHA-256", data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`.repeat(4);
+}
+
+interface DemoBackupPayload {
+  version: number;
+  exported_at: string;
+  sha256: string;
+  settings: {
+    tmdb_language: string;
+    doh: DohSettings;
+    privacy: {
+      enabled: boolean;
+      custom_domains: string[];
+    };
+    discord: {
+      enabled: boolean;
+      client_id: string;
+      show_timestamps: boolean;
+    };
+  };
+  download_settings?: DownloadSettings;
+  library_entries: LibraryEntry[];
+  collections: CustomCollection[];
+}
+
+function parseDemoBackup(backupJson: string): Omit<DemoBackupPayload, "sha256"> & { sha256?: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(backupJson);
+  } catch {
+    throw new Error("Invalid backup JSON syntax.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Backup JSON must be an object.");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.version !== "number" || obj.version < 1) {
+    throw new Error("Backup version is missing or unsupported.");
+  }
+  if (typeof obj.exported_at !== "string" || !obj.exported_at.trim()) {
+    throw new Error("Backup exported_at timestamp is missing.");
+  }
+  if (!obj.settings || typeof obj.settings !== "object") {
+    throw new Error("Backup settings object is missing.");
+  }
+  if (!Array.isArray(obj.library_entries) || !Array.isArray(obj.collections)) {
+    throw new Error("Backup library_entries or collections array is invalid.");
+  }
+  return obj as unknown as Omit<DemoBackupPayload, "sha256"> & { sha256?: string };
+}
+
+async function buildDemoBackupRecord(prefix = "streambert-backup"): Promise<{
+  exportResult: AppBackupExport;
+  record: DemoBackupRecord;
+}> {
+  const exportedAt = new Date().toISOString();
+  const body = {
+    version: 1,
+    exported_at: exportedAt,
+    settings: {
+      tmdb_language: demoState.tmdbLanguage,
+      doh: { ...demoState.doh },
+      privacy: {
+        enabled: demoState.privacyStats.enabled,
+        custom_domains: [...demoState.privacyStats.custom_domains],
+      },
+      discord: {
+        enabled: demoState.discordStatus.enabled,
+        client_id: demoState.discordStatus.client_id,
+        show_timestamps: demoState.discordStatus.show_timestamps,
+      },
+    },
+    download_settings: { ...demoState.downloadSettings },
+    library_entries: demoState.libraryEntries.map((e) => ({ ...e, genres: [...e.genres] })),
+    collections: demoState.collections.map((c) => ({ ...c, entry_ids: [...c.entry_ids] })),
+  };
+  const sha256 = await computeSha256Hex(JSON.stringify(body));
+  const payload: DemoBackupPayload = { ...body, sha256 };
+  const backupJson = JSON.stringify(payload, null, 2);
+  const stamp = exportedAt.replace(/[:.]/g, "-");
+  const fileName = `${prefix}-${stamp}.json`;
+  const savedPath = `demo://backups/${fileName}`;
+  const record: DemoBackupRecord = {
+    file_name: fileName,
+    size_bytes: backupJson.length,
+    modified_at: exportedAt,
+    backup_json: backupJson,
+  };
+  return {
+    record,
+    exportResult: {
+      backup_json: backupJson,
+      saved_path: savedPath,
+      file_name: fileName,
+      settings_count: 4,
+      library_entries_count: body.library_entries.length,
+      collections_count: body.collections.length,
+      sha256,
+    },
+  };
+}
+
 export const api = {
   async bootstrap(): Promise<BootstrapStatus> {
     if (!isDemoMode()) {
@@ -666,6 +809,9 @@ export const api = {
   },
 
   async setTmdbToken(token: string): Promise<BootstrapStatus> {
+    if (isTauriRuntime()) {
+      demoPreviewEnabled = false;
+    }
     if (!isDemoMode()) {
       return invoke<BootstrapStatus>("set_tmdb_token", { token });
     }
@@ -1102,6 +1248,22 @@ export const api = {
     if (!isDemoMode()) {
       return invoke<RegisteredMedia>("register_local_media", { filePath });
     }
+    const demoJob = demoState.downloadJobs.find((j) => j.output_path === filePath);
+    if (demoJob) {
+      return {
+        token: `demo-local-${demoJob.id}`,
+        url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+        file_name: demoJob.title || "Offline_Video.mp4",
+        mime_type: "video/mp4",
+        size_bytes: demoJob.bytes_downloaded || 158_000_000,
+        duration_secs: 596,
+        remux_url: null,
+        needs_audio_remux: false,
+        needs_video_transcode: false,
+        audio_tracks: [],
+        embedded_subs: [],
+      };
+    }
     throw new Error("Local path streaming requires the desktop Tauri runtime. Use the file picker instead.");
   },
 
@@ -1214,7 +1376,7 @@ export const api = {
     if (!isDemoMode()) {
       return invoke<FfmpegStatus>("get_ffmpeg_status", {});
     }
-    return { available: false, executable_path: null };
+    return { available: true, executable_path: "ffmpeg (demo)" };
   },
 
   async ensureFfmpeg(): Promise<FfmpegStatus> {
@@ -1952,5 +2114,144 @@ export const api = {
     }
     demoState.discordStatus.current_activity = null;
     return api.getDiscordRpcStatus();
+  },
+
+  async exportAppBackup(): Promise<AppBackupExport> {
+    if (!isDemoMode()) {
+      return invoke<AppBackupExport>("export_app_backup", {});
+    }
+    const { record, exportResult } = await buildDemoBackupRecord();
+    demoState.localBackups = [record, ...demoState.localBackups].slice(0, 20);
+    return exportResult;
+  },
+
+  async previewAppBackup(backupJson: string): Promise<AppBackupPreview> {
+    if (!isDemoMode()) {
+      return invoke<AppBackupPreview>("preview_app_backup", { backupJson });
+    }
+    const parsed = parseDemoBackup(backupJson);
+    const { sha256, ...withoutHash } = parsed;
+    const expectedHash = await computeSha256Hex(JSON.stringify(withoutHash));
+    const settingsCount = Object.keys(parsed.settings ?? {}).length;
+    return {
+      version: parsed.version,
+      exported_at: parsed.exported_at,
+      sha256_verified: typeof sha256 === "string" && sha256.length > 0 && sha256 === expectedHash,
+      settings_count: settingsCount,
+      library_entries_count: parsed.library_entries.length,
+      collections_count: parsed.collections.length,
+      has_download_settings: Boolean(parsed.download_settings),
+    };
+  },
+
+  async restoreAppBackup(
+    backupJson: string,
+    replaceExisting: boolean,
+  ): Promise<AppBackupRestoreResult> {
+    if (!isDemoMode()) {
+      return invoke<AppBackupRestoreResult>("restore_app_backup", {
+        backupJson,
+        replaceExisting,
+      });
+    }
+    const parsed = parseDemoBackup(backupJson);
+    const safety = await buildDemoBackupRecord("safety-backup");
+    demoState.localBackups = [safety.record, ...demoState.localBackups].slice(0, 20);
+
+    let settingsRestored = 0;
+    if (parsed.settings?.tmdb_language) {
+      demoState.tmdbLanguage = parsed.settings.tmdb_language;
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.doh) {
+      demoState.doh = { ...parsed.settings.doh };
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.privacy) {
+      demoState.privacyStats = {
+        ...demoState.privacyStats,
+        enabled: Boolean(parsed.settings.privacy.enabled),
+        custom_domains: Array.isArray(parsed.settings.privacy.custom_domains)
+          ? [...parsed.settings.privacy.custom_domains]
+          : [],
+      };
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.discord) {
+      demoState.discordStatus = {
+        ...demoState.discordStatus,
+        enabled: Boolean(parsed.settings.discord.enabled),
+        client_id: parsed.settings.discord.client_id || "1522558650076627076",
+        show_timestamps: Boolean(parsed.settings.discord.show_timestamps),
+      };
+      settingsRestored += 1;
+    }
+    if (parsed.download_settings) {
+      demoState.downloadSettings = { ...parsed.download_settings };
+    }
+
+    if (replaceExisting) {
+      demoState.libraryEntries = parsed.library_entries.map((e) => ({
+        ...e,
+        genres: [...(e.genres ?? [])],
+      }));
+      demoState.collections = parsed.collections.map((c) => ({
+        ...c,
+        entry_ids: [...(c.entry_ids ?? [])],
+      }));
+    } else {
+      const entryMap = new Map(demoState.libraryEntries.map((e) => [e.id, e]));
+      for (const e of parsed.library_entries) {
+        entryMap.set(e.id, { ...e, genres: [...(e.genres ?? [])] });
+      }
+      demoState.libraryEntries = Array.from(entryMap.values());
+
+      const colMap = new Map(demoState.collections.map((c) => [c.id, c]));
+      for (const c of parsed.collections) {
+        const existing = colMap.get(c.id);
+        if (existing) {
+          const mergedIds = Array.from(new Set([...existing.entry_ids, ...(c.entry_ids ?? [])]));
+          colMap.set(c.id, { ...c, entry_ids: mergedIds });
+        } else {
+          colMap.set(c.id, { ...c, entry_ids: [...(c.entry_ids ?? [])] });
+        }
+      }
+      demoState.collections = Array.from(colMap.values());
+    }
+
+    return {
+      settings_restored: settingsRestored,
+      library_entries_restored: parsed.library_entries.length,
+      collections_restored: parsed.collections.length,
+      safety_backup_path: safety.exportResult.saved_path,
+    };
+  },
+
+  async listLocalBackups(): Promise<LocalBackupEntry[]> {
+    if (!isDemoMode()) {
+      return invoke<LocalBackupEntry[]>("list_local_backups", {});
+    }
+    return demoState.localBackups.map(({ file_name, size_bytes, modified_at }) => ({
+      file_name,
+      size_bytes,
+      modified_at,
+    }));
+  },
+
+  async restoreLocalBackup(
+    fileName: string,
+    replaceExisting: boolean,
+  ): Promise<AppBackupRestoreResult> {
+    if (!isDemoMode()) {
+      return invoke<AppBackupRestoreResult>("restore_local_backup", {
+        fileName,
+        replaceExisting,
+      });
+    }
+    const found = demoState.localBackups.find((b) => b.file_name === fileName);
+    if (!found) {
+      throw new Error(`Backup file not found: ${fileName}`);
+    }
+    return api.restoreAppBackup(found.backup_json, replaceExisting);
   },
 };

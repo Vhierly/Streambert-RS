@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use streambert_core::discover::MediaKind;
 
 /// Five-state Library 2.0 watch status.
@@ -23,14 +24,19 @@ impl LibraryStatus {
         }
     }
 
-    pub fn from_str_lossy(raw: &str) -> Self {
+    pub fn from_str_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "watching" | "current" => Self::Watching,
-            "completed" => Self::Completed,
-            "on_hold" | "on-hold" | "paused" => Self::OnHold,
-            "dropped" => Self::Dropped,
-            _ => Self::PlanToWatch,
+            "watching" | "current" => Some(Self::Watching),
+            "plan_to_watch" | "planning" | "plan to watch" => Some(Self::PlanToWatch),
+            "completed" => Some(Self::Completed),
+            "on_hold" | "on-hold" | "paused" => Some(Self::OnHold),
+            "dropped" => Some(Self::Dropped),
+            _ => None,
         }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::from_str_strict(raw).unwrap_or(Self::PlanToWatch)
     }
 }
 
@@ -134,15 +140,46 @@ impl UpsertLibraryEntryRequest {
         {
             return format!("ext:{}", ext.to_ascii_lowercase());
         }
-        let slug: String = self
-            .title
-            .trim()
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        format!("custom:{}", slug.trim_matches('-'))
+        let trimmed = self.title.trim();
+        let lower = trimmed.to_lowercase();
+        let has_non_ascii = !trimmed.is_ascii();
+        let mut slug = String::new();
+        let mut last_dash = false;
+        for c in lower.chars() {
+            if c.is_ascii_alphanumeric() {
+                slug.push(c);
+                last_dash = false;
+            } else if !last_dash && !slug.is_empty() {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-');
+        if slug.is_empty() || has_non_ascii {
+            let kind = match self.media_kind {
+                MediaKind::Movie => "movie",
+                MediaKind::Tv => "tv",
+            };
+            let digest = Sha256::digest(format!("{kind}:{lower}").as_bytes());
+            let hash_hex = hex_prefix(&digest, 8);
+            if slug.is_empty() {
+                format!("custom:h-{hash_hex}")
+            } else {
+                format!("custom:{slug}-{hash_hex}")
+            }
+        } else {
+            format!("custom:{slug}")
+        }
     }
+}
+
+fn hex_prefix(bytes: &[u8], count: usize) -> String {
+    let mut out = String::with_capacity(count * 2);
+    for b in bytes.iter().take(count) {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// User-defined collection grouping library entry IDs.
@@ -260,4 +297,28 @@ pub struct SyncRunResult {
     pub imported: usize,
     pub updated: usize,
     pub synced_at: i64,
+}
+
+/// Persisted non-secret sync metadata record for a cloud provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncMetadataRecord {
+    pub provider: SyncProvider,
+    pub last_synced_at: i64,
+    pub last_summary: String,
+}
+
+/// Serializable Library 2.0 backup snapshot containing entries, collections, and sync metadata (no secrets/tokens).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryBackupSnapshot {
+    pub entries: Vec<LibraryEntry>,
+    pub collections: Vec<CustomCollection>,
+    #[serde(default)]
+    pub sync_states: Vec<SyncMetadataRecord>,
+}
+
+/// Counts returned after restoring a [`LibraryBackupSnapshot`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryRestoreStats {
+    pub entries_restored: usize,
+    pub collections_restored: usize,
 }

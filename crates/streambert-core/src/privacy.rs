@@ -208,20 +208,18 @@ pub fn check_and_record_url(
         ref reason,
     } = decision
     {
-        let mut stored = storage
-            .get_setting::<StoredPrivacyStats>(PRIVACY_STATS_KEY)?
-            .unwrap_or_default();
-        stored.blocked_total = stored.blocked_total.saturating_add(1);
-        stored.recent_blocked.insert(
-            0,
-            BlockedRequestEntry {
-                domain: domain.clone(),
-                reason: reason.clone(),
-                blocked_at: now_unix,
-            },
-        );
-        stored.recent_blocked.truncate(MAX_RECENT_BLOCKED);
-        storage.set_setting(PRIVACY_STATS_KEY, &stored)?;
+        storage.update_setting::<StoredPrivacyStats, _>(PRIVACY_STATS_KEY, |stored| {
+            stored.blocked_total = stored.blocked_total.saturating_add(1);
+            stored.recent_blocked.insert(
+                0,
+                BlockedRequestEntry {
+                    domain: domain.clone(),
+                    reason: reason.clone(),
+                    blocked_at: now_unix,
+                },
+            );
+            stored.recent_blocked.truncate(MAX_RECENT_BLOCKED);
+        })?;
     }
     Ok(decision)
 }
@@ -280,8 +278,16 @@ fn normalize_domain_rule(raw: &str) -> Option<String> {
         .trim_start_matches("*.")
         .trim_matches('.')
         .to_owned();
-    if clean.is_empty() || !clean.contains('.') || clean.contains('*') {
+    if clean.is_empty() || clean.contains('*') {
         return None;
     }
-    Some(clean)
+    let normalized = match url::Host::parse(&clean).ok()? {
+        url::Host::Domain(dom) => dom.to_ascii_lowercase(),
+        url::Host::Ipv4(v4) => v4.to_string(),
+        url::Host::Ipv6(_) => return None,
+    };
+    if normalized.is_empty() || !normalized.contains('.') {
+        return None;
+    }
+    Some(normalized)
 }

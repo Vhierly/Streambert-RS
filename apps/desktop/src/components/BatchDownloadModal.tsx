@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight, Download, Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -46,6 +46,9 @@ export function BatchDownloadModal({
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const resolveSessionRef = useRef(0);
 
   const chunks = useMemo(() => {
     const out: Array<{ index: number; label: string; start: number; end: number }> = [];
@@ -84,6 +87,8 @@ export function BatchDownloadModal({
 
   useEffect(() => {
     if (!open) {
+      resolveSessionRef.current += 1;
+      setResolving(false);
       return;
     }
     const initialTargets =
@@ -134,6 +139,7 @@ export function BatchDownloadModal({
       return;
     }
 
+    const sessionToken = ++resolveSessionRef.current;
     setResolving(true);
     setError(null);
     setFeedback(null);
@@ -143,12 +149,18 @@ export function BatchDownloadModal({
       const nextUrls: Record<number, string> = { ...urlMap };
       const nextFileIdx: Record<number, number | null> = { ...fileIdxMap };
       for (const ep of targets) {
+        if (!openRef.current || resolveSessionRef.current !== sessionToken) {
+          return;
+        }
         const streams = await api.fetchStremioStreams(
           "Tv",
           imdbId,
           seasonNumber,
           ep.episode_number,
         );
+        if (!openRef.current || resolveSessionRef.current !== sessionToken) {
+          return;
+        }
         const picked = streams.find((s) => Boolean(s.url) || Boolean(s.magnet_uri));
         const source = picked?.url ?? picked?.magnet_uri;
         if (source) {
@@ -156,6 +168,9 @@ export function BatchDownloadModal({
           nextFileIdx[ep.episode_number] = picked?.file_idx ?? null;
           resolvedCount += 1;
         }
+      }
+      if (!openRef.current || resolveSessionRef.current !== sessionToken) {
+        return;
       }
       setUrlMap(nextUrls);
       setFileIdxMap(nextFileIdx);
@@ -165,9 +180,13 @@ export function BatchDownloadModal({
           : "No HTTP, HLS, or magnet addon sources returned for selected episodes.",
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (openRef.current && resolveSessionRef.current === sessionToken) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setResolving(false);
+      if (openRef.current && resolveSessionRef.current === sessionToken) {
+        setResolving(false);
+      }
     }
   }
 

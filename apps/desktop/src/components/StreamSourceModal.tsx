@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, ExternalLink, FileVideo, Link2, Play, Plus, Puzzle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -29,6 +29,7 @@ interface StreamSourceModalProps {
   durationHintSecs?: number | null;
   externalPlayers: ExternalPlayerInfo[];
   onPlayStream: (session: PlaybackSession) => void;
+  onDownloadQueued?: () => void;
 }
 
 export function StreamSourceModal({
@@ -48,6 +49,7 @@ export function StreamSourceModal({
   durationHintSecs,
   externalPlayers,
   onPlayStream,
+  onDownloadQueued,
 }: StreamSourceModalProps) {
   const [tab, setTab] = useState("stremio");
   const [addons, setAddons] = useState<StremioAddon[]>([]);
@@ -65,19 +67,36 @@ export function StreamSourceModal({
   const [resolvingMagnetId, setResolvingMagnetId] = useState<string | null>(null);
   const [copiedMagnetId, setCopiedMagnetId] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const reqIdRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
+      reqIdRef.current += 1;
+      setLoadingStreams(false);
       return;
     }
     let active = true;
+    const reqId = ++reqIdRef.current;
     setAddonError(null);
     setSourceError(null);
     setQueuedNotice(null);
+    setLoadingStreams(false);
+    setStreams([]);
 
     async function load() {
       const list = await api.listStremioAddons().catch(() => []);
-      if (!active) {
+      if (!active || reqId !== reqIdRef.current) {
         return;
       }
       setAddons(list);
@@ -88,15 +107,15 @@ export function StreamSourceModal({
       setLoadingStreams(true);
       try {
         const resolved = await api.fetchStremioStreams(mediaKind, imdbId, season, episode);
-        if (active) {
+        if (active && reqId === reqIdRef.current) {
           setStreams(resolved);
         }
       } catch (err) {
-        if (active) {
+        if (active && reqId === reqIdRef.current) {
           setAddonError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (active) {
+        if (active && reqId === reqIdRef.current) {
           setLoadingStreams(false);
         }
       }
@@ -113,22 +132,32 @@ export function StreamSourceModal({
     if (!addonUrlInput.trim()) {
       return;
     }
+    const reqId = ++reqIdRef.current;
     setAddingAddon(true);
     setAddonError(null);
     try {
       const next = await api.addStremioAddon(addonUrlInput.trim());
+      if (!openRef.current || reqId !== reqIdRef.current) {
+        return;
+      }
       setAddons(next);
       setAddonUrlInput("");
       if (imdbId) {
         setLoadingStreams(true);
         const resolved = await api.fetchStremioStreams(mediaKind, imdbId, season, episode);
-        setStreams(resolved);
+        if (openRef.current && reqId === reqIdRef.current) {
+          setStreams(resolved);
+        }
       }
     } catch (err) {
-      setAddonError(err instanceof Error ? err.message : String(err));
+      if (openRef.current && reqId === reqIdRef.current) {
+        setAddonError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setAddingAddon(false);
-      setLoadingStreams(false);
+      if (openRef.current && reqId === reqIdRef.current) {
+        setAddingAddon(false);
+        setLoadingStreams(false);
+      }
     }
   }
 
@@ -218,7 +247,13 @@ export function StreamSourceModal({
     try {
       await navigator.clipboard?.writeText?.(stream.magnet_uri);
       setCopiedMagnetId(stream.id);
-      window.setTimeout(() => setCopiedMagnetId(null), 2000);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedMagnetId(null);
+      }, 2000);
     } catch {
       // Ignore clipboard unavailability in headless tests.
     }
@@ -250,6 +285,7 @@ export function StreamSourceModal({
         poster_path: posterPath,
       });
       setQueuedNotice(`Queued in Downloads: ${streamTitle}`);
+      onDownloadQueued?.();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (isAddon) {
@@ -524,7 +560,11 @@ export function StreamSourceModal({
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => window.open(stream.external_url!, "_blank", "noopener")}
+                          onClick={() => {
+                            if (/^https?:\/\//i.test(stream.external_url!)) {
+                              window.open(stream.external_url!, "_blank", "noopener,noreferrer");
+                            }
+                          }}
                         >
                           <ExternalLink size={14} aria-hidden="true" />
                           <span>Open link</span>
@@ -594,13 +634,17 @@ export function StreamSourceModal({
                             variant="ghost"
                             size="sm"
                             onClick={() =>
-                              void api.launchExternalPlayer(
-                                player.kind,
-                                stream.url!,
-                                0,
-                                title,
-                                stream.headers?.Referer ?? null,
-                              )
+                              void api
+                                .launchExternalPlayer(
+                                  player.kind,
+                                  stream.url!,
+                                  0,
+                                  title,
+                                  stream.headers?.Referer ?? null,
+                                )
+                                .catch((err) =>
+                                  setAddonError(err instanceof Error ? err.message : String(err)),
+                                )
                             }
                           >
                             {player.name}
@@ -676,16 +720,27 @@ export function StreamSourceModal({
                     variant="secondary"
                     size="default"
                     onClick={() => {
-                      if (!directUrl.trim()) {
+                      const trimmed = directUrl.trim();
+                      if (!trimmed) {
+                        setSourceError("Enter an HLS (.m3u8) or direct video (.mp4 / .webm) URL.");
                         return;
                       }
-                      void api.launchExternalPlayer(
-                        player.kind,
-                        directUrl.trim(),
-                        0,
-                        title,
-                        directReferer.trim() || null,
-                      );
+                      if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+                        setSourceError("Stream URL must start with https:// or http://.");
+                        return;
+                      }
+                      setSourceError(null);
+                      void api
+                        .launchExternalPlayer(
+                          player.kind,
+                          trimmed,
+                          0,
+                          title,
+                          directReferer.trim() || null,
+                        )
+                        .catch((err) =>
+                          setSourceError(err instanceof Error ? err.message : String(err)),
+                        );
                     }}
                   >
                     <ExternalLink size={14} aria-hidden="true" />

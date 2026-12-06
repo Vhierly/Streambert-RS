@@ -1,14 +1,24 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
+use crate::catalog::parse_retry_after;
 use crate::error::{CoreError, Result};
 use crate::storage::Storage;
+use crate::url_guard::read_bounded_bytes;
 
 /// Default AniList GraphQL endpoint URL.
 pub const DEFAULT_ANILIST_URL: &str = "https://graphql.anilist.co";
 
 /// Persistent SQLite TTL in seconds for AniList media entries (24 hours).
 pub const ANILIST_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+
+const ANILIST_MAX_INFLIGHT: usize = 4;
+const MAX_ANILIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 2048;
+const MAX_RETRY_ATTEMPTS: usize = 2;
 
 const ANILIST_MEDIA_QUERY: &str = r#"
 query ($search: String, $type: MediaType) {
@@ -222,6 +232,7 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
 pub struct AniListClient {
     http: reqwest::Client,
     endpoint: String,
+    semaphore: Arc<Semaphore>,
 }
 
 impl AniListClient {
@@ -230,6 +241,7 @@ impl AniListClient {
         Self {
             http,
             endpoint: endpoint.into(),
+            semaphore: Arc::new(Semaphore::new(ANILIST_MAX_INFLIGHT)),
         }
     }
 
@@ -246,20 +258,39 @@ impl AniListClient {
             .map(|id| format!("anilist:{media_type}:tmdb_{id}"))
             .unwrap_or_else(|| format!("anilist:{media_type}:{}", title.trim().to_lowercase()));
 
-        let mut stale_fallback: Option<AniListMedia> = None;
-        if let Some((raw, expires_at)) = storage.get_cache_entry(&cache_key)? {
-            match serde_json::from_str::<AniListMedia>(&raw) {
-                Ok(cached) if !has_title_mismatch(&cached.title, title) => {
-                    if expires_at > now_unix_secs {
-                        return Ok(Some(cached));
+        enum CacheLookup {
+            Fresh(AniListMedia),
+            Stale(AniListMedia),
+            Miss,
+        }
+
+        let storage_read = storage.clone();
+        let key_read = cache_key.clone();
+        let title_owned = title.to_owned();
+        let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup> {
+            if let Some((raw, expires_at)) = storage_read.get_cache_entry(&key_read)? {
+                match serde_json::from_str::<AniListMedia>(&raw) {
+                    Ok(cached) if !has_title_mismatch(&cached.title, &title_owned) => {
+                        if expires_at > now_unix_secs {
+                            return Ok(CacheLookup::Fresh(cached));
+                        }
+                        return Ok(CacheLookup::Stale(cached));
                     }
-                    stale_fallback = Some(cached);
-                }
-                _ => {
-                    storage.delete_cache(&cache_key)?;
+                    _ => {
+                        storage_read.delete_cache(&key_read)?;
+                    }
                 }
             }
-        }
+            Ok(CacheLookup::Miss)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("storage cache read task failed: {err}")))??;
+
+        let stale_fallback = match lookup {
+            CacheLookup::Fresh(cached) => return Ok(Some(cached)),
+            CacheLookup::Stale(cached) => Some(cached),
+            CacheLookup::Miss => None,
+        };
 
         let payload = json!({
             "query": ANILIST_MEDIA_QUERY,
@@ -269,21 +300,42 @@ impl AniListClient {
             }
         });
 
-        let response = match self
-            .http
-            .post(&self.endpoint)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if let Some(stale) = stale_fallback {
-                    return Ok(Some(stale));
+        let mut attempt = 0_usize;
+        let response = loop {
+            let permit = self.semaphore.acquire().await.map_err(|_| {
+                CoreError::Network("AniList concurrency semaphore closed".to_owned())
+            })?;
+
+            let resp = match self
+                .http
+                .post(&self.endpoint)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    drop(permit);
+                    resp
                 }
-                return Err(CoreError::Network(err.to_string()));
+                Err(err) => {
+                    drop(permit);
+                    if let Some(stale) = stale_fallback {
+                        return Ok(Some(stale));
+                    }
+                    return Err(CoreError::Network(err.to_string()));
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let retryable = status == 429 || matches!(status, 502..=504);
+            if retryable && attempt < MAX_RETRY_ATTEMPTS {
+                let delay = parse_retry_after(resp.headers(), attempt);
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
             }
+            break resp;
         };
 
         let status = response.status().as_u16();
@@ -291,29 +343,63 @@ impl AniListClient {
             return Err(CoreError::Unauthorized(status));
         }
         if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
+            if let Some(stale) = stale_fallback {
+                return Ok(Some(stale));
+            }
+            let raw = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw).into_owned();
             return Err(CoreError::HttpStatus { status, body });
         }
 
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| CoreError::Parse(err.to_string()))?;
-
-        let Some(media_val) = json.get("data").and_then(|d| d.get("Media")) else {
-            return Ok(None);
+        let bytes = match read_bounded_bytes(response, MAX_ANILIST_RESPONSE_BYTES).await {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(stale) = stale_fallback {
+                    return Ok(Some(stale));
+                }
+                return Err(err);
+            }
         };
-        if media_val.is_null() {
-            return Ok(None);
-        }
+        let json: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(val) => val,
+            Err(err) => {
+                if let Some(stale) = stale_fallback {
+                    return Ok(Some(stale));
+                }
+                return Err(CoreError::Parse(err.to_string()));
+            }
+        };
+
+        let media_val = match json.get("data").and_then(|d| d.get("Media")) {
+            Some(val) if !val.is_null() => val,
+            _ => {
+                if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+                    if !errors.is_empty() {
+                        if let Some(stale) = stale_fallback {
+                            return Ok(Some(stale));
+                        }
+                        let msg = errors[0]
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("AniList GraphQL query failed");
+                        return Err(CoreError::Parse(format!("AniList GraphQL error: {msg}")));
+                    }
+                }
+                return Ok(None);
+            }
+        };
 
         let media: AniListMedia = serde_json::from_value(media_val.clone())?;
         let serialized = serde_json::to_string(&media)?;
-        storage.set_cache(
-            &cache_key,
-            &serialized,
-            now_unix_secs.saturating_add(ANILIST_CACHE_TTL_SECS),
-        )?;
+        let storage_write = storage.clone();
+        let expires_at = now_unix_secs.saturating_add(ANILIST_CACHE_TTL_SECS);
+        tokio::task::spawn_blocking(move || {
+            storage_write.set_cache(&cache_key, &serialized, expires_at)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
         Ok(Some(media))
     }
 }

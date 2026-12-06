@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use streambert_core::discover::MediaKind;
 
 use crate::error::{DownloadError, Result};
@@ -10,9 +11,15 @@ use crate::types::{DownloadJob, DownloadKind, DownloadSettings, DownloadStatus};
 
 const DOWNLOAD_SETTINGS_KEY: &str = "download_settings_v1";
 
+const JOB_SELECT_COLUMNS: &str = "id, title, url, referer, kind, status, media_kind, tmdb_id,
+     season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+     total_bytes, segments_done, segments_total, peers, speed_bps, retries,
+     error_message, etag, last_modified, created_at, updated_at";
+
 /// SQLite-backed persistence for offline download jobs and queue settings.
+#[derive(Clone)]
 pub struct DownloadStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
 }
 
 impl DownloadStore {
@@ -25,14 +32,22 @@ impl DownloadStore {
             }
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
         Self::init(conn)
     }
 
     /// Opens an isolated in-memory SQLite database for tests.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
         Self::init(conn)
     }
 
@@ -60,24 +75,56 @@ impl DownloadStore {
                 speed_bps INTEGER NOT NULL DEFAULT 0,
                 retries INTEGER NOT NULL DEFAULT 0,
                 error_message TEXT,
+                etag TEXT,
+                last_modified TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_download_jobs_status_created
+                ON download_jobs(status, created_at);
             CREATE TABLE IF NOT EXISTS download_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );",
         )?;
-        for alter in [
-            "ALTER TABLE download_jobs ADD COLUMN file_idx INTEGER",
-            "ALTER TABLE download_jobs ADD COLUMN peers INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE download_jobs ADD COLUMN speed_bps INTEGER NOT NULL DEFAULT 0",
+
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(download_jobs)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut cols = HashSet::new();
+            for col in rows {
+                cols.insert(col?);
+            }
+            cols
+        };
+
+        for (col_name, alter_sql) in [
+            (
+                "file_idx",
+                "ALTER TABLE download_jobs ADD COLUMN file_idx INTEGER",
+            ),
+            (
+                "peers",
+                "ALTER TABLE download_jobs ADD COLUMN peers INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "speed_bps",
+                "ALTER TABLE download_jobs ADD COLUMN speed_bps INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("etag", "ALTER TABLE download_jobs ADD COLUMN etag TEXT"),
+            (
+                "last_modified",
+                "ALTER TABLE download_jobs ADD COLUMN last_modified TEXT",
+            ),
         ] {
-            let _ = conn.execute(alter, []);
+            if !existing_cols.contains(col_name) {
+                conn.execute(alter_sql, [])?;
+            }
         }
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 
@@ -92,7 +139,9 @@ impl DownloadStore {
         let now = Utc::now().timestamp();
         let conn = self.lock_conn()?;
         let updated = conn.execute(
-            "UPDATE download_jobs SET status = ?1, updated_at = ?2 WHERE status = ?3",
+            "UPDATE download_jobs
+             SET status = ?1, speed_bps = 0, peers = 0, updated_at = ?2
+             WHERE status = ?3",
             params![
                 DownloadStatus::Paused.as_str(),
                 now,
@@ -105,44 +154,17 @@ impl DownloadStore {
     /// Inserts a new download job record.
     pub fn insert_job(&self, job: &DownloadJob) -> Result<()> {
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO download_jobs (
-                id, title, url, referer, kind, status, media_kind, tmdb_id,
-                season, episode, file_idx, poster_path, output_path, bytes_downloaded,
-                total_bytes, segments_done, segments_total, peers, speed_bps, retries,
-                error_message, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23
-            )",
-            params![
-                job.id,
-                job.title,
-                job.url,
-                job.referer,
-                job.kind.as_str(),
-                job.status.as_str(),
-                job.media_kind.map(media_kind_to_str),
-                job.tmdb_id.map(|v| v as i64),
-                job.season.map(i64::from),
-                job.episode.map(i64::from),
-                job.file_idx.map(|v| v as i64),
-                job.poster_path,
-                job.output_path,
-                job.bytes_downloaded as i64,
-                job.total_bytes.map(|v| v as i64),
-                i64::from(job.segments_done),
-                job.segments_total.map(i64::from),
-                i64::from(job.peers),
-                job.speed_bps as i64,
-                i64::from(job.retries),
-                job.error_message,
-                job.created_at,
-                job.updated_at,
-            ],
-        )?;
+        insert_job_with_conn(&conn, job)
+    }
+
+    /// Inserts a batch of download jobs atomically inside a single SQLite transaction.
+    pub fn insert_jobs_batch(&self, jobs: &[DownloadJob]) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for job in jobs {
+            insert_job_with_conn(&tx, job)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -161,13 +183,15 @@ impl DownloadStore {
                 updated_at = ?9,
                 output_path = ?10,
                 peers = ?11,
-                speed_bps = ?12
+                speed_bps = ?12,
+                etag = ?13,
+                last_modified = ?14
              WHERE id = ?1",
             params![
                 job.id,
                 job.status.as_str(),
-                job.bytes_downloaded as i64,
-                job.total_bytes.map(|v| v as i64),
+                u64_to_i64_saturating(job.bytes_downloaded),
+                job.total_bytes.map(u64_to_i64_saturating),
                 i64::from(job.segments_done),
                 job.segments_total.map(i64::from),
                 i64::from(job.retries),
@@ -175,7 +199,9 @@ impl DownloadStore {
                 job.updated_at,
                 job.output_path,
                 i64::from(job.peers),
-                job.speed_bps as i64,
+                u64_to_i64_saturating(job.speed_bps),
+                job.etag,
+                job.last_modified,
             ],
         )?;
         if affected == 0 {
@@ -184,33 +210,43 @@ impl DownloadStore {
         Ok(())
     }
 
+    /// Updates only status, error_message, speed/peers, and timestamp without clobbering progress counters.
+    pub fn update_job_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        error_message: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE download_jobs
+             SET status = ?2, error_message = ?3, speed_bps = 0, peers = 0, updated_at = ?4
+             WHERE id = ?1",
+            params![id, status.as_str(), error_message, now],
+        )?;
+        if affected == 0 {
+            return Err(DownloadError::JobNotFound(id.to_owned()));
+        }
+        Ok(())
+    }
+
     /// Retrieves a single job by ID.
     pub fn get_job(&self, id: &str) -> Result<Option<DownloadJob>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
-                    error_message, created_at, updated_at
-             FROM download_jobs WHERE id = ?1",
-            params![id],
-            row_to_job,
-        )
-        .optional()
-        .map_err(DownloadError::from)
+        let sql = format!("SELECT {JOB_SELECT_COLUMNS} FROM download_jobs WHERE id = ?1");
+        conn.query_row(&sql, params![id], row_to_job)
+            .optional()
+            .map_err(DownloadError::from)
     }
 
     /// Lists all download jobs ordered newest first.
     pub fn list_jobs(&self) -> Result<Vec<DownloadJob>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
-                    error_message, created_at, updated_at
-             FROM download_jobs
-             ORDER BY created_at DESC, rowid DESC",
-        )?;
+        let sql = format!(
+            "SELECT {JOB_SELECT_COLUMNS} FROM download_jobs ORDER BY created_at DESC, rowid DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_job)?;
         let mut jobs = Vec::new();
         for row in rows {
@@ -219,23 +255,79 @@ impl DownloadStore {
         Ok(jobs)
     }
 
-    /// Returns the oldest queued job in FIFO order.
-    pub fn next_queued_job(&self) -> Result<Option<DownloadJob>> {
+    /// Offloads [`Self::reset_in_flight_to_paused`] to `tokio::task::spawn_blocking`.
+    pub async fn reset_in_flight_to_paused_async(&self) -> Result<usize> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.reset_in_flight_to_paused())
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::update_job`] to `tokio::task::spawn_blocking`.
+    pub async fn update_job_async(&self, job: DownloadJob) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.update_job(&job))
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::update_job_status`] to `tokio::task::spawn_blocking`.
+    pub async fn update_job_status_async(
+        &self,
+        id: String,
+        status: DownloadStatus,
+        error_message: Option<String>,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.update_job_status(&id, status, error_message.as_deref())
+        })
+        .await
+        .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::get_job`] to `tokio::task::spawn_blocking`.
+    pub async fn get_job_async(&self, id: String) -> Result<Option<DownloadJob>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.get_job(&id))
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::list_jobs`] to `tokio::task::spawn_blocking`.
+    pub async fn list_jobs_async(&self) -> Result<Vec<DownloadJob>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.list_jobs())
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Returns the oldest queued job in FIFO order whose ID is not in `skip_ids`.
+    pub fn next_queued_job_excluding(
+        &self,
+        skip_ids: &HashSet<String>,
+    ) -> Result<Option<DownloadJob>> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
-                    error_message, created_at, updated_at
+        let sql = format!(
+            "SELECT {JOB_SELECT_COLUMNS}
              FROM download_jobs
              WHERE status = ?1
-             ORDER BY created_at ASC, rowid ASC
-             LIMIT 1",
-            params![DownloadStatus::Queued.as_str()],
-            row_to_job,
-        )
-        .optional()
-        .map_err(DownloadError::from)
+             ORDER BY created_at ASC, rowid ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![DownloadStatus::Queued.as_str()], row_to_job)?;
+        for row in rows {
+            let job = row?;
+            if !skip_ids.contains(&job.id) {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the oldest queued job in FIFO order.
+    pub fn next_queued_job(&self) -> Result<Option<DownloadJob>> {
+        self.next_queued_job_excluding(&HashSet::new())
     }
 
     /// Deletes a job record by ID.
@@ -297,9 +389,71 @@ impl DownloadStore {
     }
 }
 
+fn insert_job_with_conn(conn: &Connection, job: &DownloadJob) -> Result<()> {
+    conn.execute(
+        "INSERT INTO download_jobs (
+            id, title, url, referer, kind, status, media_kind, tmdb_id,
+            season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+            total_bytes, segments_done, segments_total, peers, speed_bps, retries,
+            error_message, etag, last_modified, created_at, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18, ?19, ?20,
+            ?21, ?22, ?23, ?24, ?25
+        )",
+        params![
+            job.id,
+            job.title,
+            job.url,
+            job.referer,
+            job.kind.as_str(),
+            job.status.as_str(),
+            job.media_kind.map(media_kind_to_str),
+            job.tmdb_id.map(u64_to_i64_saturating),
+            job.season.map(i64::from),
+            job.episode.map(i64::from),
+            job.file_idx.map(|v| u64_to_i64_saturating(v as u64)),
+            job.poster_path,
+            job.output_path,
+            u64_to_i64_saturating(job.bytes_downloaded),
+            job.total_bytes.map(u64_to_i64_saturating),
+            i64::from(job.segments_done),
+            job.segments_total.map(i64::from),
+            i64::from(job.peers),
+            u64_to_i64_saturating(job.speed_bps),
+            i64::from(job.retries),
+            job.error_message,
+            job.etag,
+            job.last_modified,
+            job.created_at,
+            job.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn u64_to_i64_saturating(val: u64) -> i64 {
+    i64::try_from(val).unwrap_or(i64::MAX)
+}
+
 fn row_to_job(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
     let kind_raw: String = row.get(4)?;
     let status_raw: String = row.get(5)?;
+    let kind = DownloadKind::from_str_strict(&kind_raw).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
+    let status = DownloadStatus::from_str_strict(&status_raw).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, msg)),
+        )
+    })?;
     let media_kind_raw: Option<String> = row.get(6)?;
     let tmdb_id: Option<i64> = row.get(7)?;
     let season: Option<i64> = row.get(8)?;
@@ -318,8 +472,8 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
         title: row.get(1)?,
         url: row.get(2)?,
         referer: row.get(3)?,
-        kind: DownloadKind::from_str_lossy(&kind_raw),
-        status: DownloadStatus::from_str_lossy(&status_raw),
+        kind,
+        status,
         media_kind: media_kind_raw.as_deref().and_then(str_to_media_kind),
         tmdb_id: tmdb_id.and_then(|v| u64::try_from(v).ok()),
         season: season.and_then(|v| u32::try_from(v).ok()),
@@ -335,8 +489,10 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
         speed_bps: u64::try_from(speed_bps).unwrap_or(0),
         retries: u32::try_from(retries).unwrap_or(0),
         error_message: row.get(20)?,
-        created_at: row.get(21)?,
-        updated_at: row.get(22)?,
+        etag: row.get(21)?,
+        last_modified: row.get(22)?,
+        created_at: row.get(23)?,
+        updated_at: row.get(24)?,
     })
 }
 

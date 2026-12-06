@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -9,8 +9,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { VideoPlayerModal } from "@/components/VideoPlayerModal";
 import { Button } from "@/components/ui/button";
+
+const VideoPlayerModal = lazy(() =>
+  import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
+);
 import { api } from "@/lib/ipc";
 import type {
   DownloadJob,
@@ -21,6 +24,7 @@ import type { ExternalPlayerInfo, PlaybackSession } from "@/types/player";
 
 interface DownloadsPageProps {
   onQueueChanged?: (activeCount: number) => void;
+  onPlaybackClosed?: () => void;
 }
 
 type QueueFilter = "all" | "active" | "completed" | "failed";
@@ -70,7 +74,7 @@ function statusBadgeStyle(status: DownloadStatus): string {
   }
 }
 
-export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
+export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPageProps) {
   const [snapshot, setSnapshot] = useState<DownloadQueueSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -87,12 +91,24 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
 
   const [offlineSession, setOfflineSession] = useState<PlaybackSession | null>(null);
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
+  const settingsDirtyRef = useRef(false);
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const applySnapshot = useCallback(
     (next: DownloadQueueSnapshot) => {
       setSnapshot(next);
-      setDirInput(next.settings.download_dir);
-      setQuotaInput(String(next.settings.disk_quota_mb));
+      if (!settingsDirtyRef.current) {
+        setDirInput(next.settings.download_dir);
+        setQuotaInput(String(next.settings.disk_quota_mb));
+      }
       const activeCount = next.jobs.filter(
         (j) => j.status === "queued" || j.status === "downloading",
       ).length;
@@ -102,14 +118,22 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
   );
 
   const loadSnapshot = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const next = await api.getDownloadsSnapshot();
+      if (!mountedRef.current || reqId !== reqIdRef.current) {
+        return;
+      }
       applySnapshot(next);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [applySnapshot]);
 
@@ -169,6 +193,7 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
         max_concurrent: snapshot.settings.max_concurrent,
         disk_quota_mb: Math.floor(parsedQuota),
       });
+      settingsDirtyRef.current = false;
       await loadSnapshot();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -373,7 +398,10 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
                 type="text"
                 aria-label="Download folder"
                 value={dirInput}
-                onChange={(e) => setDirInput(e.target.value)}
+                onChange={(e) => {
+                  settingsDirtyRef.current = true;
+                  setDirInput(e.target.value);
+                }}
                 className={inputClass}
               />
             </label>
@@ -387,7 +415,10 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
                 min={0}
                 aria-label="Disk quota MB"
                 value={quotaInput}
-                onChange={(e) => setQuotaInput(e.target.value)}
+                onChange={(e) => {
+                  settingsDirtyRef.current = true;
+                  setQuotaInput(e.target.value);
+                }}
                 className={`${inputClass} tabular-nums`}
               />
             </label>
@@ -644,12 +675,23 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
       )}
 
       {offlineSession ? (
-        <VideoPlayerModal
-          key={offlineSession.streamUrl}
-          session={offlineSession}
-          externalPlayers={externalPlayers}
-          onClose={() => setOfflineSession(null)}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
+              Loading cinema player...
+            </div>
+          }
+        >
+          <VideoPlayerModal
+            key={offlineSession.streamUrl}
+            session={offlineSession}
+            externalPlayers={externalPlayers}
+            onClose={() => {
+              setOfflineSession(null);
+              onPlaybackClosed?.();
+            }}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

@@ -9,10 +9,13 @@ interface TrailerModalProps {
   youtubeKey: string | null;
 }
 
+const YOUTUBE_KEY_RE = /^[A-Za-z0-9_-]{6,20}$/;
+
 export function TrailerModal({ open, onOpenChange, title, youtubeKey }: TrailerModalProps) {
-  const watchUrl = youtubeKey ? `https://www.youtube.com/watch?v=${youtubeKey}` : null;
-  const embedUrl = youtubeKey
-    ? `https://www.youtube-nocookie.com/embed/${youtubeKey}?autoplay=1&rel=0`
+  const safeKey = youtubeKey && YOUTUBE_KEY_RE.test(youtubeKey.trim()) ? youtubeKey.trim() : null;
+  const watchUrl = safeKey ? `https://www.youtube.com/watch?v=${safeKey}` : null;
+  const embedUrl = safeKey
+    ? `https://www.youtube-nocookie.com/embed/${safeKey}?autoplay=1&rel=0`
     : null;
 
   return (
@@ -25,7 +28,7 @@ export function TrailerModal({ open, onOpenChange, title, youtubeKey }: TrailerM
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => window.open(watchUrl, "_blank", "noopener")}
+                onClick={() => window.open(watchUrl, "_blank", "noopener,noreferrer")}
               >
                 <ExternalLink size={14} aria-hidden="true" />
                 <span>YouTube</span>

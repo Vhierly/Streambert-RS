@@ -11,6 +11,7 @@ pub mod types;
 pub use error::{DownloadError, Result};
 pub use manager::DownloadManager;
 pub use store::DownloadStore;
+pub use streambert_core::url_guard::UrlPolicy;
 pub use tools::detect_download_tools;
 pub use types::{
     DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,

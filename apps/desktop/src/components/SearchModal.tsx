@@ -42,12 +42,19 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const requestIdRef = useRef(0);
+  const debounceTimerRef = useRef<number | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
 
   useEffect(() => {
     if (!open) {
       requestIdRef.current += 1;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
       setLoading(false);
       return;
     }
@@ -97,21 +104,42 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
     }
     const trimmed = query.trim();
     if (!trimmed) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
       requestIdRef.current += 1;
       setResults([]);
       setError(null);
       setLoading(false);
       return;
     }
-    const timer = window.setTimeout(() => {
-      void executeSearch(trimmed, tab);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void executeSearch(trimmed, tabRef.current);
     }, 180);
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
   }, [query, open]);
 
   function handleTabChange(nextTab: string) {
     const typed = nextTab as SearchTab;
+    if (typed === tabRef.current) {
+      return;
+    }
+    tabRef.current = typed;
     setTab(typed);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     if (open && query.trim()) {
       void executeSearch(query, typed);
     }
@@ -129,7 +157,7 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
         setActiveIndex((prev) => (prev - 1 + results.length) % results.length);
       }
     } else if (event.key === "Enter") {
-      if (!loading && results[activeIndex]) {
+      if (event.target === inputRef.current && !loading && results[activeIndex]) {
         event.preventDefault();
         onSelectItem(results[activeIndex]);
       }
@@ -199,7 +227,7 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
               No results matched your filter.
             </p>
           ) : (
-            <div className="flex flex-col divide-y divide-white/[0.06]">
+            <div role="listbox" aria-label="Search results" className="flex flex-col divide-y divide-white/[0.06]">
               {results.map((item, idx) => {
                 const title = getItemLabel(item);
                 const thumb = resolveMediaImageUrl(
@@ -211,6 +239,7 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
                   <button
                     key={`${item.media_type ?? "item"}-${item.id}`}
                     type="button"
+                    role="option"
                     aria-selected={isSelected}
                     onClick={() => onSelectItem(item)}
                     className={`flex w-full items-center gap-4 rounded-[4px] px-3 py-2.5 text-left transition-colors duration-150 ${

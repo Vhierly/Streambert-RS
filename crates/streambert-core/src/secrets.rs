@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::RwLock;
 
+use zeroize::Zeroize;
+
 use crate::error::{CoreError, Result};
 
 /// Default OS keyring service identifier for `streambert-rs`.
@@ -24,6 +26,12 @@ impl SecretString {
     /// Returns the underlying secret string slice.
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 

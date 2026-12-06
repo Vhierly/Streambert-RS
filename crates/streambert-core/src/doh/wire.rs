@@ -78,15 +78,38 @@ pub fn encode_query(id: u16, host: &str, qtype: RecordType) -> Result<Vec<u8>> {
 
 /// Decodes A and AAAA answer records from a DNS wire-format response packet.
 pub fn decode_response(packet: &[u8]) -> Result<Vec<DnsAnswer>> {
+    decode_response_inner(packet, None)
+}
+
+/// Decodes A and AAAA answer records and verifies the DNS transaction `id`.
+pub fn decode_response_for_id(packet: &[u8], expected_id: u16) -> Result<Vec<DnsAnswer>> {
+    decode_response_inner(packet, Some(expected_id))
+}
+
+fn decode_response_inner(packet: &[u8], expected_id: Option<u16>) -> Result<Vec<DnsAnswer>> {
     if packet.len() < DNS_HEADER_LEN {
         return Err(CoreError::Dns(
             "DNS response packet shorter than 12 bytes".to_owned(),
         ));
     }
 
+    if let Some(expected) = expected_id {
+        let actual_id = u16::from_be_bytes([packet[0], packet[1]]);
+        if actual_id != expected {
+            return Err(CoreError::Dns(format!(
+                "DNS response transaction ID mismatch (expected {expected}, got {actual_id})"
+            )));
+        }
+    }
+
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
     if (flags & 0x8000) == 0 {
         return Err(CoreError::Dns("DNS packet is not a response".to_owned()));
+    }
+    if (flags & 0x0200) != 0 {
+        return Err(CoreError::Dns(
+            "DNS response was truncated (TC=1)".to_owned(),
+        ));
     }
     let rcode = flags & 0x000F;
     if rcode != 0 {
@@ -175,7 +198,7 @@ fn skip_name(packet: &[u8], mut offset: usize) -> Result<usize> {
                     ));
                 }
                 let ptr = (((len & 0x3F) as usize) << 8) | (packet[offset + 1] as usize);
-                if ptr >= packet.len() {
+                if ptr < DNS_HEADER_LEN || ptr >= offset {
                     return Err(CoreError::Dns(
                         "DNS compression pointer out of bounds".to_owned(),
                     ));
@@ -185,7 +208,7 @@ fn skip_name(packet: &[u8], mut offset: usize) -> Result<usize> {
                         "DNS compression pointer jump limit exceeded".to_owned(),
                     ));
                 }
-                if ptr == offset || visited[..jumps].contains(&ptr) {
+                if visited[..jumps].contains(&ptr) {
                     return Err(CoreError::Dns(
                         "DNS compression pointer loop detected".to_owned(),
                     ));

@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-and-test:
     name: Build & Test (${{ matrix.os }})
@@ -14,13 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, macos-latest, ubuntu-22.04]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Linux Tauri system dependencies
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
@@ -35,10 +38,13 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust"
+          key: ${{ matrix.os }}
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -56,8 +62,46 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
+      - name: Verify screenshot script syntax
+        run: node --check scripts/capture-screenshots.mjs
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check desktop custom-protocol build
+        run: cargo check -p streambert-desktop --features custom-protocol
+
       - name: Run Rust workspace tests
         run: cargo test --workspace
+
+  security-audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Audit production npm dependencies
+        run: npm --prefix apps/desktop audit --omit=dev --audit-level=high
+
+      - name: Audit Rust dependencies (Cargo.lock)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
+          # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
+          # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
+          ignore: RUSTSEC-2026-0293

@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,6 +19,8 @@ pub const OP_FRAME: u32 = 1;
 pub const OP_CLOSE: u32 = 2;
 
 const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(unix)]
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_show_timestamps() -> bool {
     true
@@ -120,12 +124,16 @@ pub fn encode_ipc_frame(opcode: u32, payload: &serde_json::Value) -> Result<Vec<
 /// Decodes one Discord IPC frame and validates exact header and payload bounds.
 pub fn decode_ipc_frame(bytes: &[u8]) -> Result<(u32, serde_json::Value)> {
     if bytes.len() < 8 {
-        return Err(CoreError::Parse("Discord IPC frame header truncated".to_owned()));
+        return Err(CoreError::Parse(
+            "Discord IPC frame header truncated".to_owned(),
+        ));
     }
     let opcode = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
     if len > MAX_IPC_FRAME_BYTES || bytes.len() < 8 + len {
-        return Err(CoreError::Parse("Discord IPC frame payload truncated".to_owned()));
+        return Err(CoreError::Parse(
+            "Discord IPC frame payload truncated".to_owned(),
+        ));
     }
     let payload = serde_json::from_slice(&bytes[8..8 + len])?;
     Ok((opcode, payload))
@@ -237,7 +245,11 @@ pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
         let mut last_err = None;
         for slot in 0..10 {
             let path = format!(r"\\.\pipe\discord-ipc-{slot}");
-            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
                 Ok(file) => return Ok(Box::new(StreamTransport { stream: file })),
                 Err(err) => last_err = Some(err),
             }
@@ -267,7 +279,11 @@ pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
                 for slot in 0..10 {
                     let candidate = dir.join(format!("discord-ipc-{slot}"));
                     match std::os::unix::net::UnixStream::connect(&candidate) {
-                        Ok(sock) => return Ok(Box::new(StreamTransport { stream: sock })),
+                        Ok(sock) => {
+                            let _ = sock.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                            let _ = sock.set_write_timeout(Some(IPC_IO_TIMEOUT));
+                            return Ok(Box::new(StreamTransport { stream: sock }));
+                        }
                         Err(err) => last_err = Some(err),
                     }
                 }
@@ -279,56 +295,84 @@ pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
     }
 }
 
-struct DiscordRpcInner {
+struct DiscordRpcState {
     settings: DiscordRpcSettings,
-    transport: Option<Box<dyn DiscordIpcTransport>>,
+    connected: bool,
     current_activity: Option<DiscordActivity>,
     last_error: Option<String>,
     nonce_counter: u64,
+    generation: u64,
 }
 
 /// Thread-safe Discord Rich Presence manager with non-fatal offline fallback.
 pub struct DiscordRpcManager {
-    inner: Mutex<DiscordRpcInner>,
+    state: Mutex<DiscordRpcState>,
+    io: Mutex<Option<Box<dyn DiscordIpcTransport>>>,
+}
+
+impl Drop for DiscordRpcManager {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
 }
 
 impl DiscordRpcManager {
     /// Creates a manager initialized with the given persisted settings.
     pub fn new(settings: DiscordRpcSettings) -> Self {
         Self {
-            inner: Mutex::new(DiscordRpcInner {
+            state: Mutex::new(DiscordRpcState {
                 settings: settings.normalize(),
-                transport: None,
+                connected: false,
                 current_activity: None,
                 last_error: None,
                 nonce_counter: 0,
+                generation: 0,
             }),
+            io: Mutex::new(None),
         }
     }
 
     /// Returns the live Discord RPC connection status and current activity snapshot.
     pub fn status(&self) -> DiscordRpcStatus {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        snapshot_inner(&guard)
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_state(&guard)
     }
 
     /// Updates Discord RPC settings, dropping existing connection if disabled or client ID changes.
     pub fn apply_settings(&self, settings: DiscordRpcSettings) -> DiscordRpcStatus {
         let normalized = settings.normalize();
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let client_changed = guard.settings.client_id != normalized.client_id;
-        guard.settings = normalized;
-        if !guard.settings.enabled || client_changed {
-            let _ = send_clear_locked(&mut guard);
-            if let Some(mut tx) = guard.transport.take() {
-                if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
-                    let _ = tx.write_all(&frame);
+        let (should_close, show_timestamps, nonce, status_snapshot) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let client_changed = guard.settings.client_id != normalized.client_id;
+            guard.settings = normalized;
+            let should_close = !guard.settings.enabled || client_changed;
+            if should_close {
+                guard.generation = guard.generation.saturating_add(1);
+                guard.connected = false;
+                guard.current_activity = None;
+                guard.last_error = None;
+            }
+            guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+            let nonce = format!("streambert-clear-{}", guard.nonce_counter);
+            (
+                should_close,
+                guard.settings.show_timestamps,
+                nonce,
+                snapshot_state(&guard),
+            )
+        };
+
+        if should_close {
+            if let Ok(mut io_guard) = self.io.try_lock() {
+                if let Some(mut tx) = io_guard.take() {
+                    let _ = send_clear_transport(&mut *tx, show_timestamps, &nonce);
+                    if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
+                        let _ = tx.write_all(&frame);
+                    }
                 }
             }
-            guard.current_activity = None;
-            guard.last_error = None;
         }
-        snapshot_inner(&guard)
+        status_snapshot
     }
 
     /// Publishes an activity update to Discord using the OS IPC pipe/socket.
@@ -345,87 +389,194 @@ impl DiscordRpcManager {
     where
         F: FnOnce() -> std::io::Result<Box<dyn DiscordIpcTransport>>,
     {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.settings.enabled {
-            return snapshot_inner(&guard);
-        }
-
-        if guard.transport.is_none() {
-            match connector() {
-                Ok(mut tx) => {
-                    let handshake = build_handshake_payload(&guard.settings.client_id);
-                    if let Err(err) = write_and_read(&mut *tx, OP_HANDSHAKE, &handshake) {
-                        guard.last_error = Some(err);
-                        return snapshot_inner(&guard);
-                    }
-                    guard.transport = Some(tx);
-                }
-                Err(err) => {
-                    guard.last_error = Some(format!("Discord desktop is not reachable: {err}"));
-                    return snapshot_inner(&guard);
-                }
+        let (enabled, client_id, show_timestamps, nonce, gen) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.settings.enabled {
+                return snapshot_state(&guard);
             }
+            guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+            let nonce = format!("streambert-{}", guard.nonce_counter);
+            (
+                guard.settings.enabled,
+                guard.settings.client_id.clone(),
+                guard.settings.show_timestamps,
+                nonce,
+                guard.generation,
+            )
+        };
+        if !enabled {
+            return self.status();
         }
 
-        guard.nonce_counter = guard.nonce_counter.saturating_add(1);
-        let nonce = format!("streambert-{}", guard.nonce_counter);
         let payload = build_set_activity_payload(
             std::process::id(),
             Some(&activity),
-            guard.settings.show_timestamps,
+            show_timestamps,
             &nonce,
         );
 
-        let send_res = guard
-            .transport
-            .as_deref_mut()
-            .ok_or_else(|| "missing Discord transport".to_owned())
-            .and_then(|tx| write_and_read(tx, OP_FRAME, &payload));
+        let io_result: std::result::Result<(), String> = {
+            let mut io_guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
 
-        match send_res {
+            if io_guard.is_none() {
+                match connect_and_handshake(connector, &client_id) {
+                    Ok(tx) => {
+                        *io_guard = Some(tx);
+                        match io_guard.as_deref_mut() {
+                            Some(tx) => write_and_read(tx, OP_FRAME, &payload),
+                            None => Err("missing Discord transport".to_owned()),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                let first_try = match io_guard.as_deref_mut() {
+                    Some(tx) => write_and_read(tx, OP_FRAME, &payload),
+                    None => Err("missing Discord transport".to_owned()),
+                };
+                if first_try.is_err() {
+                    // Cached pipe may have gone stale after Discord restarted; reconnect once.
+                    *io_guard = None;
+                    match connect_and_handshake(connector, &client_id) {
+                        Ok(mut tx) => {
+                            let res = write_and_read(&mut *tx, OP_FRAME, &payload);
+                            if res.is_ok() {
+                                *io_guard = Some(tx);
+                            }
+                            res
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    first_try
+                }
+            }
+        };
+
+        let (stale_or_disabled, stale_show_ts) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.generation != gen || !guard.settings.enabled,
+                guard.settings.show_timestamps,
+            )
+        };
+        if stale_or_disabled {
+            // Settings were disabled or activity cleared while I/O was in flight.
+            if let Ok(mut io_guard) = self.io.try_lock() {
+                if let Some(mut tx) = io_guard.take() {
+                    let _ = send_clear_transport(&mut *tx, stale_show_ts, "streambert-stale");
+                    if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
+                        let _ = tx.write_all(&frame);
+                    }
+                }
+            }
+            return self.status();
+        }
+
+        if io_result.is_err() {
+            if let Ok(mut io_guard) = self.io.try_lock() {
+                *io_guard = None;
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != gen || !guard.settings.enabled {
+            return snapshot_state(&guard);
+        }
+        match io_result {
             Ok(()) => {
+                guard.connected = true;
                 guard.current_activity = Some(activity);
                 guard.last_error = None;
             }
             Err(err) => {
-                guard.transport = None;
+                guard.connected = false;
                 guard.last_error = Some(err);
             }
         }
-        snapshot_inner(&guard)
+        snapshot_state(&guard)
     }
 
     /// Clears any active Discord Rich Presence status.
     pub fn clear_activity(&self) -> DiscordRpcStatus {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = send_clear_locked(&mut guard);
-        guard.current_activity = None;
-        snapshot_inner(&guard)
+        let (show_timestamps, nonce) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.saturating_add(1);
+            guard.current_activity = None;
+            guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+            let nonce = format!("streambert-clear-{}", guard.nonce_counter);
+            (guard.settings.show_timestamps, nonce)
+        };
+
+        let clear_err = if let Ok(mut io_guard) = self.io.try_lock() {
+            if let Some(tx) = io_guard.as_deref_mut() {
+                match send_clear_transport(tx, show_timestamps, &nonce) {
+                    Ok(()) => None,
+                    Err(err) => {
+                        *io_guard = None;
+                        Some(err)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = clear_err {
+            guard.connected = false;
+            guard.last_error = Some(err);
+        }
+        snapshot_state(&guard)
+    }
+
+    /// Clears active presence, sends `OP_CLOSE`, and drops any open Discord IPC transport.
+    pub fn shutdown(&self) -> DiscordRpcStatus {
+        let (show_timestamps, nonce) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.saturating_add(1);
+            guard.connected = false;
+            guard.current_activity = None;
+            guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+            let nonce = format!("streambert-shutdown-{}", guard.nonce_counter);
+            (guard.settings.show_timestamps, nonce)
+        };
+
+        if let Ok(mut io_guard) = self.io.try_lock() {
+            if let Some(mut tx) = io_guard.take() {
+                let _ = send_clear_transport(&mut *tx, show_timestamps, &nonce);
+                if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
+                    let _ = tx.write_all(&frame);
+                }
+            }
+        }
+
+        self.status()
     }
 }
 
-fn send_clear_locked(guard: &mut DiscordRpcInner) -> std::result::Result<(), String> {
-    if guard.transport.is_none() {
-        return Ok(());
-    }
-    guard.nonce_counter = guard.nonce_counter.saturating_add(1);
-    let nonce = format!("streambert-clear-{}", guard.nonce_counter);
-    let payload = build_set_activity_payload(
-        std::process::id(),
-        None,
-        guard.settings.show_timestamps,
-        &nonce,
-    );
-    let res = guard
-        .transport
-        .as_deref_mut()
-        .ok_or_else(|| "missing Discord transport".to_owned())
-        .and_then(|tx| write_and_read(tx, OP_FRAME, &payload));
-    if let Err(ref err) = res {
-        guard.transport = None;
-        guard.last_error = Some(err.clone());
-    }
-    res
+fn connect_and_handshake<F>(
+    connector: F,
+    client_id: &str,
+) -> std::result::Result<Box<dyn DiscordIpcTransport>, String>
+where
+    F: FnOnce() -> std::io::Result<Box<dyn DiscordIpcTransport>>,
+{
+    let mut tx = connector().map_err(|err| format!("Discord desktop is not reachable: {err}"))?;
+    let handshake = build_handshake_payload(client_id);
+    write_and_read(&mut *tx, OP_HANDSHAKE, &handshake)?;
+    Ok(tx)
+}
+
+fn send_clear_transport(
+    tx: &mut dyn DiscordIpcTransport,
+    show_timestamps: bool,
+    nonce: &str,
+) -> std::result::Result<(), String> {
+    let payload = build_set_activity_payload(std::process::id(), None, show_timestamps, nonce);
+    write_and_read(tx, OP_FRAME, &payload)
 }
 
 fn write_and_read(
@@ -435,7 +586,15 @@ fn write_and_read(
 ) -> std::result::Result<(), String> {
     let encoded = encode_ipc_frame(opcode, payload).map_err(|e| e.to_string())?;
     tx.write_all(&encoded).map_err(|e| e.to_string())?;
-    let (_op, resp) = tx.read_frame().map_err(|e| e.to_string())?;
+    let (resp_op, resp) = tx.read_frame().map_err(|e| e.to_string())?;
+    if resp_op == OP_CLOSE {
+        let msg = resp
+            .pointer("/data/message")
+            .or_else(|| resp.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Discord closed IPC connection");
+        return Err(format!("Discord IPC closed: {msg}"));
+    }
     let is_error =
         resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR") || resp.get("code").is_some();
     if is_error {
@@ -449,10 +608,10 @@ fn write_and_read(
     Ok(())
 }
 
-fn snapshot_inner(guard: &DiscordRpcInner) -> DiscordRpcStatus {
+fn snapshot_state(guard: &DiscordRpcState) -> DiscordRpcStatus {
     DiscordRpcStatus {
         enabled: guard.settings.enabled,
-        connected: guard.settings.enabled && guard.transport.is_some(),
+        connected: guard.settings.enabled && guard.connected,
         client_id: guard.settings.client_id.clone(),
         show_timestamps: guard.settings.show_timestamps,
         current_activity: guard.current_activity.clone(),

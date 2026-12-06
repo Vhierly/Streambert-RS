@@ -136,7 +136,7 @@ pub struct SearchResultItem {
 pub fn has_custom_explore_filters(filters: &ExploreFilters) -> bool {
     filters.genres.iter().any(|&g| g > 0)
         || !filters.year_preset.trim().is_empty()
-        || filters.min_rating > 0.0
+        || (filters.min_rating.is_finite() && filters.min_rating > 0.0)
         || filters.provider_id.is_some()
         || !filters.orig_lang.trim().is_empty()
         || filters.sort_by != DiscoverSort::PopularityDesc
@@ -246,14 +246,15 @@ pub fn build_discover_path(
         }
     }
 
-    if filters.min_rating > 0.0 {
+    let has_min_rating = filters.min_rating.is_finite() && filters.min_rating > 0.0;
+    if has_min_rating {
         params.append_pair("vote_average.gte", &format!("{}", filters.min_rating));
     }
 
     if filters.sort_by == DiscoverSort::VoteAverageDesc {
         let min_votes = if is_anime { "80" } else { "150" };
         params.append_pair("vote_count.gte", min_votes);
-    } else if filters.min_rating > 0.0 {
+    } else if has_min_rating {
         params.append_pair("vote_count.gte", "30");
     }
 

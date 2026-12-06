@@ -2,26 +2,35 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use librqbit::ManagedTorrent;
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
-    filename_suggests_hevc, spawn_remux_process, spawn_subtitle_extract_process, AudioTrackInfo,
-    EmbeddedSubtitleInfo,
+    filename_suggests_hevc, spawn_remux_process_with_hint,
+    spawn_subtitle_extract_process_with_hint, AudioTrackInfo, EmbeddedSubtitleInfo,
 };
 
-const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "m3u8",
-];
+const ALLOWED_MEDIA_EXTENSIONS: &[&str] =
+    &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts"];
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_FFMPEG_PROCESSES: usize = 6;
+const MAX_MULTI_RANGES: usize = 16;
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const REMUX_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -63,7 +72,6 @@ struct RegisteredTorrentStream {
     size_bytes: u64,
 }
 
-#[derive(Default)]
 struct ServerRegistry {
     port: RwLock<u16>,
     media_files: RwLock<HashMap<String, PathBuf>>,
@@ -71,18 +79,66 @@ struct ServerRegistry {
     torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
     video_codecs: RwLock<HashMap<String, String>>,
     ffmpeg_bin: RwLock<Option<PathBuf>>,
+    ffmpeg_sem: Arc<Semaphore>,
+    next_conn_id: AtomicU64,
+    active_conns: Mutex<HashMap<u64, AbortHandle>>,
+}
+
+impl Default for ServerRegistry {
+    fn default() -> Self {
+        Self {
+            port: RwLock::new(0),
+            media_files: RwLock::new(HashMap::new()),
+            subtitles: RwLock::new(HashMap::new()),
+            torrent_streams: RwLock::new(HashMap::new()),
+            video_codecs: RwLock::new(HashMap::new()),
+            ffmpeg_bin: RwLock::new(None),
+            ffmpeg_sem: Arc::new(Semaphore::new(MAX_FFMPEG_PROCESSES)),
+            next_conn_id: AtomicU64::new(1),
+            active_conns: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct ConnTrackGuard {
+    conn_id: u64,
+    registry: Arc<ServerRegistry>,
+}
+
+impl Drop for ConnTrackGuard {
+    fn drop(&mut self) {
+        self.registry
+            .active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.conn_id);
+    }
 }
 
 /// Ephemeral loopback HTTP/1.1 Range (`206 Partial Content`) server for local media and WebVTT.
 pub struct LocalMediaServer {
     addr: SocketAddr,
     registry: Arc<ServerRegistry>,
+    conn_sem: Arc<Semaphore>,
+    shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl Drop for LocalMediaServer {
     fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
         self.task.abort();
+        let handles: Vec<AbortHandle> = {
+            let mut guard = self
+                .registry
+                .active_conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for h in handles {
+            h.abort();
+        }
     }
 }
 
@@ -93,25 +149,104 @@ impl LocalMediaServer {
         let addr = listener.local_addr()?;
         let registry = Arc::new(ServerRegistry::default());
         *registry.port.write().unwrap_or_else(|e| e.into_inner()) = addr.port();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task_registry = Arc::clone(&registry);
+        let task_sem = Arc::clone(&conn_sem);
 
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    break;
-                };
-                let conn_registry = Arc::clone(&task_registry);
-                tokio::spawn(async move {
-                    let _ = handle_connection(stream, conn_registry).await;
-                });
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        break;
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            break;
+                        };
+                        let Ok(permit) = Arc::clone(&task_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let conn_id = task_registry.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let conn_registry = Arc::clone(&task_registry);
+                        let conn_shutdown = shutdown_rx.clone();
+                        let join = tokio::spawn(async move {
+                            let _permit = permit;
+                            let _guard = ConnTrackGuard {
+                                conn_id,
+                                registry: Arc::clone(&conn_registry),
+                            };
+                            let _ = handle_connection(stream, conn_registry, conn_shutdown).await;
+                        });
+                        task_registry
+                            .active_conns
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(conn_id, join.abort_handle());
+                    }
+                }
             }
         });
 
         Ok(Self {
             addr,
             registry,
+            conn_sem,
+            shutdown_tx,
             task,
         })
+    }
+
+    /// Gracefully stops accepting requests, kills active streams/FFmpeg children immediately, and clears tokens.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.task.abort();
+        let graceful = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.conn_sem
+                .acquire_many(MAX_CONCURRENT_CONNECTIONS as u32),
+        )
+        .await;
+        if graceful.is_err() {
+            let handles: Vec<AbortHandle> = {
+                let mut guard = self
+                    .registry
+                    .active_conns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.drain().map(|(_, h)| h).collect()
+            };
+            for h in handles {
+                h.abort();
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.conn_sem
+                    .acquire_many(MAX_CONCURRENT_CONNECTIONS as u32),
+            )
+            .await;
+        }
+        self.registry
+            .media_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.registry
+            .subtitles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.registry
+            .torrent_streams
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.registry
+            .video_codecs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Returns the base origin URL (`http://127.0.0.1:<port>`).
@@ -156,21 +291,23 @@ impl LocalMediaServer {
 
     /// Validates an existing local media file and issues a token URL (`/media/{token}`).
     pub fn register_media_file(&self, path: &Path) -> Result<RegisteredMedia> {
-        if !path.is_file() {
+        let canonical = std::fs::canonicalize(path).map_err(|_| {
+            MediaError::NotFound(format!("local media file not found: {}", path.display()))
+        })?;
+        if !canonical.is_file() {
             return Err(MediaError::NotFound(format!(
                 "local media file not found: {}",
                 path.display()
             )));
         }
-        let mime_type = mime_for_media_path(path)?;
-        let metadata = std::fs::metadata(path)?;
+        let mime_type = mime_for_media_path(&canonical)?;
+        let metadata = std::fs::metadata(&canonical)?;
         let size_bytes = metadata.len();
-        let file_name = path
+        let file_name = canonical
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("media")
             .to_owned();
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let token = Uuid::new_v4().simple().to_string();
 
         self.registry
@@ -286,17 +423,37 @@ pub fn mime_for_media_path(path: &Path) -> Result<&'static str> {
         "mov" => "video/quicktime",
         "avi" => "video/x-msvideo",
         "ts" | "m2ts" => "video/mp2t",
-        "m3u8" => "application/vnd.apple.mpegurl",
         _ => "application/octet-stream",
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>) -> Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    registry: Arc<ServerRegistry>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut temp = [0u8; 1024];
 
     let header_end = loop {
-        let read = stream.read(&mut temp).await?;
+        let read_res = tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Ok(());
+            }
+            res = tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read(&mut temp)) => res,
+        };
+        let Ok(read_io) = read_res else {
+            write_simple_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                b"Request Timeout",
+                None,
+            )
+            .await?;
+            return Ok(());
+        };
+        let read = read_io?;
         if read == 0 {
             return Ok(());
         }
@@ -305,7 +462,14 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
             break pos;
         }
         if header_buf.len() > MAX_REQUEST_HEADER_BYTES {
-            write_simple_response(&mut stream, 431, "Request Header Fields Too Large", b"").await?;
+            write_simple_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                b"",
+                None,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -320,8 +484,50 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
         .split_once('?')
         .map_or((raw_target, ""), |(p, q)| (p, q));
 
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut range_header: Option<String> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let clean_name = name.trim();
+            let clean_val = val.trim();
+            if clean_name.eq_ignore_ascii_case("host") {
+                host_header = Some(clean_val.to_owned());
+            } else if clean_name.eq_ignore_ascii_case("origin") {
+                origin_header = Some(clean_val.to_owned());
+            } else if clean_name.eq_ignore_ascii_case("range") {
+                range_header = Some(clean_val.to_owned());
+            }
+        }
+    }
+
+    let port = *registry.port.read().unwrap_or_else(|e| e.into_inner());
+    let Some(ref host) = host_header else {
+        write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
+        return Ok(());
+    };
+    if !is_valid_loopback_host(host, port) {
+        write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
+        return Ok(());
+    }
+
+    let allowed_origin = match origin_header.as_deref() {
+        Some(origin) => {
+            if let Some(valid) = match_allowed_origin(origin, port) {
+                Some(valid)
+            } else {
+                write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
+                return Ok(());
+            }
+        }
+        None => None,
+    };
+
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n";
+        let cors = format_cors_headers(allowed_origin.as_deref(), true);
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(resp.as_bytes()).await?;
         return Ok(());
     }
@@ -332,18 +538,10 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
             405,
             "Method Not Allowed",
             b"Method Not Allowed",
+            allowed_origin.as_deref(),
         )
         .await?;
         return Ok(());
-    }
-
-    let mut range_header: Option<String> = None;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("range") {
-                range_header = Some(val.trim().to_owned());
-            }
-        }
     }
 
     if let Some(token) = path.strip_prefix("/media/") {
@@ -353,6 +551,8 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
             token,
             method == "HEAD",
             range_header.as_deref(),
+            allowed_origin.as_deref(),
+            &mut shutdown_rx,
         )
         .await?;
         return Ok(());
@@ -365,19 +565,31 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
             token,
             method == "HEAD",
             range_header.as_deref(),
+            allowed_origin.as_deref(),
+            &mut shutdown_rx,
         )
         .await?;
         return Ok(());
     }
 
     if let Some(token) = path.strip_prefix("/remux/") {
-        serve_remux(&mut stream, &registry, token, query, method == "HEAD").await?;
+        serve_remux(
+            &mut stream,
+            &registry,
+            token,
+            query,
+            method == "HEAD",
+            allowed_origin.as_deref(),
+            &mut shutdown_rx,
+        )
+        .await?;
         return Ok(());
     }
 
     if let Some(sub_path) = path.strip_prefix("/extract-sub/") {
         if let Some((token, idx_str)) = sub_path.split_once('/') {
-            if let Ok(sub_idx) = idx_str.trim_end_matches(".vtt").parse::<usize>() {
+            let clean_idx = idx_str.strip_suffix(".vtt").unwrap_or(idx_str);
+            if let Ok(sub_idx) = clean_idx.parse::<usize>() {
                 serve_extracted_subtitle(
                     &mut stream,
                     &registry,
@@ -385,6 +597,8 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
                     sub_idx,
                     query,
                     method == "HEAD",
+                    allowed_origin.as_deref(),
+                    &mut shutdown_rx,
                 )
                 .await?;
                 return Ok(());
@@ -394,12 +608,26 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
 
     if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
         if let Some(token) = sub_rest.strip_suffix(".vtt") {
-            serve_subtitle(&mut stream, &registry, token, method == "HEAD").await?;
+            serve_subtitle(
+                &mut stream,
+                &registry,
+                token,
+                method == "HEAD",
+                allowed_origin.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
     }
 
-    write_simple_response(&mut stream, 404, "Not Found", b"Not Found").await?;
+    write_simple_response(
+        &mut stream,
+        404,
+        "Not Found",
+        b"Not Found",
+        allowed_origin.as_deref(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -409,6 +637,8 @@ async fn serve_media(
     token: &str,
     head_only: bool,
     range_header: Option<&str>,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let path_opt = registry
         .media_files
@@ -418,25 +648,35 @@ async fn serve_media(
         .cloned();
 
     let Some(file_path) = path_opt else {
-        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
         return Ok(());
     };
 
     let Ok(mime) = mime_for_media_path(&file_path) else {
-        write_simple_response(stream, 415, "Unsupported Media Type", b"").await?;
+        write_simple_response(stream, 415, "Unsupported Media Type", b"", allowed_origin).await?;
         return Ok(());
     };
 
     let mut file = match File::open(&file_path).await {
         Ok(f) => f,
         Err(_) => {
-            write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+            write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
             return Ok(());
         }
     };
     let size = file.metadata().await?.len();
 
-    serve_seekable_response(stream, &mut file, size, mime, head_only, range_header).await
+    serve_seekable_response(
+        stream,
+        &mut file,
+        size,
+        mime,
+        head_only,
+        range_header,
+        allowed_origin,
+        shutdown_rx,
+    )
+    .await
 }
 
 async fn serve_torrent(
@@ -445,6 +685,8 @@ async fn serve_torrent(
     token: &str,
     head_only: bool,
     range_header: Option<&str>,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let entry_opt = registry
         .torrent_streams
@@ -454,7 +696,7 @@ async fn serve_torrent(
         .cloned();
 
     let Some(entry) = entry_opt else {
-        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
         return Ok(());
     };
 
@@ -467,6 +709,8 @@ async fn serve_torrent(
             &entry.mime_type,
             true,
             range_header,
+            allowed_origin,
+            shutdown_rx,
         )
         .await;
     }
@@ -474,8 +718,14 @@ async fn serve_torrent(
     let mut file_stream = match entry.handle.stream(entry.file_id).await {
         Ok(s) => s,
         Err(_) => {
-            write_simple_response(stream, 503, "Service Unavailable", b"Stream unavailable")
-                .await?;
+            write_simple_response(
+                stream,
+                503,
+                "Service Unavailable",
+                b"Stream unavailable",
+                allowed_origin,
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -487,10 +737,13 @@ async fn serve_torrent(
         &entry.mime_type,
         false,
         range_header,
+        allowed_origin,
+        shutdown_rx,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_seekable_response<R>(
     stream: &mut TcpStream,
     reader: &mut R,
@@ -498,44 +751,72 @@ async fn serve_seekable_response<R>(
     mime: &str,
     head_only: bool,
     range_header: Option<&str>,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()>
 where
     R: AsyncRead + AsyncSeek + Unpin,
 {
-    if size == 0 {
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(headers.as_bytes()).await?;
-        return Ok(());
-    }
+    let cors = format_cors_headers(allowed_origin, true);
 
     if let Some(raw_range) = range_header {
-        let Some((start, end)) = parse_byte_range(raw_range, size) else {
+        let Some(ranges) = parse_byte_ranges(raw_range, size) else {
             let headers = format!(
-                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n{cors}Connection: close\r\n\r\n"
             );
             stream.write_all(headers.as_bytes()).await?;
             return Ok(());
         };
-        let chunk_len = end - start + 1;
+
+        if ranges.len() == 1 {
+            let (start, end) = ranges[0];
+            let chunk_len = end - start + 1;
+            let headers = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            if !head_only {
+                reader.seek(SeekFrom::Start(start)).await?;
+                stream_file_range(stream, reader, chunk_len, shutdown_rx).await?;
+            }
+            return Ok(());
+        }
+
+        let boundary = format!("streambert-range-{}", Uuid::new_v4().simple());
+        let mut part_headers = Vec::with_capacity(ranges.len());
+        let mut total_len: u64 = 0;
+        for &(start, end) in &ranges {
+            let hdr = format!(
+                "--{boundary}\r\nContent-Type: {mime}\r\nContent-Range: bytes {start}-{end}/{size}\r\n\r\n"
+            );
+            total_len += hdr.len() as u64 + (end - start + 1) + 2;
+            part_headers.push(hdr);
+        }
+        let closing = format!("--{boundary}--\r\n");
+        total_len += closing.len() as u64;
+
         let headers = format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(headers.as_bytes()).await?;
         if !head_only {
-            reader.seek(SeekFrom::Start(start)).await?;
-            stream_file_range(stream, reader, chunk_len).await?;
+            for ((start, end), hdr) in ranges.iter().zip(part_headers.iter()) {
+                stream.write_all(hdr.as_bytes()).await?;
+                reader.seek(SeekFrom::Start(*start)).await?;
+                stream_file_range(stream, reader, end - start + 1, shutdown_rx).await?;
+                stream.write_all(b"\r\n").await?;
+            }
+            stream.write_all(closing.as_bytes()).await?;
         }
         return Ok(());
     }
 
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(headers.as_bytes()).await?;
-    if !head_only {
-        stream_file_range(stream, reader, size).await?;
+    if !head_only && size > 0 {
+        stream_file_range(stream, reader, size, shutdown_rx).await?;
     }
     Ok(())
 }
@@ -545,6 +826,7 @@ async fn serve_subtitle(
     registry: &ServerRegistry,
     token: &str,
     head_only: bool,
+    allowed_origin: Option<&str>,
 ) -> Result<()> {
     let vtt_opt = registry
         .subtitles
@@ -553,12 +835,13 @@ async fn serve_subtitle(
         .get(token)
         .cloned();
     let Some(vtt) = vtt_opt else {
-        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
         return Ok(());
     };
     let body = vtt.into_bytes();
+    let cors = format_cors_headers(allowed_origin, false);
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await?;
@@ -574,6 +857,8 @@ async fn serve_remux(
     token: &str,
     query: &str,
     head_only: bool,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let Some(ffmpeg_bin) = registry
         .ffmpeg_bin
@@ -581,20 +866,54 @@ async fn serve_remux(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
     else {
-        write_simple_response(stream, 503, "Service Unavailable", b"FFmpeg not configured").await?;
+        write_simple_response(
+            stream,
+            503,
+            "Service Unavailable",
+            b"FFmpeg not configured",
+            allowed_origin,
+        )
+        .await?;
         return Ok(());
     };
 
     let Some(source_url) = resolve_ffmpeg_input_for_token(registry, token) else {
-        write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
+        write_simple_response(
+            stream,
+            404,
+            "Not Found",
+            b"Stream token not found",
+            allowed_origin,
+        )
+        .await?;
         return Ok(());
     };
 
+    let cors = format_cors_headers(allowed_origin, false);
     if head_only {
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(headers.as_bytes()).await?;
         return Ok(());
     }
+
+    let Ok(Ok(_ffmpeg_permit)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&registry.ffmpeg_sem).acquire_owned(),
+    )
+    .await
+    else {
+        write_simple_response(
+            stream,
+            503,
+            "Service Unavailable",
+            b"Too many concurrent FFmpeg remux processes",
+            allowed_origin,
+        )
+        .await?;
+        return Ok(());
+    };
 
     let mut start_secs = 0.0_f64;
     let mut audio_idx = 0_usize;
@@ -603,7 +922,13 @@ async fn serve_remux(
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
-                "start" => start_secs = v.parse::<f64>().unwrap_or(0.0).max(0.0),
+                "start" => {
+                    start_secs = v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .unwrap_or(0.0);
+                }
                 "audio" => audio_idx = v.parse::<usize>().unwrap_or(0),
                 "vtranscode" => vtranscode = v == "1" || v.eq_ignore_ascii_case("true"),
                 "hevc" => hevc_hint = v == "1" || v.eq_ignore_ascii_case("true"),
@@ -612,33 +937,47 @@ async fn serve_remux(
         }
     }
 
+    let probed_codec = registry
+        .video_codecs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned();
     let is_hevc = hevc_hint
-        || registry
-            .video_codecs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .is_some_and(|c| c == "hevc")
-        || registry
-            .torrent_streams
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .is_some_and(|ts| filename_suggests_hevc(&ts.file_name))
-        || registry
-            .media_files
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .is_some_and(|p| filename_suggests_hevc(&p.to_string_lossy()));
+        || match probed_codec.as_deref() {
+            Some(codec) => codec == "hevc",
+            None => {
+                registry
+                    .torrent_streams
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(token)
+                    .is_some_and(|ts| filename_suggests_hevc(&ts.file_name))
+                    || registry
+                        .media_files
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(token)
+                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                        .is_some_and(filename_suggests_hevc)
+            }
+        };
 
-    let mut child = match spawn_remux_process(
+    let is_torrent_mkv = registry
+        .torrent_streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
+
+    let child = match spawn_remux_process_with_hint(
         &ffmpeg_bin,
         &source_url,
         start_secs,
         audio_idx,
         vtranscode,
         is_hevc,
+        is_torrent_mkv,
     ) {
         Ok(c) => c,
         Err(err) => {
@@ -647,40 +986,28 @@ async fn serve_remux(
                 500,
                 "Internal Server Error",
                 err.to_string().as_bytes(),
+                allowed_origin,
             )
             .await?;
             return Ok(());
         }
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
-        write_simple_response(stream, 500, "Internal Server Error", b"No FFmpeg stdout").await?;
-        return Ok(());
-    };
-
-    let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-    stream.write_all(headers.as_bytes()).await?;
-
-    let mut buf = vec![0u8; REMUX_CHUNK_BYTES];
-    loop {
-        let read = stdout.read(&mut buf).await?;
-        if read == 0 {
-            break;
-        }
-        let chunk_header = format!("{read:X}\r\n");
-        if stream.write_all(chunk_header.as_bytes()).await.is_err()
-            || stream.write_all(&buf[..read]).await.is_err()
-            || stream.write_all(b"\r\n").await.is_err()
-        {
-            let _ = child.kill().await;
-            return Ok(());
-        }
-    }
-    let _ = stream.write_all(b"0\r\n\r\n").await;
-    let _ = child.wait().await;
-    Ok(())
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    stream_ffmpeg_chunked_response(
+        stream,
+        child,
+        &headers,
+        REMUX_CHUNK_BYTES,
+        allowed_origin,
+        shutdown_rx,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_extracted_subtitle(
     stream: &mut TcpStream,
     registry: &ServerRegistry,
@@ -688,6 +1015,8 @@ async fn serve_extracted_subtitle(
     sub_idx: usize,
     query: &str,
     head_only: bool,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let Some(ffmpeg_bin) = registry
         .ffmpeg_bin
@@ -695,69 +1024,306 @@ async fn serve_extracted_subtitle(
         .unwrap_or_else(|e| e.into_inner())
         .clone()
     else {
-        write_simple_response(stream, 503, "Service Unavailable", b"FFmpeg not configured").await?;
+        write_simple_response(
+            stream,
+            503,
+            "Service Unavailable",
+            b"FFmpeg not configured",
+            allowed_origin,
+        )
+        .await?;
         return Ok(());
     };
 
     let Some(source_input) = resolve_ffmpeg_input_for_token(registry, token) else {
-        write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
+        write_simple_response(
+            stream,
+            404,
+            "Not Found",
+            b"Stream token not found",
+            allowed_origin,
+        )
+        .await?;
         return Ok(());
     };
 
+    let cors = format_cors_headers(allowed_origin, false);
     if head_only {
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
         stream.write_all(headers.as_bytes()).await?;
         return Ok(());
     }
 
-    let mut start_secs = 0.0_f64;
-    for pair in query.split('&') {
-        if let Some(("start", v)) = pair.split_once('=') {
-            start_secs = v.parse::<f64>().unwrap_or(0.0).max(0.0);
-        }
-    }
-
-    let mut child =
-        match spawn_subtitle_extract_process(&ffmpeg_bin, &source_input, sub_idx, start_secs) {
-            Ok(c) => c,
-            Err(err) => {
-                write_simple_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    err.to_string().as_bytes(),
-                )
-                .await?;
-                return Ok(());
-            }
-        };
-
-    let Some(mut stdout) = child.stdout.take() else {
-        write_simple_response(stream, 500, "Internal Server Error", b"No FFmpeg stdout").await?;
+    let Ok(Ok(_ffmpeg_permit)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&registry.ffmpeg_sem).acquire_owned(),
+    )
+    .await
+    else {
+        write_simple_response(
+            stream,
+            503,
+            "Service Unavailable",
+            b"Too many concurrent FFmpeg processes",
+            allowed_origin,
+        )
+        .await?;
         return Ok(());
     };
 
-    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-    stream.write_all(headers.as_bytes()).await?;
-
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let read = stdout.read(&mut buf).await?;
-        if read == 0 {
-            break;
+    let mut start_secs = 0.0_f64;
+    for pair in query.split('&') {
+        if let Some(("start", v)) = pair.split_once('=') {
+            start_secs = v
+                .parse::<f64>()
+                .ok()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(0.0);
         }
-        let chunk_header = format!("{read:X}\r\n");
-        if stream.write_all(chunk_header.as_bytes()).await.is_err()
-            || stream.write_all(&buf[..read]).await.is_err()
-            || stream.write_all(b"\r\n").await.is_err()
+    }
+
+    let is_torrent_mkv = registry
+        .torrent_streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
+
+    let child = match spawn_subtitle_extract_process_with_hint(
+        &ffmpeg_bin,
+        &source_input,
+        sub_idx,
+        start_secs,
+        is_torrent_mkv,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            write_simple_response(
+                stream,
+                500,
+                "Internal Server Error",
+                err.to_string().as_bytes(),
+                allowed_origin,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    stream_ffmpeg_chunked_response(stream, child, &headers, 4096, allowed_origin, shutdown_rx).await
+}
+
+async fn stream_ffmpeg_chunked_response(
+    stream: &mut TcpStream,
+    mut child: tokio::process::Child,
+    ok_headers: &str,
+    chunk_size: usize,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        write_simple_response(
+            stream,
+            500,
+            "Internal Server Error",
+            b"No FFmpeg stdout",
+            allowed_origin,
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                match stderr.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured.extend_from_slice(&tmp[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_owned()
+        })
+    });
+
+    let mut buf = vec![0u8; chunk_size];
+    let first_read = tokio::select! {
+        _ = wait_for_shutdown(shutdown_rx) => {
+            let _ = child.kill().await;
+            if let Some(h) = stderr_handle {
+                let _ = h.await;
+            }
+            write_simple_response(stream, 503, "Service Unavailable", b"Server shutting down", allowed_origin).await?;
+            return Ok(());
+        }
+        res = tokio::time::timeout(FFMPEG_STARTUP_TIMEOUT, stdout.read(&mut buf)) => res,
+    };
+
+    let first_len = match first_read {
+        Ok(Ok(n)) if n > 0 => n,
+        Ok(Ok(_)) => {
+            let _ = child.wait().await;
+            let stderr_msg = match stderr_handle {
+                Some(h) => h.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            let msg = if stderr_msg.is_empty() {
+                "FFmpeg exited without producing output".to_owned()
+            } else {
+                format!("FFmpeg failed: {stderr_msg}")
+            };
+            write_simple_response(
+                stream,
+                500,
+                "Internal Server Error",
+                msg.as_bytes(),
+                allowed_origin,
+            )
+            .await?;
+            return Ok(());
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            if let Some(h) = stderr_handle {
+                let _ = h.await;
+            }
+            write_simple_response(
+                stream,
+                500,
+                "Internal Server Error",
+                err.to_string().as_bytes(),
+                allowed_origin,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            if let Some(h) = stderr_handle {
+                let _ = h.await;
+            }
+            write_simple_response(
+                stream,
+                504,
+                "Gateway Timeout",
+                b"FFmpeg timed out waiting for initial output",
+                allowed_origin,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let header_write = tokio::select! {
+        _ = wait_for_shutdown(shutdown_rx) => Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "media server shutting down",
+        )),
+        res = stream.write_all(ok_headers.as_bytes()) => res,
+    };
+    if header_write.is_err()
+        || write_chunk_with_timeout(stream, &buf[..first_len], shutdown_rx)
+            .await
+            .is_err()
+    {
+        let _ = child.kill().await;
+        if let Some(h) = stderr_handle {
+            let _ = h.await;
+        }
+        return Ok(());
+    }
+
+    loop {
+        let read_res = tokio::select! {
+            _ = wait_for_shutdown(shutdown_rx) => {
+                let _ = child.kill().await;
+                if let Some(h) = stderr_handle {
+                    let _ = h.await;
+                }
+                return Ok(());
+            }
+            res = stdout.read(&mut buf) => res,
+        };
+        let read = match read_res {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                let _ = child.kill().await;
+                if let Some(h) = stderr_handle {
+                    let _ = h.await;
+                }
+                return Ok(());
+            }
+        };
+        if write_chunk_with_timeout(stream, &buf[..read], shutdown_rx)
+            .await
+            .is_err()
         {
             let _ = child.kill().await;
+            if let Some(h) = stderr_handle {
+                let _ = h.await;
+            }
             return Ok(());
         }
     }
-    let _ = stream.write_all(b"0\r\n\r\n").await;
+
+    let _ = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(b"0\r\n\r\n")).await;
     let _ = child.wait().await;
+    if let Some(h) = stderr_handle {
+        let _ = h.await;
+    }
     Ok(())
+}
+
+async fn write_chunk_with_timeout(
+    stream: &mut TcpStream,
+    data: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let chunk_header = format!("{:X}\r\n", data.len());
+    let write_fut = async {
+        stream.write_all(chunk_header.as_bytes()).await?;
+        stream.write_all(data).await?;
+        stream.write_all(b"\r\n").await?;
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::select! {
+        _ = wait_for_shutdown(shutdown_rx) => {
+            Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "media server shutting down",
+            )))
+        }
+        res = tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_fut) => {
+            res.map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "chunk write timed out")
+            })??;
+            Ok(())
+        }
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
 }
 
 fn resolve_ffmpeg_input_for_token(registry: &ServerRegistry, token: &str) -> Option<String> {
@@ -800,6 +1366,7 @@ async fn stream_file_range<R>(
     stream: &mut TcpStream,
     reader: &mut R,
     mut remaining: u64,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -807,11 +1374,35 @@ where
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     while remaining > 0 {
         let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        let read = reader.read(&mut buf[..to_read]).await?;
+        let read_res = tokio::select! {
+            _ = wait_for_shutdown(shutdown_rx) => {
+                return Err(MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "media server shutting down",
+                )));
+            }
+            res = reader.read(&mut buf[..to_read]) => res,
+        };
+        let read = read_res?;
         if read == 0 {
-            break;
+            return Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "underlying media stream ended before promised Content-Length",
+            )));
         }
-        stream.write_all(&buf[..read]).await?;
+        tokio::select! {
+            _ = wait_for_shutdown(shutdown_rx) => {
+                return Err(MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "media server shutting down",
+                )));
+            }
+            res = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&buf[..read])) => {
+                res.map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "socket write timed out")
+                })??;
+            }
+        }
         remaining -= read as u64;
     }
     Ok(())
@@ -822,9 +1413,11 @@ async fn write_simple_response(
     status: u16,
     reason: &str,
     body: &[u8],
+    allowed_origin: Option<&str>,
 ) -> Result<()> {
+    let cors = format_cors_headers(allowed_origin, false);
     let headers = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await?;
@@ -834,40 +1427,104 @@ async fn write_simple_response(
     Ok(())
 }
 
+fn is_valid_loopback_host(host: &str, port: u16) -> bool {
+    let trimmed = host.trim();
+    trimmed == format!("127.0.0.1:{port}")
+        || trimmed.eq_ignore_ascii_case(&format!("localhost:{port}"))
+}
+
+fn match_allowed_origin(origin: &str, port: u16) -> Option<String> {
+    let trimmed = origin.trim();
+    let allowed = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    ];
+    if allowed.iter().any(|o| trimmed.eq_ignore_ascii_case(o)) {
+        return Some(trimmed.to_owned());
+    }
+    let self_ip = format!("http://127.0.0.1:{port}");
+    let self_local = format!("http://localhost:{port}");
+    if trimmed.eq_ignore_ascii_case(&self_ip) || trimmed.eq_ignore_ascii_case(&self_local) {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+fn format_cors_headers(allowed_origin: Option<&str>, expose_range_headers: bool) -> String {
+    let mut out = String::from("Vary: Origin\r\n");
+    if let Some(origin) = allowed_origin {
+        out.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\n"));
+    }
+    if expose_range_headers {
+        out.push_str(
+            "Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n",
+        );
+    }
+    out
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
 }
 
-fn parse_byte_range(header: &str, total_size: u64) -> Option<(u64, u64)> {
-    let spec = header.trim().strip_prefix("bytes=")?;
-    let first_range = spec.split(',').next()?.trim();
-    let (start_str, end_str) = first_range.split_once('-')?;
-
-    if start_str.is_empty() {
-        let suffix: u64 = end_str.trim().parse().ok()?;
-        if suffix == 0 || total_size == 0 {
-            return None;
-        }
-        let start = total_size.saturating_sub(suffix);
-        return Some((start, total_size - 1));
-    }
-
-    let start: u64 = start_str.trim().parse().ok()?;
-    if start >= total_size {
+fn parse_byte_ranges(header: &str, total_size: u64) -> Option<Vec<(u64, u64)>> {
+    if total_size == 0 {
         return None;
     }
-
-    let end = if end_str.trim().is_empty() {
-        total_size - 1
+    let trimmed = header.trim();
+    let spec = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        &trimmed[6..]
     } else {
-        let parsed_end: u64 = end_str.trim().parse().ok()?;
-        if parsed_end < start {
-            return None;
-        }
-        parsed_end.min(total_size - 1)
+        return None;
     };
 
-    Some((start, end))
+    let mut ranges = Vec::new();
+    for raw_part in spec.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (start_str, end_str) = part.split_once('-')?;
+
+        let range = if start_str.trim().is_empty() {
+            let suffix: u64 = end_str.trim().parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            let start = total_size.saturating_sub(suffix);
+            (start, total_size - 1)
+        } else {
+            let start: u64 = start_str.trim().parse().ok()?;
+            if start >= total_size {
+                return None;
+            }
+            let end = if end_str.trim().is_empty() {
+                total_size - 1
+            } else {
+                let parsed_end: u64 = end_str.trim().parse().ok()?;
+                if parsed_end < start {
+                    return None;
+                }
+                parsed_end.min(total_size - 1)
+            };
+            (start, end)
+        };
+        ranges.push(range);
+        if ranges.len() > MAX_MULTI_RANGES {
+            return None;
+        }
+    }
+
+    if ranges.is_empty() {
+        None
+    } else {
+        Some(ranges)
+    }
 }
