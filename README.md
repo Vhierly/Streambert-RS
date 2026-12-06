@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
-![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust)
+![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
@@ -53,7 +53,7 @@ All screenshots below are captured automatically by `scripts/capture-screenshots
 
 ### Prerequisites
 
-- **Rust `1.85+`** (via `rustup`)
+- **Rust `1.89+`** (via `rustup`)
   - **Windows:** Visual Studio Build Tools with the C++ / MSVC (`vcvars64`) toolchain
 - **Node.js `20+`** and `npm`
 - **System WebView2** (built into Windows 11 and modern Windows 10; on Linux/macOS, standard Tauri v2 WebKit dependencies apply)
@@ -119,8 +119,10 @@ npm --prefix apps/desktop run build
 
 ## CI & Release Packaging
 
-- **Continuous Integration (`.github/workflows/ci.yml`):** Runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`), plus a `security-audit` job running `npm --prefix apps/desktop audit --omit=dev --audit-level=high` and `rustsec/audit-check@v2`.
-- **Dependency Audit Status:** Production runtime npm dependencies report `0` vulnerabilities (`npm --prefix apps/desktop audit --omit=dev`). Full `npm audit` reports 6 dev/test-only advisories (3 moderate, 1 high, 2 critical) inside `vitest` / `@vitest/mocker` / `esbuild` / `vite` / `vite-node` / `tinypool` (requiring a breaking `vitest@5.1.2` upgrade; not shipped in the desktop bundle).
+- **Continuous Integration (`.github/workflows/ci.yml`):** Runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`) with OS-isolated `Swatinem/rust-cache@v2` keys (`prefix-key: "v1-rust"`, `key: ${{ matrix.os }}`), plus a `security-audit` job running `npm --prefix apps/desktop audit --omit=dev --audit-level=high` and `rustsec/audit-check@v2`.
+- **Dependency Audit Status:**
+  - Production runtime npm dependencies report `0` vulnerabilities (`npm --prefix apps/desktop audit --omit=dev`). Full `npm audit` reports 6 dev/test-only advisories (3 moderate, 1 high, 2 critical) inside `vitest` / `@vitest/mocker` / `esbuild` / `vite` / `vite-node` / `tinypool` (requiring a breaking `vitest@5.1.2` upgrade; not shipped in the desktop bundle).
+  - Rust workspace uses `rusqlite` `0.41` (`libsqlite3-sys >= 0.39.0`, SQLite `3.54+`), resolving `RUSTSEC-2026-0459`. `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit-utp 0.7.0`) is documented in `.github/workflows/ci.yml` as unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`). `RUSTSEC-2026-0543` (`chrono`) is an informational unmaintained warning.
 - **Cross-Platform Release (`.github/workflows/release.yml`):** Builds Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.dmg`), and Linux (`.AppImage`, `.deb`) installers on tagged releases (`v*`), verifies non-empty outputs, checks for filename collisions, and publishes `SHA256SUMS.txt` alongside all installers (`sha256sum -c SHA256SUMS.txt`).
 
 ---

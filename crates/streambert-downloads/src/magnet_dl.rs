@@ -367,7 +367,7 @@ pub async fn download_magnet_job(
 
         poll_count = poll_count.saturating_add(1);
         if let Some(limit) = quota_bytes {
-            if poll_count % 4 == 0 {
+            if poll_count.is_multiple_of(4) {
                 let total_used = calculate_dir_usage_async(download_dir.to_path_buf()).await;
                 if total_used > limit {
                     let _ = session.pause(&handle).await;

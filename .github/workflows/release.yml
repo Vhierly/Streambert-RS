@@ -57,6 +57,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust"
+          key: ${{ matrix.platform }}
 
       - name: Install frontend dependencies
         working-directory: apps/desktop

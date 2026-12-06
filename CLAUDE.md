@@ -17,7 +17,7 @@ Project guidelines and invariants for `Streambert-RS` (Rust workspace + Tauri v2
 - Keep `apps/desktop/src-tauri` as a thin Tauri IPC bridge (`src/commands.rs` with boundary validation, `sanitize_ipc_error`, and `tokio::task::spawn_blocking` offloading for sync SQLite/keyring/IPC calls; `src/state.rs` with `Clone` `AppState`, Backup & Restore SHA-256 envelopes, and `AppState::shutdown()` hooked into `RunEvent::ExitRequested`/`Exit` in `src/lib.rs`).
 - Keep `apps/desktop/vite.config.ts` manual chunk splitting (`react-vendor`, `radix-ui`, `lucide`, `hls`), `React.lazy` secondary pages, and dynamic `import("hls.js")` intact so eager bundle chunks stay well under 500 kB.
 - Mirror every new or changed Tauri command in `apps/desktop/src/lib/ipc.ts`, preserving both standalone `?demo=1` and in-app `setDemoPreview` fallback behavior where applicable.
-- Keep `rust-version = "1.85"` and `edition = "2021"` aligned across all workspace crates.
+- Keep `rust-version = "1.89"` and `edition = "2021"` aligned across all workspace crates.
 
 ## Build & Verification Order
 

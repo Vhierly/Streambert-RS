@@ -42,6 +42,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-rust"
+          key: ${{ matrix.os }}
 
       - name: Install frontend dependencies
         working-directory: apps/desktop
@@ -98,3 +101,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
+          # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
+          # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
+          ignore: RUSTSEC-2026-0293
