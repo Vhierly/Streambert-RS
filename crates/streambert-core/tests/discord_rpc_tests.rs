@@ -1,0 +1,160 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use streambert_core::discord_rpc::{
+    build_set_activity_payload, decode_ipc_frame, encode_ipc_frame, DiscordActivity,
+    DiscordIpcTransport, DiscordRpcManager, DiscordRpcSettings, OP_HANDSHAKE,
+};
+use streambert_core::storage::Storage;
+
+#[derive(Default)]
+struct MockState {
+    sent_frames: Vec<(u32, serde_json::Value)>,
+    responses: VecDeque<(u32, serde_json::Value)>,
+}
+
+struct MockTransport {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl DiscordIpcTransport for MockTransport {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        let (op, payload) = decode_ipc_frame(buf)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+        self.state.lock().unwrap().sent_frames.push((op, payload));
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+        let mut guard = self.state.lock().unwrap();
+        Ok(guard
+            .responses
+            .pop_front()
+            .unwrap_or((1, json!({ "evt": "READY" }))))
+    }
+}
+
+#[test]
+fn test_ipc_frame_roundtrip_and_truncation_rejection() {
+    let payload = json!({ "v": 1, "client_id": "12345" });
+    let encoded = encode_ipc_frame(OP_HANDSHAKE, &payload).expect("encode");
+    let (op, decoded) = decode_ipc_frame(&encoded).expect("decode");
+    assert_eq!(op, OP_HANDSHAKE);
+    assert_eq!(decoded, payload);
+
+    assert!(decode_ipc_frame(&encoded[..4]).is_err());
+    assert!(decode_ipc_frame(&encoded[..encoded.len() - 2]).is_err());
+}
+
+#[test]
+fn test_activity_payload_timestamps_and_clear() {
+    let activity = DiscordActivity {
+        details: "Frieren: Beyond Journey's End".to_owned(),
+        state: Some("S1 E1 - The Journey's End".to_owned()),
+        large_text: Some("Streambert-RS".to_owned()),
+        start_timestamp: Some(1_700_000_000),
+        end_timestamp: None,
+    };
+
+    let with_ts = build_set_activity_payload(42, Some(&activity), true, "nonce-1");
+    assert_eq!(with_ts["cmd"], "SET_ACTIVITY");
+    assert_eq!(
+        with_ts["args"]["activity"]["timestamps"]["start"],
+        1_700_000_000
+    );
+
+    let without_ts = build_set_activity_payload(42, Some(&activity), false, "nonce-2");
+    assert!(without_ts["args"]["activity"].get("timestamps").is_none());
+
+    let cleared = build_set_activity_payload(42, None, true, "nonce-3");
+    assert!(cleared["args"]["activity"].is_null());
+}
+
+#[test]
+fn test_discord_rpc_manager_lifecycle_and_unavailable_fallback() {
+    let storage = Storage::open_in_memory().expect("mem db");
+    let settings = DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    };
+    let saved = settings.save(&storage).expect("save settings");
+    assert_eq!(DiscordRpcSettings::load(&storage).expect("load"), saved);
+
+    let manager = DiscordRpcManager::new(DiscordRpcSettings::default());
+    let mock_state = Arc::new(Mutex::new(MockState::default()));
+
+    // Disabled by default: never connects.
+    let disabled_status = manager.update_activity_with_connector(
+        DiscordActivity {
+            details: "Disabled Check".to_owned(),
+            state: None,
+            large_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        },
+        || {
+            Ok(Box::new(MockTransport {
+                state: Arc::clone(&mock_state),
+            }))
+        },
+    );
+    assert!(!disabled_status.enabled);
+    assert!(!disabled_status.connected);
+    assert!(mock_state.lock().unwrap().sent_frames.is_empty());
+
+    // Enable and send activity over mock transport.
+    manager.apply_settings(saved);
+    let active_status = manager.update_activity_with_connector(
+        DiscordActivity {
+            details: "Dune: Part Two".to_owned(),
+            state: Some("Watching Movie".to_owned()),
+            large_text: Some("Streambert-RS".to_owned()),
+            start_timestamp: Some(1_700_000_123),
+            end_timestamp: None,
+        },
+        || {
+            Ok(Box::new(MockTransport {
+                state: Arc::clone(&mock_state),
+            }))
+        },
+    );
+    assert!(active_status.enabled);
+    assert!(active_status.connected);
+    assert!(active_status.last_error.is_none());
+    {
+        let frames = &mock_state.lock().unwrap().sent_frames;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0, OP_HANDSHAKE);
+        assert_eq!(frames[1].1["args"]["activity"]["details"], "Dune: Part Two");
+    }
+
+    let cleared = manager.clear_activity();
+    assert!(cleared.current_activity.is_none());
+
+    // Unavailable Discord IPC on a fresh enabled manager degrades cleanly without panic.
+    let offline_manager = DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    });
+    let offline_status = offline_manager.update_activity_with_connector(
+        DiscordActivity {
+            details: "Offline Check".to_owned(),
+            state: None,
+            large_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        },
+        || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Discord IPC pipe not found",
+            ))
+        },
+    );
+    assert!(offline_status.enabled);
+    assert!(!offline_status.connected);
+    assert!(offline_status.last_error.is_some());
+}

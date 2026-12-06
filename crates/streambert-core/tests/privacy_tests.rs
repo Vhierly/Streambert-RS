@@ -1,0 +1,108 @@
+use streambert_core::privacy::{
+    check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision, PrivacyFilter,
+    PrivacyFilterSettings, MAX_RECENT_BLOCKED,
+};
+use streambert_core::storage::Storage;
+
+#[test]
+fn test_privacy_filter_evaluates_exact_subdomains_and_safe_urls() {
+    let settings = PrivacyFilterSettings::default();
+    assert!(settings.enabled);
+
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&settings, "https://ads.doubleclick.net/pixel.gif"),
+        FilterDecision::Blocked { ref domain, .. } if domain == "ads.doubleclick.net"
+    ));
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&settings, "https://popads.net/pop.js"),
+        FilterDecision::Blocked { .. }
+    ));
+
+    // Must not false-positive on suffix-similar legitimate domains or magnet links.
+    assert_eq!(
+        PrivacyFilter::evaluate_url(&settings, "https://notdoubleclick.net/video.mp4"),
+        FilterDecision::Allowed
+    );
+    assert_eq!(
+        PrivacyFilter::evaluate_url(&settings, "https://api.themoviedb.org/3/trending/all/day"),
+        FilterDecision::Allowed
+    );
+    assert_eq!(
+        PrivacyFilter::evaluate_url(
+            &settings,
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        ),
+        FilterDecision::Allowed
+    );
+}
+
+#[test]
+fn test_privacy_filter_custom_domains_normalization_and_disabled_mode() {
+    let storage = Storage::open_in_memory().expect("in-memory db");
+    let raw_settings = PrivacyFilterSettings {
+        enabled: true,
+        custom_blocked_domains: vec![
+            "https://*.Tracker.Example.COM/beacon.js".to_owned(),
+            "tracker.example.com".to_owned(),
+            "invalid-without-dot".to_owned(),
+            "".to_owned(),
+        ],
+    };
+    let saved = raw_settings.save(&storage).expect("save settings");
+    assert_eq!(
+        saved.custom_blocked_domains,
+        vec!["tracker.example.com".to_owned()]
+    );
+
+    let loaded = PrivacyFilterSettings::load(&storage).expect("load settings");
+    assert_eq!(loaded, saved);
+
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&loaded, "https://sub.tracker.example.com/ad"),
+        FilterDecision::Blocked { ref reason, .. } if reason == "Custom blocklist"
+    ));
+
+    let disabled = PrivacyFilterSettings {
+        enabled: false,
+        custom_blocked_domains: saved.custom_blocked_domains,
+    };
+    assert_eq!(
+        PrivacyFilter::evaluate_url(&disabled, "https://ads.doubleclick.net/pixel.gif"),
+        FilterDecision::Allowed
+    );
+}
+
+#[test]
+fn test_privacy_filter_persists_block_counter_ring_buffer_and_resets() {
+    let storage = Storage::open_in_memory().expect("in-memory db");
+    let settings = PrivacyFilterSettings::default();
+
+    for i in 0..(MAX_RECENT_BLOCKED + 5) {
+        let url = format!("https://sub{i}.doubleclick.net/ad?i={i}");
+        let decision = check_and_record_url(&storage, &settings, &url, 1_700_000_000 + i as i64)
+            .expect("record blocked url");
+        assert!(matches!(decision, FilterDecision::Blocked { .. }));
+    }
+
+    let allowed = check_and_record_url(
+        &storage,
+        &settings,
+        "https://cdn.example.com/stream.m3u8",
+        1_700_000_999,
+    )
+    .expect("check allowed url");
+    assert_eq!(allowed, FilterDecision::Allowed);
+
+    let stats = load_privacy_stats(&storage).expect("load stats");
+    assert_eq!(stats.blocked_total, (MAX_RECENT_BLOCKED + 5) as u64);
+    assert_eq!(stats.recent_blocked.len(), MAX_RECENT_BLOCKED);
+    assert_eq!(
+        stats.recent_blocked[0].domain,
+        format!("sub{}.doubleclick.net", MAX_RECENT_BLOCKED + 4)
+    );
+    assert!(stats.builtin_rule_count >= 40);
+
+    let reset = reset_privacy_stats(&storage).expect("reset stats");
+    assert_eq!(reset.blocked_total, 0);
+    assert!(reset.recent_blocked.is_empty());
+}
