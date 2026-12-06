@@ -77,6 +77,14 @@ pub fn run() {
             commands::complete_oauth_code,
             commands::sync_cloud_provider,
             commands::disconnect_cloud_provider,
+            commands::get_privacy_stats,
+            commands::set_privacy_settings,
+            commands::reset_privacy_stats,
+            commands::check_privacy_url,
+            commands::get_discord_rpc_status,
+            commands::set_discord_rpc_settings,
+            commands::update_discord_activity,
+            commands::clear_discord_activity,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

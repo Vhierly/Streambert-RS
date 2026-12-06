@@ -15,11 +15,18 @@ use streambert_core::discover::{
     build_discover_path, filter_search_results, is_anime_content, ExploreFilters, MediaKind,
     SearchResultItem, SearchTab,
 };
+use streambert_core::discord_rpc::{
+    DiscordActivity, DiscordRpcManager, DiscordRpcSettings, DiscordRpcStatus,
+};
 use streambert_core::doh::resolver::{
     build_http_client, probe_doh_connection, DohProbeResult, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
+use streambert_core::privacy::{
+    check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision,
+    PrivacyBlockStats, PrivacyFilterSettings,
+};
 use streambert_core::secrets::{KeyringSecretStore, SecretStore, SecretString, TMDB_TOKEN_KEY};
 use streambert_core::storage::Storage;
 use streambert_downloads::{
@@ -139,6 +146,7 @@ pub struct AppState {
     magnet_streamer: Arc<MagnetStreamer>,
     downloads: Arc<DownloadManager>,
     library: Arc<LibraryStore>,
+    discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, PendingOAuthSession>>>,
     data_dir: PathBuf,
     tmdb_base_url: String,
@@ -218,6 +226,8 @@ impl AppState {
         let subtitle_client = SubtitleSearchClient::new(http.clone());
         let downloads = DownloadManager::new(download_store, http.clone(), data_dir.clone())
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let discord_settings = DiscordRpcSettings::load(&storage)?;
+        let discord_rpc = Arc::new(DiscordRpcManager::new(discord_settings));
 
         Ok(Self {
             storage,
@@ -232,6 +242,7 @@ impl AppState {
             magnet_streamer: Arc::new(MagnetStreamer::new()),
             downloads,
             library: Arc::new(library_store),
+            discord_rpc,
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
             tmdb_base_url,
@@ -621,9 +632,22 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        stremio
+        let mut streams = stremio
             .fetch_streams(&addons, media_kind, imdb_id, season, episode)
-            .await
+            .await?;
+        if let Ok(privacy) = PrivacyFilterSettings::load(&self.storage) {
+            let now = Utc::now().timestamp();
+            streams.retain(|stream| {
+                let Some(ref url) = stream.url else {
+                    return true;
+                };
+                !matches!(
+                    check_and_record_url(&self.storage, &privacy, url, now),
+                    Ok(FilterDecision::Blocked { .. })
+                )
+            });
+        }
+        Ok(streams)
     }
 
     /// Fetches Intro/Outro/Recap skip segments from TheIntroDB or AniSkip.
@@ -1094,6 +1118,56 @@ impl AppState {
         provider: SyncProvider,
     ) -> std::result::Result<(), LibraryError> {
         disconnect_provider(provider, &self.library, self.secrets.as_ref())
+    }
+
+    /// Loads current privacy filter rules and persistent blocked-request stats.
+    pub fn get_privacy_stats(&self) -> Result<PrivacyBlockStats> {
+        load_privacy_stats(&self.storage)
+    }
+
+    /// Saves normalized privacy filter settings and returns updated stats.
+    pub fn set_privacy_settings(
+        &self,
+        settings: PrivacyFilterSettings,
+    ) -> Result<PrivacyBlockStats> {
+        settings.save(&self.storage)?;
+        load_privacy_stats(&self.storage)
+    }
+
+    /// Resets the persistent privacy block counter and recent blocked log.
+    pub fn reset_privacy_stats(&self) -> Result<PrivacyBlockStats> {
+        reset_privacy_stats(&self.storage)
+    }
+
+    /// Evaluates one URL against active privacy rules and records any block event.
+    pub fn check_privacy_url(&self, url: &str) -> Result<bool> {
+        let settings = PrivacyFilterSettings::load(&self.storage)?;
+        let decision = check_and_record_url(&self.storage, &settings, url, Utc::now().timestamp())?;
+        Ok(matches!(decision, FilterDecision::Blocked { .. }))
+    }
+
+    /// Returns the live Discord Rich Presence connection status.
+    pub fn get_discord_rpc_status(&self) -> DiscordRpcStatus {
+        self.discord_rpc.status()
+    }
+
+    /// Persists and applies Discord Rich Presence settings.
+    pub fn set_discord_rpc_settings(
+        &self,
+        settings: DiscordRpcSettings,
+    ) -> Result<DiscordRpcStatus> {
+        let saved = settings.save(&self.storage)?;
+        Ok(self.discord_rpc.apply_settings(saved))
+    }
+
+    /// Publishes an active playback status to Discord Rich Presence if enabled.
+    pub fn update_discord_activity(&self, activity: DiscordActivity) -> DiscordRpcStatus {
+        self.discord_rpc.update_activity(activity)
+    }
+
+    /// Clears the current Discord Rich Presence status.
+    pub fn clear_discord_activity(&self) -> DiscordRpcStatus {
+        self.discord_rpc.clear_activity()
     }
 
     async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {

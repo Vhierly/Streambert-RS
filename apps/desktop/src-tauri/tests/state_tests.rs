@@ -649,3 +649,58 @@ async fn app_state_manages_library_collections_import_and_sync() {
     assert_eq!(statuses.len(), 2);
     assert!(statuses.iter().all(|s| !s.connected));
 }
+
+#[test]
+fn test_privacy_filter_and_discord_rpc_state() {
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+
+    assert!(state
+        .check_privacy_url("https://pagead2.googlesyndication.com/pagead/js")
+        .unwrap());
+    assert!(!state
+        .check_privacy_url("https://cdn.example.com/movie.mp4")
+        .unwrap());
+
+    let stats = state
+        .set_privacy_settings(streambert_core::privacy::PrivacyFilterSettings {
+            enabled: true,
+            custom_blocked_domains: vec!["tracker.custom.invalid".to_owned()],
+        })
+        .unwrap();
+    assert_eq!(stats.blocked_total, 1);
+    assert_eq!(stats.custom_domains, vec!["tracker.custom.invalid".to_owned()]);
+    assert!(state
+        .check_privacy_url("https://sub.tracker.custom.invalid/ping")
+        .unwrap());
+    assert_eq!(state.get_privacy_stats().unwrap().blocked_total, 2);
+
+    let reset = state.reset_privacy_stats().unwrap();
+    assert_eq!(reset.blocked_total, 0);
+
+    let rpc = state
+        .set_discord_rpc_settings(streambert_core::discord_rpc::DiscordRpcSettings {
+            enabled: true,
+            client_id: "1234567890".to_owned(),
+            show_timestamps: true,
+        })
+        .unwrap();
+    assert!(rpc.enabled);
+
+    let updated = state.update_discord_activity(streambert_core::discord_rpc::DiscordActivity {
+        details: "Frieren".to_owned(),
+        state: Some("Watching Series".to_owned()),
+        large_text: Some("Streambert-RS".to_owned()),
+        start_timestamp: Some(1_700_000_000),
+        end_timestamp: None,
+    });
+    assert!(updated.enabled);
+    let cleared = state.clear_discord_activity();
+    assert!(cleared.current_activity.is_none());
+}

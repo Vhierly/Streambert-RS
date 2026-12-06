@@ -1,7 +1,9 @@
 use chrono::Utc;
 use serde_json::Value;
 use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
+use streambert_core::discord_rpc::{DiscordActivity, DiscordRpcSettings, DiscordRpcStatus};
 use streambert_core::doh::DohSettings;
+use streambert_core::privacy::{PrivacyBlockStats, PrivacyFilterSettings};
 use streambert_downloads::{
     DownloadJob, DownloadQueueSnapshot, DownloadSettings, EnqueueDownloadRequest,
 };
@@ -678,4 +680,69 @@ pub fn disconnect_cloud_provider(
     state
         .disconnect_cloud_provider(provider)
         .map_err(|e| e.to_string())
+}
+
+/// Returns current privacy filter settings and blocked request counter.
+#[tauri::command]
+pub async fn get_privacy_stats(state: State<'_, AppState>) -> Result<PrivacyBlockStats, String> {
+    state.get_privacy_stats().map_err(|e| e.to_string())
+}
+
+/// Persists updated privacy filter settings and custom blocklist domains.
+#[tauri::command]
+pub async fn set_privacy_settings(
+    state: State<'_, AppState>,
+    settings: PrivacyFilterSettings,
+) -> Result<PrivacyBlockStats, String> {
+    state
+        .set_privacy_settings(settings)
+        .map_err(|e| e.to_string())
+}
+
+/// Resets the persistent ad/tracker blocked request counter.
+#[tauri::command]
+pub async fn reset_privacy_stats(state: State<'_, AppState>) -> Result<PrivacyBlockStats, String> {
+    state.reset_privacy_stats().map_err(|e| e.to_string())
+}
+
+/// Checks one URL against the privacy filter and records a block when matched.
+#[tauri::command]
+pub async fn check_privacy_url(state: State<'_, AppState>, url: String) -> Result<bool, String> {
+    state.check_privacy_url(&url).map_err(|e| e.to_string())
+}
+
+/// Returns the live Discord Rich Presence connection state.
+#[tauri::command]
+pub async fn get_discord_rpc_status(
+    state: State<'_, AppState>,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.get_discord_rpc_status())
+}
+
+/// Persists and applies Discord Rich Presence settings.
+#[tauri::command]
+pub async fn set_discord_rpc_settings(
+    state: State<'_, AppState>,
+    settings: DiscordRpcSettings,
+) -> Result<DiscordRpcStatus, String> {
+    state
+        .set_discord_rpc_settings(settings)
+        .map_err(|e| e.to_string())
+}
+
+/// Updates Discord Rich Presence with active playback metadata.
+#[tauri::command]
+pub async fn update_discord_activity(
+    state: State<'_, AppState>,
+    activity: DiscordActivity,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.update_discord_activity(activity))
+}
+
+/// Clears active Discord Rich Presence status.
+#[tauri::command]
+pub async fn clear_discord_activity(
+    state: State<'_, AppState>,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.clear_discord_activity())
 }
