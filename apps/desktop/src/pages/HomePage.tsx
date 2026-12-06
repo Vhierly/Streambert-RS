@@ -1,5 +1,5 @@
-import { useRef } from "react";
-import { ChevronLeft, ChevronRight, Info, Play, X } from "lucide-react";
+import { useState } from "react";
+import { Info, Play, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,48 +32,22 @@ function formatRemaining(posSecs: number, durSecs: number): string {
   return `${h}h ${m}m left`;
 }
 
-function ScrollableRailSection({
+function HomeGridSection({
   title,
+  action,
   children,
 }: {
   title: string;
+  action?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const railRef = useRef<HTMLDivElement | null>(null);
-
-  function scrollByOffset(dir: -1 | 1) {
-    railRef.current?.scrollBy?.({ left: dir * 640, behavior: "smooth" });
-  }
-
   return (
-    <section className="group/rail flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
+    <section className="flex flex-col gap-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-3">
         <h2 className="font-display text-[20px] font-semibold text-ink">{title}</h2>
-        <div className="hidden items-center gap-1.5 opacity-0 transition-opacity duration-200 group-hover/rail:opacity-100 sm:flex">
-          <button
-            type="button"
-            aria-label={`Scroll ${title} left`}
-            onClick={() => scrollByOffset(-1)}
-            className="grid h-8 w-8 place-items-center rounded-[4px] border border-white/10 bg-surface/90 text-ink-muted transition-colors hover:border-white/25 hover:text-ink"
-          >
-            <ChevronLeft size={16} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            aria-label={`Scroll ${title} right`}
-            onClick={() => scrollByOffset(1)}
-            className="grid h-8 w-8 place-items-center rounded-[4px] border border-white/10 bg-surface/90 text-ink-muted transition-colors hover:border-white/25 hover:text-ink"
-          >
-            <ChevronRight size={16} aria-hidden="true" />
-          </button>
-        </div>
+        {action ? <div className="flex items-center gap-3">{action}</div> : null}
       </div>
-      <div
-        ref={railRef}
-        className="cinema-rail grid auto-cols-max grid-flow-col gap-5 overflow-x-auto pb-2 scroll-smooth"
-      >
-        {children}
-      </div>
+      {children}
     </section>
   );
 }
@@ -98,6 +72,11 @@ export function HomePage({
   onOpenDetail,
   onOpenExplore,
 }: HomePageProps) {
+  const [showAllContinue, setShowAllContinue] = useState(false);
+  const [showAllMovies, setShowAllMovies] = useState(false);
+  const [showAllSeries, setShowAllSeries] = useState(false);
+  const [showAllAnime, setShowAllAnime] = useState(false);
+
   if (loading) {
     return (
       <div className="mx-auto max-w-7xl px-6 pt-28 pb-16 text-[15px] text-ink-muted">
@@ -196,129 +175,174 @@ export function HomePage({
 
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-12 px-6 pt-8 sm:px-10">
         {continueWatching.length > 0 ? (
-          <ScrollableRailSection title="Continue watching">
-            {continueWatching.map((entry) => {
-              const cardTitle = entry.title || `Title #${entry.tmdb_id}`;
-              const artUrl = resolveMediaImageUrl(
-                entry.backdrop_path ?? entry.poster_path,
-                "w500",
-              );
-              const pct =
-                entry.duration_secs > 0
-                  ? Math.min(100, Math.max(4, Math.round((entry.position_secs / entry.duration_secs) * 100)))
-                  : 15;
-              const epTag =
-                entry.media_kind === "Tv"
-                  ? `S${entry.season ?? 1} E${entry.episode ?? 1}`
-                  : null;
-              const subtitle = [
-                epTag,
-                entry.episode_name,
-                entry.duration_secs > 0
-                  ? formatRemaining(entry.position_secs, entry.duration_secs)
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" • ");
-
-              return (
-                <article
-                  key={entry.key}
-                  className="group relative flex w-[264px] shrink-0 flex-col gap-2 sm:w-[292px]"
+          <HomeGridSection
+            title="Continue watching"
+            action={
+              continueWatching.length > 4 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllContinue((prev) => !prev)}
+                  className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
                 >
-                  <div className="relative aspect-video w-full overflow-hidden rounded-[4px] border border-white/10 bg-surface">
-                    <button
-                      type="button"
-                      aria-label={`Continue ${cardTitle}`}
-                      onClick={() => onOpenDetail(progressToMediaItem(entry))}
-                      className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
-                    >
-                      {artUrl ? (
-                        <img
-                          src={artUrl}
-                          alt={cardTitle}
-                          className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.04]"
-                        />
-                      ) : (
-                        <div className="grid h-full w-full place-items-center bg-elevated font-display text-[22px] font-semibold text-ink-muted">
-                          {cardTitle.slice(0, 2)}
-                        </div>
-                      )}
-                      <div className="absolute inset-0 flex items-center justify-center bg-void/35 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-                        <span className="grid h-11 w-11 place-items-center rounded-full bg-brass text-void shadow-lg">
-                          <Play size={18} aria-hidden="true" />
-                        </span>
-                      </div>
-                    </button>
+                  {showAllContinue ? "Show less" : `Show all (${continueWatching.length})`}
+                </button>
+              ) : null
+            }
+          >
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {(showAllContinue ? continueWatching : continueWatching.slice(0, 4)).map((entry) => {
+                const cardTitle = entry.title || `Title #${entry.tmdb_id}`;
+                const artUrl = resolveMediaImageUrl(
+                  entry.backdrop_path ?? entry.poster_path,
+                  "w500",
+                );
+                const pct =
+                  entry.duration_secs > 0
+                    ? Math.min(100, Math.max(4, Math.round((entry.position_secs / entry.duration_secs) * 100)))
+                    : 15;
+                const epTag =
+                  entry.media_kind === "Tv"
+                    ? `S${entry.season ?? 1} E${entry.episode ?? 1}`
+                    : null;
+                const subtitle = [
+                  epTag,
+                  entry.episode_name,
+                  entry.duration_secs > 0
+                    ? formatRemaining(entry.position_secs, entry.duration_secs)
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(" • ");
 
-                    {epTag ? (
-                      <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-[4px] bg-void/80 px-2 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
-                        {epTag}
-                      </span>
-                    ) : null}
-
-                    {onRemoveContinueWatching ? (
+                return (
+                  <article key={entry.key} className="group relative flex flex-col gap-2">
+                    <div className="relative aspect-video w-full overflow-hidden rounded-[4px] border border-white/10 bg-surface">
                       <button
                         type="button"
-                        aria-label={`Remove ${cardTitle} from Continue watching`}
-                        onClick={() => onRemoveContinueWatching(entry.key)}
-                        className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100"
+                        aria-label={`Continue ${cardTitle}`}
+                        onClick={() => onOpenDetail(progressToMediaItem(entry))}
+                        className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
                       >
-                        <X size={14} aria-hidden="true" />
+                        {artUrl ? (
+                          <img
+                            src={artUrl}
+                            alt={cardTitle}
+                            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.04]"
+                          />
+                        ) : (
+                          <div className="grid h-full w-full place-items-center bg-elevated font-display text-[22px] font-semibold text-ink-muted">
+                            {cardTitle.slice(0, 2)}
+                          </div>
+                        )}
+                        <div className="absolute inset-0 flex items-center justify-center bg-void/35 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+                          <span className="grid h-11 w-11 place-items-center rounded-full bg-brass text-void shadow-lg">
+                            <Play size={18} aria-hidden="true" />
+                          </span>
+                        </div>
                       </button>
-                    ) : null}
 
-                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/20">
-                      <div className="h-full bg-brass" style={{ width: `${pct}%` }} />
-                    </div>
-                  </div>
+                      {epTag ? (
+                        <span className="pointer-events-none absolute top-2.5 left-2.5 rounded-[4px] bg-void/80 px-2 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
+                          {epTag}
+                        </span>
+                      ) : null}
 
-                  <div>
-                    <div className="truncate text-[14px] font-medium text-ink">{cardTitle}</div>
-                    {subtitle ? (
-                      <div className="truncate text-[12px] text-ink-muted tabular-nums">
-                        {subtitle}
+                      {onRemoveContinueWatching ? (
+                        <button
+                          type="button"
+                          aria-label={`Remove ${cardTitle} from Continue watching`}
+                          onClick={() => onRemoveContinueWatching(entry.key)}
+                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100"
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/20">
+                        <div className="h-full bg-brass" style={{ width: `${pct}%` }} />
                       </div>
-                    ) : null}
-                  </div>
-                </article>
-              );
-            })}
-          </ScrollableRailSection>
+                    </div>
+
+                    <div>
+                      <div className="truncate text-[14px] font-medium text-ink">{cardTitle}</div>
+                      {subtitle ? (
+                        <div className="truncate text-[12px] text-ink-muted tabular-nums">
+                          {subtitle}
+                        </div>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </HomeGridSection>
         ) : null}
 
         {trendingAll.length > 0 ? (
-          <ScrollableRailSection title="Trending today">
-            {trendingAll.slice(0, 10).map((item, idx) => (
-              <div
-                key={`rank-${item.media_type ?? "t"}-${item.id}`}
-                className="group/rank flex items-end gap-1.5"
+          <HomeGridSection
+            title="Trending today"
+            action={
+              <button
+                type="button"
+                onClick={onOpenExplore}
+                className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
               >
-                <span
-                  aria-hidden="true"
-                  className="select-none font-display text-[84px] font-extrabold leading-[0.76] tracking-tighter text-white/15 transition-colors duration-200 group-hover/rank:text-brass/45"
-                >
-                  {idx + 1}
-                </span>
-                <div className="w-[152px] sm:w-[168px]">
+                Explore all
+              </button>
+            }
+          >
+            <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {trendingAll.slice(0, 10).map((item, idx) => (
+                <div key={`rank-${item.media_type ?? "t"}-${item.id}`} className="relative">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-2 left-2 z-10 rounded-[4px] border border-white/15 bg-void/90 px-2 py-0.5 font-display text-[12px] font-bold text-brass tabular-nums"
+                  >
+                    #{idx + 1}
+                  </span>
                   <MediaCard item={item} onSelect={onOpenDetail} />
                 </div>
-              </div>
-            ))}
-          </ScrollableRailSection>
+              ))}
+            </div>
+          </HomeGridSection>
         ) : null}
 
         {trendingMovies.length > 0 ? (
-          <ScrollableRailSection title="Popular films">
-            {trendingMovies.map((item) => (
-              <div
-                key={`${item.media_type ?? "m"}-${item.id}`}
-                className="w-[164px] sm:w-[182px]"
-              >
-                <MediaCard item={item} onSelect={onOpenDetail} />
-              </div>
-            ))}
-          </ScrollableRailSection>
+          <HomeGridSection
+            title="Popular films"
+            action={
+              <>
+                {trendingMovies.length > 5 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllMovies((prev) => !prev)}
+                    className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                  >
+                    {showAllMovies ? "Show less" : "Show more"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onOpenExplore}
+                  className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                >
+                  Explore all
+                </button>
+              </>
+            }
+          >
+            <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {(showAllMovies ? trendingMovies.slice(0, 10) : trendingMovies.slice(0, 5)).map(
+                (item) => (
+                  <MediaCard
+                    key={`${item.media_type ?? "m"}-${item.id}`}
+                    item={item}
+                    onSelect={onOpenDetail}
+                  />
+                ),
+              )}
+            </div>
+          </HomeGridSection>
         ) : null}
 
         {featureSpotlight ? (
@@ -367,29 +391,77 @@ export function HomePage({
         ) : null}
 
         {trendingTv.length > 0 ? (
-          <ScrollableRailSection title="Series and anime">
-            {trendingTv.map((item) => (
-              <div
-                key={`${item.media_type ?? "tv"}-${item.id}`}
-                className="w-[164px] sm:w-[182px]"
-              >
-                <MediaCard item={item} onSelect={onOpenDetail} />
-              </div>
-            ))}
-          </ScrollableRailSection>
+          <HomeGridSection
+            title="Series and anime"
+            action={
+              <>
+                {trendingTv.length > 5 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSeries((prev) => !prev)}
+                    className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                  >
+                    {showAllSeries ? "Show less" : "Show more"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onOpenExplore}
+                  className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                >
+                  Explore all
+                </button>
+              </>
+            }
+          >
+            <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {(showAllSeries ? trendingTv.slice(0, 10) : trendingTv.slice(0, 5)).map((item) => (
+                <MediaCard
+                  key={`${item.media_type ?? "tv"}-${item.id}`}
+                  item={item}
+                  onSelect={onOpenDetail}
+                />
+              ))}
+            </div>
+          </HomeGridSection>
         ) : null}
 
         {animeSpotlight.length > 0 ? (
-          <ScrollableRailSection title="Anime spotlight">
-            {animeSpotlight.map((item) => (
-              <div
-                key={`anime-${item.media_type ?? "a"}-${item.id}`}
-                className="w-[164px] sm:w-[182px]"
-              >
-                <MediaCard item={item} onSelect={onOpenDetail} />
-              </div>
-            ))}
-          </ScrollableRailSection>
+          <HomeGridSection
+            title="Anime spotlight"
+            action={
+              <>
+                {animeSpotlight.length > 5 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllAnime((prev) => !prev)}
+                    className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                  >
+                    {showAllAnime ? "Show less" : "Show more"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onOpenExplore}
+                  className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                >
+                  Explore all
+                </button>
+              </>
+            }
+          >
+            <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {(showAllAnime ? animeSpotlight.slice(0, 10) : animeSpotlight.slice(0, 5)).map(
+                (item) => (
+                  <MediaCard
+                    key={`anime-${item.media_type ?? "a"}-${item.id}`}
+                    item={item}
+                    onSelect={onOpenDetail}
+                  />
+                ),
+              )}
+            </div>
+          </HomeGridSection>
         ) : null}
 
         {!hero && trendingAll.length === 0 ? (

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Film, Play, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Film, Play, Search, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
@@ -88,6 +88,10 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
 
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
   const [movieProgress, setMovieProgress] = useState<WatchProgress | null>(null);
+  const [tvProgressMap, setTvProgressMap] = useState<Record<string, WatchProgress>>({});
+  const [latestTvProgress, setLatestTvProgress] = useState<WatchProgress | null>(null);
+  const [episodeFilter, setEpisodeFilter] = useState("");
+  const [episodePageIdx, setEpisodePageIdx] = useState<number | "all">("all");
   const [sourcePickerTarget, setSourcePickerTarget] = useState<{
     season?: number;
     episode?: number;
@@ -102,6 +106,39 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const seasonReqRef = useRef(0);
   const personReqRef = useRef(0);
   const episodesSectionRef = useRef<HTMLElement | null>(null);
+
+  const refreshWatchProgress = useCallback(() => {
+    if (isPerson) {
+      return;
+    }
+    if (mediaKind === "Movie") {
+      api
+        .getWatchProgress("Movie", item.id)
+        .then((saved) => setMovieProgress(saved))
+        .catch(() => {});
+      return;
+    }
+    api
+      .listWatchProgress()
+      .then((all) => {
+        const matching = all.filter(
+          (entry) => entry.media_kind === "Tv" && entry.tmdb_id === item.id,
+        );
+        const map: Record<string, WatchProgress> = {};
+        for (const entry of matching) {
+          map[`${entry.season ?? 1}:${entry.episode ?? 1}`] = entry;
+        }
+        setTvProgressMap(map);
+        setLatestTvProgress(matching[0] ?? null);
+      })
+      .catch(() => {});
+  }, [isPerson, mediaKind, item.id]);
+
+  function selectSeason(seasonNum: number) {
+    setSelectedSeason(seasonNum);
+    setEpisodeFilter("");
+    setEpisodePageIdx("all");
+  }
 
   useEffect(() => {
     let active = true;
@@ -118,6 +155,10 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     setPlaybackSession(null);
     setTrailerOpen(false);
     setMovieProgress(null);
+    setTvProgressMap({});
+    setLatestTvProgress(null);
+    setEpisodeFilter("");
+    setEpisodePageIdx("all");
 
     api
       .detectExternalPlayers()
@@ -128,15 +169,8 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
       })
       .catch(() => {});
 
-    if (!isPerson && mediaKind === "Movie") {
-      api
-        .getWatchProgress("Movie", item.id)
-        .then((saved) => {
-          if (active) {
-            setMovieProgress(saved);
-          }
-        })
-        .catch(() => {});
+    if (!isPerson) {
+      refreshWatchProgress();
     }
 
     async function load() {
@@ -178,7 +212,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     return () => {
       active = false;
     };
-  }, [item.id, isPerson, mediaKind]);
+  }, [item.id, isPerson, mediaKind, refreshWatchProgress]);
 
   useEffect(() => {
     if (isPerson || mediaKind !== "Tv" || !detail) {
@@ -359,6 +393,43 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const trailerKey = bestTrailer?.key ?? null;
 
   const firstEpisode: TvEpisode | undefined = seasonDetail?.episodes?.[0];
+  const resumeTvEntry =
+    mediaKind === "Tv" && latestTvProgress && latestTvProgress.position_secs > 10
+      ? latestTvProgress
+      : null;
+
+  const allSeasonEpisodes = useMemo(
+    () => seasonDetail?.episodes ?? [],
+    [seasonDetail?.episodes],
+  );
+  const episodeChunks = useMemo(() => {
+    const chunks: Array<{ index: number; label: string; start: number; end: number }> = [];
+    for (let i = 0; i < allSeasonEpisodes.length; i += 12) {
+      chunks.push({
+        index: chunks.length,
+        label: `${i + 1}-${Math.min(allSeasonEpisodes.length, i + 12)}`,
+        start: i,
+        end: i + 12,
+      });
+    }
+    return chunks;
+  }, [allSeasonEpisodes.length]);
+  const visibleEpisodes = useMemo(() => {
+    const q = episodeFilter.trim().toLowerCase();
+    if (q) {
+      return allSeasonEpisodes.filter(
+        (ep) =>
+          String(ep.episode_number).includes(q) ||
+          ep.name.toLowerCase().includes(q) ||
+          (ep.overview ?? "").toLowerCase().includes(q),
+      );
+    }
+    if (episodePageIdx !== "all" && episodeChunks[episodePageIdx]) {
+      const ch = episodeChunks[episodePageIdx];
+      return allSeasonEpisodes.slice(ch.start, ch.end);
+    }
+    return allSeasonEpisodes;
+  }, [allSeasonEpisodes, episodeFilter, episodePageIdx, episodeChunks]);
   const nextEpisodeAfterActive: TvEpisode | undefined =
     mediaKind === "Tv" && playbackSession?.episode && seasonDetail?.episodes
       ? seasonDetail.episodes.find((ep) => ep.episode_number === playbackSession.episode! + 1)
@@ -461,14 +532,33 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             ) : null}
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <Button variant="primary" onClick={() => openWatchPicker()}>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  if (resumeTvEntry) {
+                    openWatchPicker({
+                      id: 0,
+                      season_number: resumeTvEntry.season ?? selectedSeason,
+                      episode_number: resumeTvEntry.episode ?? 1,
+                      name: resumeTvEntry.episode_name ?? `Episode ${resumeTvEntry.episode ?? 1}`,
+                      runtime: resumeTvEntry.duration_secs
+                        ? Math.round(resumeTvEntry.duration_secs / 60)
+                        : null,
+                    });
+                    return;
+                  }
+                  openWatchPicker();
+                }}
+              >
                 <Play size={15} aria-hidden="true" />
                 <span>
                   {mediaKind === "Movie"
                     ? movieProgress && movieProgress.position_secs > 10
                       ? "Resume Movie"
                       : "Watch Movie"
-                    : `Watch S${selectedSeason} E${firstEpisode?.episode_number ?? 1}`}
+                    : resumeTvEntry
+                      ? `Resume S${resumeTvEntry.season ?? 1} E${resumeTvEntry.episode ?? 1}`
+                      : `Watch S${selectedSeason} E${firstEpisode?.episode_number ?? 1}`}
                 </span>
               </Button>
 
@@ -510,27 +600,52 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             aria-label="AniList season guide"
             className="flex flex-col gap-4 border-t border-white/[0.08] pt-8"
           >
-            <h2 className="font-display text-[20px] font-semibold text-ink">
-              AniList Season Guide
-            </h2>
-            <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
-              {anilistSeasons.map((season) => (
-                <div
-                  key={season.id}
-                  className="flex flex-wrap items-center justify-between gap-4 py-3 text-[15px]"
-                >
-                  <div className="flex items-baseline gap-4">
-                    <span className="w-8 text-[13px] font-semibold text-brass tabular-nums">
-                      S{season.season_num}
-                    </span>
-                    <span className="text-ink">{season.title}</span>
-                  </div>
-                  <div className="flex items-center gap-6 text-[13px] text-ink-muted tabular-nums">
-                    {season.episodes ? <span>{season.episodes} episodes</span> : null}
-                    {season.year < 9999 ? <span>{season.year}</span> : null}
-                  </div>
-                </div>
-              ))}
+            <div className="flex items-center justify-between gap-4">
+              <h2 className="font-display text-[20px] font-semibold text-ink">
+                AniList Season Guide
+              </h2>
+              <span className="text-[12px] text-ink-muted tabular-nums">
+                {anilistSeasons.length} {anilistSeasons.length === 1 ? "arc" : "arcs"}
+              </span>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {anilistSeasons.map((season) => {
+                const matchedTmdb = seasons.find((s) => s.number === season.season_num);
+                const isActive = matchedTmdb?.number === selectedSeason;
+                return (
+                  <button
+                    key={season.id}
+                    type="button"
+                    disabled={!matchedTmdb}
+                    onClick={() => {
+                      if (matchedTmdb) {
+                        selectSeason(matchedTmdb.number);
+                        episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" });
+                      }
+                    }}
+                    className={`flex flex-col justify-between gap-2 rounded-[6px] border p-3.5 text-left transition-colors ${
+                      isActive
+                        ? "border-brass/60 bg-brass/10"
+                        : "border-white/[0.08] bg-surface/50 hover:border-white/20 hover:bg-surface"
+                    } disabled:cursor-default disabled:opacity-80`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="rounded-[4px] bg-white/[0.07] px-2 py-0.5 text-[11px] font-semibold text-brass tabular-nums">
+                        S{season.season_num}
+                      </span>
+                      <span className="text-[12px] text-ink-muted tabular-nums">
+                        {season.year < 9999 ? season.year : ""}
+                      </span>
+                    </div>
+                    <div className="line-clamp-2 text-[14px] font-medium text-ink">
+                      {season.title}
+                    </div>
+                    <div className="text-[12px] text-ink-muted tabular-nums">
+                      {season.episodes ? `${season.episodes} episodes` : "Series entry"}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </section>
         ) : null}
@@ -539,27 +654,103 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
           <section
             ref={episodesSectionRef}
             aria-label="Episodes"
-            className="flex flex-col gap-6 border-t border-white/[0.08] pt-8"
+            className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
           >
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <h2 className="font-display text-[20px] font-semibold text-ink">Episodes</h2>
-              <Tabs
-                value={String(selectedSeason)}
-                onValueChange={(val) => setSelectedSeason(Number(val))}
-              >
-                <TabsList variant="underline" aria-label="TV seasons">
-                  {seasons.map((season) => (
-                    <TabsTrigger
-                      key={season.number}
-                      value={String(season.number)}
-                      variant="underline"
-                    >
-                      {season.label}
-                    </TabsTrigger>
-                  ))}
-                </TabsList>
-              </Tabs>
+              <div className="flex items-baseline gap-3">
+                <h2 className="font-display text-[20px] font-semibold text-ink">Episodes</h2>
+                {allSeasonEpisodes.length > 0 ? (
+                  <span className="text-[13px] text-ink-muted tabular-nums">
+                    {allSeasonEpisodes.length}{" "}
+                    {allSeasonEpisodes.length === 1 ? "episode" : "episodes"}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {seasons.length > 6 ? (
+                  <select
+                    aria-label="Jump to season"
+                    value={selectedSeason}
+                    onChange={(e) => selectSeason(Number(e.target.value))}
+                    className="h-9 rounded-[4px] border border-white/15 bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                  >
+                    {seasons.map((season) => (
+                      <option key={season.number} value={season.number}>
+                        {season.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <Tabs
+                  value={String(selectedSeason)}
+                  onValueChange={(val) => selectSeason(Number(val))}
+                >
+                  <TabsList variant="segmented" aria-label="TV seasons">
+                    {seasons.map((season) => (
+                      <TabsTrigger
+                        key={season.number}
+                        value={String(season.number)}
+                        variant="segmented"
+                      >
+                        {season.label}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </Tabs>
+              </div>
             </div>
+
+            {allSeasonEpisodes.length > 6 ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="relative w-full sm:max-w-xs">
+                  <Search
+                    size={14}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ink-muted"
+                  />
+                  <input
+                    type="search"
+                    aria-label="Filter episodes"
+                    value={episodeFilter}
+                    onChange={(e) => setEpisodeFilter(e.target.value)}
+                    placeholder="Filter episodes by number or title..."
+                    className="h-9 w-full rounded-[4px] border border-white/10 bg-surface pr-3 pl-8 text-[13px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+                  />
+                </div>
+
+                {episodeChunks.length > 1 && !episodeFilter.trim() ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEpisodePageIdx("all")}
+                      className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium ${
+                        episodePageIdx === "all"
+                          ? "bg-brass text-void"
+                          : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      All
+                    </button>
+                    {episodeChunks.map((ch) => (
+                      <button
+                        key={ch.index}
+                        type="button"
+                        onClick={() => setEpisodePageIdx(ch.index)}
+                        className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium tabular-nums ${
+                          episodePageIdx === ch.index
+                            ? "bg-brass text-void"
+                            : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {ch.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
 
             {seasonError ? (
               <div
@@ -572,55 +763,104 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
 
             {seasonLoading ? (
               <p className="text-[15px] text-ink-muted">Loading episodes...</p>
-            ) : !seasonError && (!seasonDetail || seasonDetail.episodes.length === 0) ? (
+            ) : !seasonError && (!seasonDetail || allSeasonEpisodes.length === 0) ? (
               <p className="text-[15px] text-ink-muted">
                 No episode metadata available for this season.
               </p>
-            ) : seasonDetail ? (
-              <div className="grid gap-8 md:grid-cols-2">
-                {seasonDetail.episodes.map((ep) => {
+            ) : visibleEpisodes.length === 0 ? (
+              <p className="text-[14px] text-ink-muted">No episodes match your filter.</p>
+            ) : (
+              <div className="divide-y divide-white/[0.06] overflow-hidden rounded-[8px] border border-white/[0.08] bg-surface/40">
+                {visibleEpisodes.map((ep) => {
                   const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
+                  const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
+                  const pct =
+                    epProgress && epProgress.duration_secs > 0
+                      ? Math.min(
+                          100,
+                          Math.max(
+                            4,
+                            Math.round((epProgress.position_secs / epProgress.duration_secs) * 100),
+                          ),
+                        )
+                      : 0;
+                  const epCode = String(ep.episode_number).padStart(2, "0");
+
                   return (
-                    <article key={ep.id} className="group flex flex-col gap-3">
+                    <article
+                      key={ep.id}
+                      className="group grid items-center gap-4 p-3.5 transition-colors hover:bg-white/[0.03] sm:grid-cols-[192px_1fr_auto]"
+                    >
                       <button
                         type="button"
                         aria-label={`Play episode ${ep.episode_number}: ${ep.name}`}
                         onClick={() => openWatchPicker(ep)}
-                        className="relative aspect-video w-full overflow-hidden rounded-[4px] bg-surface text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                        className="relative aspect-video w-full overflow-hidden rounded-[4px] border border-white/10 bg-elevated text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass sm:w-[192px]"
                       >
                         {stillUrl ? (
                           <img
                             src={stillUrl}
                             alt={ep.name}
-                            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+                            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.04]"
                           />
-                        ) : null}
-                        <span className="absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-[4px] bg-void/85 px-2.5 py-1 text-[12px] font-medium text-ink opacity-90 transition-colors group-hover:bg-brass group-hover:text-void">
-                          <Play size={12} aria-hidden="true" />
-                          <span>Watch</span>
-                        </span>
-                      </button>
-                      <div className="flex items-baseline justify-between gap-3">
-                        <h3 className="font-display text-[15px] font-semibold text-ink">
-                          <span className="mr-2 text-brass tabular-nums">
-                            {ep.episode_number}.
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-elevated to-void font-display text-[15px] font-semibold tracking-wider text-ink-muted">
+                            EP {epCode}
+                          </div>
+                        )}
+                        <div className="absolute inset-0 flex items-center justify-center bg-void/40 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                          <span className="grid h-9 w-9 place-items-center rounded-full bg-brass text-void shadow-md">
+                            <Play size={14} aria-hidden="true" />
                           </span>
-                          {ep.name}
-                        </h3>
-                        <span className="shrink-0 text-[13px] text-ink-muted tabular-nums">
-                          {ep.runtime ? `${ep.runtime} min` : ep.air_date ?? ""}
+                        </div>
+                        <span className="pointer-events-none absolute bottom-2 left-2 rounded-[3px] bg-void/85 px-1.5 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
+                          E{epCode}
                         </span>
+                        {pct > 0 ? (
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/20">
+                            <div className="h-full bg-brass" style={{ width: `${pct}%` }} />
+                          </div>
+                        ) : null}
+                      </button>
+
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <h3 className="font-display text-[15px] font-semibold text-ink">
+                            <span className="mr-2 text-brass tabular-nums">
+                              {ep.episode_number}.
+                            </span>
+                            {ep.name}
+                          </h3>
+                          <div className="flex items-center gap-3 text-[12px] text-ink-muted tabular-nums">
+                            {ep.runtime ? <span>{ep.runtime} min</span> : null}
+                            {ep.air_date ? <span>{ep.air_date}</span> : null}
+                            {pct > 0 ? <span className="text-brass">{pct}% watched</span> : null}
+                          </div>
+                        </div>
+                        {ep.overview ? (
+                          <p className="line-clamp-2 max-w-[66ch] text-[13px] leading-relaxed text-ink-muted">
+                            {ep.overview}
+                          </p>
+                        ) : null}
                       </div>
-                      {ep.overview ? (
-                        <p className="max-w-[58ch] text-[13px] leading-relaxed text-ink-muted">
-                          {ep.overview}
-                        </p>
-                      ) : null}
+
+                      <div className="flex justify-end">
+                        <Button
+                          variant={epProgress && epProgress.position_secs > 10 ? "primary" : "secondary"}
+                          size="sm"
+                          onClick={() => openWatchPicker(ep)}
+                        >
+                          <Play size={13} aria-hidden="true" />
+                          <span>
+                            {epProgress && epProgress.position_secs > 10 ? "Resume" : "Watch"}
+                          </span>
+                        </Button>
+                      </div>
                     </article>
                   );
                 })}
               </div>
-            ) : null}
+            )}
           </section>
         ) : null}
 
@@ -630,7 +870,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
           >
             <h2 className="font-display text-[20px] font-semibold text-ink">Cast</h2>
-            <div className="cinema-rail grid auto-cols-[150px] grid-flow-col gap-5 overflow-x-auto pb-2">
+            <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 md:grid-cols-5">
               {cast.map((member) => {
                 const profileUrl = resolveMediaImageUrl(member.profile_path, "w185");
                 return (
@@ -676,7 +916,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
           >
             <h2 className="font-display text-[20px] font-semibold text-ink">More like this</h2>
-            <div className="cinema-rail grid auto-cols-[164px] grid-flow-col gap-5 overflow-x-auto pb-2 sm:auto-cols-[182px]">
+            <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-5">
               {recommendations.map((rec) => (
                 <MediaCard
                   key={`${rec.media_type ?? "rec"}-${rec.id}`}
@@ -785,6 +1025,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
 
       {playbackSession ? (
         <VideoPlayerModal
+          key={playbackSession.streamUrl}
           session={playbackSession}
           externalPlayers={externalPlayers}
           hasNextEpisode={Boolean(nextEpisodeAfterActive)}
@@ -792,11 +1033,15 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             nextEpisodeAfterActive
               ? () => {
                   setPlaybackSession(null);
+                  refreshWatchProgress();
                   openWatchPicker(nextEpisodeAfterActive);
                 }
               : undefined
           }
-          onClose={() => setPlaybackSession(null)}
+          onClose={() => {
+            setPlaybackSession(null);
+            refreshWatchProgress();
+          }}
         />
       ) : null}
     </div>

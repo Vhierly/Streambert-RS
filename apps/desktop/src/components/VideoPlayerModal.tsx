@@ -17,7 +17,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/ipc";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { api, isTauriRuntime } from "@/lib/ipc";
 import { parseVttCues, shiftVttClient } from "@/lib/subtitles";
 import type {
   ExternalPlayerInfo,
@@ -91,7 +92,7 @@ export function VideoPlayerModal({
   const keepMagnetAliveRef = useRef<boolean>(false);
 
   const [remuxEnabled, setRemuxEnabled] = useState<boolean>(
-    Boolean(session.remuxUrl && session.needsAudioRemux),
+    Boolean(session.remuxUrl && (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1)),
   );
   const [remuxOffsetSecs, setRemuxOffsetSecs] = useState<number>(0);
   const [remuxAudioIdx, setRemuxAudioIdx] = useState<number>(0);
@@ -199,6 +200,12 @@ export function VideoPlayerModal({
         window.clearTimeout(hudTimerRef.current);
       }
     };
+  }, [scheduleHideHud]);
+
+  useEffect(() => {
+    const onWinMouseMove = () => scheduleHideHud();
+    window.addEventListener("mousemove", onWinMouseMove);
+    return () => window.removeEventListener("mousemove", onWinMouseMove);
   }, [scheduleHideHud]);
 
   useEffect(() => {
@@ -432,23 +439,68 @@ export function VideoPlayerModal({
     scheduleHideHud();
   }, [muted, scheduleHideHud]);
 
-  const toggleFullscreen = useCallback(() => {
+  const toggleFullscreen = useCallback(async () => {
+    if (isTauriRuntime()) {
+      try {
+        const win = getCurrentWindow();
+        const current = await win.isFullscreen();
+        const next = !current;
+        await win.setFullscreen(next);
+        setIsFullscreen(next);
+        scheduleHideHud();
+      } catch {
+        // Ignore fullscreen denial in non-interactive WebView environments.
+      }
+      return;
+    }
+
     const host = containerRef.current;
     if (!host) {
       return;
     }
     try {
       if (!document.fullscreenElement) {
-        void host.requestFullscreen?.()?.catch?.(() => {});
+        await host.requestFullscreen?.();
       } else {
-        void document.exitFullscreen?.()?.catch?.(() => {});
+        await document.exitFullscreen?.();
       }
     } catch {
       // Ignore fullscreen denial in non-interactive WebView environments.
     }
-  }, []);
+  }, [scheduleHideHud]);
+
+  const handleClose = useCallback(() => {
+    if (videoRef.current) {
+      const pos = useRemux
+        ? remuxOffsetSecs + (videoRef.current.currentTime || 0)
+        : videoRef.current.currentTime || 0;
+      persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
+    }
+    if (isTauriRuntime()) {
+      void getCurrentWindow().setFullscreen(false).catch(() => {});
+    } else if (document.fullscreenElement) {
+      void document.exitFullscreen?.()?.catch?.(() => {});
+    }
+    onClose();
+  }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, onClose]);
 
   useEffect(() => {
+    if (isTauriRuntime()) {
+      let mounted = true;
+      void getCurrentWindow()
+        .isFullscreen()
+        .then((fs) => {
+          if (mounted) {
+            setIsFullscreen(fs);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        mounted = false;
+        void getCurrentWindow().setFullscreen(false).catch(() => {});
+      };
+    }
+
     function onFullscreenChange() {
       setIsFullscreen(Boolean(document.fullscreenElement));
     }
@@ -467,8 +519,10 @@ export function VideoPlayerModal({
         event.preventDefault();
         if (openMenu) {
           setOpenMenu(null);
+        } else if (isFullscreen) {
+          void toggleFullscreen();
         } else {
-          onClose();
+          handleClose();
         }
         return;
       }
@@ -514,7 +568,7 @@ export function VideoPlayerModal({
       }
       if (event.key.toLowerCase() === "f") {
         event.preventDefault();
-        toggleFullscreen();
+        void toggleFullscreen();
         return;
       }
       if (event.key.toLowerCase() === "c") {
@@ -533,7 +587,8 @@ export function VideoPlayerModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     openMenu,
-    onClose,
+    isFullscreen,
+    handleClose,
     togglePlay,
     seekBy,
     volume,
@@ -565,10 +620,10 @@ export function VideoPlayerModal({
     if (activeCues.length === 0) {
       return "";
     }
-    const hit = activeCues.find(
-      (cue) => currentTime >= cue.startSecs && currentTime <= cue.endSecs,
-    );
-    return hit?.text ?? "";
+    return activeCues
+      .filter((cue) => currentTime >= cue.startSecs && currentTime <= cue.endSecs)
+      .map((cue) => cue.text)
+      .join("\n");
   }, [activeCues, currentTime]);
 
   const filteredOnlineSubs = useMemo(() => {
@@ -699,12 +754,15 @@ export function VideoPlayerModal({
       aria-modal="true"
       aria-label={`Playing ${session.title}`}
       onMouseMove={scheduleHideHud}
-      className="fixed inset-0 z-50 flex flex-col justify-between bg-black text-ink select-none"
+      onPointerMove={scheduleHideHud}
+      className="fixed inset-0 z-50 overflow-hidden bg-black text-ink select-none"
     >
       <video
         ref={videoRef}
         playsInline
-        className="h-full w-full object-contain"
+        disablePictureInPicture
+        controlsList="nofullscreen noplaybackrate"
+        className="absolute inset-0 z-0 h-full w-full object-contain"
         onClick={togglePlay}
         onLoadedMetadata={(e) => {
           const vid = e.currentTarget;
@@ -714,6 +772,15 @@ export function VideoPlayerModal({
           if (!useRemux && resumeTargetRef.current !== null) {
             vid.currentTime = resumeTargetRef.current;
             resumeTargetRef.current = null;
+          }
+          const nativeAudio = (
+            vid as unknown as { audioTracks?: ArrayLike<{ enabled: boolean }> }
+          ).audioTracks;
+          if (nativeAudio && nativeAudio.length > 1) {
+            const targetIdx = remuxAudioIdx < nativeAudio.length ? remuxAudioIdx : 0;
+            for (let i = 0; i < nativeAudio.length; i += 1) {
+              nativeAudio[i].enabled = i === targetIdx;
+            }
           }
           vid.playbackRate = playbackRate;
           setBuffering(false);
@@ -770,24 +837,12 @@ export function VideoPlayerModal({
 
       {/* Top HUD */}
       <div
-        className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-6 py-5 transition-opacity duration-200 ${
+        className={`pointer-events-none absolute inset-x-0 top-0 z-20 [transform:translateZ(0)] flex items-center justify-between gap-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-6 py-5 transition-opacity duration-200 ${
           hudVisible ? "opacity-100" : "opacity-0"
         }`}
       >
         <div className="pointer-events-auto flex items-center gap-4">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => {
-              if (videoRef.current) {
-                const pos = useRemux
-                  ? remuxOffsetSecs + (videoRef.current.currentTime || 0)
-                  : videoRef.current.currentTime || 0;
-                persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
-              }
-              onClose();
-            }}
-          >
+          <Button variant="secondary" size="sm" onClick={handleClose}>
             <ArrowLeft size={16} aria-hidden="true" />
             <span>Exit Player</span>
           </Button>
@@ -802,6 +857,15 @@ export function VideoPlayerModal({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          {probedAudioTracks.length > 1 ? (
+            <button
+              type="button"
+              onClick={() => setOpenMenu("settings")}
+              className="rounded-[4px] border border-white/15 bg-black/70 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-brass/60 hover:text-brass"
+            >
+              Audio: {probedAudioTracks[remuxAudioIdx]?.label ?? `Track ${remuxAudioIdx + 1}`}
+            </button>
+          ) : null}
           {useRemux ? (
             <span className="rounded-[4px] border border-brass/35 bg-brass/15 px-2.5 py-1 text-[11px] font-medium text-brass">
               AAC Audio Remux
@@ -886,7 +950,7 @@ export function VideoPlayerModal({
                   Open in {player.name}
                 </Button>
               ))}
-              <Button variant="primary" size="sm" onClick={onClose}>
+              <Button variant="primary" size="sm" onClick={handleClose}>
                 Back to sources
               </Button>
             </div>
@@ -907,9 +971,13 @@ export function VideoPlayerModal({
 
       {/* Custom Subtitle Overlay */}
       {activeCueText ? (
-        <div className="pointer-events-none absolute inset-x-0 bottom-24 z-20 flex justify-center px-6">
+        <div
+          className={`pointer-events-none absolute inset-x-0 z-30 [transform:translateZ(0)] flex justify-center px-6 transition-[bottom] duration-200 ${
+            hudVisible ? "bottom-28" : "bottom-10"
+          }`}
+        >
           <div
-            className="max-w-3xl whitespace-pre-line rounded-[4px] bg-black/75 px-4 py-1.5 text-center font-sans font-medium text-white shadow-lg"
+            className="max-w-3xl whitespace-pre-line rounded-[4px] bg-black/75 px-4 py-1.5 text-center font-sans font-medium text-white shadow-lg [text-shadow:0_2px_6px_rgba(0,0,0,0.95)]"
             style={{ fontSize: `${subSizePx}px`, lineHeight: 1.35 }}
           >
             {activeCueText}
@@ -919,7 +987,7 @@ export function VideoPlayerModal({
 
       {/* Skip Intro / Outro CTA */}
       {activeSkipSegment ? (
-        <div className="absolute right-8 bottom-24 z-30">
+        <div className="absolute right-8 bottom-24 z-30 [transform:translateZ(0)]">
           <Button
             variant="primary"
             size="sm"
@@ -932,7 +1000,7 @@ export function VideoPlayerModal({
 
       {/* Bottom HUD */}
       <div
-        className={`absolute inset-x-0 bottom-0 z-20 flex flex-col gap-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-6 pt-10 pb-5 transition-opacity duration-200 ${
+        className={`absolute inset-x-0 bottom-0 z-20 [transform:translateZ(0)] flex flex-col gap-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-6 pt-10 pb-5 transition-opacity duration-200 ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
@@ -1077,7 +1145,7 @@ export function VideoPlayerModal({
               variant="ghost"
               size="sm"
               aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-              onClick={toggleFullscreen}
+              onClick={() => void toggleFullscreen()}
             >
               {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
             </Button>
@@ -1088,7 +1156,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Subtitle controls"
-              className="absolute right-12 bottom-12 z-30 flex max-h-[70vh] w-80 flex-col gap-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="absolute right-12 bottom-12 z-40 [transform:translateZ(0)] flex max-h-[70vh] w-80 flex-col gap-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div className="flex items-center justify-between">
                 <span className="font-display text-[14px] font-semibold text-ink">Subtitles</span>
@@ -1266,7 +1334,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Playback settings panel"
-              className="absolute right-0 bottom-12 z-30 flex w-72 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="absolute right-0 bottom-12 z-40 [transform:translateZ(0)] flex w-72 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div>
                 <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
@@ -1328,7 +1396,7 @@ export function VideoPlayerModal({
                 </div>
               ) : null}
 
-              {probedAudioTracks.length > 0 && useRemux ? (
+              {probedAudioTracks.length > 1 || (probedAudioTracks.length > 0 && useRemux) ? (
                 <div className="border-t border-white/[0.08] pt-2">
                   <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
                     Audio track
@@ -1339,6 +1407,7 @@ export function VideoPlayerModal({
                         key={tr.audio_idx}
                         type="button"
                         onClick={() => {
+                          setRemuxEnabled(true);
                           setRemuxOffsetSecs(Math.floor(currentTime));
                           setRemuxAudioIdx(tr.audio_idx);
                         }}

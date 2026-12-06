@@ -7,6 +7,7 @@ import { DetailPage } from "../pages/DetailPage";
 import { HomePage } from "../pages/HomePage";
 import { SettingsPage } from "../pages/SettingsPage";
 import type { BootstrapStatus } from "../types/catalog";
+import { VideoPlayerModal } from "./VideoPlayerModal";
 
 describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
   beforeEach(() => {
@@ -341,5 +342,157 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
       screen.getByRole("button", { name: /Remove Frieren: Beyond Journey's End from Continue watching/i }),
     );
     expect(onRemove).toHaveBeenCalledWith("tv:209867:s1e2");
+  });
+
+  it("forces single-track AAC remux on multi-audio sources and switches audio track", async () => {
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Frieren: Beyond Journey's End",
+          subtitleLabel: "S1 E1",
+          streamUrl: "http://127.0.0.1:4444/torrent/multi-audio",
+          remuxUrl: "http://127.0.0.1:4444/remux/multi-audio",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 1,
+          needsAudioRemux: false,
+          audioTracks: [
+            {
+              audio_idx: 0,
+              lang: "jpn",
+              codec: "aac",
+              channels: "Stereo",
+              label: "JPN • Japanese (AAC)",
+              needs_remux: false,
+            },
+            {
+              audio_idx: 1,
+              lang: "eng",
+              codec: "aac",
+              channels: "Stereo",
+              label: "ENG • English Dub (AAC)",
+              needs_remux: false,
+            },
+          ],
+          embeddedSubs: [],
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Frieren: Beyond Journey's End/i });
+    expect(within(playerDialog).getByText("AAC Audio Remux")).toBeInTheDocument();
+    expect(within(playerDialog).getByText("Audio: JPN • Japanese (AAC)")).toBeInTheDocument();
+
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    expect(videoEl.getAttribute("src")).toContain("remux/multi-audio?start=0&audio=0");
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Playback settings/i }));
+    fireEvent.click(within(playerDialog).getByRole("button", { name: "ENG • English Dub (AAC)" }));
+
+    await waitFor(() => {
+      expect(within(playerDialog).getByText("Audio: ENG • English Dub (AAC)")).toBeInTheDocument();
+      expect(videoEl.getAttribute("src")).toContain("remux/multi-audio?start=0&audio=1");
+    });
+  });
+
+  it("keeps subtitles and HUD visible inside fullscreen container and exits fullscreen before closing", async () => {
+    let fsElement: Element | null = null;
+    const prevFullscreenDescriptor = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
+    Object.defineProperty(document, "fullscreenElement", {
+      configurable: true,
+      get: () => fsElement,
+    });
+    const origRequest = HTMLElement.prototype.requestFullscreen;
+    const origExit = document.exitFullscreen;
+
+    HTMLElement.prototype.requestFullscreen = vi.fn(function (this: HTMLElement) {
+      fsElement = this;
+      document.dispatchEvent(new Event("fullscreenchange"));
+      return Promise.resolve();
+    });
+    document.exitFullscreen = vi.fn(() => {
+      fsElement = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+      return Promise.resolve();
+    });
+
+    const onClose = vi.fn();
+
+    try {
+      render(
+        <VideoPlayerModal
+          session={{
+            title: "Dune: Part Two",
+            streamUrl: "https://cdn.example.invalid/dune.mp4",
+            isHls: false,
+            mediaKind: "Movie",
+            tmdbId: 693134,
+            imdbId: "tt15239678",
+          }}
+          externalPlayers={[]}
+          onClose={onClose}
+        />,
+      );
+
+      const playerDialog = screen.getByRole("dialog", { name: /Playing Dune: Part Two/i });
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
+      const idBtn = await within(playerDialog).findByRole("button", { name: /Indonesian/i });
+      fireEvent.click(idBtn);
+
+      const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+      Object.defineProperty(videoEl, "currentTime", { configurable: true, writable: true, value: 2 });
+      fireEvent.timeUpdate(videoEl);
+
+      expect(await within(playerDialog).findByText("Demo subtitle line")).toBeInTheDocument();
+
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /^Fullscreen$/i }));
+      await waitFor(() => {
+        expect(within(playerDialog).getByRole("button", { name: /Exit fullscreen/i })).toBeInTheDocument();
+      });
+      expect(within(playerDialog).getByText("Demo subtitle line")).toBeInTheDocument();
+      expect(within(playerDialog).getByRole("button", { name: /Exit Player/i })).toBeInTheDocument();
+
+      // First Escape closes open Subtitles popover while staying in fullscreen
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => {
+        expect(within(playerDialog).queryByRole("region", { name: /Subtitle controls/i })).not.toBeInTheDocument();
+      });
+      expect(within(playerDialog).getByRole("button", { name: /Exit fullscreen/i })).toBeInTheDocument();
+
+      // Second Escape exits fullscreen without closing the player
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => {
+        expect(within(playerDialog).getByRole("button", { name: /^Fullscreen$/i })).toBeInTheDocument();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+    } finally {
+      HTMLElement.prototype.requestFullscreen = origRequest;
+      document.exitFullscreen = origExit;
+      if (prevFullscreenDescriptor) {
+        Object.defineProperty(document, "fullscreenElement", prevFullscreenDescriptor);
+      } else {
+        delete (document as unknown as { fullscreenElement?: Element | null }).fullscreenElement;
+      }
+    }
+  });
+
+  it("renders HomePage sections as fixed grids without horizontal scroll rails", async () => {
+    const data = await api.fetchHomeTrending();
+    const { container } = render(
+      <HomePage
+        data={data}
+        loading={false}
+        onOpenDetail={vi.fn()}
+        onOpenExplore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Trending today")).toBeInTheDocument();
+    expect(container.querySelector(".overflow-x-auto")).toBeNull();
+    expect(container.querySelector(".cinema-rail")).toBeNull();
   });
 });

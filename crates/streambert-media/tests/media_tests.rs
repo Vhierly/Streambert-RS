@@ -456,3 +456,23 @@ async fn test_online_subtitle_search_and_vtt_fetch() {
     assert!(vtt.contains("00:00:02.000 --> 00:00:04.500"));
     assert!(vtt.contains("Halo dunia"));
 }
+
+#[test]
+fn test_ffmpeg_probe_multi_audio_forces_single_track_remux() {
+    let sample_stderr = r#"
+  Duration: 00:24:10.00, start: 0.000000, bitrate: 3200 kb/s
+  Stream #0:0(jpn): Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080
+  Stream #0:1(jpn): Audio: aac (LC), 48000 Hz, stereo, fltp
+    Metadata:
+      title           : Japanese
+  Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo, fltp
+    Metadata:
+      title           : English Dub
+"#;
+
+    let probe = parse_ffmpeg_probe_output(sample_stderr);
+    assert_eq!(probe.audio_tracks.len(), 2);
+    assert!(probe.needs_audio_remux);
+    assert!(probe.audio_tracks[0].label.contains("Japanese"));
+    assert!(probe.audio_tracks[1].label.contains("English Dub"));
+}

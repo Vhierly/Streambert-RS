@@ -14,7 +14,7 @@ pub const FFMPEG_STATIC_WIN64_URL: &str =
 
 const BROWSER_SAFE_AUDIO: &[&str] = &["aac", "mp3", "vorbis", "opus"];
 const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Detected audio track metadata from FFmpeg stream probing.
@@ -176,12 +176,19 @@ pub async fn probe_media(ffmpeg_bin: &Path, input_url: &str) -> MediaProbeResult
 
 /// Parses FFmpeg `-i` stderr output into structured duration, audio track, and subtitle lists.
 pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
+    enum LastStream {
+        Audio(usize),
+        Sub(usize),
+    }
+
     let mut result = MediaProbeResult::default();
+    let mut last_stream: Option<LastStream> = None;
 
     for line in stderr.lines() {
         let trimmed = line.trim();
 
         if let Some(after) = trimmed.strip_prefix("Duration:") {
+            last_stream = None;
             if let Some(dur_tok) = after.trim_start().split(',').next() {
                 if let Some(secs) = parse_hms_duration(dur_tok.trim()) {
                     result.duration_secs = secs;
@@ -190,9 +197,62 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
             continue;
         }
 
+        if let Some(stream_ref) = last_stream.as_ref() {
+            if !trimmed.starts_with("Stream #0:") {
+                if let Some((key, val)) = trimmed.split_once(':') {
+                    if key.trim().eq_ignore_ascii_case("title") {
+                        let stream_title = val.trim();
+                        if !stream_title.is_empty() {
+                            match *stream_ref {
+                                LastStream::Audio(idx) => {
+                                    if let Some(tr) = result.audio_tracks.get_mut(idx) {
+                                        if !stream_title.eq_ignore_ascii_case(&tr.lang) {
+                                            tr.label = format!(
+                                                "{} • {} ({}{})",
+                                                tr.lang.to_ascii_uppercase(),
+                                                stream_title,
+                                                tr.codec.to_ascii_uppercase(),
+                                                if tr.channels != "Stereo" {
+                                                    format!(" {}", tr.channels)
+                                                } else {
+                                                    String::new()
+                                                }
+                                            );
+                                        }
+                                    }
+                                }
+                                LastStream::Sub(idx) => {
+                                    if let Some(sub) = result.embedded_subs.get_mut(idx) {
+                                        if !stream_title.eq_ignore_ascii_case(&sub.lang) {
+                                            let suffix = if sub.label.contains("(Forced)") {
+                                                " (Forced)"
+                                            } else {
+                                                ""
+                                            };
+                                            sub.label = format!(
+                                                "Embedded • {} • {}{}",
+                                                sub.lang.to_ascii_uppercase(),
+                                                stream_title,
+                                                suffix
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if trimmed.starts_with("Chapter ") || trimmed.starts_with("Output ") {
+                    last_stream = None;
+                }
+                continue;
+            }
+        }
+
         if !trimmed.starts_with("Stream #0:") {
             continue;
         }
+        last_stream = None;
 
         if let Some((_, video_rest)) = trimmed.split_once(": Video:") {
             let codec_tok = video_rest
@@ -255,6 +315,7 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
                 label,
                 needs_remux,
             });
+            last_stream = Some(LastStream::Audio(audio_idx));
             continue;
         }
 
@@ -281,8 +342,13 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
                     codec,
                     label,
                 });
+                last_stream = Some(LastStream::Sub(sub_idx));
             }
         }
+    }
+
+    if result.audio_tracks.len() > 1 {
+        result.needs_audio_remux = true;
     }
 
     result
@@ -370,6 +436,8 @@ pub fn spawn_remux_process(
         "0:v:0".to_owned(),
         "-map".to_owned(),
         format!("0:a:{audio_idx}?"),
+        "-sn".to_owned(),
+        "-dn".to_owned(),
     ]);
 
     if vtranscode {
