@@ -563,6 +563,7 @@ async fn app_state_manages_offline_downloads_and_settings() {
             tmdb_id: Some(123),
             season: None,
             episode: None,
+            file_idx: None,
             poster_path: None,
         })
         .unwrap();

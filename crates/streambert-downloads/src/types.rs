@@ -12,6 +12,7 @@ use crate::error::{DownloadError, Result};
 pub enum DownloadKind {
     Http,
     Hls,
+    Magnet,
 }
 
 impl DownloadKind {
@@ -19,12 +20,14 @@ impl DownloadKind {
         match self {
             Self::Http => "http",
             Self::Hls => "hls",
+            Self::Magnet => "magnet",
         }
     }
 
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "hls" => Self::Hls,
+            "magnet" => Self::Magnet,
             _ => Self::Http,
         }
     }
@@ -79,12 +82,18 @@ pub struct DownloadJob {
     pub tmdb_id: Option<u64>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
+    #[serde(default)]
+    pub file_idx: Option<usize>,
     pub poster_path: Option<String>,
     pub output_path: String,
     pub bytes_downloaded: u64,
     pub total_bytes: Option<u64>,
     pub segments_done: u32,
     pub segments_total: Option<u32>,
+    #[serde(default)]
+    pub peers: u32,
+    #[serde(default)]
+    pub speed_bps: u64,
     pub retries: u32,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -108,6 +117,8 @@ pub struct EnqueueDownloadRequest {
     pub season: Option<u32>,
     #[serde(default)]
     pub episode: Option<u32>,
+    #[serde(default)]
+    pub file_idx: Option<usize>,
     #[serde(default)]
     pub poster_path: Option<String>,
 }
@@ -195,6 +206,22 @@ pub fn validate_download_url(raw: &str) -> Result<Url> {
         return Err(DownloadError::InvalidUrl("URL missing host".to_owned()));
     }
     Ok(parsed)
+}
+
+/// Validates HTTP, HTTPS, or BitTorrent `magnet:?` download sources.
+pub fn validate_download_source(raw: &str) -> Result<(String, DownloadKind)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DownloadError::InvalidUrl("URL cannot be empty".to_owned()));
+    }
+    if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        let enriched = streambert_media::torrent::enrich_magnet_uri(trimmed)
+            .map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
+        return Ok((enriched, DownloadKind::Magnet));
+    }
+    let parsed = validate_download_url(trimmed)?;
+    let kind = infer_download_kind(&parsed);
+    Ok((parsed.to_string(), kind))
 }
 
 /// Detects whether the validated URL targets an HLS playlist.

@@ -9,8 +9,8 @@ use streambert_downloads::quota::check_quota_allows;
 use streambert_downloads::store::DownloadStore;
 use streambert_downloads::tools::{detect_download_tools, detect_yt_dlp_in_dirs};
 use streambert_downloads::types::{
-    sanitize_filename, validate_download_url, DownloadJob, DownloadKind, DownloadSettings,
-    DownloadStatus, EnqueueDownloadRequest,
+    sanitize_filename, validate_download_source, validate_download_url, DownloadJob, DownloadKind,
+    DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -91,12 +91,15 @@ fn test_store_persistence_and_crash_recovery() {
             tmdb_id: Some(10),
             season: None,
             episode: None,
+            file_idx: None,
             poster_path: None,
             output_path: dl_dir.join("a.mp4").to_string_lossy().into_owned(),
             bytes_downloaded: 1024,
             total_bytes: Some(4096),
             segments_done: 0,
             segments_total: None,
+            peers: 0,
+            speed_bps: 0,
             retries: 0,
             error_message: None,
             created_at: 100,
@@ -197,12 +200,15 @@ async fn test_http_download_complete_and_range_resume() {
         tmdb_id: Some(77),
         season: None,
         episode: None,
+        file_idx: None,
         poster_path: None,
         output_path: dl_dir.join("Resumable_Film.mp4").to_string_lossy().into_owned(),
         bytes_downloaded: 6,
         total_bytes: Some(12),
         segments_done: 0,
         segments_total: None,
+        peers: 0,
+        speed_bps: 0,
         retries: 0,
         error_message: None,
         created_at: 1,
@@ -280,6 +286,7 @@ async fn test_disk_quota_enforced_rejects_oversized_download() {
             tmdb_id: Some(12),
             season: None,
             episode: None,
+            file_idx: None,
             poster_path: None,
         })
         .expect("enqueue");
@@ -346,6 +353,7 @@ async fn test_hls_master_and_media_playlist_download() {
             tmdb_id: Some(999),
             season: Some(1),
             episode: Some(1),
+            file_idx: None,
             poster_path: None,
         })
         .expect("enqueue hls");
@@ -412,6 +420,7 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
             tmdb_id: Some(50),
             season: Some(1),
             episode: Some(i),
+            file_idx: None,
             poster_path: None,
         })
         .collect();
@@ -467,6 +476,7 @@ async fn test_retry_and_cancel_cleanup() {
             tmdb_id: None,
             season: None,
             episode: None,
+            file_idx: None,
             poster_path: None,
         })
         .expect("enqueue");
@@ -482,4 +492,90 @@ async fn test_retry_and_cancel_cleanup() {
 
     manager.remove(&job.id, true).expect("remove with delete");
     assert!(!std::path::Path::new(&recovered.output_path).exists());
+}
+
+#[test]
+fn test_magnet_url_validation_and_persistence() {
+    let valid_magnet =
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample.Movie.1080p";
+    let (enriched, kind) = validate_download_source(valid_magnet).expect("valid magnet");
+    assert_eq!(kind, DownloadKind::Magnet);
+    assert!(enriched.contains("xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+    assert!(enriched.contains("&tr="));
+
+    assert!(validate_download_source("magnet:?dn=NoHash").is_err());
+    assert!(validate_download_source("file:///C:/secret.mp4").is_err());
+
+    let store = DownloadStore::open_in_memory().expect("mem store");
+    let job = DownloadJob {
+        id: "mag-1".to_owned(),
+        title: "Sample Movie".to_owned(),
+        url: enriched,
+        referer: None,
+        kind: DownloadKind::Magnet,
+        status: DownloadStatus::Paused,
+        media_kind: Some(MediaKind::Movie),
+        tmdb_id: Some(555),
+        season: None,
+        episode: None,
+        file_idx: Some(2),
+        poster_path: None,
+        output_path: "downloads/Sample_Movie.mkv".to_owned(),
+        bytes_downloaded: 50_000,
+        total_bytes: Some(1_000_000),
+        segments_done: 0,
+        segments_total: None,
+        peers: 14,
+        speed_bps: 2_400_000,
+        retries: 0,
+        error_message: None,
+        created_at: 10,
+        updated_at: 20,
+    };
+    store.insert_job(&job).expect("insert magnet");
+    let loaded = store.get_job("mag-1").expect("get").expect("present");
+    assert_eq!(loaded.kind, DownloadKind::Magnet);
+    assert_eq!(loaded.file_idx, Some(2));
+    assert_eq!(loaded.peers, 14);
+    assert_eq!(loaded.speed_bps, 2_400_000);
+}
+
+#[tokio::test]
+async fn test_magnet_enqueue_and_fast_cancel() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("save settings");
+
+    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
+        .expect("manager");
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Magnet Cancel Test".to_owned(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample".to_owned(),
+            referer: None,
+            filename: None,
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(777),
+            season: None,
+            episode: None,
+            file_idx: Some(2),
+            poster_path: None,
+        })
+        .expect("enqueue magnet");
+
+    assert_eq!(job.kind, DownloadKind::Magnet);
+    assert_eq!(job.file_idx, Some(2));
+    assert!(job.output_path.ends_with(".mkv"));
+
+    let cancelled = manager.cancel(&job.id).expect("cancel magnet");
+    assert_eq!(cancelled.status, DownloadStatus::Cancelled);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!dl_dir.join(".p2p").join(&job.id).exists());
 }

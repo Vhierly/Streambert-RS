@@ -229,6 +229,7 @@ export function StreamSourceModal({
     streamUrl: string,
     referer: string | null,
     isAddon: boolean,
+    fileIdx?: number | null,
   ) {
     if (isAddon) {
       setAddonError(null);
@@ -245,6 +246,7 @@ export function StreamSourceModal({
         tmdb_id: tmdbId,
         season,
         episode,
+        file_idx: fileIdx ?? null,
         poster_path: posterPath,
       });
       setQueuedNotice(`Queued in Downloads: ${streamTitle}`);
@@ -539,6 +541,24 @@ export function StreamSourceModal({
                             <span>
                               {resolvingMagnetId === stream.id ? "Connecting..." : "Play P2P"}
                             </span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            aria-label={`Download ${stream.title}`}
+                            onClick={() =>
+                              void handleEnqueueStream(
+                                subtitleLabel ? `${title} - ${subtitleLabel}` : title,
+                                stream.magnet_uri!,
+                                null,
+                                true,
+                                stream.file_idx ?? null,
+                              )
+                            }
+                          >
+                            <Download size={14} aria-hidden="true" />
+                            <span>Download</span>
                           </Button>
                           {externalPlayers.map((player) => (
                             <Button

@@ -154,12 +154,15 @@ function createInitialDemoState(): DemoRuntimeState {
             tmdb_id: 693134,
             season: null,
             episode: null,
+            file_idx: null,
             poster_path: "/demo-art/poster-dune.jpg",
             output_path: "C:\\Users\\Demo\\Downloads\\Streambert\\Dune_Part_Two.mp4",
             bytes_downloaded: 1_840_000_000,
             total_bytes: 1_840_000_000,
             segments_done: 0,
             segments_total: null,
+            peers: 0,
+            speed_bps: 0,
             retries: 0,
             error_message: null,
             created_at: 1_700_000_000,
@@ -1351,29 +1354,37 @@ export const api = {
     const now = Math.floor(Date.now() / 1000);
     const created: DownloadJob[] = reqs.map((req, idx) => {
       const trimmedUrl = req.url.trim();
-      if (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://")) {
+      const isMagnet = trimmedUrl.toLowerCase().startsWith("magnet:?");
+      if (
+        !isMagnet &&
+        !trimmedUrl.startsWith("http://") &&
+        !trimmedUrl.startsWith("https://")
+      ) {
         throw new Error(`Unsupported URL protocol: ${trimmedUrl}`);
       }
-      const isHls = trimmedUrl.toLowerCase().includes(".m3u8");
+      const isHls = !isMagnet && trimmedUrl.toLowerCase().includes(".m3u8");
       const safeName = req.title.replace(/[^a-zA-Z0-9._-]+/g, "_") || `download_${idx + 1}`;
-      const ext = isHls ? "ts" : "mp4";
+      const ext = isMagnet ? "mkv" : isHls ? "ts" : "mp4";
       return {
         id: `demo-dl-${now}-${Math.random().toString(36).slice(2, 7)}`,
         title: req.title.trim(),
         url: trimmedUrl,
         referer: req.referer ?? null,
-        kind: isHls ? "hls" : "http",
+        kind: isMagnet ? "magnet" : isHls ? "hls" : "http",
         status: "queued",
         media_kind: req.media_kind ?? null,
         tmdb_id: req.tmdb_id ?? null,
         season: req.season ?? null,
         episode: req.episode ?? null,
+        file_idx: req.file_idx ?? null,
         poster_path: req.poster_path ?? null,
         output_path: `${demoState.downloadSettings.download_dir}\\${safeName}.${ext}`,
         bytes_downloaded: 0,
         total_bytes: null,
         segments_done: 0,
         segments_total: isHls ? 10 : null,
+        peers: isMagnet ? 12 : 0,
+        speed_bps: isMagnet ? 4_500_000 : 0,
         retries: 0,
         error_message: null,
         created_at: now + idx,

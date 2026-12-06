@@ -4552,6 +4552,7 @@ name = "streambert-downloads"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "librqbit",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",

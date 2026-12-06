@@ -3,18 +3,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
-use tokio::sync::watch;
+use librqbit::Session;
+use tokio::sync::{watch, OnceCell};
+use url::Url;
 use uuid::Uuid;
 
 use crate::error::{DownloadError, Result};
 use crate::hls::download_hls_job;
 use crate::http_dl::{download_http_job, part_path_for, ControlSignal};
+use crate::magnet_dl::{download_magnet_job, magnet_work_dir};
 use crate::quota::{calculate_dir_usage, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
 use crate::types::{
-    infer_download_kind, sanitize_filename, validate_download_url, DownloadJob, DownloadKind,
-    DownloadQueueSnapshot, DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
+    sanitize_filename, validate_download_source, DownloadJob, DownloadKind, DownloadQueueSnapshot,
+    DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
 };
 
 const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
@@ -24,6 +27,7 @@ pub struct DownloadManager {
     store: Arc<DownloadStore>,
     http: RwLock<reqwest::Client>,
     data_dir: PathBuf,
+    p2p_session: Arc<OnceCell<Arc<Session>>>,
     active: Mutex<HashMap<String, watch::Sender<ControlSignal>>>,
     schedule_lock: Mutex<()>,
 }
@@ -40,6 +44,7 @@ impl DownloadManager {
             store: Arc::new(store),
             http: RwLock::new(http),
             data_dir,
+            p2p_session: Arc::new(OnceCell::new()),
             active: Mutex::new(HashMap::new()),
             schedule_lock: Mutex::new(()),
         }))
@@ -109,11 +114,14 @@ impl DownloadManager {
                     "download title cannot be empty".to_owned(),
                 ));
             }
-            let parsed_url = validate_download_url(&req.url)?;
-            let kind = infer_download_kind(&parsed_url);
+            let (normalized_url, kind) = validate_download_source(&req.url)?;
             let default_ext = match kind {
                 DownloadKind::Hls => "ts",
-                DownloadKind::Http => ext_from_url_path(parsed_url.path()).unwrap_or("mp4"),
+                DownloadKind::Magnet => "mkv",
+                DownloadKind::Http => Url::parse(&normalized_url)
+                    .ok()
+                    .and_then(|u| ext_from_url_path(u.path()))
+                    .unwrap_or("mp4"),
             };
 
             let raw_name = req
@@ -129,7 +137,7 @@ impl DownloadManager {
             let job = DownloadJob {
                 id: Uuid::new_v4().to_string(),
                 title: title.to_owned(),
-                url: parsed_url.to_string(),
+                url: normalized_url,
                 referer: req
                     .referer
                     .map(|s| s.trim().to_owned())
@@ -140,12 +148,15 @@ impl DownloadManager {
                 tmdb_id: req.tmdb_id,
                 season: req.season,
                 episode: req.episode,
+                file_idx: req.file_idx,
                 poster_path: req.poster_path,
                 output_path,
                 bytes_downloaded: 0,
                 total_bytes: None,
                 segments_done: 0,
                 segments_total: None,
+                peers: 0,
+                speed_bps: 0,
                 retries: 0,
                 error_message: None,
                 created_at: now,
@@ -232,6 +243,14 @@ impl DownloadManager {
         if part_path.exists() {
             let _ = std::fs::remove_file(&part_path);
         }
+        if job.kind == DownloadKind::Magnet {
+            if let Ok(settings) = self.store.get_settings(&self.data_dir) {
+                let p2p_dir = magnet_work_dir(Path::new(&settings.download_dir), id);
+                if p2p_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&p2p_dir);
+                }
+            }
+        }
 
         job.status = DownloadStatus::Cancelled;
         job.updated_at = Utc::now().timestamp();
@@ -257,6 +276,14 @@ impl DownloadManager {
         let part_path = part_path_for(&output_path);
         if part_path.exists() {
             let _ = std::fs::remove_file(&part_path);
+        }
+        if job.kind == DownloadKind::Magnet {
+            if let Ok(settings) = self.store.get_settings(&self.data_dir) {
+                let p2p_dir = magnet_work_dir(Path::new(&settings.download_dir), id);
+                if p2p_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&p2p_dir);
+                }
+            }
         }
         if delete_file && output_path.exists() {
             let _ = std::fs::remove_file(&output_path);
@@ -328,6 +355,8 @@ impl DownloadManager {
                 .map_err(|_| DownloadError::InvalidInput("http lock poisoned".to_owned()))?
                 .clone();
             let dir_for_job = download_dir.clone();
+            let p2p_session = Arc::clone(&self.p2p_session);
+            let data_dir_for_job = self.data_dir.clone();
 
             tokio::spawn(async move {
                 let job_id = job.id.clone();
@@ -339,6 +368,18 @@ impl DownloadManager {
                     DownloadKind::Hls => {
                         download_hls_job(&http, &store, job.clone(), &dir_for_job, quota_bytes, rx)
                             .await
+                    }
+                    DownloadKind::Magnet => {
+                        download_magnet_job(
+                            &p2p_session,
+                            &data_dir_for_job,
+                            &store,
+                            job.clone(),
+                            &dir_for_job,
+                            quota_bytes,
+                            rx,
+                        )
+                        .await
                     }
                 };
 

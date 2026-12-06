@@ -1,6 +1,6 @@
 import type { MediaKind } from "./catalog";
 
-export type DownloadKind = "http" | "hls";
+export type DownloadKind = "http" | "hls" | "magnet";
 
 export type DownloadStatus =
   | "queued"
@@ -21,12 +21,15 @@ export interface DownloadJob {
   tmdb_id: number | null;
   season: number | null;
   episode: number | null;
+  file_idx?: number | null;
   poster_path: string | null;
   output_path: string;
   bytes_downloaded: number;
   total_bytes: number | null;
   segments_done: number;
   segments_total: number | null;
+  peers?: number;
+  speed_bps?: number;
   retries: number;
   error_message: string | null;
   created_at: number;
@@ -42,6 +45,7 @@ export interface EnqueueDownloadRequest {
   tmdb_id?: number | null;
   season?: number | null;
   episode?: number | null;
+  file_idx?: number | null;
   poster_path?: string | null;
 }
 

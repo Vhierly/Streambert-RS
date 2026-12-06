@@ -36,6 +36,7 @@ export function BatchDownloadModal({
 }: BatchDownloadModalProps) {
   const [selectedMap, setSelectedMap] = useState<Record<number, boolean>>({});
   const [urlMap, setUrlMap] = useState<Record<number, string>>({});
+  const [fileIdxMap, setFileIdxMap] = useState<Record<number, number | null>>({});
   const [resolving, setResolving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -51,6 +52,7 @@ export function BatchDownloadModal({
     }
     setSelectedMap(nextSelected);
     setUrlMap({});
+    setFileIdxMap({});
     setFeedback(null);
     setError(null);
   }, [open, episodes]);
@@ -81,6 +83,7 @@ export function BatchDownloadModal({
 
     try {
       const nextUrls: Record<number, string> = { ...urlMap };
+      const nextFileIdx: Record<number, number | null> = { ...fileIdxMap };
       for (const ep of targets) {
         const streams = await api.fetchStremioStreams(
           "Tv",
@@ -88,17 +91,20 @@ export function BatchDownloadModal({
           seasonNumber,
           ep.episode_number,
         );
-        const direct = streams.find((s) => Boolean(s.url));
-        if (direct?.url) {
-          nextUrls[ep.episode_number] = direct.url;
+        const picked = streams.find((s) => Boolean(s.url) || Boolean(s.magnet_uri));
+        const source = picked?.url ?? picked?.magnet_uri;
+        if (source) {
+          nextUrls[ep.episode_number] = source;
+          nextFileIdx[ep.episode_number] = picked?.file_idx ?? null;
           resolvedCount += 1;
         }
       }
       setUrlMap(nextUrls);
+      setFileIdxMap(nextFileIdx);
       setFeedback(
         resolvedCount > 0
           ? `Resolved ${resolvedCount} of ${targets.length} episode stream URLs.`
-          : "No direct HTTP/HLS addon URLs returned for selected episodes.",
+          : "No HTTP, HLS, or magnet addon sources returned for selected episodes.",
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -126,6 +132,7 @@ export function BatchDownloadModal({
         tmdb_id: tmdbId,
         season: seasonNumber,
         episode: ep.episode_number,
+        file_idx: fileIdxMap[ep.episode_number] ?? null,
         poster_path: posterPath,
       });
     }
@@ -222,9 +229,9 @@ export function BatchDownloadModal({
                   E{String(ep.episode_number).padStart(2, "0")} • {ep.name}
                 </span>
                 <input
-                  type="url"
+                  type="text"
                   aria-label={`URL for episode ${ep.episode_number}`}
-                  placeholder="https://example.com/episode.mp4 or .m3u8"
+                  placeholder="https://... or magnet:?xt=urn:btih:..."
                   value={urlMap[ep.episode_number] ?? ""}
                   onChange={(e) =>
                     setUrlMap((prev) => ({

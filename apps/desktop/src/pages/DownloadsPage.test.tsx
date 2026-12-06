@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
+import { BatchDownloadModal } from "../components/BatchDownloadModal";
 import { StreamSourceModal } from "../components/StreamSourceModal";
 import { DEMO_ANIME } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
@@ -167,5 +168,138 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
         episode: 1,
       }),
     ]);
+  });
+
+  it("queues a P2P magnet stream with file_idx from StreamSourceModal and DownloadsPage", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.p2p.test",
+        name: "P2P Torrentio",
+        version: "1.0.0",
+        description: "Test magnet addon",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["movie"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue([
+      {
+        id: "org.p2p.test:0",
+        addon_id: "org.p2p.test",
+        addon_name: "P2P Torrentio",
+        title: "Dune Part Two 2160p REMUX",
+        description: "2160p",
+        quality: "2160p",
+        url: null,
+        external_url: null,
+        info_hash: "0123456789abcdef0123456789abcdef01234567",
+        magnet_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune",
+        file_idx: 3,
+        headers: {},
+        is_hls: false,
+        seeds: 240,
+        score: 260,
+      },
+    ]);
+    const enqueueSpy = vi.spyOn(api, "enqueueDownload");
+
+    render(
+      <StreamSourceModal
+        open={true}
+        onOpenChange={vi.fn()}
+        title="Dune: Part Two"
+        mediaKind="Movie"
+        tmdbId={693134}
+        imdbId="tt15239678"
+        externalPlayers={[]}
+        onPlayStream={vi.fn()}
+      />,
+    );
+
+    const dlBtn = await screen.findByRole("button", { name: /Download Dune Part Two 2160p REMUX/i });
+    fireEvent.click(dlBtn);
+
+    await waitFor(() => {
+      expect(enqueueSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune",
+          file_idx: 3,
+        }),
+      );
+    });
+
+    cleanup();
+    render(<DownloadsPage />);
+    fireEvent.change(await screen.findByLabelText("Download title"), {
+      target: { value: "Direct Magnet Release" },
+    });
+    fireEvent.change(screen.getByLabelText("Download stream URL"), {
+      target: {
+        value: "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Direct",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Queue Download" }));
+
+    const row = (await screen.findByText("Direct Magnet Release")).closest(
+      "[data-download-row]",
+    ) as HTMLElement;
+    expect(within(row).getByText("magnet")).toBeInTheDocument();
+  });
+
+  it("resolves and batch queues magnet streams per episode in BatchDownloadModal", async () => {
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue([
+      {
+        id: "torrentio:s01e01",
+        addon_id: "torrentio",
+        addon_name: "Torrentio",
+        title: "Frieren S01E01 1080p",
+        description: "1080p",
+        quality: "1080p",
+        url: null,
+        external_url: null,
+        info_hash: "fedcba9876543210fedcba9876543210fedcba98",
+        magnet_uri: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=FrierenE01",
+        file_idx: 1,
+        headers: {},
+        is_hls: false,
+        seeds: 95,
+        score: 210,
+      },
+    ]);
+    const batchSpy = vi.spyOn(api, "enqueueBatchDownloads");
+
+    render(
+      <BatchDownloadModal
+        open={true}
+        onOpenChange={vi.fn()}
+        showTitle="Frieren"
+        tmdbId={209867}
+        imdbId="tt22248376"
+        posterPath={null}
+        seasonNumber={1}
+        episodes={[
+          { id: 101, name: "The Journey's End", episode_number: 1, season_number: 1 },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Resolve Addon Streams/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("URL for episode 1")).toHaveValue(
+        "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=FrierenE01",
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Queue Selected/i }));
+    await waitFor(() => {
+      expect(batchSpy).toHaveBeenCalledWith([
+        expect.objectContaining({
+          url: "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=FrierenE01",
+          file_idx: 1,
+        }),
+      ]);
+    });
   });
 });

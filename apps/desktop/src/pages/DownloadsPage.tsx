@@ -412,9 +412,9 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
           className={inputClass}
         />
         <input
-          type="url"
+          type="text"
           aria-label="Download stream URL"
-          placeholder="https://cdn.example.com/video.mp4 or master.m3u8"
+          placeholder="https://... (.mp4 / .m3u8) or magnet:?xt=urn:btih:..."
           value={urlInput}
           onChange={(e) => setUrlInput(e.target.value)}
           className={inputClass}
@@ -529,6 +529,11 @@ export function DownloadsPage({ onQueueChanged }: DownloadsPageProps) {
                     {job.segments_total ? (
                       <span>
                         {job.segments_done}/{job.segments_total} segments
+                      </span>
+                    ) : null}
+                    {job.kind === "magnet" && (job.peers || job.speed_bps) ? (
+                      <span>
+                        {job.peers ?? 0} peers • {formatBytes(job.speed_bps ?? 0)}/s
                       </span>
                     ) : null}
                     {job.retries > 0 ? <span>{job.retries} retries</span> : null}

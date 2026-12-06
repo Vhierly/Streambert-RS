@@ -49,12 +49,15 @@ impl DownloadStore {
                 tmdb_id INTEGER,
                 season INTEGER,
                 episode INTEGER,
+                file_idx INTEGER,
                 poster_path TEXT,
                 output_path TEXT NOT NULL,
                 bytes_downloaded INTEGER NOT NULL DEFAULT 0,
                 total_bytes INTEGER,
                 segments_done INTEGER NOT NULL DEFAULT 0,
                 segments_total INTEGER,
+                peers INTEGER NOT NULL DEFAULT 0,
+                speed_bps INTEGER NOT NULL DEFAULT 0,
                 retries INTEGER NOT NULL DEFAULT 0,
                 error_message TEXT,
                 created_at INTEGER NOT NULL,
@@ -66,6 +69,13 @@ impl DownloadStore {
                 updated_at INTEGER NOT NULL
             );",
         )?;
+        for alter in [
+            "ALTER TABLE download_jobs ADD COLUMN file_idx INTEGER",
+            "ALTER TABLE download_jobs ADD COLUMN peers INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE download_jobs ADD COLUMN speed_bps INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(alter, []);
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -98,14 +108,14 @@ impl DownloadStore {
         conn.execute(
             "INSERT INTO download_jobs (
                 id, title, url, referer, kind, status, media_kind, tmdb_id,
-                season, episode, poster_path, output_path, bytes_downloaded,
-                total_bytes, segments_done, segments_total, retries,
+                season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+                total_bytes, segments_done, segments_total, peers, speed_bps, retries,
                 error_message, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20
+                ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23
             )",
             params![
                 job.id,
@@ -118,12 +128,15 @@ impl DownloadStore {
                 job.tmdb_id.map(|v| v as i64),
                 job.season.map(i64::from),
                 job.episode.map(i64::from),
+                job.file_idx.map(|v| v as i64),
                 job.poster_path,
                 job.output_path,
                 job.bytes_downloaded as i64,
                 job.total_bytes.map(|v| v as i64),
                 i64::from(job.segments_done),
                 job.segments_total.map(i64::from),
+                i64::from(job.peers),
+                job.speed_bps as i64,
                 i64::from(job.retries),
                 job.error_message,
                 job.created_at,
@@ -146,7 +159,9 @@ impl DownloadStore {
                 retries = ?7,
                 error_message = ?8,
                 updated_at = ?9,
-                output_path = ?10
+                output_path = ?10,
+                peers = ?11,
+                speed_bps = ?12
              WHERE id = ?1",
             params![
                 job.id,
@@ -159,6 +174,8 @@ impl DownloadStore {
                 job.error_message,
                 job.updated_at,
                 job.output_path,
+                i64::from(job.peers),
+                job.speed_bps as i64,
             ],
         )?;
         if affected == 0 {
@@ -172,8 +189,8 @@ impl DownloadStore {
         let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, retries,
+                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
                     error_message, created_at, updated_at
              FROM download_jobs WHERE id = ?1",
             params![id],
@@ -188,8 +205,8 @@ impl DownloadStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, retries,
+                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
                     error_message, created_at, updated_at
              FROM download_jobs
              ORDER BY created_at DESC, rowid DESC",
@@ -207,8 +224,8 @@ impl DownloadStore {
         let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT id, title, url, referer, kind, status, media_kind, tmdb_id,
-                    season, episode, poster_path, output_path, bytes_downloaded,
-                    total_bytes, segments_done, segments_total, retries,
+                    season, episode, file_idx, poster_path, output_path, bytes_downloaded,
+                    total_bytes, segments_done, segments_total, peers, speed_bps, retries,
                     error_message, created_at, updated_at
              FROM download_jobs
              WHERE status = ?1
@@ -287,11 +304,14 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
     let tmdb_id: Option<i64> = row.get(7)?;
     let season: Option<i64> = row.get(8)?;
     let episode: Option<i64> = row.get(9)?;
-    let bytes_downloaded: i64 = row.get(12)?;
-    let total_bytes: Option<i64> = row.get(13)?;
-    let segments_done: i64 = row.get(14)?;
-    let segments_total: Option<i64> = row.get(15)?;
-    let retries: i64 = row.get(16)?;
+    let file_idx: Option<i64> = row.get(10)?;
+    let bytes_downloaded: i64 = row.get(13)?;
+    let total_bytes: Option<i64> = row.get(14)?;
+    let segments_done: i64 = row.get(15)?;
+    let segments_total: Option<i64> = row.get(16)?;
+    let peers: i64 = row.get(17)?;
+    let speed_bps: i64 = row.get(18)?;
+    let retries: i64 = row.get(19)?;
 
     Ok(DownloadJob {
         id: row.get(0)?,
@@ -304,16 +324,19 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
         tmdb_id: tmdb_id.and_then(|v| u64::try_from(v).ok()),
         season: season.and_then(|v| u32::try_from(v).ok()),
         episode: episode.and_then(|v| u32::try_from(v).ok()),
-        poster_path: row.get(10)?,
-        output_path: row.get(11)?,
+        file_idx: file_idx.and_then(|v| usize::try_from(v).ok()),
+        poster_path: row.get(11)?,
+        output_path: row.get(12)?,
         bytes_downloaded: u64::try_from(bytes_downloaded).unwrap_or(0),
         total_bytes: total_bytes.and_then(|v| u64::try_from(v).ok()),
         segments_done: u32::try_from(segments_done).unwrap_or(0),
         segments_total: segments_total.and_then(|v| u32::try_from(v).ok()),
+        peers: u32::try_from(peers).unwrap_or(0),
+        speed_bps: u64::try_from(speed_bps).unwrap_or(0),
         retries: u32::try_from(retries).unwrap_or(0),
-        error_message: row.get(17)?,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
+        error_message: row.get(20)?,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
     })
 }
 

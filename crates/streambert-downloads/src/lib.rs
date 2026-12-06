@@ -1,6 +1,7 @@
 pub mod error;
 pub mod hls;
 pub mod http_dl;
+pub mod magnet_dl;
 pub mod manager;
 pub mod quota;
 pub mod store;
