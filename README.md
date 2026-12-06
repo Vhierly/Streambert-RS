@@ -24,7 +24,7 @@ Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rus
 | **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Loopback HTTP 206 Range media server, `librqbit` P2P magnet streaming, automatic FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client & settings manager, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitles, AniSkip & TheIntroDB intro skip, external MPV/VLC launcher, Continue Watching home, Netflix-inspired Season/Episode UI, YouTube trailer modal, and cinema `hls.js` desktop video player |
 | **Plan 4** | Offline Download Manager (`crates/streambert-downloads`) | Implemented | Concurrent `1x`–`4x` Tokio download queue, SQLite job persistence, HTTP Range resume, HLS `.m3u8` downloader, permanent `librqbit` P2P magnet downloads, disk quota guard, `ffmpeg`/`yt-dlp` detection, Downloads page, and batch season queue UI |
 | **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and local loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv |
-| **Plan 6** | Polish & Packaging | Planned | Privacy filter, Picture-in-Picture (PiP), Discord Rich Presence, and cross-platform release packaging |
+| **Plan 6** | Privacy, Polish & Release | Implemented | Request-level ad/tracker filter & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, and cross-platform Windows/macOS/Linux GitHub Actions CI & Release packaging |
 
 ---
 
@@ -154,7 +154,9 @@ streambert-rs/
 │   │   ├── Cargo.toml
 │   │   ├── src/
 │   │   │   ├── lib.rs                 # Public core API surface
+│   │   │   ├── discord_rpc.rs         # Native Discord Rich Presence IPC client
 │   │   │   ├── error.rs               # Typed core error definitions
+│   │   │   ├── privacy.rs             # Ad/tracker domain filter & block counter
 │   │   │   ├── storage.rs             # SQLite WAL storage + scheduled backups
 │   │   │   ├── secrets.rs             # OS Keychain SecretStore wrapper
 │   │   │   ├── discover.rs            # Explore filter builder & Smart Search classifier
@@ -216,7 +218,7 @@ streambert-rs/
 │       │   ├── main.tsx
 │       │   ├── components/            # MediaCard, SearchModal, TokenSetupModal, Radix UI primitives
 │       │   ├── pages/                 # HomePage, ExplorePage, LibraryPage, DownloadsPage, DetailPage, SettingsPage
-│       │   ├── lib/                   # Tauri IPC bridge, live proxy mode & offline Demo Mode dataset
+│       │   ├── lib/                   # Tauri IPC bridge, gamepad nav, live proxy & Demo Mode dataset
 │       │   ├── types/                 # Catalog TypeScript DTOs
 │       │   └── styles/                # Tailwind CSS & cinema theme tokens
 │       └── src-tauri/
@@ -224,6 +226,7 @@ streambert-rs/
 │           ├── tauri.conf.json
 │           ├── src/                   # Tauri v2 entrypoints, AppState, IPC commands
 │           └── tests/                 # Desktop backend state tests
+├── .github/workflows/                 # Cross-platform CI & release packaging workflows
 ├── scripts/
 │   └── capture-screenshots.mjs        # Automated Demo Mode Playwright screenshot CLI
 └── docs/

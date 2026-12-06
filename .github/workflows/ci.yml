@@ -9,11 +9,21 @@ on:
 
 jobs:
   check-and-test:
-    name: Windows Build & Test
-    runs-on: windows-latest
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -24,6 +34,8 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -43,6 +55,9 @@ jobs:
       - name: Build frontend dist (required by Tauri compile)
         working-directory: apps/desktop
         run: npm run build
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
