@@ -2,6 +2,9 @@ use chrono::Utc;
 use serde_json::Value;
 use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
 use streambert_core::doh::DohSettings;
+use streambert_downloads::{
+    DownloadJob, DownloadQueueSnapshot, DownloadSettings, EnqueueDownloadRequest,
+};
 use streambert_media::external::{ExternalPlayerInfo, ExternalPlayerKind};
 use streambert_media::ffmpeg::FfmpegStatus;
 use streambert_media::progress::WatchProgress;
@@ -410,5 +413,88 @@ pub async fn stop_magnet_stream(state: State<'_, AppState>, token: String) -> Re
     state
         .stop_magnet_stream(&token)
         .await
+        .map_err(|e| e.to_string())
+}
+
+/// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
+#[tauri::command]
+pub fn get_downloads_snapshot(
+    state: State<'_, AppState>,
+) -> Result<DownloadQueueSnapshot, String> {
+    state.get_downloads_snapshot().map_err(|e| e.to_string())
+}
+
+/// Queues a single HTTP or HLS download job.
+#[tauri::command]
+pub fn enqueue_download(
+    state: State<'_, AppState>,
+    req: EnqueueDownloadRequest,
+) -> Result<DownloadJob, String> {
+    state.enqueue_download(req).map_err(|e| e.to_string())
+}
+
+/// Queues a batch of episode or movie download jobs.
+#[tauri::command]
+pub fn enqueue_batch_downloads(
+    state: State<'_, AppState>,
+    reqs: Vec<EnqueueDownloadRequest>,
+) -> Result<Vec<DownloadJob>, String> {
+    state
+        .enqueue_batch_downloads(reqs)
+        .map_err(|e| e.to_string())
+}
+
+/// Pauses an active or queued download job.
+#[tauri::command]
+pub fn pause_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
+    state.pause_download(&id).map_err(|e| e.to_string())
+}
+
+/// Resumes a paused or failed download job.
+#[tauri::command]
+pub fn resume_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
+    state.resume_download(&id).map_err(|e| e.to_string())
+}
+
+/// Retries a failed or cancelled download job.
+#[tauri::command]
+pub fn retry_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
+    state.retry_download(&id).map_err(|e| e.to_string())
+}
+
+/// Cancels a download job and deletes partial files.
+#[tauri::command]
+pub fn cancel_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
+    state.cancel_download(&id).map_err(|e| e.to_string())
+}
+
+/// Removes a download job from history and optionally deletes its file.
+#[tauri::command]
+pub fn remove_download(
+    state: State<'_, AppState>,
+    id: String,
+    delete_file: bool,
+) -> Result<(), String> {
+    state
+        .remove_download(&id, delete_file)
+        .map_err(|e| e.to_string())
+}
+
+/// Clears completed and cancelled download jobs from the queue.
+#[tauri::command]
+pub fn clear_completed_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .clear_completed_downloads()
+        .map_err(|e| e.to_string())
+}
+
+/// Updates download directory, concurrency cap (1x-4x), and disk quota settings.
+#[tauri::command]
+pub fn update_download_settings(
+    state: State<'_, AppState>,
+    settings: DownloadSettings,
+) -> Result<DownloadSettings, String> {
+    state
+        .update_download_settings(settings)
         .map_err(|e| e.to_string())
 }

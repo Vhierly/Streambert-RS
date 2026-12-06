@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, Film, Play, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, Download, Film, Play, Search, X } from "lucide-react";
+import { BatchDownloadModal } from "@/components/BatchDownloadModal";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
@@ -100,6 +101,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   } | null>(null);
   const [playbackSession, setPlaybackSession] = useState<PlaybackSession | null>(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
+  const [batchDownloadOpen, setBatchDownloadOpen] = useState(false);
 
   const detailReqRef = useRef(0);
   const seasonReqRef = useRef(0);
@@ -614,24 +616,38 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                 </p>
               </div>
 
-              <div className="relative">
-                <select
-                  aria-label="Select season"
-                  value={selectedSeason}
-                  onChange={(e) => selectSeason(Number(e.target.value))}
-                  className="h-10 appearance-none rounded-[4px] border border-white/20 bg-surface pr-10 pl-4 text-[14px] font-semibold text-ink transition-colors hover:border-white/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
-                >
-                  {seasons.map((season) => (
-                    <option key={season.number} value={season.number}>
-                      {season.label}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown
-                  size={16}
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-ink-muted"
-                />
+              <div className="flex flex-wrap items-center gap-3">
+                {allSeasonEpisodes.length > 0 ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setBatchDownloadOpen(true)}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>Download Season</span>
+                  </Button>
+                ) : null}
+
+                <div className="relative">
+                  <select
+                    aria-label="Select season"
+                    value={selectedSeason}
+                    onChange={(e) => selectSeason(Number(e.target.value))}
+                    className="h-10 appearance-none rounded-[4px] border border-white/20 bg-surface pr-10 pl-4 text-[14px] font-semibold text-ink transition-colors hover:border-white/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                  >
+                    {seasons.map((season) => (
+                      <option key={season.number} value={season.number}>
+                        {season.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    size={16}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-ink-muted"
+                  />
+                </div>
               </div>
             </div>
 
@@ -966,6 +982,17 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
           )}
         </DialogContent>
       </Dialog>
+
+      <BatchDownloadModal
+        open={batchDownloadOpen}
+        onOpenChange={setBatchDownloadOpen}
+        showTitle={title}
+        tmdbId={active.id}
+        imdbId={imdbId}
+        posterPath={active.poster_path ?? null}
+        seasonNumber={selectedSeason}
+        episodes={allSeasonEpisodes}
+      />
 
       <StreamSourceModal
         open={sourcePickerTarget !== null}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, ExternalLink, FileVideo, Link2, Play, Plus, Puzzle, X } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, FileVideo, Link2, Play, Plus, Puzzle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -64,6 +64,7 @@ export function StreamSourceModal({
   const [busyLocal, setBusyLocal] = useState(false);
   const [resolvingMagnetId, setResolvingMagnetId] = useState<string | null>(null);
   const [copiedMagnetId, setCopiedMagnetId] = useState<string | null>(null);
+  const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -72,6 +73,7 @@ export function StreamSourceModal({
     let active = true;
     setAddonError(null);
     setSourceError(null);
+    setQueuedNotice(null);
 
     async function load() {
       const list = await api.listStremioAddons().catch(() => []);
@@ -220,6 +222,58 @@ export function StreamSourceModal({
     } catch {
       // Ignore clipboard unavailability in headless tests.
     }
+  }
+
+  async function handleEnqueueStream(
+    streamTitle: string,
+    streamUrl: string,
+    referer: string | null,
+    isAddon: boolean,
+  ) {
+    if (isAddon) {
+      setAddonError(null);
+    } else {
+      setSourceError(null);
+    }
+    setQueuedNotice(null);
+    try {
+      await api.enqueueDownload({
+        title: streamTitle,
+        url: streamUrl,
+        referer,
+        media_kind: mediaKind,
+        tmdb_id: tmdbId,
+        season,
+        episode,
+        poster_path: posterPath,
+      });
+      setQueuedNotice(`Queued in Downloads: ${streamTitle}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isAddon) {
+        setAddonError(msg);
+      } else {
+        setSourceError(msg);
+      }
+    }
+  }
+
+  async function handleDownloadDirectUrl() {
+    const trimmed = directUrl.trim();
+    if (!trimmed) {
+      setSourceError("Enter an HLS (.m3u8) or direct video (.mp4 / .webm) URL.");
+      return;
+    }
+    if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) {
+      setSourceError("Stream URL must start with https:// or http://.");
+      return;
+    }
+    await handleEnqueueStream(
+      subtitleLabel ? `${title} - ${subtitleLabel}` : title,
+      trimmed,
+      directReferer.trim() || null,
+      false,
+    );
   }
 
   function handlePlayDirectUrl(event: React.FormEvent) {
@@ -386,6 +440,12 @@ export function StreamSourceModal({
               </div>
             ) : null}
 
+            {queuedNotice ? (
+              <div className="rounded-[4px] border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2.5 text-[13px] text-emerald-300">
+                {queuedNotice}
+              </div>
+            ) : null}
+
             {resolvingMagnetId ? (
               <div className="rounded-[4px] border border-brass/35 bg-brass/10 px-3.5 py-2.5 text-[13px] text-brass">
                 Connecting to P2P swarm, probing audio codecs, and preparing stream...
@@ -431,14 +491,33 @@ export function StreamSourceModal({
 
                     <div className="flex items-center gap-2">
                       {stream.url ? (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          onClick={() => handlePlayResolved(stream)}
-                        >
-                          <Play size={14} aria-hidden="true" />
-                          <span>Play</span>
-                        </Button>
+                        <>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => handlePlayResolved(stream)}
+                          >
+                            <Play size={14} aria-hidden="true" />
+                            <span>Play</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            aria-label={`Download ${stream.title}`}
+                            onClick={() =>
+                              void handleEnqueueStream(
+                                subtitleLabel ? `${title} - ${subtitleLabel}` : title,
+                                stream.url!,
+                                stream.headers?.Referer ?? stream.headers?.referer ?? null,
+                                true,
+                              )
+                            }
+                          >
+                            <Download size={14} aria-hidden="true" />
+                            <span>Download</span>
+                          </Button>
+                        </>
                       ) : stream.external_url ? (
                         <Button
                           variant="secondary"
@@ -550,10 +629,25 @@ export function StreamSourceModal({
                 </div>
               ) : null}
 
+              {queuedNotice ? (
+                <div className="rounded-[4px] border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2.5 text-[13px] text-emerald-300">
+                  {queuedNotice}
+                </div>
+              ) : null}
+
               <div className="flex flex-wrap items-center gap-2">
                 <Button type="submit" variant="primary" size="default">
                   <Play size={15} aria-hidden="true" />
                   <span>Play in Cinema Player</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="default"
+                  onClick={() => void handleDownloadDirectUrl()}
+                >
+                  <Download size={15} aria-hidden="true" />
+                  <span>Download</span>
                 </Button>
                 {externalPlayers.map((player) => (
                   <Button

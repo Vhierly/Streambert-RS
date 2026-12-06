@@ -259,12 +259,12 @@ fn split_safe_extension<'a>(name: &'a str, default_ext: &str) -> (&'a str, Strin
 fn strip_unsafe_chars(input: &str) -> String {
     input
         .chars()
-        .filter_map(|c| {
+        .map(|c| {
             if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
             {
-                Some('_')
+                '_'
             } else {
-                Some(c)
+                c
             }
         })
         .collect::<String>()

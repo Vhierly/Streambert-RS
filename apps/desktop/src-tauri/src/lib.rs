@@ -50,6 +50,16 @@ pub fn run() {
             commands::start_magnet_stream,
             commands::get_magnet_stream_status,
             commands::stop_magnet_stream,
+            commands::get_downloads_snapshot,
+            commands::enqueue_download,
+            commands::enqueue_batch_downloads,
+            commands::pause_download,
+            commands::resume_download,
+            commands::retry_download,
+            commands::cancel_download,
+            commands::remove_download,
+            commands::clear_completed_downloads,
+            commands::update_download_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

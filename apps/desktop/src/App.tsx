@@ -4,6 +4,7 @@ import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
 import { api } from "@/lib/ipc";
 import { DetailPage } from "@/pages/DetailPage";
+import { DownloadsPage } from "@/pages/DownloadsPage";
 import { ExplorePage } from "@/pages/ExplorePage";
 import { HomePage } from "@/pages/HomePage";
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -15,7 +16,7 @@ import type {
 } from "@/types/catalog";
 import type { WatchProgress } from "@/types/player";
 
-type BasePage = "home" | "explore" | "settings";
+type BasePage = "home" | "explore" | "downloads" | "settings";
 
 type AppRoute =
   | { page: BasePage }
@@ -31,6 +32,7 @@ export function App() {
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [activeDownloadCount, setActiveDownloadCount] = useState(0);
 
   const loadHome = useCallback(async () => {
     setHomeLoading(true);
@@ -56,10 +58,11 @@ export function App() {
     let active = true;
     async function init() {
       try {
-        const [boot, trending, history] = await Promise.all([
+        const [boot, trending, history, dlSnap] = await Promise.all([
           api.bootstrap(),
           api.fetchHomeTrending().catch(() => null),
           api.listWatchProgress().catch(() => []),
+          api.getDownloadsSnapshot().catch(() => null),
         ]);
         if (!active) {
           return;
@@ -69,6 +72,11 @@ export function App() {
           setHomeData(trending);
         }
         setContinueWatching(history);
+        if (dlSnap) {
+          setActiveDownloadCount(
+            dlSnap.jobs.filter((j) => j.status === "queued" || j.status === "downloading").length,
+          );
+        }
         if (!boot.has_tmdb_token) {
           setShowTokenModal(true);
         }
@@ -211,6 +219,21 @@ export function App() {
               </button>
               <button
                 type="button"
+                aria-current={route.page === "downloads" ? "page" : undefined}
+                onClick={() => setRoute({ page: "downloads" })}
+                className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
+                  route.page === "downloads" ? "text-ink" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                <span>Downloads</span>
+                {activeDownloadCount > 0 ? (
+                  <span className="rounded-full bg-brass px-1.5 py-0.5 text-[10px] font-bold text-void tabular-nums">
+                    {activeDownloadCount}
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
                 aria-current={route.page === "settings" ? "page" : undefined}
                 onClick={() => setRoute({ page: "settings" })}
                 className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
@@ -273,6 +296,10 @@ export function App() {
         ) : null}
 
         {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
+
+        {route.page === "downloads" ? (
+          <DownloadsPage onQueueChanged={setActiveDownloadCount} />
+        ) : null}
 
         {route.page === "detail" ? (
           <DetailPage

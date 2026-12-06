@@ -21,6 +21,10 @@ use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
 use streambert_core::secrets::{KeyringSecretStore, SecretStore, SecretString, TMDB_TOKEN_KEY};
 use streambert_core::storage::Storage;
+use streambert_downloads::{
+    DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot, DownloadSettings,
+    DownloadStore, EnqueueDownloadRequest,
+};
 use streambert_media::error::MediaError;
 use streambert_media::external::{
     detect_external_players as detect_host_players,
@@ -124,6 +128,7 @@ pub struct AppState {
     subtitles: RwLock<SubtitleSearchClient>,
     media_server: OnceCell<Arc<LocalMediaServer>>,
     magnet_streamer: Arc<MagnetStreamer>,
+    downloads: Arc<DownloadManager>,
     data_dir: PathBuf,
     tmdb_base_url: String,
     anilist_url: String,
@@ -155,6 +160,28 @@ impl AppState {
         anilist_url: impl Into<String>,
         probe_url: impl Into<String>,
     ) -> Result<Self> {
+        let download_store =
+            DownloadStore::open_in_memory().map_err(|e| CoreError::Storage(e.to_string()))?;
+        Self::init_with_data_dir(
+            storage,
+            secrets,
+            tmdb_base_url,
+            anilist_url,
+            probe_url,
+            download_store,
+            std::env::temp_dir().join("streambert-rs-app"),
+        )
+    }
+
+    fn init_with_data_dir(
+        storage: Storage,
+        secrets: Arc<dyn SecretStore>,
+        tmdb_base_url: impl Into<String>,
+        anilist_url: impl Into<String>,
+        probe_url: impl Into<String>,
+        download_store: DownloadStore,
+        data_dir: PathBuf,
+    ) -> Result<Self> {
         let tmdb_base_url = tmdb_base_url.into();
         let anilist_url = anilist_url.into();
         let probe_url = probe_url.into();
@@ -173,6 +200,8 @@ impl AppState {
         let stremio_client = StremioClient::new(http.clone());
         let skip_client = SkipClient::new(http.clone());
         let subtitle_client = SubtitleSearchClient::new(http.clone());
+        let downloads = DownloadManager::new(download_store, http.clone(), data_dir.clone())
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         Ok(Self {
             storage,
@@ -185,7 +214,8 @@ impl AppState {
             subtitles: RwLock::new(subtitle_client),
             media_server: OnceCell::new(),
             magnet_streamer: Arc::new(MagnetStreamer::new()),
-            data_dir: std::env::temp_dir().join("streambert-rs-app"),
+            downloads,
+            data_dir,
             tmdb_base_url,
             anilist_url,
             probe_url,
@@ -195,16 +225,18 @@ impl AppState {
     /// Initializes [`AppState`] inside the OS app data directory using SQLite and keyring storage.
     pub fn for_app_data_dir(dir: &Path) -> Result<Self> {
         let storage = Storage::open(dir.join("streambert.db"))?;
+        let download_store = DownloadStore::open(dir.join("downloads.db"))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
-        let mut state = Self::new(
+        Self::init_with_data_dir(
             storage,
             secrets,
             DEFAULT_TMDB_BASE,
             DEFAULT_ANILIST_URL,
             DEFAULT_PROBE_URL,
-        )?;
-        state.data_dir = dir.to_path_buf();
-        Ok(state)
+            download_store,
+            dir.to_path_buf(),
+        )
     }
 
     /// Returns bootstrap metadata without exposing any stored credentials.
@@ -291,6 +323,7 @@ impl AppState {
         *self.skip.write().unwrap_or_else(|e| e.into_inner()) = SkipClient::new(new_http.clone());
         *self.subtitles.write().unwrap_or_else(|e| e.into_inner()) =
             SubtitleSearchClient::new(new_http.clone());
+        self.downloads.update_http_client(new_http.clone());
 
         let language = read_tmdb_language(&self.storage)?;
         let rebuilt_tmdb =
@@ -798,6 +831,71 @@ impl AppState {
             episode_name,
         };
         write_watch_progress(&self.storage, entry)
+    }
+
+    /// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
+    pub fn get_downloads_snapshot(
+        &self,
+    ) -> std::result::Result<DownloadQueueSnapshot, DownloadError> {
+        self.downloads.snapshot()
+    }
+
+    /// Queues a single HTTP or HLS download job.
+    pub fn enqueue_download(
+        &self,
+        req: EnqueueDownloadRequest,
+    ) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.enqueue(req)
+    }
+
+    /// Queues multiple episode or movie downloads in one batch.
+    pub fn enqueue_batch_downloads(
+        &self,
+        reqs: Vec<EnqueueDownloadRequest>,
+    ) -> std::result::Result<Vec<DownloadJob>, DownloadError> {
+        self.downloads.enqueue_batch(reqs)
+    }
+
+    /// Pauses an active or queued download while keeping partial `.part` data.
+    pub fn pause_download(&self, id: &str) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.pause(id)
+    }
+
+    /// Resumes a paused or failed download job.
+    pub fn resume_download(&self, id: &str) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.resume(id)
+    }
+
+    /// Retries a failed or cancelled download job and increments its retry counter.
+    pub fn retry_download(&self, id: &str) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.retry(id)
+    }
+
+    /// Cancels a download job and cleans up partial files.
+    pub fn cancel_download(&self, id: &str) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.cancel(id)
+    }
+
+    /// Removes a download job record and optionally deletes its output file.
+    pub fn remove_download(
+        &self,
+        id: &str,
+        delete_file: bool,
+    ) -> std::result::Result<(), DownloadError> {
+        self.downloads.remove(id, delete_file)
+    }
+
+    /// Clears completed and cancelled jobs from the queue list.
+    pub fn clear_completed_downloads(&self) -> std::result::Result<usize, DownloadError> {
+        self.downloads.clear_completed()
+    }
+
+    /// Updates offline download queue settings (folder, 1x-4x concurrency, and disk quota).
+    pub fn update_download_settings(
+        &self,
+        settings: DownloadSettings,
+    ) -> std::result::Result<DownloadSettings, DownloadError> {
+        self.downloads.update_settings(settings)
     }
 
     async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {

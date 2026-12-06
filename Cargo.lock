@@ -4537,6 +4537,7 @@ dependencies = [
  "serde",
  "serde_json",
  "streambert-core",
+ "streambert-downloads",
  "streambert-media",
  "tauri",
  "tauri-build",

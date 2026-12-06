@@ -519,3 +519,67 @@ async fn test_media_player_state_addons_local_server_and_progress() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn app_state_manages_offline_downloads_and_settings() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/offline_clip.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"OFFLINE_VIDEO_BYTES".to_vec()))
+        .mount(&server)
+        .await;
+
+    let dl_root = tempfile::tempdir().unwrap();
+    let dl_dir = dl_root.path().join("downloads");
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::default()),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+
+    let updated_settings = state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 9,
+            disk_quota_mb: 50,
+        })
+        .unwrap();
+    assert_eq!(updated_settings.max_concurrent, 4);
+
+    let snap = state.get_downloads_snapshot().unwrap();
+    assert_eq!(snap.settings.max_concurrent, 4);
+    assert_eq!(snap.disk_quota_bytes, Some(50 * 1024 * 1024));
+
+    let queued = state
+        .enqueue_download(streambert_downloads::EnqueueDownloadRequest {
+            title: "Offline Clip".to_owned(),
+            url: format!("{}/offline_clip.mp4", server.uri()),
+            referer: None,
+            filename: Some("clip.mp4".to_owned()),
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(123),
+            season: None,
+            episode: None,
+            poster_path: None,
+        })
+        .unwrap();
+
+    let mut final_status = queued.status;
+    let mut final_path = queued.output_path.clone();
+    for _ in 0..80 {
+        let s = state.get_downloads_snapshot().unwrap();
+        if let Some(job) = s.jobs.into_iter().find(|j| j.id == queued.id) {
+            final_status = job.status;
+            final_path = job.output_path;
+            if final_status == streambert_downloads::DownloadStatus::Completed {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_status, streambert_downloads::DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&final_path).unwrap(), b"OFFLINE_VIDEO_BYTES");
+}

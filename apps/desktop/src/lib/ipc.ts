@@ -29,6 +29,12 @@ import type {
   StremioAddon,
   WatchProgress,
 } from "../types/player";
+import type {
+  DownloadJob,
+  DownloadQueueSnapshot,
+  DownloadSettings,
+  EnqueueDownloadRequest,
+} from "../types/downloads";
 import { srtToVttClient } from "./subtitles";
 import {
   DEMO_ALL_MEDIA,
@@ -56,6 +62,8 @@ interface DemoRuntimeState {
   doh: DohSettings;
   addons: StremioAddon[];
   watchProgress: Record<string, WatchProgress>;
+  downloadJobs: DownloadJob[];
+  downloadSettings: DownloadSettings;
 }
 
 function hasDemoQueryFlag(): boolean {
@@ -116,6 +124,37 @@ function createInitialDemoState(): DemoRuntimeState {
           },
         }
       : {},
+    downloadJobs: hasDemoQueryFlag()
+      ? [
+          {
+            id: "demo-dl-1",
+            title: "Dune: Part Two",
+            url: "https://cdn.example.invalid/dune-part-two.mp4",
+            referer: null,
+            kind: "http",
+            status: "completed",
+            media_kind: "Movie",
+            tmdb_id: 693134,
+            season: null,
+            episode: null,
+            poster_path: "/demo-art/poster-dune.jpg",
+            output_path: "C:\\Users\\Demo\\Downloads\\Streambert\\Dune_Part_Two.mp4",
+            bytes_downloaded: 1_840_000_000,
+            total_bytes: 1_840_000_000,
+            segments_done: 0,
+            segments_total: null,
+            retries: 0,
+            error_message: null,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_500,
+          },
+        ]
+      : [],
+    downloadSettings: {
+      download_dir: "C:\\Users\\Demo\\Downloads\\Streambert",
+      max_concurrent: 2,
+      disk_quota_mb: 0,
+    },
   };
 }
 
@@ -1201,5 +1240,167 @@ export const api = {
     };
     demoState.watchProgress[key] = entry;
     return entry;
+  },
+
+  async getDownloadsSnapshot(): Promise<DownloadQueueSnapshot> {
+    if (!isDemoMode()) {
+      return invoke<DownloadQueueSnapshot>("get_downloads_snapshot", {});
+    }
+    const diskUsed = demoState.downloadJobs.reduce((acc, j) => acc + j.bytes_downloaded, 0);
+    const quotaMb = demoState.downloadSettings.disk_quota_mb;
+    return {
+      jobs: [...demoState.downloadJobs].sort((a, b) => b.created_at - a.created_at),
+      settings: { ...demoState.downloadSettings },
+      disk_used_bytes: diskUsed,
+      disk_quota_bytes: quotaMb > 0 ? quotaMb * 1024 * 1024 : null,
+      tools: {
+        ffmpeg_available: true,
+        ffmpeg_path: "ffmpeg (demo)",
+        yt_dlp_available: true,
+        yt_dlp_path: "yt-dlp (demo)",
+      },
+    };
+  },
+
+  async enqueueDownload(req: EnqueueDownloadRequest): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("enqueue_download", { req });
+    }
+    const batch = await api.enqueueBatchDownloads([req]);
+    return batch[0];
+  },
+
+  async enqueueBatchDownloads(reqs: EnqueueDownloadRequest[]): Promise<DownloadJob[]> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob[]>("enqueue_batch_downloads", { reqs });
+    }
+    if (reqs.length === 0) {
+      throw new Error("at least one download item is required");
+    }
+    const used = demoState.downloadJobs.reduce((acc, j) => acc + j.bytes_downloaded, 0);
+    const quotaMb = demoState.downloadSettings.disk_quota_mb;
+    if (quotaMb > 0 && used >= quotaMb * 1024 * 1024) {
+      throw new Error("disk quota exceeded");
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const created: DownloadJob[] = reqs.map((req, idx) => {
+      const trimmedUrl = req.url.trim();
+      if (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://")) {
+        throw new Error(`Unsupported URL protocol: ${trimmedUrl}`);
+      }
+      const isHls = trimmedUrl.toLowerCase().includes(".m3u8");
+      const safeName = req.title.replace(/[^a-zA-Z0-9._-]+/g, "_") || `download_${idx + 1}`;
+      const ext = isHls ? "ts" : "mp4";
+      return {
+        id: `demo-dl-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        title: req.title.trim(),
+        url: trimmedUrl,
+        referer: req.referer ?? null,
+        kind: isHls ? "hls" : "http",
+        status: "queued",
+        media_kind: req.media_kind ?? null,
+        tmdb_id: req.tmdb_id ?? null,
+        season: req.season ?? null,
+        episode: req.episode ?? null,
+        poster_path: req.poster_path ?? null,
+        output_path: `${demoState.downloadSettings.download_dir}\\${safeName}.${ext}`,
+        bytes_downloaded: 0,
+        total_bytes: null,
+        segments_done: 0,
+        segments_total: isHls ? 10 : null,
+        retries: 0,
+        error_message: null,
+        created_at: now + idx,
+        updated_at: now + idx,
+      };
+    });
+    demoState.downloadJobs = [...created, ...demoState.downloadJobs];
+    return created;
+  },
+
+  async pauseDownload(id: string): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("pause_download", { id });
+    }
+    const found = demoState.downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "paused";
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async resumeDownload(id: string): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("resume_download", { id });
+    }
+    const found = demoState.downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "queued";
+    found.error_message = null;
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async retryDownload(id: string): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("retry_download", { id });
+    }
+    const found = demoState.downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.retries += 1;
+    found.status = "queued";
+    found.error_message = null;
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async cancelDownload(id: string): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("cancel_download", { id });
+    }
+    const found = demoState.downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "cancelled";
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async removeDownload(id: string, deleteFile = true): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("remove_download", { id, deleteFile });
+    }
+    demoState.downloadJobs = demoState.downloadJobs.filter((j) => j.id !== id);
+  },
+
+  async clearCompletedDownloads(): Promise<number> {
+    if (!isDemoMode()) {
+      return invoke<number>("clear_completed_downloads", {});
+    }
+    const before = demoState.downloadJobs.length;
+    demoState.downloadJobs = demoState.downloadJobs.filter(
+      (j) => j.status !== "completed" && j.status !== "cancelled",
+    );
+    return before - demoState.downloadJobs.length;
+  },
+
+  async updateDownloadSettings(settings: DownloadSettings): Promise<DownloadSettings> {
+    if (!isDemoMode()) {
+      return invoke<DownloadSettings>("update_download_settings", { settings });
+    }
+    const normalized: DownloadSettings = {
+      download_dir: settings.download_dir.trim() || demoState.downloadSettings.download_dir,
+      max_concurrent: Math.max(1, Math.min(4, Math.round(settings.max_concurrent || 2))),
+      disk_quota_mb: Math.max(0, Math.floor(settings.disk_quota_mb || 0)),
+    };
+    demoState.downloadSettings = normalized;
+    return { ...normalized };
   },
 };

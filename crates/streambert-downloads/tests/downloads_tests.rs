@@ -142,7 +142,7 @@ fn test_tool_detection_in_custom_dir() {
     std::fs::write(bin_dir.join(ytdlp_name), b"stub").expect("write ytdlp");
     std::fs::write(bin_dir.join(ffmpeg_name), b"stub").expect("write ffmpeg");
 
-    let detected_yt = detect_yt_dlp_in_dirs(&[bin_dir.clone()]);
+    let detected_yt = detect_yt_dlp_in_dirs(std::slice::from_ref(&bin_dir));
     assert_eq!(detected_yt.as_deref(), Some(bin_dir.join(ytdlp_name).as_path()));
 
     let status = detect_download_tools(dir.path());
