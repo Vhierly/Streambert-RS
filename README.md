@@ -21,7 +21,7 @@ Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rus
 | :--- | :--- | :--- | :--- |
 | **Plan 1** | Core Catalog & Privacy Engine (`crates/streambert-core`) | Implemented | SQLite WAL storage + scheduled backups, OS Keychain `SecretStore`, RFC 8484 DoH anti-ISP resolver, Explore/Discover query builder & Smart Search classifier, TMDB + AniList clients |
 | **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend + React TypeScript UI for Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH toggle + latency probe, and automated README screenshot tool |
-| **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Loopback HTTP 206 Range media server, Stremio Addon v1 client & settings manager, SRT/ASS-to-WebVTT subtitle conversion, AniSkip & TheIntroDB intro skip, external MPV/VLC launcher, watch progress resume, YouTube trailer modal, and cinema `hls.js` desktop video player |
+| **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Loopback HTTP 206 Range media server, `librqbit` P2P magnet streaming, automatic FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client & settings manager, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitles, AniSkip & TheIntroDB intro skip, external MPV/VLC launcher, Continue Watching home, Netflix-inspired Season/Episode UI, YouTube trailer modal, and cinema `hls.js` desktop video player |
 | **Plan 4** | Offline Download Manager | Planned | Concurrent download queue with pause/resume and disk quota management |
 | **Plan 5** | Library 2.0 & Cloud Sync | Planned | Watchlists, history tracking, and OAuth PKCE sync integrations |
 | **Plan 6** | Polish & Packaging | Planned | Privacy filter, Picture-in-Picture (PiP), Discord Rich Presence, and cross-platform release packaging |
@@ -74,6 +74,9 @@ cargo build --workspace
 
 # 3. Build a standalone release executable (embeds apps/desktop/dist, no Vite server required)
 cargo build --release -p streambert-desktop --features custom-protocol
+
+# 4. Build official Windows installers (NSIS .exe Setup & WiX .msi in target/release/bundle/)
+npm --prefix apps/desktop run tauri build
 ```
 
 To launch the desktop app in Tauri dev mode:
@@ -147,23 +150,38 @@ streambert-rs/
 ├── LICENSE                            # GNU General Public License v3.0
 ├── README.md
 ├── crates/
-│   └── streambert-core/
+│   ├── streambert-core/
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs                 # Public core API surface
+│   │   │   ├── error.rs               # Typed core error definitions
+│   │   │   ├── storage.rs             # SQLite WAL storage + scheduled backups
+│   │   │   ├── secrets.rs             # OS Keychain SecretStore wrapper
+│   │   │   ├── discover.rs            # Explore filter builder & Smart Search classifier
+│   │   │   ├── doh/
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── resolver.rs        # RFC 8484 DoH anti-ISP resolver & latency probe
+│   │   │   │   └── wire.rs            # DNS wire-format encoding/decoding
+│   │   │   └── catalog/
+│   │       ├── mod.rs
+│   │       ├── tmdb.rs            # TMDB v3/v4 API client
+│   │       └── anilist.rs         # AniList GraphQL season mapper
+│   │   └── tests/                     # Core integration test suites
+│   └── streambert-media/              # Streaming, P2P, FFmpeg & subtitles crate
 │       ├── Cargo.toml
 │       ├── src/
-│       │   ├── lib.rs                 # Public core API surface
-│       │   ├── error.rs               # Typed core error definitions
-│       │   ├── storage.rs             # SQLite WAL storage + scheduled backups
-│       │   ├── secrets.rs             # OS Keychain SecretStore wrapper
-│       │   ├── discover.rs            # Explore filter builder & Smart Search classifier
-│       │   ├── doh/
-│       │   │   ├── mod.rs
-│       │   │   ├── resolver.rs        # RFC 8484 DoH anti-ISP resolver & latency probe
-│       │   │   └── wire.rs            # DNS wire-format encoding/decoding
-│       │   └── catalog/
-│       │       ├── mod.rs
-│       │       ├── tmdb.rs            # TMDB v3/v4 API client
-│       │       └── anilist.rs         # AniList GraphQL season mapper
-│       └── tests/                     # Core integration test suites
+│       │   ├── lib.rs
+│       │   ├── error.rs
+│       │   ├── external.rs            # External MPV / VLC launcher
+│       │   ├── ffmpeg.rs              # AAC audio & HEVC hvc1 progressive remuxer
+│       │   ├── progress.rs            # Watch history & Continue Watching persistence
+│       │   ├── server.rs              # Loopback HTTP 206 Range media server
+│       │   ├── skip.rs                # AniSkip & TheIntroDB intro skip client
+│       │   ├── stremio.rs             # Stremio Addon v1 client
+│       │   ├── subtitles.rs           # OpenSubtitles v3 & MKV VTT subtitle extractor
+│       │   └── torrent.rs             # librqbit P2P magnet streaming manager
+│       └── tests/
+│           └── media_tests.rs
 ├── apps/
 │   └── desktop/
 │       ├── package.json
