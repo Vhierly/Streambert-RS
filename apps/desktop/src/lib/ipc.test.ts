@@ -1,0 +1,216 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveMediaImageUrl } from "../types/catalog";
+import { api, isDemoMode, isTauriRuntime, resetDemoState } from "./ipc";
+
+describe("IPC layer and Demo Mode bridge", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    delete (window as unknown as Record<string, unknown>).__TAURI__;
+    resetDemoState();
+  });
+
+  it("detects non-Tauri runtime in jsdom and routes api calls through Demo Mode without throwing", async () => {
+    expect(isTauriRuntime()).toBe(false);
+    expect(isDemoMode()).toBe(true);
+
+    const trending = await api.fetchHomeTrending();
+    expect(trending.hero).not.toBeNull();
+    expect(trending.trending_all.length).toBeGreaterThanOrEqual(4);
+    expect(trending.trending_movies.length).toBeGreaterThanOrEqual(4);
+    expect(trending.trending_tv.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("starts with has_tmdb_token=true when ?demo=1 and manages token transitions without leaking raw token", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+    const demoBoot = await api.bootstrap();
+    expect(demoBoot.has_tmdb_token).toBe(true);
+
+    window.history.replaceState({}, "", "/");
+    resetDemoState();
+    const freshBoot = await api.bootstrap();
+    expect(freshBoot.has_tmdb_token).toBe(false);
+
+    const secretToken = "tmdb_read_token_super_secret_12345";
+    const afterSet = await api.setTmdbToken(secretToken);
+    expect(afterSet.has_tmdb_token).toBe(true);
+    expect(JSON.stringify(afterSet)).not.toContain(secretToken);
+
+    const afterClear = await api.clearTmdbToken();
+    expect(afterClear.has_tmdb_token).toBe(false);
+
+    await expect(api.setTmdbToken("   ")).rejects.toThrow();
+  });
+
+  it("filters discoverCatalog by AnimeTv mode and min_rating", async () => {
+    const allAnime = await api.discoverCatalog(
+      {
+        mode: "AnimeTv",
+        genres: [],
+        year_preset: "",
+        min_rating: 0,
+        provider_id: null,
+        orig_lang: "",
+        sort_by: "PopularityDesc",
+      },
+      1,
+      "US",
+      null,
+    );
+
+    expect(allAnime.media_kind).toBe("Tv");
+    expect(allAnime.results.length).toBeGreaterThanOrEqual(2);
+    expect(allAnime.results.some((item) => (item.name ?? item.title ?? "").includes("Frieren"))).toBe(
+      true,
+    );
+    for (const item of allAnime.results) {
+      expect(item.original_language).toBe("ja");
+      expect(item.genre_ids).toContain(16);
+    }
+
+    const highRatedAnime = await api.discoverCatalog(
+      {
+        mode: "AnimeTv",
+        genres: [],
+        year_preset: "",
+        min_rating: 8.8,
+        provider_id: null,
+        orig_lang: "",
+        sort_by: "VoteAverageDesc",
+      },
+      1,
+      "US",
+      null,
+    );
+    expect(highRatedAnime.results.length).toBeGreaterThan(0);
+    for (const item of highRatedAnime.results) {
+      expect(item.vote_average ?? 0).toBeGreaterThanOrEqual(8.8);
+    }
+  });
+
+  it("filters smartSearch by SearchTab (Anime, Person, Movie)", async () => {
+    const animeResults = await api.smartSearch("Frieren", 1, "Anime");
+    expect(animeResults.results.length).toBeGreaterThanOrEqual(1);
+    expect(animeResults.results[0].name).toContain("Frieren");
+
+    const personResults = await api.smartSearch("Denis", 1, "Person");
+    expect(personResults.results.length).toBeGreaterThanOrEqual(1);
+    expect(personResults.results[0].media_type).toBe("person");
+
+    const movieResults = await api.smartSearch("Dune", 1, "Movie");
+    expect(movieResults.results.length).toBeGreaterThanOrEqual(1);
+    for (const item of movieResults.results) {
+      expect(item.media_type).toBe("movie");
+    }
+
+    const animeMismatch = await api.smartSearch("Dune", 1, "Anime");
+    expect(animeMismatch.results).toHaveLength(0);
+  });
+
+  it("validates DoH settings in Demo Mode and simulates connectivity probe", async () => {
+    await expect(
+      api.setDohSettings({
+        enabled: true,
+        provider: "custom",
+        custom_url: "http://insecure.example/dns-query",
+      }),
+    ).rejects.toThrow();
+
+    const applied = await api.setDohSettings({
+      enabled: true,
+      provider: "quad9",
+      custom_url: "",
+    });
+    expect(applied.ok).toBe(true);
+    expect(applied.settings.enabled).toBe(true);
+    expect(applied.settings.provider).toBe("quad9");
+    expect(applied.active_server).toContain("https://");
+
+    const persisted = await api.getDohSettings();
+    expect(persisted.provider).toBe("quad9");
+    expect(persisted.enabled).toBe(true);
+
+    const probe = await api.testDohConnection();
+    expect(probe.ok).toBe(true);
+    expect(probe.latency_ms).toBeGreaterThanOrEqual(0);
+    expect(probe.error).toBeNull();
+  });
+
+  it("fetches demo media detail with AniList seasons, TV season episodes, and person credits", async () => {
+    const animeDetail = await api.fetchMediaDetail("Tv", 209867);
+    expect(animeDetail.is_anime).toBe(true);
+    expect(Array.isArray(animeDetail.anilist_seasons)).toBe(true);
+    expect((animeDetail.anilist_seasons as unknown[]).length).toBeGreaterThanOrEqual(2);
+
+    const season = await api.fetchTvSeason(209867, 1);
+    expect(Array.isArray(season.episodes)).toBe(true);
+    expect((season.episodes as unknown[]).length).toBeGreaterThan(0);
+
+    const person = await api.fetchPersonCredits(137427);
+    expect(person.name).toBeTruthy();
+    expect(person.combined_credits).toBeTruthy();
+  });
+
+  it("resolves SVG data URIs unchanged and prefixes TMDB image paths", () => {
+    const svgUri = "data:image/svg+xml;utf8,%3Csvg%3E%3C/svg%3E";
+    expect(resolveMediaImageUrl(svgUri)).toBe(svgUri);
+    expect(resolveMediaImageUrl("https://example.com/poster.png")).toBe(
+      "https://example.com/poster.png",
+    );
+    expect(resolveMediaImageUrl("/abc.jpg")).toBe("https://image.tmdb.org/t/p/w500/abc.jpg");
+    expect(resolveMediaImageUrl("/abc.jpg", "w1280")).toBe(
+      "https://image.tmdb.org/t/p/w1280/abc.jpg",
+    );
+    expect(resolveMediaImageUrl(null)).toBeNull();
+    expect(resolveMediaImageUrl("   ")).toBeNull();
+  });
+
+  it("invokes Tauri core with exact snake_case command names and camelCase args when __TAURI_INTERNALS__ is present", async () => {
+    vi.resetModules();
+    const invokeMock = vi.fn().mockResolvedValue({ page: 1, total_pages: 1, results: [] });
+    vi.doMock("@tauri-apps/api/core", () => ({
+      invoke: invokeMock,
+    }));
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const tauriIpc = await import("./ipc");
+    expect(tauriIpc.isTauriRuntime()).toBe(true);
+
+    const filters = {
+      mode: "Movie" as const,
+      genres: [878],
+      year_preset: "2024",
+      min_rating: 7.5,
+      provider_id: 8,
+      orig_lang: "en",
+      sort_by: "PopularityDesc" as const,
+    };
+    await tauriIpc.api.discoverCatalog(filters, 2, "US", "2026-01-01");
+    expect(invokeMock).toHaveBeenCalledWith("discover_catalog", {
+      filters,
+      page: 2,
+      watchRegion: "US",
+      todayYmd: "2026-01-01",
+    });
+
+    await tauriIpc.api.fetchMediaDetail("Tv", 42);
+    expect(invokeMock).toHaveBeenCalledWith("fetch_media_detail", {
+      mediaKind: "Tv",
+      id: 42,
+    });
+
+    await tauriIpc.api.fetchTvSeason(42, 1);
+    expect(invokeMock).toHaveBeenCalledWith("fetch_tv_season", {
+      tvId: 42,
+      seasonNumber: 1,
+    });
+
+    await tauriIpc.api.fetchPersonCredits(99);
+    expect(invokeMock).toHaveBeenCalledWith("fetch_person_credits", {
+      personId: 99,
+    });
+
+    vi.doUnmock("@tauri-apps/api/core");
+  });
+});
