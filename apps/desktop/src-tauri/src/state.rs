@@ -1,8 +1,9 @@
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use streambert_core::catalog::anilist::{
@@ -20,6 +21,23 @@ use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
 use streambert_core::secrets::{KeyringSecretStore, SecretStore, SecretString, TMDB_TOKEN_KEY};
 use streambert_core::storage::Storage;
+use streambert_media::error::MediaError;
+use streambert_media::external::{
+    detect_external_players as detect_host_players,
+    launch_external_player as spawn_external_player, ExternalPlayerInfo, ExternalPlayerKind,
+};
+use streambert_media::progress::{
+    get_watch_progress as read_watch_progress, progress_key,
+    save_watch_progress as write_watch_progress, WatchProgress,
+};
+use streambert_media::server::{LocalMediaServer, RegisteredMedia};
+use streambert_media::skip::{SkipClient, SkipSegment};
+use streambert_media::stremio::{
+    load_addons, remove_addon, toggle_addon, upsert_addon, AddonHealthResult, ResolvedStream,
+    StremioAddon, StremioClient,
+};
+use streambert_media::subtitles::srt_to_vtt;
+use tokio::sync::OnceCell;
 
 const TMDB_LANGUAGE_KEY: &str = "tmdb_language";
 const DEFAULT_TMDB_LANGUAGE: &str = "en-US";
@@ -95,6 +113,9 @@ pub struct AppState {
     http: RwLock<reqwest::Client>,
     tmdb: RwLock<Option<Arc<TmdbClient>>>,
     anilist: RwLock<AniListClient>,
+    stremio: RwLock<StremioClient>,
+    skip: RwLock<SkipClient>,
+    media_server: OnceCell<Arc<LocalMediaServer>>,
     tmdb_base_url: String,
     anilist_url: String,
     probe_url: String,
@@ -140,6 +161,8 @@ impl AppState {
                 _ => None,
             };
         let anilist_client = AniListClient::new(http.clone(), anilist_url.clone());
+        let stremio_client = StremioClient::new(http.clone());
+        let skip_client = SkipClient::new(http.clone());
 
         Ok(Self {
             storage,
@@ -147,6 +170,9 @@ impl AppState {
             http: RwLock::new(http),
             tmdb: RwLock::new(tmdb_client),
             anilist: RwLock::new(anilist_client),
+            stremio: RwLock::new(stremio_client),
+            skip: RwLock::new(skip_client),
+            media_server: OnceCell::new(),
             tmdb_base_url,
             anilist_url,
             probe_url,
@@ -245,6 +271,9 @@ impl AppState {
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http.clone();
         *self.anilist.write().unwrap_or_else(|e| e.into_inner()) =
             AniListClient::new(new_http.clone(), self.anilist_url.clone());
+        *self.stremio.write().unwrap_or_else(|e| e.into_inner()) =
+            StremioClient::new(new_http.clone());
+        *self.skip.write().unwrap_or_else(|e| e.into_inner()) = SkipClient::new(new_http.clone());
 
         let language = read_tmdb_language(&self.storage)?;
         let rebuilt_tmdb =
@@ -373,10 +402,12 @@ impl AppState {
         let tmdb = self.require_tmdb()?;
         let path = match media_kind {
             MediaKind::Movie => {
-                format!("/movie/{id}?append_to_response=credits,recommendations,videos")
+                format!(
+                    "/movie/{id}?append_to_response=credits,recommendations,videos,external_ids"
+                )
             }
             MediaKind::Tv => {
-                format!("/tv/{id}?append_to_response=credits,recommendations,videos,episode_groups")
+                format!("/tv/{id}?append_to_response=credits,recommendations,videos,episode_groups,external_ids")
             }
         };
 
@@ -449,6 +480,170 @@ impl AppState {
             "/person/{person_id}?append_to_response=combined_credits"
         ))
         .await
+    }
+
+    /// Returns all persisted Stremio addons.
+    pub fn list_stremio_addons(&self) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        load_addons(&self.storage)
+    }
+
+    /// Fetches, validates, and saves a Stremio addon manifest URL.
+    pub async fn add_stremio_addon(
+        &self,
+        url: &str,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let addon = stremio.fetch_manifest(url).await?;
+        upsert_addon(&self.storage, addon)
+    }
+
+    /// Removes an installed Stremio addon by ID.
+    pub fn remove_stremio_addon(
+        &self,
+        addon_id: &str,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        remove_addon(&self.storage, addon_id)
+    }
+
+    /// Toggles whether a Stremio addon is enabled.
+    pub fn toggle_stremio_addon(
+        &self,
+        addon_id: &str,
+        enabled: bool,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        toggle_addon(&self.storage, addon_id, enabled)
+    }
+
+    /// Probes latency and health of an installed Stremio addon manifest endpoint.
+    pub async fn ping_stremio_addon(
+        &self,
+        addon_id: &str,
+    ) -> std::result::Result<AddonHealthResult, MediaError> {
+        let addons = load_addons(&self.storage)?;
+        let addon = addons
+            .into_iter()
+            .find(|a| a.id == addon_id)
+            .ok_or_else(|| MediaError::NotFound(format!("addon not found: {addon_id}")))?;
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(stremio.ping_addon(&addon).await)
+    }
+
+    /// Queries enabled Stremio addons for matching streams for a movie or episode.
+    pub async fn fetch_stremio_streams(
+        &self,
+        media_kind: MediaKind,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> std::result::Result<Vec<ResolvedStream>, MediaError> {
+        let addons = load_addons(&self.storage)?;
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        stremio
+            .fetch_streams(&addons, media_kind, imdb_id, season, episode)
+            .await
+    }
+
+    /// Fetches Intro/Outro/Recap skip segments from TheIntroDB or AniSkip.
+    pub async fn fetch_skip_segments(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        mal_id: Option<u64>,
+        episode_length_secs: Option<u32>,
+    ) -> Vec<SkipSegment> {
+        let skip = self.skip.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(mal) = mal_id {
+            let anime_skips = skip.fetch_aniskip(mal, episode, episode_length_secs).await;
+            if !anime_skips.is_empty() {
+                return anime_skips;
+            }
+        }
+        skip.fetch_introdb(tmdb_id, season, episode).await
+    }
+
+    /// Lazily starts the loopback HTTP 206 media server and registers a local video file.
+    pub async fn register_local_media(
+        &self,
+        file_path: &str,
+    ) -> std::result::Result<RegisteredMedia, MediaError> {
+        let server = self.ensure_media_server().await?;
+        server.register_media_file(&PathBuf::from(file_path))
+    }
+
+    /// Converts SRT/ASS/VTT subtitle text into WebVTT.
+    pub fn convert_subtitle_text(&self, raw: &str) -> String {
+        srt_to_vtt(raw)
+    }
+
+    /// Detects locally installed external media players (MPV and VLC).
+    pub fn detect_external_players(&self) -> Vec<ExternalPlayerInfo> {
+        detect_host_players()
+    }
+
+    /// Launches MPV or VLC cleanly in the background.
+    pub fn launch_external_player(
+        &self,
+        kind: ExternalPlayerKind,
+        target: &str,
+        start_secs: Option<f64>,
+        title: Option<&str>,
+        referer: Option<&str>,
+    ) -> std::result::Result<(), MediaError> {
+        spawn_external_player(kind, target, start_secs, title, referer)
+    }
+
+    /// Reads saved watch progress for a movie or episode.
+    pub fn get_watch_progress(
+        &self,
+        media_kind: MediaKind,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> std::result::Result<Option<WatchProgress>, MediaError> {
+        let key = progress_key(media_kind, tmdb_id, season, episode);
+        read_watch_progress(&self.storage, &key)
+    }
+
+    /// Persists watch progress for resuming playback.
+    pub fn save_watch_progress(
+        &self,
+        media_kind: MediaKind,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> std::result::Result<WatchProgress, MediaError> {
+        let entry = WatchProgress {
+            key: progress_key(media_kind, tmdb_id, season, episode),
+            media_kind,
+            tmdb_id,
+            season,
+            episode,
+            position_secs,
+            duration_secs,
+            updated_at: Utc::now().timestamp(),
+        };
+        write_watch_progress(&self.storage, entry)
+    }
+
+    async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {
+        self.media_server
+            .get_or_try_init(|| async { LocalMediaServer::start().await.map(Arc::new) })
+            .await
     }
 
     fn require_tmdb(&self) -> Result<Arc<TmdbClient>> {

@@ -21,7 +21,7 @@ Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rus
 | :--- | :--- | :--- | :--- |
 | **Plan 1** | Core Catalog & Privacy Engine (`crates/streambert-core`) | Implemented | SQLite WAL storage + scheduled backups, OS Keychain `SecretStore`, RFC 8484 DoH anti-ISP resolver, Explore/Discover query builder & Smart Search classifier, TMDB + AniList clients |
 | **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend + React TypeScript UI for Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH toggle + latency probe, and automated README screenshot tool |
-| **Plan 3** | Streaming & Playback Pipeline | Planned | HTTP 206 Range server, Stremio Addon v1 support, SRT-to-VTT subtitle conversion, IntroSkip integration |
+| **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Loopback HTTP 206 Range media server, Stremio Addon v1 client & settings manager, SRT/ASS-to-WebVTT subtitle conversion, AniSkip & TheIntroDB intro skip, external MPV/VLC launcher, watch progress resume, YouTube trailer modal, and cinema `hls.js` desktop video player |
 | **Plan 4** | Offline Download Manager | Planned | Concurrent download queue with pause/resume and disk quota management |
 | **Plan 5** | Library 2.0 & Cloud Sync | Planned | Watchlists, history tracking, and OAuth PKCE sync integrations |
 | **Plan 6** | Polish & Packaging | Planned | Privacy filter, Picture-in-Picture (PiP), Discord Rich Presence, and cross-platform release packaging |

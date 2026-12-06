@@ -1,0 +1,347 @@
+use std::path::PathBuf;
+
+use serde_json::json;
+use streambert_core::discover::MediaKind;
+use streambert_core::storage::Storage;
+use streambert_media::external::{build_launch_args, ExternalPlayerKind};
+use streambert_media::progress::{
+    get_watch_progress, list_watch_progress, progress_key, save_watch_progress, WatchProgress,
+};
+use streambert_media::server::LocalMediaServer;
+use streambert_media::skip::{SkipClient, SkipKind};
+use streambert_media::stremio::{
+    build_magnet_uri, build_stream_url, detect_stream_quality, load_addons, normalize_addon_url,
+    remove_addon, toggle_addon, upsert_addon, StremioClient,
+};
+use streambert_media::subtitles::{parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[test]
+fn test_srt_and_ass_conversion_shift_and_cue_parsing() {
+    let srt = "\u{FEFF}1\r\n00:00:01,500 --> 00:00:04,250\r\n<i>Hello</i>, world!\r\nSecond line\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nNext cue\r\n";
+    let vtt = srt_to_vtt(srt);
+    assert!(vtt.starts_with("WEBVTT\n\n"));
+    assert!(vtt.contains("00:00:01.500 --> 00:00:04.250"));
+    assert!(vtt.contains("Hello, world!\nSecond line"));
+
+    let shifted = shift_vtt_timestamps(&vtt, -2.0);
+    assert!(shifted.contains("00:00:00.000 --> 00:00:02.250"));
+    assert!(shifted.contains("00:00:03.000 --> 00:00:05.000"));
+
+    let cues = parse_vtt_cues(&shifted);
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].text, "Hello, world!\nSecond line");
+    assert!((cues[1].start_secs - 3.0).abs() < 0.01);
+
+    let ass = "[Script Info]\nTitle: Demo\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:12.50,Default,,0,0,0,,{\\an8}First\\NLine\n";
+    let ass_vtt = srt_to_vtt(ass);
+    let ass_cues = parse_vtt_cues(&ass_vtt);
+    assert_eq!(ass_cues.len(), 1);
+    assert_eq!(ass_cues[0].text, "First\nLine");
+}
+
+#[tokio::test]
+async fn test_stremio_addon_manifest_streams_and_persistence() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/addon/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "org.example.direct",
+            "name": "Example Direct Streams",
+            "version": "1.2.0",
+            "description": "Test addon",
+            "resources": ["stream"],
+            "types": ["movie", "series"]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/addon/stream/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "streams": [
+                {
+                    "name": "P2P",
+                    "title": "Dune Part Two 720p\n🌱 42",
+                    "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                    "sources": ["tracker:udp://tracker.example:80/announce"]
+                },
+                {
+                    "name": "Direct CDN",
+                    "title": "Dune Part Two 1080p",
+                    "url": "https://cdn.example.invalid/dune/master.m3u8",
+                    "behaviorHints": {
+                        "proxyHeaders": {
+                            "request": {
+                                "Referer": "https://cdn.example.invalid/\r\nInjected: bad"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "External",
+                    "title": "4K Browser Watch",
+                    "externalUrl": "https://watch.example.invalid/dune"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let (manifest_url, base_url) = normalize_addon_url(&format!("{}/addon", server.uri())).unwrap();
+    assert_eq!(
+        manifest_url,
+        format!("{}/addon/manifest.json", server.uri())
+    );
+    assert_eq!(base_url, format!("{}/addon", server.uri()));
+    assert_eq!(detect_stream_quality("Movie 2160p WEB-DL"), "4K");
+    assert!(build_stream_url(&base_url, MediaKind::Movie, "bad-id", None, None).is_err());
+
+    let client = StremioClient::new(reqwest::Client::new());
+    let addon = client
+        .fetch_manifest(&format!("{}/addon", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(addon.id, "org.example.direct");
+
+    let storage = Storage::open_in_memory().unwrap();
+    upsert_addon(&storage, addon.clone()).unwrap();
+    assert_eq!(load_addons(&storage).unwrap().len(), 1);
+
+    let streams = client
+        .fetch_streams(
+            &load_addons(&storage).unwrap(),
+            MediaKind::Movie,
+            "tt15239678",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(streams.len(), 3);
+    assert_eq!(streams[0].quality, "1080p");
+    assert!(streams[0].is_hls);
+    assert_eq!(
+        streams[0].headers.get("Referer").map(String::as_str),
+        Some("https://cdn.example.invalid/Injected: bad")
+    );
+    assert_eq!(streams[1].seeds, 42);
+    assert!(streams[1]
+        .magnet_uri
+        .as_deref()
+        .unwrap()
+        .starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+    assert_eq!(
+        streams[2].external_url.as_deref(),
+        Some("https://watch.example.invalid/dune")
+    );
+
+    let ping = client.ping_addon(&addon).await;
+    assert!(ping.ok);
+
+    let toggled = toggle_addon(&storage, &addon.id, false).unwrap();
+    assert!(!toggled[0].enabled);
+    assert!(remove_addon(&storage, &addon.id).unwrap().is_empty());
+    assert!(build_magnet_uri("short", "Bad", &[]).is_none());
+}
+
+#[tokio::test]
+async fn test_skip_client_introdb_and_aniskip() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/media"))
+        .and(query_param("tmdb_id", "209867"))
+        .and(query_param("season", "1"))
+        .and(query_param("episode", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "intro": [{ "start_ms": 15000, "end_ms": 105000 }],
+            "outro": [{ "start_ms": 1300000, "end_ms": 1390000 }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v2/skip-times/52991/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "found": true,
+            "results": [
+                { "skipType": "op", "interval": { "startTime": 12.5, "endTime": 102.5 } },
+                { "skipType": "ed", "interval": { "startTime": 1320.0, "endTime": 1410.0 } }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let skip = SkipClient::with_bases(
+        reqwest::Client::new(),
+        format!("{}/v2", server.uri()),
+        format!("{}/v1", server.uri()),
+    );
+
+    let tv_skips = skip.fetch_introdb(209867, 1, 2).await;
+    assert_eq!(tv_skips.len(), 2);
+    assert_eq!(tv_skips[0].kind, SkipKind::Intro);
+    assert!((tv_skips[0].start_secs - 15.0).abs() < 0.01);
+
+    let anime_skips = skip.fetch_aniskip(52991, 2, Some(1440)).await;
+    assert_eq!(anime_skips.len(), 2);
+    assert_eq!(anime_skips[1].kind, SkipKind::Outro);
+    assert!((anime_skips[1].end_secs - 1410.0).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn test_local_media_server_range_requests_subtitles_and_404() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("sample.mp4");
+    std::fs::write(&video_path, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&video_path).unwrap();
+    assert_eq!(media.mime_type, "video/mp4");
+    assert_eq!(media.size_bytes, 36);
+
+    let client = reqwest::Client::new();
+
+    let full = client.get(&media.url).send().await.unwrap();
+    assert_eq!(full.status().as_u16(), 200);
+    assert_eq!(full.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(
+        full.text().await.unwrap(),
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    );
+
+    let partial = client
+        .get(&media.url)
+        .header("Range", "bytes=10-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status().as_u16(), 206);
+    assert_eq!(
+        partial.headers().get("content-range").unwrap(),
+        "bytes 10-15/36"
+    );
+    assert_eq!(partial.text().await.unwrap(), "ABCDEF");
+
+    let invalid_range = client
+        .get(&media.url)
+        .header("Range", "bytes=999-1000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_range.status().as_u16(), 416);
+
+    let sub = server
+        .register_subtitle_content("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n".to_owned());
+    let sub_resp = client.get(&sub.url).send().await.unwrap();
+    assert_eq!(sub_resp.status().as_u16(), 200);
+    assert!(sub_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/vtt"));
+
+    let missing = client
+        .get(format!("{}/media/nonexistent", server.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 404);
+
+    // Ensure HEAD returns headers cleanly with empty body
+    let addr = server.base_url().replace("http://", "");
+    let mut raw = TcpStream::connect(addr).await.unwrap();
+    let head_req = format!(
+        "HEAD /media/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        media.token
+    );
+    raw.write_all(head_req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    raw.read_to_end(&mut buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&buf);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_str.contains("Content-Length: 36"));
+}
+
+#[test]
+fn test_external_player_args_sanitization_and_watch_progress() {
+    let args = build_launch_args(
+        ExternalPlayerKind::Mpv,
+        "https://cdn.example.invalid/stream.m3u8",
+        Some(125.7),
+        Some("Frieren\r\nInjected"),
+        Some("https://cdn.example.invalid/"),
+    )
+    .unwrap();
+    assert_eq!(
+        args,
+        vec![
+            "--start=125",
+            "--force-media-title=FrierenInjected",
+            "--referrer=https://cdn.example.invalid/",
+            "https://cdn.example.invalid/stream.m3u8",
+        ]
+    );
+
+    assert!(build_launch_args(
+        ExternalPlayerKind::Vlc,
+        "javascript:alert(1)",
+        None,
+        None,
+        None
+    )
+    .is_err());
+
+    let dir = tempdir().unwrap();
+    let bad_ext = dir.path().join("notes.txt");
+    std::fs::write(&bad_ext, "nope").unwrap();
+    assert!(build_launch_args(
+        ExternalPlayerKind::Mpv,
+        &bad_ext.to_string_lossy(),
+        None,
+        None,
+        None
+    )
+    .is_err());
+
+    let missing = PathBuf::from(dir.path()).join("missing.mp4");
+    assert!(build_launch_args(
+        ExternalPlayerKind::Mpv,
+        &missing.to_string_lossy(),
+        None,
+        None,
+        None
+    )
+    .is_err());
+
+    let storage = Storage::open_in_memory().unwrap();
+    let key = progress_key(MediaKind::Tv, 209867, Some(1), Some(3));
+    assert_eq!(key, "tv:209867:s1e3");
+
+    let saved = save_watch_progress(
+        &storage,
+        WatchProgress {
+            key: key.clone(),
+            media_kind: MediaKind::Tv,
+            tmdb_id: 209867,
+            season: Some(1),
+            episode: Some(3),
+            position_secs: 420.5,
+            duration_secs: 1440.0,
+            updated_at: 1_700_000_123,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved.key, key);
+    let loaded = get_watch_progress(&storage, &key).unwrap().unwrap();
+    assert!((loaded.position_secs - 420.5).abs() < 0.01);
+    assert_eq!(list_watch_progress(&storage).unwrap().len(), 1);
+}

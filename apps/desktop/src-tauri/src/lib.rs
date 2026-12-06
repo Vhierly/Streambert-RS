@@ -27,6 +27,19 @@ pub fn run() {
             commands::fetch_media_detail,
             commands::fetch_tv_season,
             commands::fetch_person_credits,
+            commands::list_stremio_addons,
+            commands::add_stremio_addon,
+            commands::remove_stremio_addon,
+            commands::toggle_stremio_addon,
+            commands::ping_stremio_addon,
+            commands::fetch_stremio_streams,
+            commands::fetch_skip_segments,
+            commands::register_local_media,
+            commands::convert_subtitle_text,
+            commands::detect_external_players,
+            commands::launch_external_player,
+            commands::get_watch_progress,
+            commands::save_watch_progress,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

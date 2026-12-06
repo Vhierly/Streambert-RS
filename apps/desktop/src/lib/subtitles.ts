@@ -1,0 +1,135 @@
+import type { SubtitleCue } from "@/types/player";
+
+function parseTimestamp(raw: string): number | null {
+  const clean = raw.trim().replace(",", ".");
+  const parts = clean.split(":");
+  if (parts.length === 2) {
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    return Number.isFinite(mins) && Number.isFinite(secs) ? mins * 60 + secs : null;
+  }
+  if (parts.length === 3) {
+    const hrs = Number(parts[0]);
+    const mins = Number(parts[1]);
+    const secs = Number(parts[2]);
+    return Number.isFinite(hrs) && Number.isFinite(mins) && Number.isFinite(secs)
+      ? hrs * 3600 + mins * 60 + secs
+      : null;
+  }
+  return null;
+}
+
+function formatVttTimestamp(totalSecs: number): string {
+  const clamped = Math.max(0, totalSecs);
+  const totalMs = Math.round(clamped * 1000);
+  const ms = totalMs % 1000;
+  const totalS = Math.floor(totalMs / 1000);
+  const s = totalS % 60;
+  const m = Math.floor(totalS / 60) % 60;
+  const h = Math.floor(totalS / 3600);
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}.${pad(ms, 3)}`;
+}
+
+function stripTags(text: string): string {
+  return text.replace(/<[^>]+>/g, "").trim();
+}
+
+export function srtToVttClient(raw: string): string {
+  const cleaned = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) {
+    return "WEBVTT\n\n";
+  }
+  if (cleaned.startsWith("WEBVTT")) {
+    return `${cleaned}\n`;
+  }
+
+  const out: string[] = ["WEBVTT", ""];
+  for (const block of cleaned.split(/\n{2,}/)) {
+    const lines = block.split("\n").map((l) => l.trimEnd());
+    const timingIdx = lines[0]?.includes("-->")
+      ? 0
+      : lines[1]?.includes("-->")
+        ? 1
+        : -1;
+    if (timingIdx < 0) {
+      continue;
+    }
+    const [leftRaw, rightRaw = ""] = lines[timingIdx].split("-->");
+    const [endRaw, ...rest] = rightRaw.trim().split(/\s+/);
+    const startNorm = (leftRaw ?? "").trim().replace(",", ".");
+    const endNorm = (endRaw ?? "").trim().replace(",", ".");
+    out.push(rest.length ? `${startNorm} --> ${endNorm} ${rest.join(" ")}` : `${startNorm} --> ${endNorm}`);
+    const body = lines
+      .slice(timingIdx + 1)
+      .map((l) => stripTags(l))
+      .filter(Boolean)
+      .join("\n");
+    if (body) {
+      out.push(body);
+    }
+    out.push("");
+  }
+  return out.join("\n");
+}
+
+export function parseVttCues(vtt: string): SubtitleCue[] {
+  const cleaned = vtt.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const cues: SubtitleCue[] = [];
+
+  for (const block of cleaned.split(/\n{2,}/)) {
+    const lines = block.split("\n");
+    const first = lines[0]?.trim() ?? "";
+    if (!first || first.startsWith("WEBVTT") || first.startsWith("NOTE") || first.startsWith("STYLE")) {
+      continue;
+    }
+    const timingIdx = lines.findIndex((l) => l.includes("-->"));
+    if (timingIdx < 0) {
+      continue;
+    }
+    const [leftRaw, rightRaw = ""] = lines[timingIdx].split("-->");
+    const startSecs = parseTimestamp(leftRaw ?? "");
+    const endToken = rightRaw.trim().split(/\s+/)[0] ?? "";
+    const endSecs = parseTimestamp(endToken);
+    if (startSecs === null || endSecs === null || endSecs < startSecs) {
+      continue;
+    }
+    const text = lines
+      .slice(timingIdx + 1)
+      .map((l) => stripTags(l))
+      .filter(Boolean)
+      .join("\n");
+    if (!text) {
+      continue;
+    }
+    cues.push({ startSecs, endSecs, text });
+  }
+
+  cues.sort((a, b) => a.startSecs - b.startSecs);
+  return cues;
+}
+
+export function shiftVttClient(vtt: string, offsetSecs: number): string {
+  if (Math.abs(offsetSecs) < 0.001) {
+    return vtt;
+  }
+  return vtt
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("-->")) {
+        return line;
+      }
+      const [leftRaw, rightRaw = ""] = line.split("-->");
+      const start = parseTimestamp(leftRaw ?? "");
+      const [endToken, ...rest] = rightRaw.trim().split(/\s+/);
+      const end = parseTimestamp(endToken ?? "");
+      if (start === null || end === null) {
+        return line;
+      }
+      const nextStart = Math.max(0, start + offsetSecs);
+      const nextEnd = Math.max(nextStart, end + offsetSecs);
+      const base = `${formatVttTimestamp(nextStart)} --> ${formatVttTimestamp(nextEnd)}`;
+      return rest.length ? `${base} ${rest.join(" ")}` : base;
+    })
+    .join("\n");
+}

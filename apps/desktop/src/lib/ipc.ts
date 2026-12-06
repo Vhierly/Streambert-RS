@@ -15,6 +15,17 @@ import type {
   SmartSearchResponse,
   TvSeasonDetail,
 } from "../types/catalog";
+import type {
+  AddonHealthResult,
+  ExternalPlayerInfo,
+  ExternalPlayerKind,
+  RegisteredMedia,
+  ResolvedStream,
+  SkipSegment,
+  StremioAddon,
+  WatchProgress,
+} from "../types/player";
+import { srtToVttClient } from "./subtitles";
 import {
   DEMO_ALL_MEDIA,
   DEMO_ANIME,
@@ -39,6 +50,8 @@ interface DemoRuntimeState {
   hasTmdbToken: boolean;
   tmdbLanguage: string;
   doh: DohSettings;
+  addons: StremioAddon[];
+  watchProgress: Record<string, WatchProgress>;
 }
 
 function hasDemoQueryFlag(): boolean {
@@ -66,6 +79,8 @@ function createInitialDemoState(): DemoRuntimeState {
       provider: "cloudflare",
       custom_url: "",
     },
+    addons: [],
+    watchProgress: {},
   };
 }
 
@@ -696,8 +711,8 @@ export const api = {
       const kindPath = mediaKind === "Movie" ? "movie" : "tv";
       const append =
         mediaKind === "Movie"
-          ? "credits,recommendations,videos"
-          : "credits,recommendations,videos,episode_groups";
+          ? "credits,recommendations,videos,external_ids"
+          : "credits,recommendations,videos,episode_groups,external_ids";
       const raw = await proxyTmdbGet<MediaItem>(
         `/${kindPath}/${id}?append_to_response=${append}`,
       );
@@ -787,5 +802,228 @@ export const api = {
       throw new Error(`Demo person not found: #${personId}`);
     }
     return person;
+  },
+
+  async listStremioAddons(): Promise<StremioAddon[]> {
+    if (!isDemoMode()) {
+      return invoke<StremioAddon[]>("list_stremio_addons", {});
+    }
+    return [...demoState.addons];
+  },
+
+  async addStremioAddon(url: string): Promise<StremioAddon[]> {
+    if (!isDemoMode()) {
+      return invoke<StremioAddon[]>("add_stremio_addon", { url });
+    }
+    const trimmed = url.trim().replace(/^stremio:\/\//i, "https://");
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    const manifestPath = cleanPath.endsWith("/manifest.json")
+      ? cleanPath
+      : `${cleanPath}/manifest.json`;
+    const manifestUrl = `${parsed.origin}${manifestPath}`;
+    const baseUrl = `${parsed.origin}${manifestPath.slice(0, -"/manifest.json".length)}`;
+    const id = `demo.${parsed.hostname}`;
+    const addon: StremioAddon = {
+      id,
+      name: `${parsed.hostname} (Addon)`,
+      version: "1.0.0",
+      description: "Configured Stremio v1 stream addon.",
+      logo: null,
+      manifest_url: manifestUrl,
+      base_url: baseUrl,
+      types: ["movie", "series"],
+      enabled: true,
+    };
+    const next = demoState.addons.filter((a) => a.id !== id);
+    next.push(addon);
+    demoState.addons = next;
+    return [...demoState.addons];
+  },
+
+  async removeStremioAddon(addonId: string): Promise<StremioAddon[]> {
+    if (!isDemoMode()) {
+      return invoke<StremioAddon[]>("remove_stremio_addon", { addonId });
+    }
+    demoState.addons = demoState.addons.filter((a) => a.id !== addonId);
+    return [...demoState.addons];
+  },
+
+  async toggleStremioAddon(addonId: string, enabled: boolean): Promise<StremioAddon[]> {
+    if (!isDemoMode()) {
+      return invoke<StremioAddon[]>("toggle_stremio_addon", { addonId, enabled });
+    }
+    demoState.addons = demoState.addons.map((a) =>
+      a.id === addonId ? { ...a, enabled } : a,
+    );
+    return [...demoState.addons];
+  },
+
+  async pingStremioAddon(addonId: string): Promise<AddonHealthResult> {
+    if (!isDemoMode()) {
+      return invoke<AddonHealthResult>("ping_stremio_addon", { addonId });
+    }
+    return { addon_id: addonId, ok: true, latency_ms: 19, error: null };
+  },
+
+  async fetchStremioStreams(
+    mediaKind: MediaKind,
+    imdbId: string,
+    season?: number,
+    episode?: number,
+  ): Promise<ResolvedStream[]> {
+    if (!isDemoMode()) {
+      return invoke<ResolvedStream[]>("fetch_stremio_streams", {
+        mediaKind,
+        imdbId,
+        season: season ?? null,
+        episode: episode ?? null,
+      });
+    }
+    const enabled = demoState.addons.filter((a) => a.enabled);
+    if (enabled.length === 0) {
+      return [];
+    }
+    return enabled.map((addon, idx) => ({
+      id: `${addon.id}:${idx}`,
+      addon_id: addon.id,
+      addon_name: addon.name,
+      title:
+        mediaKind === "Tv"
+          ? `${imdbId} S${season ?? 1}E${episode ?? 1} 1080p`
+          : `${imdbId} 1080p Direct`,
+      description: "Demo stream resolved via Stremio Addon Protocol v1",
+      quality: "1080p",
+      url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      external_url: null,
+      info_hash: null,
+      magnet_uri: null,
+      headers: {},
+      is_hls: false,
+      seeds: 0,
+      score: 1030,
+    }));
+  },
+
+  async fetchSkipSegments(
+    tmdbId: number,
+    season: number,
+    episode: number,
+    malId?: number | null,
+    episodeLengthSecs?: number | null,
+  ): Promise<SkipSegment[]> {
+    if (!isDemoMode()) {
+      return invoke<SkipSegment[]>("fetch_skip_segments", {
+        tmdbId,
+        season,
+        episode,
+        malId: malId ?? null,
+        episodeLengthSecs: episodeLengthSecs ?? null,
+      });
+    }
+    if (isLiveProxyMode()) {
+      return [];
+    }
+    return [
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+      { kind: "outro", start_secs: 1320, end_secs: 1410 },
+    ];
+  },
+
+  async registerLocalMedia(filePath: string): Promise<RegisteredMedia> {
+    if (!isDemoMode()) {
+      return invoke<RegisteredMedia>("register_local_media", { filePath });
+    }
+    throw new Error("Local path streaming requires the desktop Tauri runtime. Use the file picker instead.");
+  },
+
+  async convertSubtitleText(raw: string): Promise<string> {
+    if (!isDemoMode()) {
+      return invoke<string>("convert_subtitle_text", { raw });
+    }
+    return srtToVttClient(raw);
+  },
+
+  async detectExternalPlayers(): Promise<ExternalPlayerInfo[]> {
+    if (!isDemoMode()) {
+      return invoke<ExternalPlayerInfo[]>("detect_external_players", {});
+    }
+    return [];
+  },
+
+  async launchExternalPlayer(
+    kind: ExternalPlayerKind,
+    target: string,
+    startSecs?: number | null,
+    title?: string | null,
+    referer?: string | null,
+  ): Promise<void> {
+    if (!isDemoMode()) {
+      await invoke<void>("launch_external_player", {
+        kind,
+        target,
+        startSecs: startSecs ?? null,
+        title: title ?? null,
+        referer: referer ?? null,
+      });
+    }
+  },
+
+  async getWatchProgress(
+    mediaKind: MediaKind,
+    tmdbId: number,
+    season?: number,
+    episode?: number,
+  ): Promise<WatchProgress | null> {
+    if (!isDemoMode()) {
+      return invoke<WatchProgress | null>("get_watch_progress", {
+        mediaKind,
+        tmdbId,
+        season: season ?? null,
+        episode: episode ?? null,
+      });
+    }
+    const key =
+      mediaKind === "Movie"
+        ? `movie:${tmdbId}`
+        : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
+    return demoState.watchProgress[key] ?? null;
+  },
+
+  async saveWatchProgress(
+    mediaKind: MediaKind,
+    tmdbId: number,
+    season: number | undefined,
+    episode: number | undefined,
+    positionSecs: number,
+    durationSecs: number,
+  ): Promise<WatchProgress> {
+    if (!isDemoMode()) {
+      return invoke<WatchProgress>("save_watch_progress", {
+        mediaKind,
+        tmdbId,
+        season: season ?? null,
+        episode: episode ?? null,
+        positionSecs,
+        durationSecs,
+      });
+    }
+    const key =
+      mediaKind === "Movie"
+        ? `movie:${tmdbId}`
+        : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
+    const entry: WatchProgress = {
+      key,
+      media_kind: mediaKind,
+      tmdb_id: tmdbId,
+      season: mediaKind === "Tv" ? (season ?? 1) : null,
+      episode: mediaKind === "Tv" ? (episode ?? 1) : null,
+      position_secs: positionSecs,
+      duration_secs: durationSecs,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    demoState.watchProgress[key] = entry;
+    return entry;
   },
 };

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, X } from "lucide-react";
+import { ArrowLeft, Film, Play, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
+import { StreamSourceModal } from "@/components/StreamSourceModal";
+import { TrailerModal } from "@/components/TrailerModal";
+import { VideoPlayerModal } from "@/components/VideoPlayerModal";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -9,8 +12,14 @@ import {
   resolveMediaImageUrl,
   type MediaItem,
   type MediaKind,
+  type TvEpisode,
   type TvSeasonDetail,
 } from "@/types/catalog";
+import type {
+  ExternalPlayerInfo,
+  PlaybackSession,
+  WatchProgress,
+} from "@/types/player";
 
 interface DetailPageProps {
   item: MediaItem;
@@ -77,6 +86,17 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const [modalPersonLoading, setModalPersonLoading] = useState(false);
   const [modalPersonError, setModalPersonError] = useState<string | null>(null);
 
+  const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
+  const [movieProgress, setMovieProgress] = useState<WatchProgress | null>(null);
+  const [sourcePickerTarget, setSourcePickerTarget] = useState<{
+    season?: number;
+    episode?: number;
+    subtitleLabel?: string;
+    durationHintSecs?: number | null;
+  } | null>(null);
+  const [playbackSession, setPlaybackSession] = useState<PlaybackSession | null>(null);
+  const [trailerOpen, setTrailerOpen] = useState(false);
+
   const detailReqRef = useRef(0);
   const seasonReqRef = useRef(0);
   const personReqRef = useRef(0);
@@ -93,6 +113,30 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     setSeasonError(null);
     setModalPerson(null);
     setModalPersonDetail(null);
+    setSourcePickerTarget(null);
+    setPlaybackSession(null);
+    setTrailerOpen(false);
+    setMovieProgress(null);
+
+    api
+      .detectExternalPlayers()
+      .then((players) => {
+        if (active) {
+          setExternalPlayers(players);
+        }
+      })
+      .catch(() => {});
+
+    if (!isPerson && mediaKind === "Movie") {
+      api
+        .getWatchProgress("Movie", item.id)
+        .then((saved) => {
+          if (active) {
+            setMovieProgress(saved);
+          }
+        })
+        .catch(() => {});
+    }
 
     async function load() {
       try {
@@ -297,6 +341,47 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const modalBio =
     (modalPersonDetail?.biography as string | undefined) || modalPersonDetail?.overview;
 
+  const externalIds = (active.external_ids ?? {}) as { imdb_id?: string | null };
+  const imdbId = externalIds.imdb_id ?? null;
+
+  const videosObj = (active.videos ?? {}) as {
+    results?: Array<{ key?: string; site?: string; type?: string; official?: boolean }>;
+  };
+  const youtubeVideos = Array.isArray(videosObj.results)
+    ? videosObj.results.filter((v) => v.site === "YouTube" && Boolean(v.key))
+    : [];
+  const bestTrailer =
+    youtubeVideos.find((v) => v.type === "Trailer" && v.official) ??
+    youtubeVideos.find((v) => v.type === "Trailer") ??
+    youtubeVideos.find((v) => v.type === "Teaser") ??
+    youtubeVideos[0];
+  const trailerKey = bestTrailer?.key ?? null;
+
+  const firstEpisode: TvEpisode | undefined = seasonDetail?.episodes?.[0];
+  const nextEpisodeAfterActive: TvEpisode | undefined =
+    mediaKind === "Tv" && playbackSession?.episode && seasonDetail?.episodes
+      ? seasonDetail.episodes.find((ep) => ep.episode_number === playbackSession.episode! + 1)
+      : undefined;
+
+  function openWatchPicker(ep?: TvEpisode) {
+    if (mediaKind === "Movie") {
+      setSourcePickerTarget({
+        durationHintSecs:
+          typeof active.runtime === "number" && active.runtime > 0 ? active.runtime * 60 : null,
+      });
+      return;
+    }
+    const targetEp = ep ?? firstEpisode;
+    const epSeason = targetEp?.season_number ?? selectedSeason;
+    const epNum = targetEp?.episode_number ?? 1;
+    setSourcePickerTarget({
+      season: epSeason,
+      episode: epNum,
+      subtitleLabel: targetEp ? `S${epSeason} E${epNum} — ${targetEp.name}` : `S${epSeason} E${epNum}`,
+      durationHintSecs: targetEp?.runtime ? targetEp.runtime * 60 : null,
+    });
+  }
+
   const metaFacts: string[] = [];
   if (year) {
     metaFacts.push(year);
@@ -373,18 +458,36 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
               </p>
             ) : null}
 
-            {mediaKind === "Tv" && seasons.length > 0 ? (
-              <div className="pt-1">
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Button variant="primary" onClick={() => openWatchPicker()}>
+                <Play size={15} aria-hidden="true" />
+                <span>
+                  {mediaKind === "Movie"
+                    ? movieProgress && movieProgress.position_secs > 10
+                      ? "Resume Movie"
+                      : "Watch Movie"
+                    : `Watch S${selectedSeason} E${firstEpisode?.episode_number ?? 1}`}
+                </span>
+              </Button>
+
+              {mediaKind === "Tv" && seasons.length > 0 ? (
                 <Button
-                  variant="primary"
+                  variant="secondary"
                   onClick={() =>
                     episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" })
                   }
                 >
                   Browse episodes
                 </Button>
-              </div>
-            ) : null}
+              ) : null}
+
+              {trailerKey ? (
+                <Button variant="ghost" onClick={() => setTrailerOpen(true)}>
+                  <Film size={15} aria-hidden="true" />
+                  <span>Trailer</span>
+                </Button>
+              ) : null}
+            </div>
           </div>
         </div>
       </section>
@@ -476,16 +579,25 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                 {seasonDetail.episodes.map((ep) => {
                   const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
                   return (
-                    <article key={ep.id} className="flex flex-col gap-3">
-                      <div className="aspect-video w-full overflow-hidden rounded-[4px] bg-surface">
+                    <article key={ep.id} className="group flex flex-col gap-3">
+                      <button
+                        type="button"
+                        aria-label={`Play episode ${ep.episode_number}: ${ep.name}`}
+                        onClick={() => openWatchPicker(ep)}
+                        className="relative aspect-video w-full overflow-hidden rounded-[4px] bg-surface text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                      >
                         {stillUrl ? (
                           <img
                             src={stillUrl}
                             alt={ep.name}
-                            className="h-full w-full object-cover"
+                            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
                           />
                         ) : null}
-                      </div>
+                        <span className="absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-[4px] bg-void/85 px-2.5 py-1 text-[12px] font-medium text-ink opacity-90 transition-colors group-hover:bg-brass group-hover:text-void">
+                          <Play size={12} aria-hidden="true" />
+                          <span>Watch</span>
+                        </span>
+                      </button>
                       <div className="flex items-baseline justify-between gap-3">
                         <h3 className="font-display text-[15px] font-semibold text-ink">
                           <span className="mr-2 text-brass tabular-nums">
@@ -638,6 +750,50 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
           )}
         </DialogContent>
       </Dialog>
+
+      <StreamSourceModal
+        open={sourcePickerTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) {
+            setSourcePickerTarget(null);
+          }
+        }}
+        title={title}
+        subtitleLabel={sourcePickerTarget?.subtitleLabel}
+        mediaKind={mediaKind}
+        tmdbId={active.id}
+        season={sourcePickerTarget?.season}
+        episode={sourcePickerTarget?.episode}
+        isAnime={Boolean(active.is_anime)}
+        imdbId={imdbId}
+        durationHintSecs={sourcePickerTarget?.durationHintSecs}
+        externalPlayers={externalPlayers}
+        onPlayStream={(session) => setPlaybackSession(session)}
+      />
+
+      <TrailerModal
+        open={trailerOpen}
+        onOpenChange={setTrailerOpen}
+        title={title}
+        youtubeKey={trailerKey}
+      />
+
+      {playbackSession ? (
+        <VideoPlayerModal
+          session={playbackSession}
+          externalPlayers={externalPlayers}
+          hasNextEpisode={Boolean(nextEpisodeAfterActive)}
+          onNextEpisode={
+            nextEpisodeAfterActive
+              ? () => {
+                  setPlaybackSession(null);
+                  openWatchPicker(nextEpisodeAfterActive);
+                }
+              : undefined
+          }
+          onClose={() => setPlaybackSession(null)}
+        />
+      ) : null}
     </div>
   );
 }

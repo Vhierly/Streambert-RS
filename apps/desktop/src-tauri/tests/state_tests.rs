@@ -217,7 +217,7 @@ async fn test_home_discover_search_and_anime_detail_via_wiremock() {
         .and(path("/tv/1429"))
         .and(query_param(
             "append_to_response",
-            "credits,recommendations,videos,episode_groups",
+            "credits,recommendations,videos,episode_groups,external_ids",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 1429,
@@ -295,7 +295,7 @@ async fn test_home_discover_search_and_anime_detail_via_wiremock() {
         .and(path("/movie/555"))
         .and(query_param(
             "append_to_response",
-            "credits,recommendations,videos",
+            "credits,recommendations,videos,external_ids",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 555,
@@ -311,7 +311,7 @@ async fn test_home_discover_search_and_anime_detail_via_wiremock() {
         .and(path("/tv/2000"))
         .and(query_param(
             "append_to_response",
-            "credits,recommendations,videos,episode_groups",
+            "credits,recommendations,videos,episode_groups,external_ids",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 2000,
@@ -412,4 +412,94 @@ async fn test_home_discover_search_and_anime_detail_via_wiremock() {
 
     let person = state.fetch_person_credits(99).await.unwrap();
     assert_eq!(person["name"], "Yuki Kaji");
+}
+
+#[tokio::test]
+async fn test_media_player_state_addons_local_server_and_progress() {
+    let addon_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "org.streambert.testaddon",
+            "name": "Test Direct Addon",
+            "version": "1.0.0",
+            "resources": ["stream"],
+            "types": ["movie", "series"]
+        })))
+        .mount(&addon_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/stream/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "streams": [
+                {
+                    "name": "Direct",
+                    "title": "Dune Part Two 1080p",
+                    "url": "https://cdn.example.invalid/dune.m3u8"
+                }
+            ]
+        })))
+        .mount(&addon_server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::default()),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+
+    let addons = state.add_stremio_addon(&addon_server.uri()).await.unwrap();
+    assert_eq!(addons.len(), 1);
+    assert_eq!(state.list_stremio_addons().unwrap().len(), 1);
+
+    let streams = state
+        .fetch_stremio_streams(MediaKind::Movie, "tt15239678", None, None)
+        .await
+        .unwrap();
+    assert_eq!(streams.len(), 1);
+    assert!(streams[0].is_hls);
+
+    let ping = state
+        .ping_stremio_addon("org.streambert.testaddon")
+        .await
+        .unwrap();
+    assert!(ping.ok);
+
+    let vtt = state.convert_subtitle_text("1\n00:00:01,000 --> 00:00:02,000\nLine\n");
+    assert!(vtt.contains("00:00:01.000 --> 00:00:02.000"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_mp4 = dir.path().join("clip.mp4");
+    std::fs::write(&sample_mp4, b"0123456789").unwrap();
+    let reg = state
+        .register_local_media(&sample_mp4.to_string_lossy())
+        .await
+        .unwrap();
+    let resp = reqwest::get(&reg.url).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), "0123456789");
+
+    state
+        .save_watch_progress(MediaKind::Movie, 693134, None, None, 315.0, 9960.0)
+        .unwrap();
+    let loaded = state
+        .get_watch_progress(MediaKind::Movie, 693134, None, None)
+        .unwrap()
+        .unwrap();
+    assert!((loaded.position_secs - 315.0).abs() < 0.01);
+
+    assert!(
+        !state
+            .toggle_stremio_addon("org.streambert.testaddon", false)
+            .unwrap()[0]
+            .enabled
+    );
+    assert!(state
+        .remove_stremio_addon("org.streambert.testaddon")
+        .unwrap()
+        .is_empty());
 }

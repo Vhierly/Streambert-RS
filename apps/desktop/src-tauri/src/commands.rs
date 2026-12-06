@@ -2,6 +2,11 @@ use chrono::Utc;
 use serde_json::Value;
 use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
 use streambert_core::doh::DohSettings;
+use streambert_media::external::{ExternalPlayerInfo, ExternalPlayerKind};
+use streambert_media::progress::WatchProgress;
+use streambert_media::server::RegisteredMedia;
+use streambert_media::skip::SkipSegment;
+use streambert_media::stremio::{AddonHealthResult, ResolvedStream, StremioAddon};
 use tauri::State;
 
 use crate::state::{
@@ -132,5 +137,170 @@ pub async fn fetch_person_credits(
     state
         .fetch_person_credits(person_id)
         .await
+        .map_err(|e| e.to_string())
+}
+
+/// Lists installed Stremio addon manifests.
+#[tauri::command]
+pub fn list_stremio_addons(state: State<'_, AppState>) -> Result<Vec<StremioAddon>, String> {
+    state.list_stremio_addons().map_err(|e| e.to_string())
+}
+
+/// Validates and installs a Stremio addon manifest URL.
+#[tauri::command]
+pub async fn add_stremio_addon(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Vec<StremioAddon>, String> {
+    state
+        .add_stremio_addon(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Removes an installed Stremio addon by ID.
+#[tauri::command]
+pub fn remove_stremio_addon(
+    state: State<'_, AppState>,
+    addon_id: String,
+) -> Result<Vec<StremioAddon>, String> {
+    state
+        .remove_stremio_addon(&addon_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Enables or disables an installed Stremio addon.
+#[tauri::command]
+pub fn toggle_stremio_addon(
+    state: State<'_, AppState>,
+    addon_id: String,
+    enabled: bool,
+) -> Result<Vec<StremioAddon>, String> {
+    state
+        .toggle_stremio_addon(&addon_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+/// Pings an installed Stremio addon manifest endpoint.
+#[tauri::command]
+pub async fn ping_stremio_addon(
+    state: State<'_, AppState>,
+    addon_id: String,
+) -> Result<AddonHealthResult, String> {
+    state
+        .ping_stremio_addon(&addon_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Queries enabled Stremio addons for stream candidates matching an IMDb ID.
+#[tauri::command]
+pub async fn fetch_stremio_streams(
+    state: State<'_, AppState>,
+    media_kind: MediaKind,
+    imdb_id: String,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<Vec<ResolvedStream>, String> {
+    state
+        .fetch_stremio_streams(media_kind, &imdb_id, season, episode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Fetches Intro/Outro/Recap timestamps from AniSkip or TheIntroDB.
+#[tauri::command]
+pub async fn fetch_skip_segments(
+    state: State<'_, AppState>,
+    tmdb_id: u64,
+    season: u32,
+    episode: u32,
+    mal_id: Option<u64>,
+    episode_length_secs: Option<u32>,
+) -> Result<Vec<SkipSegment>, String> {
+    Ok(state
+        .fetch_skip_segments(tmdb_id, season, episode, mal_id, episode_length_secs)
+        .await)
+}
+
+/// Registers a local video file with the loopback HTTP 206 server.
+#[tauri::command]
+pub async fn register_local_media(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<RegisteredMedia, String> {
+    state
+        .register_local_media(&file_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Converts raw SRT, ASS, or VTT subtitle text into WebVTT.
+#[tauri::command]
+pub fn convert_subtitle_text(state: State<'_, AppState>, raw: String) -> String {
+    state.convert_subtitle_text(&raw)
+}
+
+/// Detects installed MPV and VLC binaries on the host machine.
+#[tauri::command]
+pub fn detect_external_players(state: State<'_, AppState>) -> Vec<ExternalPlayerInfo> {
+    state.detect_external_players()
+}
+
+/// Launches MPV or VLC with validated URL/file and optional resume time.
+#[tauri::command]
+pub fn launch_external_player(
+    state: State<'_, AppState>,
+    kind: ExternalPlayerKind,
+    target: String,
+    start_secs: Option<f64>,
+    title: Option<String>,
+    referer: Option<String>,
+) -> Result<(), String> {
+    state
+        .launch_external_player(
+            kind,
+            &target,
+            start_secs,
+            title.as_deref(),
+            referer.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Reads saved playback position for resuming a movie or episode.
+#[tauri::command]
+pub fn get_watch_progress(
+    state: State<'_, AppState>,
+    media_kind: MediaKind,
+    tmdb_id: u64,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<Option<WatchProgress>, String> {
+    state
+        .get_watch_progress(media_kind, tmdb_id, season, episode)
+        .map_err(|e| e.to_string())
+}
+
+/// Saves playback position for a movie or episode.
+#[tauri::command]
+pub fn save_watch_progress(
+    state: State<'_, AppState>,
+    media_kind: MediaKind,
+    tmdb_id: u64,
+    season: Option<u32>,
+    episode: Option<u32>,
+    position_secs: f64,
+    duration_secs: f64,
+) -> Result<WatchProgress, String> {
+    state
+        .save_watch_progress(
+            media_kind,
+            tmdb_id,
+            season,
+            episode,
+            position_secs,
+            duration_secs,
+        )
         .map_err(|e| e.to_string())
 }

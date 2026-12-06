@@ -1,3 +1,7 @@
 [workspace]
-members = ["crates/streambert-core", "apps/desktop/src-tauri"]
+members = [
+    "crates/streambert-core",
+    "crates/streambert-media",
+    "apps/desktop/src-tauri",
+]
 resolver = "2"

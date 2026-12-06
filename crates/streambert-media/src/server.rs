@@ -1,0 +1,411 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::error::{MediaError, Result};
+
+const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "m3u8",
+];
+const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Registered local video asset served on `127.0.0.1` via opaque token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisteredMedia {
+    pub token: String,
+    pub url: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+/// Registered in-memory WebVTT track served on `127.0.0.1` via opaque token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisteredSubtitle {
+    pub token: String,
+    pub url: String,
+}
+
+#[derive(Default)]
+struct ServerRegistry {
+    media_files: RwLock<HashMap<String, PathBuf>>,
+    subtitles: RwLock<HashMap<String, String>>,
+}
+
+/// Ephemeral loopback HTTP/1.1 Range (`206 Partial Content`) server for local media and WebVTT.
+pub struct LocalMediaServer {
+    addr: SocketAddr,
+    registry: Arc<ServerRegistry>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for LocalMediaServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LocalMediaServer {
+    /// Starts the local media server bound to an ephemeral `127.0.0.1:0` port.
+    pub async fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let registry = Arc::new(ServerRegistry::default());
+        let task_registry = Arc::clone(&registry);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let conn_registry = Arc::clone(&task_registry);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, conn_registry).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            addr,
+            registry,
+            task,
+        })
+    }
+
+    /// Returns the base origin URL (`http://127.0.0.1:<port>`).
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// Validates an existing local media file and issues a token URL (`/media/{token}`).
+    pub fn register_media_file(&self, path: &Path) -> Result<RegisteredMedia> {
+        if !path.is_file() {
+            return Err(MediaError::NotFound(format!(
+                "local media file not found: {}",
+                path.display()
+            )));
+        }
+        let mime_type = mime_for_media_path(path)?;
+        let metadata = std::fs::metadata(path)?;
+        let size_bytes = metadata.len();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .to_owned();
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let token = Uuid::new_v4().simple().to_string();
+
+        self.registry
+            .media_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), canonical);
+
+        Ok(RegisteredMedia {
+            url: format!("{}/media/{token}", self.base_url()),
+            token,
+            file_name,
+            mime_type: mime_type.to_owned(),
+            size_bytes,
+        })
+    }
+
+    /// Registers a converted WebVTT payload and returns a token URL (`/subtitles/{token}.vtt`).
+    pub fn register_subtitle_content(&self, vtt: String) -> RegisteredSubtitle {
+        let token = Uuid::new_v4().simple().to_string();
+        self.registry
+            .subtitles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), vtt);
+        RegisteredSubtitle {
+            url: format!("{}/subtitles/{token}.vtt", self.base_url()),
+            token,
+        }
+    }
+}
+
+/// Validates allowed media extensions and resolves MIME content-type.
+pub fn mime_for_media_path(path: &Path) -> Result<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if !ALLOWED_MEDIA_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(MediaError::UnsupportedFormat(format!(
+            "unsupported media extension: .{ext}"
+        )));
+    }
+
+    Ok(match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ts" | "m2ts" => "video/mp2t",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        _ => "application/octet-stream",
+    })
+}
+
+async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>) -> Result<()> {
+    let mut header_buf = Vec::with_capacity(1024);
+    let mut temp = [0u8; 1024];
+
+    let header_end = loop {
+        let read = stream.read(&mut temp).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        header_buf.extend_from_slice(&temp[..read]);
+        if let Some(pos) = find_header_end(&header_buf) {
+            break pos;
+        }
+        if header_buf.len() > MAX_REQUEST_HEADER_BYTES {
+            write_simple_response(&mut stream, 431, "Request Header Fields Too Large", b"").await?;
+            return Ok(());
+        }
+    };
+
+    let raw_head = String::from_utf8_lossy(&header_buf[..header_end]);
+    let mut lines = raw_head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await?;
+        return Ok(());
+    }
+
+    if method != "GET" && method != "HEAD" {
+        write_simple_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            b"Method Not Allowed",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut range_header: Option<String> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(val.trim().to_owned());
+            }
+        }
+    }
+
+    if let Some(token) = path.strip_prefix("/media/") {
+        serve_media(
+            &mut stream,
+            &registry,
+            token,
+            method == "HEAD",
+            range_header.as_deref(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
+        if let Some(token) = sub_rest.strip_suffix(".vtt") {
+            serve_subtitle(&mut stream, &registry, token, method == "HEAD").await?;
+            return Ok(());
+        }
+    }
+
+    write_simple_response(&mut stream, 404, "Not Found", b"Not Found").await?;
+    Ok(())
+}
+
+async fn serve_media(
+    stream: &mut TcpStream,
+    registry: &ServerRegistry,
+    token: &str,
+    head_only: bool,
+    range_header: Option<&str>,
+) -> Result<()> {
+    let path_opt = registry
+        .media_files
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned();
+
+    let Some(file_path) = path_opt else {
+        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        return Ok(());
+    };
+
+    let Ok(mime) = mime_for_media_path(&file_path) else {
+        write_simple_response(stream, 415, "Unsupported Media Type", b"").await?;
+        return Ok(());
+    };
+
+    let mut file = match File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+            return Ok(());
+        }
+    };
+    let size = file.metadata().await?.len();
+
+    if size == 0 {
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        return Ok(());
+    }
+
+    if let Some(raw_range) = range_header {
+        let Some((start, end)) = parse_byte_range(raw_range, size) else {
+            let headers = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            return Ok(());
+        };
+        let chunk_len = end - start + 1;
+        let headers = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        if !head_only {
+            file.seek(SeekFrom::Start(start)).await?;
+            stream_file_range(stream, &mut file, chunk_len).await?;
+        }
+        return Ok(());
+    }
+
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    if !head_only {
+        stream_file_range(stream, &mut file, size).await?;
+    }
+    Ok(())
+}
+
+async fn serve_subtitle(
+    stream: &mut TcpStream,
+    registry: &ServerRegistry,
+    token: &str,
+    head_only: bool,
+) -> Result<()> {
+    let vtt_opt = registry
+        .subtitles
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned();
+    let Some(vtt) = vtt_opt else {
+        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        return Ok(());
+    };
+    let body = vtt.into_bytes();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(&body).await?;
+    }
+    Ok(())
+}
+
+async fn stream_file_range(
+    stream: &mut TcpStream,
+    file: &mut File,
+    mut remaining: u64,
+) -> Result<()> {
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = file.read(&mut buf[..to_read]).await?;
+        if read == 0 {
+            break;
+        }
+        stream.write_all(&buf[..read]).await?;
+        remaining -= read as u64;
+    }
+    Ok(())
+}
+
+async fn write_simple_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+) -> Result<()> {
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_byte_range(header: &str, total_size: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first_range = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first_range.split_once('-')?;
+
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 || total_size == 0 {
+            return None;
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Some((start, total_size - 1));
+    }
+
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= total_size {
+        return None;
+    }
+
+    let end = if end_str.trim().is_empty() {
+        total_size - 1
+    } else {
+        let parsed_end: u64 = end_str.trim().parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        parsed_end.min(total_size - 1)
+    };
+
+    Some((start, end))
+}
