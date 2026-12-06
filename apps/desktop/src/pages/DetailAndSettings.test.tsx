@@ -394,4 +394,66 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       "Trending feed unavailable",
     );
   });
+
+  it("uses a compact single-row range picker and jump control for long-running seasons with 1553 episodes", async () => {
+    const longShow = {
+      id: 999001,
+      media_type: "tv",
+      name: "Doraemon",
+      overview: "Gadget adventures.",
+      seasons: [{ id: 7001, season_number: 1, name: "Season 1", episode_count: 1553 }],
+    };
+    const manyEpisodes = Array.from({ length: 1553 }, (_, idx) => ({
+      id: 500000 + idx,
+      episode_number: idx + 1,
+      season_number: 1,
+      name: `Gadget Episode ${idx + 1}`,
+      overview: "",
+      still_path: null,
+      air_date: "2005-04-22",
+      runtime: 24,
+    }));
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue(longShow);
+    vi.spyOn(api, "fetchTvSeason").mockResolvedValue({
+      id: 7001,
+      season_number: 1,
+      name: "Season 1",
+      episodes: manyEpisodes,
+    });
+
+    render(
+      <DetailPage
+        item={longShow}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Gadget Episode 1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "13-24" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "All" })).not.toBeInTheDocument();
+
+    const rangeSelect = screen.getByLabelText(/Select episode range/i);
+    expect(rangeSelect).toHaveValue("0");
+    expect(screen.getByText("Gadget Episode 50")).toBeInTheDocument();
+    expect(screen.queryByText("Gadget Episode 51")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText(/Next episode range/i));
+    expect(await screen.findByText("Gadget Episode 51")).toBeInTheDocument();
+    expect(screen.queryByText("Gadget Episode 1")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Jump to episode number/i), {
+      target: { value: "842" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Go$/i }));
+
+    expect(await screen.findByText("Gadget Episode 842")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Select episode range/i)).toHaveValue("16");
+
+    fireEvent.change(screen.getByLabelText(/Filter episodes/i), {
+      target: { value: "1" },
+    });
+    expect(await screen.findByText(/Showing first 50 of/i)).toBeInTheDocument();
+  });
 });

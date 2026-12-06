@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronDown, Download, Film, Play, Search, X } from "lucide-react";
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Film,
+  Play,
+  Search,
+  X,
+} from "lucide-react";
 import { BatchDownloadModal } from "@/components/BatchDownloadModal";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
@@ -68,6 +78,18 @@ function extractSeasons(detail: MediaItem | null): Array<{ number: number; label
   }));
 }
 
+const MAX_FILTERED_EPISODES_DISPLAY = 50;
+
+function getEpisodePageSize(totalEpisodes: number): number {
+  if (totalEpisodes > 250) {
+    return 50;
+  }
+  if (totalEpisodes > 60) {
+    return 25;
+  }
+  return 12;
+}
+
 export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const isPerson = item.media_type === "person";
   const mediaKind = getMediaKind(item);
@@ -92,7 +114,8 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const [tvProgressMap, setTvProgressMap] = useState<Record<string, WatchProgress>>({});
   const [latestTvProgress, setLatestTvProgress] = useState<WatchProgress | null>(null);
   const [episodeFilter, setEpisodeFilter] = useState("");
-  const [episodePageIdx, setEpisodePageIdx] = useState<number | "all">("all");
+  const [episodePageIdx, setEpisodePageIdx] = useState<number | "all">(0);
+  const [episodeJump, setEpisodeJump] = useState("");
   const [sourcePickerTarget, setSourcePickerTarget] = useState<{
     season?: number;
     episode?: number;
@@ -140,7 +163,8 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   function selectSeason(seasonNum: number) {
     setSelectedSeason(seasonNum);
     setEpisodeFilter("");
-    setEpisodePageIdx("all");
+    setEpisodePageIdx(0);
+    setEpisodeJump("");
   }
 
   useEffect(() => {
@@ -161,7 +185,8 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     setTvProgressMap({});
     setLatestTvProgress(null);
     setEpisodeFilter("");
-    setEpisodePageIdx("all");
+    setEpisodePageIdx(0);
+    setEpisodeJump("");
 
     api
       .detectExternalPlayers()
@@ -414,34 +439,71 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     () => seasonDetail?.episodes ?? [],
     [seasonDetail?.episodes],
   );
+  const episodePageSize = getEpisodePageSize(allSeasonEpisodes.length);
+  const allowShowAll = allSeasonEpisodes.length <= 60;
   const episodeChunks = useMemo(() => {
     const chunks: Array<{ index: number; label: string; start: number; end: number }> = [];
-    for (let i = 0; i < allSeasonEpisodes.length; i += 12) {
+    for (let i = 0; i < allSeasonEpisodes.length; i += episodePageSize) {
+      const end = Math.min(allSeasonEpisodes.length, i + episodePageSize);
+      const firstNum = allSeasonEpisodes[i]?.episode_number ?? i + 1;
+      const lastNum = allSeasonEpisodes[end - 1]?.episode_number ?? end;
       chunks.push({
         index: chunks.length,
-        label: `${i + 1}-${Math.min(allSeasonEpisodes.length, i + 12)}`,
+        label: `${firstNum}-${lastNum}`,
         start: i,
-        end: i + 12,
+        end,
       });
     }
     return chunks;
-  }, [allSeasonEpisodes.length]);
-  const visibleEpisodes = useMemo(() => {
+  }, [allSeasonEpisodes, episodePageSize]);
+  const effectivePageIdx: number | "all" = useMemo(() => {
+    if (episodePageIdx === "all") {
+      return allowShowAll ? "all" : 0;
+    }
+    return Math.min(episodePageIdx, Math.max(0, episodeChunks.length - 1));
+  }, [episodePageIdx, allowShowAll, episodeChunks.length]);
+  const { visibleEpisodes, filteredTotalCount } = useMemo(() => {
     const q = episodeFilter.trim().toLowerCase();
     if (q) {
-      return allSeasonEpisodes.filter(
+      const matches = allSeasonEpisodes.filter(
         (ep) =>
           String(ep.episode_number).includes(q) ||
           ep.name.toLowerCase().includes(q) ||
           (ep.overview ?? "").toLowerCase().includes(q),
       );
+      return {
+        visibleEpisodes: matches.slice(0, MAX_FILTERED_EPISODES_DISPLAY),
+        filteredTotalCount: matches.length,
+      };
     }
-    if (episodePageIdx !== "all" && episodeChunks[episodePageIdx]) {
-      const ch = episodeChunks[episodePageIdx];
-      return allSeasonEpisodes.slice(ch.start, ch.end);
+    if (effectivePageIdx !== "all" && episodeChunks[effectivePageIdx]) {
+      const ch = episodeChunks[effectivePageIdx];
+      return {
+        visibleEpisodes: allSeasonEpisodes.slice(ch.start, ch.end),
+        filteredTotalCount: 0,
+      };
     }
-    return allSeasonEpisodes;
-  }, [allSeasonEpisodes, episodeFilter, episodePageIdx, episodeChunks]);
+    return {
+      visibleEpisodes: allSeasonEpisodes,
+      filteredTotalCount: 0,
+    };
+  }, [allSeasonEpisodes, episodeFilter, effectivePageIdx, episodeChunks]);
+
+  function handleJumpToEpisode(e: React.FormEvent) {
+    e.preventDefault();
+    const targetNum = Number.parseInt(episodeJump.trim(), 10);
+    if (!Number.isFinite(targetNum) || targetNum < 1 || allSeasonEpisodes.length === 0) {
+      return;
+    }
+    let idx = allSeasonEpisodes.findIndex((ep) => ep.episode_number === targetNum);
+    if (idx < 0) {
+      idx = Math.min(allSeasonEpisodes.length - 1, Math.max(0, targetNum - 1));
+    }
+    const chunkIdx = Math.floor(idx / episodePageSize);
+    setEpisodeFilter("");
+    setEpisodePageIdx(chunkIdx);
+    setEpisodeJump("");
+  }
   const nextEpisodeAfterActive: TvEpisode | undefined =
     mediaKind === "Tv" && playbackSession?.episode && seasonDetail?.episodes
       ? seasonDetail.episodes.find((ep) => ep.episode_number === playbackSession.episode! + 1)
@@ -716,33 +778,115 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                 </div>
 
                 {episodeChunks.length > 1 && !episodeFilter.trim() ? (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setEpisodePageIdx("all")}
-                      className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium ${
-                        episodePageIdx === "all"
-                          ? "bg-brass text-void"
-                          : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
-                      }`}
-                    >
-                      All
-                    </button>
-                    {episodeChunks.map((ch) => (
+                  episodeChunks.length <= 5 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {allowShowAll ? (
+                        <button
+                          type="button"
+                          onClick={() => setEpisodePageIdx("all")}
+                          className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium ${
+                            effectivePageIdx === "all"
+                              ? "bg-brass text-void"
+                              : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          All
+                        </button>
+                      ) : null}
+                      {episodeChunks.map((ch) => (
+                        <button
+                          key={ch.index}
+                          type="button"
+                          onClick={() => setEpisodePageIdx(ch.index)}
+                          className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium tabular-nums ${
+                            effectivePageIdx === ch.index
+                              ? "bg-brass text-void"
+                              : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {ch.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
-                        key={ch.index}
                         type="button"
-                        onClick={() => setEpisodePageIdx(ch.index)}
-                        className={`rounded-[4px] px-2.5 py-1 text-[12px] font-medium tabular-nums ${
-                          episodePageIdx === ch.index
-                            ? "bg-brass text-void"
-                            : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
-                        }`}
+                        aria-label="Previous episode range"
+                        disabled={typeof effectivePageIdx !== "number" || effectivePageIdx <= 0}
+                        onClick={() =>
+                          setEpisodePageIdx((prev) =>
+                            Math.max(0, (typeof prev === "number" ? prev : 0) - 1),
+                          )
+                        }
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-[4px] border border-white/10 bg-surface text-ink transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        {ch.label}
+                        <ChevronLeft size={16} aria-hidden="true" />
                       </button>
-                    ))}
-                  </div>
+
+                      <div className="relative">
+                        <select
+                          aria-label="Select episode range"
+                          value={typeof effectivePageIdx === "number" ? effectivePageIdx : 0}
+                          onChange={(e) => setEpisodePageIdx(Number(e.target.value))}
+                          className="h-9 appearance-none rounded-[4px] border border-white/10 bg-surface pr-8 pl-3 text-[13px] font-medium text-ink tabular-nums focus:border-brass focus:outline-none"
+                        >
+                          {episodeChunks.map((ch) => (
+                            <option key={ch.index} value={ch.index}>
+                              Ep {ch.label}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown
+                          size={15}
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-ink-muted"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        aria-label="Next episode range"
+                        disabled={
+                          typeof effectivePageIdx !== "number" ||
+                          effectivePageIdx >= episodeChunks.length - 1
+                        }
+                        onClick={() =>
+                          setEpisodePageIdx((prev) =>
+                            Math.min(
+                              episodeChunks.length - 1,
+                              (typeof prev === "number" ? prev : 0) + 1,
+                            ),
+                          )
+                        }
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-[4px] border border-white/10 bg-surface text-ink transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <ChevronRight size={16} aria-hidden="true" />
+                      </button>
+
+                      <form onSubmit={handleJumpToEpisode} className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={1}
+                          max={
+                            allSeasonEpisodes[allSeasonEpisodes.length - 1]?.episode_number ??
+                            allSeasonEpisodes.length
+                          }
+                          value={episodeJump}
+                          onChange={(e) => setEpisodeJump(e.target.value)}
+                          placeholder="Ep #"
+                          aria-label="Jump to episode number"
+                          className="h-9 w-20 rounded-[4px] border border-white/10 bg-surface px-2.5 text-[13px] text-ink tabular-nums placeholder:text-ink-muted focus:border-brass focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="h-9 rounded-[4px] border border-white/10 bg-surface px-2.5 text-[12px] font-medium text-ink transition-colors hover:border-brass/60 hover:text-brass"
+                        >
+                          Go
+                        </button>
+                      </form>
+                    </div>
+                  )
                 ) : null}
               </div>
             ) : null}
@@ -765,7 +909,14 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             ) : visibleEpisodes.length === 0 ? (
               <p className="text-[14px] text-ink-muted">No episodes match your filter.</p>
             ) : (
-              <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
+              <>
+                {episodeFilter.trim() && filteredTotalCount > MAX_FILTERED_EPISODES_DISPLAY ? (
+                  <p className="text-[12.5px] text-ink-muted">
+                    Showing first {MAX_FILTERED_EPISODES_DISPLAY} of {filteredTotalCount} matching
+                    episodes. Refine your filter to narrow results.
+                  </p>
+                ) : null}
+                <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
                 {visibleEpisodes.map((ep) => {
                   const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
                   const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
@@ -840,7 +991,51 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                     </button>
                   );
                 })}
-              </div>
+                </div>
+                {episodeChunks.length > 5 &&
+                !episodeFilter.trim() &&
+                typeof effectivePageIdx === "number" &&
+                episodeChunks[effectivePageIdx] ? (
+                  <div className="mt-2 flex items-center justify-between gap-3 pt-2 text-[13px] text-ink-muted">
+                    <button
+                      type="button"
+                      disabled={effectivePageIdx <= 0}
+                      onClick={() => {
+                        setEpisodePageIdx((prev) =>
+                          Math.max(0, (typeof prev === "number" ? prev : 0) - 1),
+                        );
+                        episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" });
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-white/10 bg-surface px-3 text-[12px] font-medium text-ink transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <ChevronLeft size={14} aria-hidden="true" />
+                      <span>Previous</span>
+                    </button>
+
+                    <span className="tabular-nums">
+                      Episodes {episodeChunks[effectivePageIdx].label} of {allSeasonEpisodes.length}
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={effectivePageIdx >= episodeChunks.length - 1}
+                      onClick={() => {
+                        setEpisodePageIdx((prev) =>
+                          Math.min(
+                            episodeChunks.length - 1,
+                            (typeof prev === "number" ? prev : 0) + 1,
+                          ),
+                        );
+                        episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" });
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-[4px] border border-white/10 bg-surface px-3 text-[12px] font-medium text-ink transition-colors hover:border-white/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <span>Next</span>
+                      <ChevronRight size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : null}
+              </>
             )}
           </section>
         ) : null}

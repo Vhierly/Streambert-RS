@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Download, Loader2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,6 +23,9 @@ interface BatchDownloadModalProps {
   onQueued?: (count: number) => void;
 }
 
+const BATCH_PAGE_SIZE = 50;
+const MAX_BATCH_FILTER_RESULTS = 100;
+
 export function BatchDownloadModal({
   open,
   onOpenChange,
@@ -37,30 +40,85 @@ export function BatchDownloadModal({
   const [selectedMap, setSelectedMap] = useState<Record<number, boolean>>({});
   const [urlMap, setUrlMap] = useState<Record<number, string>>({});
   const [fileIdxMap, setFileIdxMap] = useState<Record<number, number | null>>({});
+  const [filterQuery, setFilterQuery] = useState("");
+  const [pageIdx, setPageIdx] = useState(0);
   const [resolving, setResolving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const chunks = useMemo(() => {
+    const out: Array<{ index: number; label: string; start: number; end: number }> = [];
+    for (let i = 0; i < episodes.length; i += BATCH_PAGE_SIZE) {
+      const end = Math.min(episodes.length, i + BATCH_PAGE_SIZE);
+      const firstNum = episodes[i]?.episode_number ?? i + 1;
+      const lastNum = episodes[end - 1]?.episode_number ?? end;
+      out.push({ index: out.length, label: `${firstNum}-${lastNum}`, start: i, end });
+    }
+    return out;
+  }, [episodes]);
+
+  const safePageIdx = Math.min(pageIdx, Math.max(0, chunks.length - 1));
+
+  const visibleEpisodes = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (q) {
+      return episodes
+        .filter(
+          (ep) =>
+            String(ep.episode_number).includes(q) || ep.name.toLowerCase().includes(q),
+        )
+        .slice(0, MAX_BATCH_FILTER_RESULTS);
+    }
+    if (episodes.length > BATCH_PAGE_SIZE && chunks[safePageIdx]) {
+      const ch = chunks[safePageIdx];
+      return episodes.slice(ch.start, ch.end);
+    }
+    return episodes;
+  }, [episodes, filterQuery, chunks, safePageIdx]);
+
+  const selectedCount = useMemo(
+    () => Object.values(selectedMap).filter(Boolean).length,
+    [selectedMap],
+  );
+
   useEffect(() => {
     if (!open) {
       return;
     }
+    const initialTargets =
+      episodes.length > BATCH_PAGE_SIZE ? episodes.slice(0, BATCH_PAGE_SIZE) : episodes;
     const nextSelected: Record<number, boolean> = {};
-    for (const ep of episodes) {
+    for (const ep of initialTargets) {
       nextSelected[ep.episode_number] = true;
     }
     setSelectedMap(nextSelected);
     setUrlMap({});
     setFileIdxMap({});
+    setFilterQuery("");
+    setPageIdx(0);
     setFeedback(null);
     setError(null);
   }, [open, episodes]);
 
   function selectAll(checked: boolean) {
+    if (!checked) {
+      setSelectedMap({});
+      return;
+    }
+    if (episodes.length > BATCH_PAGE_SIZE) {
+      setSelectedMap((prev) => {
+        const next = { ...prev };
+        for (const ep of visibleEpisodes) {
+          next[ep.episode_number] = true;
+        }
+        return next;
+      });
+      return;
+    }
     const next: Record<number, boolean> = {};
     for (const ep of episodes) {
-      next[ep.episode_number] = checked;
+      next[ep.episode_number] = true;
     }
     setSelectedMap(next);
   }
@@ -170,11 +228,16 @@ export function BatchDownloadModal({
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Button type="button" variant="secondary" size="sm" onClick={() => selectAll(true)}>
-              Select All
+              {episodes.length > BATCH_PAGE_SIZE ? "Select Range" : "Select All"}
             </Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => selectAll(false)}>
               Clear
             </Button>
+            {episodes.length > BATCH_PAGE_SIZE ? (
+              <span className="text-[12px] text-ink-muted tabular-nums">
+                {selectedCount} selected
+              </span>
+            ) : null}
           </div>
 
           <Button
@@ -205,8 +268,72 @@ export function BatchDownloadModal({
           </div>
         ) : null}
 
+        {episodes.length > BATCH_PAGE_SIZE ? (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="relative w-full sm:max-w-[220px]">
+              <Search
+                size={13}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
+              />
+              <input
+                type="search"
+                aria-label="Filter batch episodes"
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                placeholder="Filter episode # or title..."
+                className="h-8 w-full rounded-[4px] border border-white/15 bg-void pr-2.5 pl-8 text-[12px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+              />
+            </div>
+
+            {chunks.length > 1 && !filterQuery.trim() ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Previous batch episode range"
+                  disabled={safePageIdx <= 0}
+                  onClick={() => setPageIdx((prev) => Math.max(0, prev - 1))}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] border border-white/15 bg-void text-ink hover:border-white/30 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                </button>
+                <div className="relative">
+                  <select
+                    aria-label="Batch episode range"
+                    value={safePageIdx}
+                    onChange={(e) => setPageIdx(Number(e.target.value))}
+                    className="h-8 appearance-none rounded-[4px] border border-white/15 bg-void pr-7 pl-2.5 text-[12px] font-medium text-ink tabular-nums focus:border-brass focus:outline-none"
+                  >
+                    {chunks.map((ch) => (
+                      <option key={ch.index} value={ch.index}>
+                        Ep {ch.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown
+                    size={13}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-ink-muted"
+                  />
+                </div>
+                <button
+                  type="button"
+                  aria-label="Next batch episode range"
+                  disabled={safePageIdx >= chunks.length - 1}
+                  onClick={() =>
+                    setPageIdx((prev) => Math.min(chunks.length - 1, prev + 1))
+                  }
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] border border-white/15 bg-void text-ink hover:border-white/30 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="mt-4 max-h-80 divide-y divide-white/[0.08] overflow-y-auto border-y border-white/[0.08]">
-          {episodes.map((ep) => {
+          {visibleEpisodes.map((ep) => {
             const checked = Boolean(selectedMap[ep.episode_number]);
             return (
               <div
