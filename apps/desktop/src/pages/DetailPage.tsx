@@ -376,7 +376,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     (modalPersonDetail?.biography as string | undefined) || modalPersonDetail?.overview;
 
   const externalIds = (active.external_ids ?? {}) as { imdb_id?: string | null };
-  const imdbId = externalIds.imdb_id ?? null;
+  const imdbId = externalIds.imdb_id ?? (active as { imdb_id?: string | null }).imdb_id ?? null;
 
   const videosObj = (active.videos ?? {}) as {
     results?: Array<{ key?: string; site?: string; type?: string; official?: boolean }>;

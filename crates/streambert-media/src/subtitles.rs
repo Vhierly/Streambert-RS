@@ -13,7 +13,7 @@ use crate::error::{MediaError, Result};
 /// Default free Stremio-protocol OpenSubtitles v3 endpoint requiring no API key.
 pub const DEFAULT_OPENSUBTITLES_STREMIO_BASE: &str = "https://opensubtitles-v3.strem.io";
 
-const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Online subtitle candidate returned from Stremio subtitle endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,6 +127,7 @@ impl SubtitleSearchClient {
         let resp = self
             .http
             .get(trimmed)
+            .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
             .timeout(SUBTITLE_REQUEST_TIMEOUT)
             .send()
             .await
@@ -151,7 +152,14 @@ async fn fetch_subtitles_endpoint(
     url: &str,
     source_label: &str,
 ) -> Vec<OnlineSubtitleItem> {
-    let Ok(resp) = http.get(url).timeout(SUBTITLE_REQUEST_TIMEOUT).send().await else {
+    let Ok(resp) = http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(SUBTITLE_REQUEST_TIMEOUT)
+        .send()
+        .await
+    else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -179,11 +187,11 @@ async fn fetch_subtitles_endpoint(
                 .unwrap_or("unk")
                 .trim();
             let (lang, lang_label) = normalize_subtitle_lang(raw_lang);
-            let id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("{source_label}:{idx}"));
+            let id = match entry.get("id") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => format!("{source_label}:{idx}"),
+            };
             Some(OnlineSubtitleItem {
                 id,
                 lang,
@@ -209,6 +217,13 @@ pub fn normalize_subtitle_lang(raw: &str) -> (String, String) {
         "ara" | "ar" => ("ar".to_owned(), "Arabic".to_owned()),
         "fre" | "fra" | "fr" => ("fr".to_owned(), "French".to_owned()),
         "ger" | "deu" | "de" => ("de".to_owned(), "German".to_owned()),
+        "por" | "pob" | "pt" => ("pt".to_owned(), "Portuguese".to_owned()),
+        "vie" | "vi" => ("vi".to_owned(), "Vietnamese".to_owned()),
+        "tha" | "th" => ("th".to_owned(), "Thai".to_owned()),
+        "ita" | "it" => ("it".to_owned(), "Italian".to_owned()),
+        "rus" | "ru" => ("ru".to_owned(), "Russian".to_owned()),
+        "tur" | "tr" => ("tr".to_owned(), "Turkish".to_owned()),
+        "dut" | "nld" | "nl" => ("nl".to_owned(), "Dutch".to_owned()),
         _ => (lower.clone(), lower.to_ascii_uppercase()),
     }
 }

@@ -133,6 +133,7 @@ export function VideoPlayerModal({
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
   const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleItem[]>([]);
+  const [loadingOnlineSubs, setLoadingOnlineSubs] = useState(false);
   const [subLangFilter, setSubLangFilter] = useState<string>("all");
   const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
   const [embeddedStreaming, setEmbeddedStreaming] = useState<boolean>(false);
@@ -238,6 +239,27 @@ export function VideoPlayerModal({
     };
   }, [scheduleHideHud]);
 
+  const fetchOnlineSubtitles = useCallback(async () => {
+    if (!session.imdbId) {
+      setOnlineSubs([]);
+      return;
+    }
+    setLoadingOnlineSubs(true);
+    try {
+      const subs = await api.searchOnlineSubtitles(
+        session.mediaKind,
+        session.imdbId,
+        session.season,
+        session.episode,
+      );
+      setOnlineSubs(subs);
+    } catch {
+      // Preserve UI state when subtitle endpoints time out.
+    } finally {
+      setLoadingOnlineSubs(false);
+    }
+  }, [session.mediaKind, session.imdbId, session.season, session.episode]);
+
   useEffect(() => {
     let active = true;
     resumeTargetRef.current = null;
@@ -268,6 +290,7 @@ export function VideoPlayerModal({
       .catch(() => {});
 
     if (session.imdbId) {
+      setLoadingOnlineSubs(true);
       api
         .searchOnlineSubtitles(session.mediaKind, session.imdbId, session.season, session.episode)
         .then((subs) => {
@@ -275,7 +298,14 @@ export function VideoPlayerModal({
             setOnlineSubs(subs);
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (active) {
+            setLoadingOnlineSubs(false);
+          }
+        });
+    } else {
+      setLoadingOnlineSubs(false);
     }
 
     if (session.mediaKind === "Tv") {
@@ -806,7 +836,7 @@ export function VideoPlayerModal({
       subLangFilter === "all"
         ? onlineSubs
         : onlineSubs.filter((s) => s.lang === subLangFilter);
-    return list.slice(0, 12);
+    return list.slice(0, 24);
   }, [onlineSubs, subLangFilter]);
 
   async function handleSubtitleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
@@ -1434,42 +1464,12 @@ export function VideoPlayerModal({
                 ))}
               </div>
 
-              {embeddedSubs.length > 0 ? (
-                <div className="flex flex-col gap-1 border-t border-white/[0.08] pt-2">
+              <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                    Embedded Tracks
+                    Online Subtitles
                   </span>
-                  {embeddedSubs.map((sub) => {
-                    const tid = `emb-${sub.sub_idx}`;
-                    return (
-                      <button
-                        key={sub.sub_idx}
-                        type="button"
-                        disabled={loadingSubId === tid}
-                        onClick={() => void handleSelectEmbeddedSub(sub.sub_idx, sub.label)}
-                        className={`truncate rounded-[4px] px-2.5 py-1.5 text-left ${
-                          selectedSubId === tid
-                            ? "bg-brass text-void font-medium"
-                            : "bg-surface text-ink-muted hover:text-ink"
-                        }`}
-                      >
-                        {loadingSubId === tid
-                          ? "Connecting..."
-                          : embeddedStreaming && selectedSubId === tid
-                            ? `${sub.label} • Streaming`
-                            : sub.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              {onlineSubs.length > 0 ? (
-                <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                      Online Subtitles
-                    </span>
+                  {onlineSubs.length > 0 ? (
                     <div className="flex gap-1">
                       {SUB_LANG_FILTERS.map((lf) => (
                         <button
@@ -1486,8 +1486,33 @@ export function VideoPlayerModal({
                         </button>
                       ))}
                     </div>
-                  </div>
-                  <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
+                  ) : session.imdbId && !loadingOnlineSubs ? (
+                    <button
+                      type="button"
+                      onClick={() => void fetchOnlineSubtitles()}
+                      className="rounded-[3px] bg-surface px-2 py-0.5 text-[11px] text-ink-muted hover:text-ink"
+                    >
+                      Retry
+                    </button>
+                  ) : null}
+                </div>
+
+                {loadingOnlineSubs ? (
+                  <p className="text-[12px] text-ink-muted">Searching OpenSubtitles...</p>
+                ) : !session.imdbId ? (
+                  <p className="text-[12px] text-ink-muted">
+                    No IMDb ID for this stream — load a local subtitle file instead.
+                  </p>
+                ) : onlineSubs.length === 0 ? (
+                  <p className="text-[12px] text-ink-muted">
+                    No OpenSubtitles found for this title.
+                  </p>
+                ) : filteredOnlineSubs.length === 0 ? (
+                  <p className="text-[12px] text-ink-muted">
+                    No online subtitles match this language filter.
+                  </p>
+                ) : (
+                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto">
                     {filteredOnlineSubs.map((sub) => {
                       const tid = `online-${sub.id}`;
                       return (
@@ -1506,6 +1531,38 @@ export function VideoPlayerModal({
                           <span className="shrink-0 text-[11px] opacity-75">
                             {loadingSubId === sub.id ? "Loading..." : sub.source}
                           </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {embeddedSubs.length > 0 ? (
+                <div className="flex flex-col gap-1.5 border-t border-white/[0.08] pt-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                    Embedded Tracks ({embeddedSubs.length})
+                  </span>
+                  <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
+                    {embeddedSubs.map((sub) => {
+                      const tid = `emb-${sub.sub_idx}`;
+                      return (
+                        <button
+                          key={sub.sub_idx}
+                          type="button"
+                          disabled={loadingSubId === tid}
+                          onClick={() => void handleSelectEmbeddedSub(sub.sub_idx, sub.label)}
+                          className={`truncate rounded-[4px] px-2.5 py-1.5 text-left ${
+                            selectedSubId === tid
+                              ? "bg-brass text-void font-medium"
+                              : "bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {loadingSubId === tid
+                            ? "Connecting..."
+                            : embeddedStreaming && selectedSubId === tid
+                              ? `${sub.label} • Streaming`
+                              : sub.label}
                         </button>
                       );
                     })}

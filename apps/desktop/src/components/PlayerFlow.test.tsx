@@ -536,4 +536,62 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(mockTracks[1].enabled).toBe(true);
     expect(within(playerDialog).getByText("Audio: FRA • French")).toBeInTheDocument();
   });
+
+  it("renders Online Subtitles above scrollable Embedded Tracks and offers Retry when empty", async () => {
+    const searchSpy = vi
+      .spyOn(api, "searchOnlineSubtitles")
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: "retry-id",
+          lang: "id",
+          lang_label: "Indonesian",
+          url: "https://subs.example.invalid/retry-id.srt",
+          source: "OpenSubtitles v3",
+        },
+      ]);
+
+    const manyEmbedded = Array.from({ length: 15 }, (_, idx) => ({
+      sub_idx: idx,
+      lang: "eng",
+      codec: "subrip",
+      label: `Embedded • Track ${idx + 1}`,
+    }));
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "The Man with the Bag",
+          streamUrl: "http://127.0.0.1:4444/torrent/mkv-subs",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 999002,
+          imdbId: "tt12345678",
+          embeddedSubs: manyEmbedded,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing The Man with the Bag/i });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
+
+    expect(within(playerDialog).getByText("Online Subtitles")).toBeInTheDocument();
+    expect(within(playerDialog).getByText("Embedded Tracks (15)")).toBeInTheDocument();
+
+    const retryBtn = await within(playerDialog).findByRole("button", { name: /Retry/i });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(searchSpy).toHaveBeenCalledTimes(2);
+      expect(within(playerDialog).getByRole("button", { name: /Indonesian/i })).toBeInTheDocument();
+    });
+
+    const onlineHeading = within(playerDialog).getByText("Online Subtitles");
+    const embeddedHeading = within(playerDialog).getByText("Embedded Tracks (15)");
+    expect(
+      Boolean(onlineHeading.compareDocumentPosition(embeddedHeading) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
 });
