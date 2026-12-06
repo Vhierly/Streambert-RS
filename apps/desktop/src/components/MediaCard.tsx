@@ -1,69 +1,77 @@
-import { resolveMediaImageUrl, type MediaItem } from "../types/catalog";
+import { resolveMediaImageUrl, type MediaItem } from "@/types/catalog";
 
-export interface MediaCardProps {
+interface MediaCardProps {
   item: MediaItem;
   onSelect: (item: MediaItem) => void;
 }
 
-function formatMeta(item: MediaItem): string {
-  if (item.media_type === "person") {
-    return item.known_for_department || "Person";
-  }
-  const dateStr = item.release_date ?? item.first_air_date ?? "";
-  const year = dateStr.slice(0, 4);
-  const kindLabel = item.is_anime
-    ? "Anime"
-    : item.media_type === "tv"
-      ? "Series"
-      : "Movie";
+function getDisplayTitle(item: MediaItem): string {
+  return item.title ?? item.name ?? "Untitled";
+}
 
-  return [year, kindLabel].filter(Boolean).join(" · ");
+function getSubtitleParts(item: MediaItem): { year: string; rating: string | null } {
+  if (item.media_type === "person") {
+    return {
+      year: item.known_for_department ?? "Person",
+      rating: null,
+    };
+  }
+  const date = item.release_date ?? item.first_air_date ?? "";
+  const year = date.slice(0, 4);
+  const inferredKind =
+    item.media_type === "tv" || (!item.media_type && !item.title && (!!item.name || !!item.first_air_date))
+      ? "Series"
+      : "Film";
+  const label = item.is_anime ? "Anime" : inferredKind;
+  const rating =
+    typeof item.vote_average === "number" && item.vote_average > 0
+      ? item.vote_average.toFixed(1)
+      : null;
+
+  return {
+    year: year ? `${year}  ${label}` : label,
+    rating,
+  };
 }
 
 export function MediaCard({ item, onSelect }: MediaCardProps) {
-  const title = item.title ?? item.name ?? "Untitled";
+  const title = getDisplayTitle(item);
   const imageUrl = resolveMediaImageUrl(
     item.poster_path ?? item.profile_path ?? item.backdrop_path,
     "w500",
   );
-  const meta = formatMeta(item);
-  const hasRating = typeof item.vote_average === "number" && item.vote_average > 0;
+  const { year, rating } = getSubtitleParts(item);
 
   return (
-    <button type="button" className="media-card" onClick={() => onSelect(item)}>
-      <div className="media-card-poster-wrap">
+    <button
+      type="button"
+      onClick={() => onSelect(item)}
+      aria-label={title}
+      className="group flex w-full flex-col gap-2.5 bg-transparent p-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px]"
+    >
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[4px] bg-surface">
         {imageUrl ? (
           <img
             src={imageUrl}
             alt={title}
-            className="media-card-poster"
             loading="lazy"
+            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
           />
         ) : (
-          <div
-            className="media-card-poster"
-            style={{
-              display: "grid",
-              placeItems: "center",
-              color: "var(--text-muted)",
-              fontSize: "1.5rem",
-              fontWeight: 700,
-            }}
-          >
-            {title.slice(0, 1).toUpperCase()}
+          <div className="grid h-full w-full place-items-center bg-elevated font-display text-[20px] font-semibold text-ink-muted">
+            {title.slice(0, 2)}
           </div>
         )}
-        {hasRating ? (
-          <span className="media-card-rating">
-            ★ {item.vote_average!.toFixed(1)}
-          </span>
-        ) : null}
       </div>
-      <div className="media-card-body">
-        <h3 className="media-card-title" title={title}>
+
+      <div className="flex flex-col gap-0.5 px-0.5">
+        <div className="truncate text-[15px] font-medium leading-snug text-ink transition-colors duration-150 group-hover:text-brass">
           {title}
-        </h3>
-        {meta ? <span className="media-card-meta">{meta}</span> : null}
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[13px] text-ink-muted tabular-nums">
+          <span className="truncate">{year}</span>
+          {rating ? <span className="shrink-0 text-brass">{rating}</span> : null}
+        </div>
       </div>
     </button>
   );

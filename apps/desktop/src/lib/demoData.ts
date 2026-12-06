@@ -1,43 +1,160 @@
 import type { AniListSeason, MediaItem, TvSeasonDetail } from "../types/catalog";
 
-interface PosterSpec {
-  title: string;
-  subtitle: string;
-  badge: string;
+interface ArtSpec {
   accent: string;
   bgTop: string;
   bgBottom: string;
-}
-
-interface BackdropSpec {
-  title: string;
-  subtitle: string;
-  badge: string;
-  accent: string;
-  bgLeft: string;
-  bgRight: string;
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  kind?: "poster" | "backdrop" | "portrait" | "fortress" | "cathedral" | "comet" | "overgrowth";
 }
 
 function toSvgDataUri(svg: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-export function makeCinemaPosterSvg(spec: PosterSpec): string {
-  const title = escapeXml(spec.title);
-  const subtitle = escapeXml(spec.subtitle);
-  const badge = escapeXml(spec.badge);
-  const accent = escapeXml(spec.accent);
-  const bgTop = escapeXml(spec.bgTop);
-  const bgBottom = escapeXml(spec.bgBottom);
+/** Pure geometric editorial art with zero embedded text or badges. */
+export function makeAbstractArtSvg(spec: ArtSpec): string {
+  const { accent, bgTop, bgBottom, kind = "poster" } = spec;
+  if (kind === "backdrop") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="${bgTop}"/>
+      <stop offset="100%" stop-color="${bgBottom}"/>
+    </linearGradient>
+    <radialGradient id="r" cx="74%" cy="34%" r="54%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#g)"/>
+  <rect width="1280" height="720" fill="url(#r)"/>
+  <circle cx="940" cy="250" r="190" fill="none" stroke="${accent}" stroke-opacity="0.22" stroke-width="1.5"/>
+  <path d="M0 540 Q420 450 840 520 T1280 470 L1280 720 L0 720 Z" fill="#060709" fill-opacity="0.68"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
+
+  if (kind === "portrait") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <defs>
+    <linearGradient id="pg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="${bgTop}"/>
+      <stop offset="100%" stop-color="${bgBottom}"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="50%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#pg)"/>
+  <rect width="400" height="600" fill="url(#halo)"/>
+  <circle cx="200" cy="215" r="72" fill="#f5f5f2" fill-opacity="0.16"/>
+  <path d="M72 560 C84 410 132 340 200 340 C268 340 316 410 328 560 Z" fill="#f5f5f2" fill-opacity="0.12"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
+
+  if (kind === "fortress") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#19131a"/>
+      <stop offset="55%" stop-color="#4e1e1c"/>
+      <stop offset="100%" stop-color="#0b090d"/>
+    </linearGradient>
+    <radialGradient id="flare" cx="50%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#f09a64" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#f09a64" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#sky)"/>
+  <rect width="400" height="600" fill="url(#flare)"/>
+  <path d="M0 240 L70 215 L140 248 L220 198 L310 232 L400 205 L400 600 L0 600 Z" fill="#1b1214" fill-opacity="0.55"/>
+  <rect x="0" y="340" width="400" height="260" fill="#0d0b0e"/>
+  <path d="M0 340 L48 340 L48 318 L92 318 L92 340 L144 340 L144 318 L188 318 L188 340 L240 340 L240 318 L284 318 L284 340 L336 340 L336 318 L380 318 L380 340 L400 340 L400 600 L0 600 Z" fill="#131015"/>
+  <path d="M188 318 C176 286 196 266 206 254 C216 270 214 294 205 318 Z" fill="#090709"/>
+  <path d="M196 286 C168 272 150 282 142 308 C164 304 182 302 198 308 Z" fill="#a8322d" fill-opacity="0.88"/>
+  <path d="M0 440 L400 410 L400 600 L0 600 Z" fill="#060709" fill-opacity="0.85"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
+
+  if (kind === "cathedral") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <defs>
+    <linearGradient id="hall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#080c16"/>
+      <stop offset="60%" stop-color="#0d172b"/>
+      <stop offset="100%" stop-color="#05070b"/>
+    </linearGradient>
+    <radialGradient id="aura" cx="50%" cy="46%" r="50%">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.65"/>
+      <stop offset="45%" stop-color="#2563eb" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#080c16" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#hall)"/>
+  <rect width="400" height="600" fill="url(#aura)"/>
+  <path d="M60 600 L60 190 Q200 70 340 190 L340 600 Z" fill="#090e1a" stroke="#60a5fa" stroke-opacity="0.25" stroke-width="2"/>
+  <path d="M120 600 L120 240 Q200 155 280 240 L280 600 Z" fill="#060a12" stroke="#93c5fd" stroke-opacity="0.22" stroke-width="1.5"/>
+  <ellipse cx="200" cy="485" rx="95" ry="22" fill="#3b82f6" fill-opacity="0.22"/>
+  <path d="M186 485 L191 340 Q200 322 209 340 L214 485 Z" fill="#05070b"/>
+  <circle cx="196" cy="316" r="2.6" fill="#93c5fd"/>
+  <circle cx="204" cy="316" r="2.6" fill="#93c5fd"/>
+  <circle cx="132" cy="276" r="3" fill="#93c5fd" fill-opacity="0.75"/>
+  <circle cx="268" cy="245" r="2.5" fill="#60a5fa" fill-opacity="0.8"/>
+  <circle cx="155" cy="390" r="2" fill="#bfdbfe" fill-opacity="0.7"/>
+  <circle cx="250" cy="365" r="3.2" fill="#60a5fa" fill-opacity="0.65"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
+
+  if (kind === "comet") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <defs>
+    <linearGradient id="twilight" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#0d1226"/>
+      <stop offset="48%" stop-color="#312047"/>
+      <stop offset="76%" stop-color="#b46968"/>
+      <stop offset="100%" stop-color="#090c14"/>
+    </linearGradient>
+    <linearGradient id="tail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.95"/>
+      <stop offset="50%" stop-color="#93c5fd" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#twilight)"/>
+  <path d="M55 110 Q180 185 335 285 L312 302 Q165 202 55 110 Z" fill="url(#tail)"/>
+  <circle cx="322" cy="294" r="6" fill="#fef3c7"/>
+  <path d="M0 445 Q90 395 170 432 Q260 390 400 438 L400 600 L0 600 Z" fill="#0d101c"/>
+  <ellipse cx="200" cy="525" rx="185" ry="44" fill="#1b2238" fill-opacity="0.75"/>
+  <path d="M120 520 Q205 510 290 524" stroke="#f0b27a" stroke-opacity="0.45" stroke-width="2" fill="none"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
+
+  if (kind === "overgrowth") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
+  <defs>
+    <linearGradient id="sun" x1="0.8" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#2c3a2b"/>
+      <stop offset="55%" stop-color="#172219"/>
+      <stop offset="100%" stop-color="#070a08"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0.8" y1="0" x2="0.2" y2="0.9">
+      <stop offset="0%" stop-color="#e9d8a6" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#e9d8a6" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#sun)"/>
+  <polygon points="240,0 400,0 260,520 80,520" fill="url(#beam)"/>
+  <rect x="35" y="180" width="90" height="420" fill="#0d130e"/>
+  <rect x="275" y="210" width="95" height="390" fill="#0b110c"/>
+  <path d="M0 450 Q120 420 220 458 T400 440 L400 600 L0 600 Z" fill="#060807"/>
+</svg>`;
+    return toSvgDataUri(svg);
+  }
 
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600" width="400" height="600">
   <defs>
@@ -45,60 +162,29 @@ export function makeCinemaPosterSvg(spec: PosterSpec): string {
       <stop offset="0%" stop-color="${bgTop}"/>
       <stop offset="100%" stop-color="${bgBottom}"/>
     </linearGradient>
-    <radialGradient id="glow" cx="72%" cy="24%" r="55%">
-      <stop offset="0%" stop-color="${accent}" stop-opacity="0.45"/>
+    <radialGradient id="glow" cx="68%" cy="28%" r="58%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.42"/>
       <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <rect width="400" height="600" fill="url(#pg)"/>
   <rect width="400" height="600" fill="url(#glow)"/>
-  <circle cx="300" cy="140" r="110" fill="none" stroke="${accent}" stroke-opacity="0.28" stroke-width="2"/>
-  <circle cx="300" cy="140" r="68" fill="${accent}" fill-opacity="0.14"/>
-  <path d="M0 440 L400 380 L400 600 L0 600 Z" fill="#0a0c10" fill-opacity="0.78"/>
-  <rect x="28" y="28" rx="14" ry="14" width="136" height="30" fill="#0a0c10" fill-opacity="0.72" stroke="${accent}" stroke-opacity="0.6"/>
-  <text x="42" y="48" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">${badge}</text>
-  <rect x="28" y="458" width="52" height="4" rx="2" fill="${accent}"/>
-  <text x="28" y="498" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="25" font-weight="800">${title}</text>
-  <text x="28" y="532" fill="#98a2b3" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="500">${subtitle}</text>
+  <circle cx="268" cy="180" r="108" fill="none" stroke="${accent}" stroke-opacity="0.3" stroke-width="1.5"/>
+  <path d="M0 430 L400 350 L400 600 L0 600 Z" fill="#060709" fill-opacity="0.72"/>
 </svg>`;
   return toSvgDataUri(svg);
 }
 
-export function makeCinemaBackdropSvg(spec: BackdropSpec): string {
-  const title = escapeXml(spec.title);
-  const subtitle = escapeXml(spec.subtitle);
-  const badge = escapeXml(spec.badge);
-  const accent = escapeXml(spec.accent);
-  const bgLeft = escapeXml(spec.bgLeft);
-  const bgRight = escapeXml(spec.bgRight);
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="${bgLeft}"/>
-      <stop offset="100%" stop-color="${bgRight}"/>
-    </linearGradient>
-    <radialGradient id="spot" cx="76%" cy="32%" r="52%">
-      <stop offset="0%" stop-color="${accent}" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="1280" height="720" fill="url(#bg)"/>
-  <rect width="1280" height="720" fill="url(#spot)"/>
-  <polygon points="860,0 1280,0 1280,720 620,720" fill="${accent}" fill-opacity="0.08"/>
-  <circle cx="960" cy="240" r="190" fill="none" stroke="${accent}" stroke-opacity="0.25" stroke-width="2"/>
-  <circle cx="960" cy="240" r="120" fill="${accent}" fill-opacity="0.14"/>
-  <rect x="64" y="64" rx="16" ry="16" width="210" height="34" fill="#0a0c10" fill-opacity="0.72" stroke="${accent}" stroke-opacity="0.6"/>
-  <text x="82" y="86" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">${badge}</text>
-  <text x="64" y="540" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="52" font-weight="800">${title}</text>
-  <text x="64" y="586" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="500">${subtitle}</text>
-</svg>`;
-  return toSvgDataUri(svg);
-}
-
-export type DemoCatalogItem = MediaItem & {
+export interface DemoCatalogItem extends MediaItem {
+  popularity: number;
   demo_provider_ids?: number[];
-};
+  runtime?: number;
+  number_of_seasons?: number;
+  combined_credits?: {
+    cast: MediaItem[];
+    crew: MediaItem[];
+  };
+}
 
 const FRIEREN_ANILIST_SEASONS: AniListSeason[] = [
   {
@@ -119,71 +205,19 @@ const FRIEREN_ANILIST_SEASONS: AniListSeason[] = [
   },
 ];
 
-const AOT_ANILIST_SEASONS: AniListSeason[] = [
-  {
-    season_num: 1,
-    id: 16498,
-    title: "Attack on Titan",
-    episodes: 25,
-    year: 2013,
-    month: 4,
-  },
-  {
-    season_num: 2,
-    id: 20958,
-    title: "Attack on Titan Season 2",
-    episodes: 12,
-    year: 2017,
-    month: 4,
-  },
-];
-
-const SOLO_LEVELING_ANILIST_SEASONS: AniListSeason[] = [
-  {
-    season_num: 1,
-    id: 151807,
-    title: "Solo Leveling",
-    episodes: 12,
-    year: 2024,
-    month: 1,
-  },
-  {
-    season_num: 2,
-    id: 176496,
-    title: "Solo Leveling Season 2 -Arise from the Shadow-",
-    episodes: 13,
-    year: 2025,
-    month: 1,
-  },
-];
-
 export const DEMO_MOVIES: DemoCatalogItem[] = [
   {
     id: 693134,
     media_type: "movie",
     title: "Dune: Part Two",
     overview:
-      "Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a path of revenge against the conspirators who destroyed his family.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Dune: Part Two",
-      subtitle: "2024 · Sci-Fi · 8.3",
-      badge: "MOVIE · IMAX",
-      accent: "#f59e0b",
-      bgTop: "#2c1b0e",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Dune: Part Two",
-      subtitle: "Arrakis calls. Directed by Denis Villeneuve.",
-      badge: "FEATURED PREMIERE",
-      accent: "#f59e0b",
-      bgLeft: "#1e130b",
-      bgRight: "#0a0c10",
-    }),
+      "Paul Atreides unites with the Fremen on a warpath across Arrakis to avenge his family and alter the fate of the known universe.",
+    poster_path: "/demo-art/poster-dune.jpg",
+    backdrop_path: "/demo-art/backdrop-dune.jpg",
     vote_average: 8.3,
-    vote_count: 5420,
-    popularity: 920.4,
+    vote_count: 5400,
     release_date: "2024-02-27",
+    runtime: 166,
     genre_ids: [878, 12],
     genres: [
       { id: 878, name: "Science Fiction" },
@@ -191,6 +225,7 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     ],
     original_language: "en",
     origin_country: ["US"],
+    popularity: 920.5,
     demo_provider_ids: [1899, 9],
   },
   {
@@ -198,27 +233,18 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     media_type: "movie",
     title: "Oppenheimer",
     overview:
-      "The story of J. Robert Oppenheimer's role in the development of the atomic bomb during World War II.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Oppenheimer",
-      subtitle: "2023 · Drama · 8.1",
-      badge: "MOVIE · 70MM",
-      accent: "#ef4444",
-      bgTop: "#2b1010",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Oppenheimer",
-      subtitle: "The world forever changes. Directed by Christopher Nolan.",
-      badge: "ACADEMY WINNER",
-      accent: "#ef4444",
-      bgLeft: "#26110e",
-      bgRight: "#0a0c10",
+      "Theoretical physicist J. Robert Oppenheimer leads the Manhattan Project at Los Alamos as the world enters the atomic age.",
+    poster_path: "/demo-art/poster-oppenheimer.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#e1b866",
+      bgTop: "#24160e",
+      bgBottom: "#060709",
     }),
     vote_average: 8.1,
-    vote_count: 9120,
-    popularity: 640.2,
+    vote_count: 9100,
     release_date: "2023-07-19",
+    runtime: 181,
     genre_ids: [18, 36],
     genres: [
       { id: 18, name: "Drama" },
@@ -226,78 +252,63 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     ],
     original_language: "en",
     origin_country: ["US"],
-    demo_provider_ids: [8, 9],
+    popularity: 640.2,
+    demo_provider_ids: [9, 350],
   },
   {
     id: 335984,
     media_type: "movie",
     title: "Blade Runner 2049",
     overview:
-      "Young Blade Runner K's discovery of a long-buried secret leads him to track down former Blade Runner Rick Deckard, who has been missing for thirty years.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Blade Runner 2049",
-      subtitle: "2017 · Sci-Fi · 7.6",
-      badge: "MOVIE · NOIR",
-      accent: "#06b6d4",
-      bgTop: "#112531",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Blade Runner 2049",
-      subtitle: "More human than human. Directed by Denis Villeneuve.",
-      badge: "MODERN CLASSIC",
-      accent: "#06b6d4",
-      bgLeft: "#0e1d26",
-      bgRight: "#1a120b",
+      "Thirty years after the events of the first film, a new blade runner unearths a long-buried secret with the power to plunge society into chaos.",
+    poster_path: "/demo-art/poster-bladerunner.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#e59858",
+      bgTop: "#231a15",
+      bgBottom: "#060709",
     }),
     vote_average: 7.6,
-    vote_count: 13540,
-    popularity: 485.0,
+    vote_count: 13400,
     release_date: "2017-10-04",
-    genre_ids: [878, 9648],
+    runtime: 164,
+    genre_ids: [878, 18],
     genres: [
       { id: 878, name: "Science Fiction" },
-      { id: 9648, name: "Mystery" },
+      { id: 18, name: "Drama" },
     ],
     original_language: "en",
     origin_country: ["US"],
-    demo_provider_ids: [8, 15],
+    popularity: 410.4,
+    demo_provider_ids: [8, 9],
   },
   {
     id: 414906,
     media_type: "movie",
     title: "The Batman",
     overview:
-      "In his second year of fighting crime, Batman uncovers corruption in Gotham City that connects to his own family while facing the serial killer known as the Riddler.",
-    poster_path: makeCinemaPosterSvg({
-      title: "The Batman",
-      subtitle: "2022 · Crime · 7.7",
-      badge: "MOVIE · GOTHAM",
-      accent: "#e50914",
-      bgTop: "#240c11",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "The Batman",
-      subtitle: "Vengeance in the rain-soaked streets of Gotham.",
-      badge: "DETECTIVE NOIR",
-      accent: "#e50914",
-      bgLeft: "#200b0f",
-      bgRight: "#0a0c10",
+      "In his second year of fighting crime, Batman uncovers corruption in Gotham City that connects to his own family while pursuing the Riddler.",
+    poster_path: "/demo-art/poster-batman.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#b55d4c",
+      bgTop: "#1f1210",
+      bgBottom: "#060709",
     }),
     vote_average: 7.7,
     vote_count: 10200,
-    popularity: 512.8,
     release_date: "2022-03-01",
-    genre_ids: [80, 9648, 28],
+    runtime: 176,
+    genre_ids: [80, 9648, 53],
     genres: [
       { id: 80, name: "Crime" },
       { id: 9648, name: "Mystery" },
-      { id: 28, name: "Action" },
+      { id: 53, name: "Thriller" },
     ],
     original_language: "en",
     origin_country: ["US"],
-    demo_provider_ids: [1899],
+    popularity: 505.0,
+    demo_provider_ids: [1899, 8],
   },
 ];
 
@@ -308,95 +319,79 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     name: "Severance",
     overview:
       "Mark leads a team of office workers whose memories have been surgically divided between their work and personal lives.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Severance",
-      subtitle: "2022 · Sci-Fi Mystery · 8.4",
-      badge: "SERIES · LUMON",
-      accent: "#38bdf8",
-      bgTop: "#0e2230",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Severance",
-      subtitle: "Your outie enjoys mysterious corridors and cold fluorescence.",
-      badge: "TRENDING SERIES",
-      accent: "#38bdf8",
-      bgLeft: "#0c1d28",
-      bgRight: "#0a0c10",
+    poster_path: "/demo-art/poster-severance.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#60a5fa",
+      bgTop: "#101a29",
+      bgBottom: "#060709",
     }),
     vote_average: 8.4,
-    vote_count: 1850,
-    popularity: 815.6,
+    vote_count: 2100,
     first_air_date: "2022-02-17",
-    genre_ids: [18, 9648, 10765],
-    genres: [
-      { id: 18, name: "Drama" },
-      { id: 9648, name: "Mystery" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-    ],
-    original_language: "en",
-    origin_country: ["US"],
-    demo_provider_ids: [350],
+    number_of_seasons: 2,
     seasons: [
       {
-        id: 140342,
+        id: 180901,
         name: "Season 1",
         season_number: 1,
         episode_count: 9,
         air_date: "2022-02-17",
       },
       {
-        id: 392811,
+        id: 180902,
         name: "Season 2",
         season_number: 2,
         episode_count: 10,
         air_date: "2025-01-17",
       },
     ],
+    genre_ids: [18, 9648, 878],
+    genres: [
+      { id: 18, name: "Drama" },
+      { id: 9648, name: "Mystery" },
+      { id: 878, name: "Sci-Fi & Fantasy" },
+    ],
+    original_language: "en",
+    origin_country: ["US"],
+    popularity: 790.0,
+    demo_provider_ids: [350],
   },
   {
     id: 126308,
     media_type: "tv",
     name: "Shogun",
     overview:
-      "In Japan in the year 1600, at the dawn of a century-defining civil war, Lord Yoshii Toranaga fights for his life as his enemies unite against him.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Shogun",
-      subtitle: "2024 · Historical Drama · 8.6",
-      badge: "SERIES · EPIC",
-      accent: "#eab308",
-      bgTop: "#27200d",
-      bgBottom: "#0a0c10",
+      "In Japan in the year 1600, Lord Yoshii Toranaga fights for his life as his enemies on the Council of Regents unite against him.",
+    poster_path: "/demo-art/poster-shogun.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#d9a05b",
+      bgTop: "#1d1610",
+      bgBottom: "#060709",
     }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Shogun",
-      subtitle: "Feudal intrigue, honor, and shifting alliances in 1600 Japan.",
-      badge: "EMMY WINNER",
-      accent: "#eab308",
-      bgLeft: "#211b0c",
-      bgRight: "#0a0c10",
-    }),
-    vote_average: 8.6,
-    vote_count: 1420,
-    popularity: 730.2,
+    vote_average: 8.5,
+    vote_count: 1850,
     first_air_date: "2024-02-27",
-    genre_ids: [18, 10768],
-    genres: [
-      { id: 18, name: "Drama" },
-      { id: 10768, name: "War & Politics" },
-    ],
-    original_language: "en",
-    origin_country: ["US"],
-    demo_provider_ids: [15, 337],
+    number_of_seasons: 1,
     seasons: [
       {
-        id: 196682,
-        name: "Limited Series",
+        id: 290101,
+        name: "Season 1",
         season_number: 1,
         episode_count: 10,
         air_date: "2024-02-27",
       },
     ],
+    genre_ids: [18, 10768],
+    genres: [
+      { id: 18, name: "Drama" },
+      { id: 10768, name: "War & Politics" },
+    ],
+    original_language: "ja",
+    origin_country: ["US", "JP"],
+    popularity: 680.1,
+    demo_provider_ids: [337, 15],
   },
   {
     id: 94605,
@@ -404,35 +399,17 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     name: "Arcane",
     overview:
       "Amid the stark discord of twin cities Piltover and Zaun, two sisters fight on rival sides of a war between magic technologies and clashing convictions.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Arcane",
-      subtitle: "2021 · Animation · 8.7",
-      badge: "SERIES · PILTOVER",
-      accent: "#ec4899",
-      bgTop: "#281129",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Arcane",
-      subtitle: "Every legend has a spark between Piltover and the Undercity.",
-      badge: "CRITICS CHOICE",
-      accent: "#ec4899",
-      bgLeft: "#231026",
-      bgRight: "#0d1b2a",
+    poster_path: "/demo-art/poster-arcane.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#e1b866",
+      bgTop: "#122126",
+      bgBottom: "#060709",
     }),
     vote_average: 8.7,
-    vote_count: 4650,
-    popularity: 690.5,
+    vote_count: 4600,
     first_air_date: "2021-11-06",
-    genre_ids: [16, 10765, 10759],
-    genres: [
-      { id: 16, name: "Animation" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-      { id: 10759, name: "Action & Adventure" },
-    ],
-    original_language: "en",
-    origin_country: ["US"],
-    demo_provider_ids: [8],
+    number_of_seasons: 2,
     seasons: [
       {
         id: 134187,
@@ -441,42 +418,47 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
         episode_count: 9,
         air_date: "2021-11-06",
       },
+      {
+        id: 390112,
+        name: "Season 2",
+        season_number: 2,
+        episode_count: 9,
+        air_date: "2024-11-09",
+      },
     ],
+    genre_ids: [16, 10765, 18],
+    genres: [
+      { id: 16, name: "Animation" },
+      { id: 10765, name: "Sci-Fi & Fantasy" },
+      { id: 18, name: "Drama" },
+    ],
+    original_language: "en",
+    origin_country: ["US"],
+    popularity: 730.8,
+    demo_provider_ids: [8],
   },
   {
     id: 100088,
     media_type: "tv",
     name: "The Last of Us",
     overview:
-      "Twenty years after modern civilization has been destroyed, Joel is hired to smuggle Ellie, a 14-year-old girl, out of an oppressive quarantine zone.",
-    poster_path: makeCinemaPosterSvg({
-      title: "The Last of Us",
-      subtitle: "2023 · Drama · 8.6",
-      badge: "SERIES · HBO",
-      accent: "#22c55e",
-      bgTop: "#112419",
-      bgBottom: "#0a0c10",
+      "Twenty years after modern civilization has been destroyed, Joel is hired to smuggle fourteen-year-old Ellie out of an oppressive quarantine zone.",
+    poster_path: makeAbstractArtSvg({
+      kind: "overgrowth",
+      accent: "#84a98c",
+      bgTop: "#142018",
+      bgBottom: "#060709",
     }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "The Last of Us",
-      subtitle: "When you are lost in the darkness, look for the light.",
-      badge: "DRAMA SERIES",
-      accent: "#22c55e",
-      bgLeft: "#0e1f15",
-      bgRight: "#0a0c10",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#84a98c",
+      bgTop: "#142018",
+      bgBottom: "#060709",
     }),
     vote_average: 8.6,
-    vote_count: 5210,
-    popularity: 615.4,
+    vote_count: 5200,
     first_air_date: "2023-01-15",
-    genre_ids: [18, 10765],
-    genres: [
-      { id: 18, name: "Drama" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-    ],
-    original_language: "en",
-    origin_country: ["US"],
-    demo_provider_ids: [1899],
+    number_of_seasons: 2,
     seasons: [
       {
         id: 144593,
@@ -486,6 +468,15 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
         air_date: "2023-01-15",
       },
     ],
+    genre_ids: [18, 10759],
+    genres: [
+      { id: 18, name: "Drama" },
+      { id: 10759, name: "Action & Adventure" },
+    ],
+    original_language: "en",
+    origin_country: ["US"],
+    popularity: 615.3,
+    demo_provider_ids: [1899],
   },
 ];
 
@@ -495,39 +486,13 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     media_type: "tv",
     name: "Frieren: Beyond Journey's End",
     overview:
-      "After her party of heroes defeated the Demon King, the elven mage Frieren embarks on a new journey to understand humanity and the passage of time.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Frieren",
-      subtitle: "2023 · Anime · 8.9",
-      badge: "ANIME · ANILIST",
-      accent: "#34d399",
-      bgTop: "#0e2923",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Frieren: Beyond Journey's End",
-      subtitle: "An immortal mage retraces a ten-year adventure.",
-      badge: "TOP RATED ANIME",
-      accent: "#34d399",
-      bgLeft: "#0d241f",
-      bgRight: "#0a0c10",
-    }),
+      "After her party of heroes defeated the Demon King, the elven mage Frieren embarks on a quiet journey to understand humanity and time.",
+    poster_path: "/demo-art/poster-frieren.jpg",
+    backdrop_path: "/demo-art/backdrop-frieren.jpg",
     vote_average: 8.9,
-    vote_count: 980,
-    popularity: 880.1,
+    vote_count: 1420,
     first_air_date: "2023-09-29",
-    genre_ids: [16, 10759, 10765, 18],
-    genres: [
-      { id: 16, name: "Animation" },
-      { id: 10759, name: "Action & Adventure" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-      { id: 18, name: "Drama" },
-    ],
-    original_language: "ja",
-    origin_country: ["JP"],
-    is_anime: true,
-    anilist_seasons: FRIEREN_ANILIST_SEASONS,
-    demo_provider_ids: [283, 8],
+    number_of_seasons: 2,
     seasons: [
       {
         id: 308011,
@@ -544,44 +509,41 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
         air_date: "2026-01-16",
       },
     ],
+    genre_ids: [16, 10759, 10765, 18],
+    genres: [
+      { id: 16, name: "Animation" },
+      { id: 10765, name: "Sci-Fi & Fantasy" },
+      { id: 18, name: "Drama" },
+    ],
+    original_language: "ja",
+    origin_country: ["JP"],
+    is_anime: true,
+    anilist_seasons: FRIEREN_ANILIST_SEASONS,
+    popularity: 880.4,
+    demo_provider_ids: [283, 8],
   },
   {
     id: 1429,
     media_type: "tv",
     name: "Attack on Titan",
     overview:
-      "After his hometown is destroyed and his mother is killed, young Eren Jaeger vows to cleanse the earth of the giant humanoid Titans that have brought humanity to the brink of extinction.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Attack on Titan",
-      subtitle: "2013 · Anime · 8.7",
-      badge: "ANIME · ACTION",
-      accent: "#f97316",
-      bgTop: "#2b160d",
-      bgBottom: "#0a0c10",
+      "After his hometown is destroyed, young Eren Jaeger vows to cleanse the earth of the giant humanoid Titans that brought humanity to the brink of extinction.",
+    poster_path: makeAbstractArtSvg({
+      kind: "fortress",
+      accent: "#c97a63",
+      bgTop: "#241311",
+      bgBottom: "#060709",
     }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Attack on Titan",
-      subtitle: "Humanity fights back beyond the walls.",
-      badge: "ANIME SERIES",
-      accent: "#f97316",
-      bgLeft: "#24130b",
-      bgRight: "#0a0c10",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#c97a63",
+      bgTop: "#241311",
+      bgBottom: "#060709",
     }),
     vote_average: 8.7,
     vote_count: 6400,
-    popularity: 760.0,
     first_air_date: "2013-04-07",
-    genre_ids: [16, 10765, 10759],
-    genres: [
-      { id: 16, name: "Animation" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-      { id: 10759, name: "Action & Adventure" },
-    ],
-    original_language: "ja",
-    origin_country: ["JP"],
-    is_anime: true,
-    anilist_seasons: AOT_ANILIST_SEASONS,
-    demo_provider_ids: [283, 15],
+    number_of_seasons: 4,
     seasons: [
       {
         id: 3788,
@@ -591,127 +553,109 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
         air_date: "2013-04-07",
       },
     ],
+    genre_ids: [16, 10759, 10765],
+    genres: [
+      { id: 16, name: "Animation" },
+      { id: 10759, name: "Action & Adventure" },
+    ],
+    original_language: "ja",
+    origin_country: ["JP"],
+    is_anime: true,
+    popularity: 775.2,
+    demo_provider_ids: [283, 15],
   },
   {
     id: 127532,
     media_type: "tv",
     name: "Solo Leveling",
     overview:
-      "In a world where hunters must battle deadly monsters to protect humanity, notoriously weak hunter Sung Jinwoo finds himself in a seemingly endless struggle for survival.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Solo Leveling",
-      subtitle: "2024 · Anime · 8.5",
-      badge: "ANIME · FANTASY",
-      accent: "#8b5cf6",
-      bgTop: "#1d1233",
-      bgBottom: "#0a0c10",
+      "In a world where hunters battle deadly monsters from dimensional gates, weak hunter Sung Jinwoo gains a mysterious power to level up alone.",
+    poster_path: makeAbstractArtSvg({
+      kind: "cathedral",
+      accent: "#60a5fa",
+      bgTop: "#11192d",
+      bgBottom: "#060709",
     }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Solo Leveling",
-      subtitle: "Arise from the shadows and level up alone.",
-      badge: "POPULAR ANIME",
-      accent: "#8b5cf6",
-      bgLeft: "#170e29",
-      bgRight: "#0a0c10",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#60a5fa",
+      bgTop: "#11192d",
+      bgBottom: "#060709",
     }),
     vote_average: 8.5,
-    vote_count: 890,
-    popularity: 845.3,
+    vote_count: 1120,
     first_air_date: "2024-01-07",
-    genre_ids: [16, 10759, 10765],
-    genres: [
-      { id: 16, name: "Animation" },
-      { id: 10759, name: "Action & Adventure" },
-      { id: 10765, name: "Sci-Fi & Fantasy" },
-    ],
-    original_language: "ja",
-    origin_country: ["JP"],
-    is_anime: true,
-    anilist_seasons: SOLO_LEVELING_ANILIST_SEASONS,
-    demo_provider_ids: [283],
+    number_of_seasons: 2,
     seasons: [
       {
-        id: 199180,
+        id: 205910,
         name: "Season 1",
         season_number: 1,
         episode_count: 12,
         air_date: "2024-01-07",
       },
     ],
+    genre_ids: [16, 10759, 10765],
+    genres: [
+      { id: 16, name: "Animation" },
+      { id: 10759, name: "Action & Adventure" },
+    ],
+    original_language: "ja",
+    origin_country: ["JP"],
+    is_anime: true,
+    popularity: 740.9,
+    demo_provider_ids: [283, 8],
   },
   {
     id: 129,
     media_type: "movie",
     title: "Spirited Away",
     overview:
-      "A young girl, Chihiro, becomes trapped in a strange new world of spirits. When her parents undergo a mysterious transformation, she must call upon her courage to free herself.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Spirited Away",
-      subtitle: "2001 · Anime Film · 8.5",
-      badge: "ANIME FILM",
-      accent: "#f43f5e",
-      bgTop: "#2c111e",
-      bgBottom: "#0a0c10",
-    }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Spirited Away",
-      subtitle: "Studio Ghibli masterpiece by Hayao Miyazaki.",
-      badge: "ANIME CLASSIC",
-      accent: "#f43f5e",
-      bgLeft: "#240f19",
-      bgRight: "#0a0c10",
+      "A sullen young girl wanders into a world ruled by gods, witches, and spirits where humans are transformed into beasts.",
+    poster_path: "/demo-art/poster-spirited.jpg",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#e1b866",
+      bgTop: "#241914",
+      bgBottom: "#060709",
     }),
     vote_average: 8.5,
-    vote_count: 16400,
-    popularity: 540.7,
+    vote_count: 16500,
     release_date: "2001-07-20",
-    genre_ids: [16, 10751, 14],
+    runtime: 125,
+    genre_ids: [16, 14, 10751],
     genres: [
       { id: 16, name: "Animation" },
-      { id: 10751, name: "Family" },
       { id: 14, name: "Fantasy" },
     ],
     original_language: "ja",
     origin_country: ["JP"],
     is_anime: true,
-    anilist_seasons: [
-      {
-        season_num: 1,
-        id: 199,
-        title: "Spirited Away",
-        episodes: 1,
-        year: 2001,
-        month: 7,
-      },
-    ],
-    demo_provider_ids: [1899, 8],
+    popularity: 590.0,
+    demo_provider_ids: [8, 1899],
   },
   {
     id: 372058,
     media_type: "movie",
     title: "Your Name.",
     overview:
-      "High schoolers Mitsuha and Taki are complete strangers living separate lives until they suddenly switch places.",
-    poster_path: makeCinemaPosterSvg({
-      title: "Your Name.",
-      subtitle: "2016 · Anime Film · 8.5",
-      badge: "ANIME FILM",
-      accent: "#60a5fa",
-      bgTop: "#101e36",
-      bgBottom: "#0a0c10",
+      "Two teenagers share a profound, magical connection upon discovering they are swapping bodies across distance and time.",
+    poster_path: makeAbstractArtSvg({
+      kind: "comet",
+      accent: "#f0b27a",
+      bgTop: "#221629",
+      bgBottom: "#060709",
     }),
-    backdrop_path: makeCinemaBackdropSvg({
-      title: "Your Name.",
-      subtitle: "Directed by Makoto Shinkai.",
-      badge: "ANIME FILM",
-      accent: "#60a5fa",
-      bgLeft: "#0d182b",
-      bgRight: "#1b1024",
+    backdrop_path: makeAbstractArtSvg({
+      kind: "backdrop",
+      accent: "#f0b27a",
+      bgTop: "#221629",
+      bgBottom: "#060709",
     }),
     vote_average: 8.5,
-    vote_count: 11300,
-    popularity: 495.2,
+    vote_count: 11400,
     release_date: "2016-08-26",
+    runtime: 106,
     genre_ids: [16, 10749, 18],
     genres: [
       { id: 16, name: "Animation" },
@@ -721,17 +665,8 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     original_language: "ja",
     origin_country: ["JP"],
     is_anime: true,
-    anilist_seasons: [
-      {
-        season_num: 1,
-        id: 21519,
-        title: "Your Name.",
-        episodes: 1,
-        year: 2016,
-        month: 8,
-      },
-    ],
-    demo_provider_ids: [283],
+    popularity: 470.5,
+    demo_provider_ids: [283, 9],
   },
 ];
 
@@ -742,14 +677,12 @@ export const DEMO_PEOPLE: DemoCatalogItem[] = [
     name: "Denis Villeneuve",
     known_for_department: "Directing",
     overview:
-      "Canadian filmmaker renowned for Dune, Dune: Part Two, Blade Runner 2049, Arrival, and Sicario.",
-    profile_path: makeCinemaPosterSvg({
-      title: "Denis Villeneuve",
-      subtitle: "Director · Sci-Fi Auteur",
-      badge: "PERSON · DIRECTING",
-      accent: "#f5c518",
-      bgTop: "#1f1d12",
-      bgBottom: "#0a0c10",
+      "Canadian filmmaker acclaimed for Dune, Dune: Part Two, Blade Runner 2049, Arrival, and Sicario.",
+    profile_path: makeAbstractArtSvg({
+      kind: "portrait",
+      accent: "#e1b866",
+      bgTop: "#1f1b14",
+      bgBottom: "#060709",
     }),
     popularity: 184.2,
     combined_credits: {
@@ -764,13 +697,11 @@ export const DEMO_PEOPLE: DemoCatalogItem[] = [
     known_for_department: "Acting",
     overview:
       "Japanese voice actress known for Frieren in Frieren: Beyond Journey's End and Anya Forger in Spy x Family.",
-    profile_path: makeCinemaPosterSvg({
-      title: "Atsumi Tanezaki",
-      subtitle: "Voice Actor · Anime",
-      badge: "PERSON · ACTING",
+    profile_path: makeAbstractArtSvg({
+      kind: "portrait",
       accent: "#34d399",
-      bgTop: "#11241d",
-      bgBottom: "#0a0c10",
+      bgTop: "#12211c",
+      bgBottom: "#060709",
     }),
     popularity: 142.0,
     combined_credits: {
@@ -805,14 +736,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
         air_date: "2023-09-29",
         runtime: 24,
         vote_average: 9.0,
-        still_path: makeCinemaBackdropSvg({
-          title: "Ep 1 · The Journey's End",
-          subtitle: "Frieren: Beyond Journey's End",
-          badge: "SEASON 1 · EPISODE 1",
-          accent: "#34d399",
-          bgLeft: "#0e2923",
-          bgRight: "#0a0c10",
-        }),
+        still_path: "/demo-art/still-frieren-1.jpg",
       },
       {
         id: 4002,
@@ -824,14 +748,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
         air_date: "2023-09-29",
         runtime: 24,
         vote_average: 8.8,
-        still_path: makeCinemaBackdropSvg({
-          title: "Ep 2 · Not Magic",
-          subtitle: "Frieren: Beyond Journey's End",
-          badge: "SEASON 1 · EPISODE 2",
-          accent: "#34d399",
-          bgLeft: "#112e26",
-          bgRight: "#0a0c10",
-        }),
+        still_path: "/demo-art/still-frieren-2.jpg",
       },
     ],
   },
@@ -851,40 +768,31 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
         air_date: "2026-01-16",
         runtime: 24,
         vote_average: 9.1,
-        still_path: makeCinemaBackdropSvg({
-          title: "Ep 1 · Northern Plateau",
-          subtitle: "Frieren Season 2",
-          badge: "SEASON 2 · EPISODE 1",
-          accent: "#34d399",
-          bgLeft: "#102432",
-          bgRight: "#0a0c10",
-        }),
+        still_path: "/demo-art/still-frieren-3.jpg",
       },
     ],
   },
   "95396:1": {
-    id: 140342,
+    id: 180901,
     name: "Season 1",
     season_number: 1,
-    overview: "Macrodata Refinement welcomes a new employee, Helly R.",
+    overview: "Mark Scout leads Macrodata Refinement inside Lumon Industries.",
     air_date: "2022-02-17",
     episodes: [
       {
         id: 5001,
         name: "Good News About Hell",
-        overview: "Mark is promoted to head of Macrodata Refinement while Helly wakes up on a conference table.",
+        overview: "Mark receives a promotion after Petey leaves Lumon under mysterious circumstances.",
         episode_number: 1,
         season_number: 1,
         air_date: "2022-02-17",
         runtime: 57,
-        vote_average: 8.5,
-        still_path: makeCinemaBackdropSvg({
-          title: "Ep 1 · Good News About Hell",
-          subtitle: "Severance",
-          badge: "SEASON 1 · EPISODE 1",
-          accent: "#38bdf8",
-          bgLeft: "#0e2230",
-          bgRight: "#0a0c10",
+        vote_average: 8.7,
+        still_path: makeAbstractArtSvg({
+          kind: "backdrop",
+          accent: "#60a5fa",
+          bgTop: "#111b2a",
+          bgBottom: "#060709",
         }),
       },
     ],

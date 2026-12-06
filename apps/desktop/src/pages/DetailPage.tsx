@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Film, Sparkles, Tv, User, X } from "lucide-react";
-import { MediaCard } from "../components/MediaCard";
-import { api } from "../lib/ipc";
+import { ArrowLeft, X } from "lucide-react";
+import { MediaCard } from "@/components/MediaCard";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api } from "@/lib/ipc";
 import {
   resolveMediaImageUrl,
-  type AniListSeason,
   type MediaItem,
   type MediaKind,
   type TvSeasonDetail,
-  type TvSeasonSummary,
-} from "../types/catalog";
+} from "@/types/catalog";
 
-export interface DetailPageProps {
+interface DetailPageProps {
   item: MediaItem;
   onBack: () => void;
   onSelectMedia: (next: MediaItem) => void;
@@ -19,15 +20,9 @@ export interface DetailPageProps {
 
 interface CastMember {
   id: number;
-  name: string;
+  name?: string;
   character?: string;
   profile_path?: string | null;
-  known_for_department?: string;
-}
-
-interface PersonCreditsShape {
-  cast?: MediaItem[];
-  crew?: MediaItem[];
 }
 
 function getMediaKind(item: MediaItem): MediaKind {
@@ -37,850 +32,612 @@ function getMediaKind(item: MediaItem): MediaKind {
   if (item.media_type === "tv") {
     return "Tv";
   }
-  return item.title && !item.name ? "Movie" : "Tv";
+  return item.title ? "Movie" : "Tv";
 }
 
-function getTvSeasons(detail: MediaItem): TvSeasonSummary[] {
-  if (Array.isArray(detail.seasons) && detail.seasons.length > 0) {
-    const filtered = detail.seasons
-      .filter((season) => season.season_number > 0)
-      .sort((a, b) => a.season_number - b.season_number);
-    if (filtered.length > 0) {
-      return filtered;
-    }
-  }
-
-  const totalSeasons =
-    typeof detail.number_of_seasons === "number" ? detail.number_of_seasons : 0;
-  if (totalSeasons > 0) {
-    return Array.from({ length: totalSeasons }, (_, idx) => ({
-      id: idx + 1,
-      name: `Season ${idx + 1}`,
-      season_number: idx + 1,
-    }));
-  }
-
-  return [];
-}
-
-function extractPersonFilmography(person: MediaItem): MediaItem[] {
-  const combined = person.combined_credits as PersonCreditsShape | undefined;
-  if (!combined) {
+function extractSeasons(detail: MediaItem | null): Array<{ number: number; label: string }> {
+  if (!detail) {
     return [];
   }
-
-  const seen = new Set<string>();
-  const credits: MediaItem[] = [];
-
-  for (const entry of [...(combined.cast ?? []), ...(combined.crew ?? [])]) {
-    if (!entry || typeof entry.id !== "number") {
-      continue;
-    }
-    const normalizedType =
-      entry.media_type ?? (entry.first_air_date || entry.name ? "tv" : "movie");
-    const key = `${normalizedType}-${entry.id}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    credits.push(
-      entry.media_type ? entry : { ...entry, media_type: normalizedType },
-    );
+  const seasons = Array.isArray(detail.seasons)
+    ? detail.seasons.filter((s) => s.season_number > 0)
+    : [];
+  if (seasons.length > 0) {
+    return seasons.map((s) => ({
+      number: s.season_number,
+      label: s.name || `Season ${s.season_number}`,
+    }));
   }
-
-  return credits;
-}
-
-function formatRuntimeSummary(
-  detail: MediaItem,
-  mediaKind: MediaKind,
-  seasons: TvSeasonSummary[],
-): string | null {
-  if (mediaKind === "Movie") {
-    return typeof detail.runtime === "number" && detail.runtime > 0
-      ? `${detail.runtime} min`
-      : null;
-  }
-
-  const seasonCount =
-    seasons.length > 0
-      ? seasons.length
-      : typeof detail.number_of_seasons === "number"
-        ? detail.number_of_seasons
-        : 0;
-  if (seasonCount > 0) {
-    return seasonCount === 1 ? "1 Season" : `${seasonCount} Seasons`;
-  }
-  return null;
+  const total =
+    typeof detail.number_of_seasons === "number" && detail.number_of_seasons > 0
+      ? detail.number_of_seasons
+      : 0;
+  return Array.from({ length: total }, (_, idx) => ({
+    number: idx + 1,
+    label: `Season ${idx + 1}`,
+  }));
 }
 
 export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const isPerson = item.media_type === "person";
   const mediaKind = getMediaKind(item);
 
-  const [detail, setDetail] = useState<MediaItem | null>(null);
+  const [detail, setDetail] = useState<MediaItem | null>(isPerson ? null : item);
+  const [personProfile, setPersonProfile] = useState<MediaItem | null>(isPerson ? item : null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedSeason, setSelectedSeason] = useState<number | null>(null);
+  const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [seasonDetail, setSeasonDetail] = useState<TvSeasonDetail | null>(null);
   const [seasonLoading, setSeasonLoading] = useState(false);
   const [seasonError, setSeasonError] = useState<string | null>(null);
 
   const [modalPerson, setModalPerson] = useState<CastMember | null>(null);
-  const [modalPersonDetail, setModalPersonDetail] = useState<MediaItem | null>(
-    null,
-  );
+  const [modalPersonDetail, setModalPersonDetail] = useState<MediaItem | null>(null);
   const [modalPersonLoading, setModalPersonLoading] = useState(false);
   const [modalPersonError, setModalPersonError] = useState<string | null>(null);
 
-  const detailRequestIdRef = useRef(0);
-  const seasonRequestIdRef = useRef(0);
-  const personRequestIdRef = useRef(0);
+  const detailReqRef = useRef(0);
+  const seasonReqRef = useRef(0);
+  const personReqRef = useRef(0);
+  const episodesSectionRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     let active = true;
-    const requestId = ++detailRequestIdRef.current;
+    const reqId = ++detailReqRef.current;
+    personReqRef.current += 1;
 
-    setDetail(null);
     setLoading(true);
     setError(null);
-    setSelectedSeason(null);
     setSeasonDetail(null);
     setSeasonError(null);
     setModalPerson(null);
     setModalPersonDetail(null);
-    setModalPersonError(null);
 
-    const fetchPromise = isPerson
-      ? api.fetchPersonCredits(item.id)
-      : api.fetchMediaDetail(mediaKind, item.id);
-
-    fetchPromise
-      .then((res) => {
-        if (!active || requestId !== detailRequestIdRef.current) {
-          return;
-        }
-        setDetail(res);
-        if (!isPerson && mediaKind === "Tv") {
-          const seasons = getTvSeasons(res);
+    async function load() {
+      try {
+        if (isPerson) {
+          const person = await api.fetchPersonCredits(item.id);
+          if (!active || reqId !== detailReqRef.current) {
+            return;
+          }
+          setPersonProfile(person);
+          setDetail(null);
+        } else {
+          const full = await api.fetchMediaDetail(mediaKind, item.id);
+          if (!active || reqId !== detailReqRef.current) {
+            return;
+          }
+          setDetail(full);
+          setPersonProfile(null);
+          const seasons = extractSeasons(full);
           if (seasons.length > 0) {
-            setSelectedSeason(seasons[0].season_number);
+            setSelectedSeason(seasons[0].number);
+          } else {
+            setSelectedSeason(1);
           }
         }
-      })
-      .catch((err) => {
-        if (!active || requestId !== detailRequestIdRef.current) {
+      } catch (err) {
+        if (!active || reqId !== detailReqRef.current) {
           return;
         }
-        setError(
-          err instanceof Error ? err.message : "Failed to load details.",
-        );
-      })
-      .finally(() => {
-        if (active && requestId === detailRequestIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (active && reqId === detailReqRef.current) {
           setLoading(false);
         }
-      });
+      }
+    }
 
+    void load();
     return () => {
       active = false;
     };
-  }, [item.id, item.media_type, isPerson, mediaKind]);
+  }, [item.id, isPerson, mediaKind]);
 
   useEffect(() => {
-    if (isPerson || mediaKind !== "Tv" || !detail || selectedSeason === null) {
+    if (isPerson || mediaKind !== "Tv" || !detail) {
+      return;
+    }
+    const seasons = extractSeasons(detail);
+    if (seasons.length === 0) {
       return;
     }
 
     let active = true;
-    const requestId = ++seasonRequestIdRef.current;
+    const reqId = ++seasonReqRef.current;
     setSeasonLoading(true);
     setSeasonError(null);
 
-    api
-      .fetchTvSeason(detail.id, selectedSeason)
-      .then((season) => {
-        if (!active || requestId !== seasonRequestIdRef.current) {
+    async function loadSeason() {
+      try {
+        const res = await api.fetchTvSeason(detail!.id, selectedSeason);
+        if (!active || reqId !== seasonReqRef.current) {
           return;
         }
-        setSeasonDetail(season);
-      })
-      .catch((err) => {
-        if (!active || requestId !== seasonRequestIdRef.current) {
+        setSeasonDetail(res);
+      } catch (err) {
+        if (!active || reqId !== seasonReqRef.current) {
           return;
         }
         setSeasonDetail(null);
-        setSeasonError(
-          err instanceof Error ? err.message : "Failed to load season episodes.",
-        );
-      })
-      .finally(() => {
-        if (active && requestId === seasonRequestIdRef.current) {
+        setSeasonError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (active && reqId === seasonReqRef.current) {
           setSeasonLoading(false);
         }
-      });
+      }
+    }
 
+    void loadSeason();
     return () => {
       active = false;
     };
   }, [detail, isPerson, mediaKind, selectedSeason]);
 
-  useEffect(() => {
-    if (!modalPerson) {
-      return;
-    }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setModalPerson(null);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalPerson]);
-
-  function handleOpenPersonModal(member: CastMember) {
-    const requestId = ++personRequestIdRef.current;
+  async function handleOpenCastMember(member: CastMember) {
+    const reqId = ++personReqRef.current;
     setModalPerson(member);
     setModalPersonDetail(null);
-    setModalPersonLoading(true);
     setModalPersonError(null);
-
-    api
-      .fetchPersonCredits(member.id)
-      .then((res) => {
-        if (requestId !== personRequestIdRef.current) {
-          return;
-        }
-        setModalPersonDetail(res);
-      })
-      .catch((err) => {
-        if (requestId !== personRequestIdRef.current) {
-          return;
-        }
-        setModalPersonError(
-          err instanceof Error ? err.message : "Failed to load filmography.",
-        );
-      })
-      .finally(() => {
-        if (requestId === personRequestIdRef.current) {
-          setModalPersonLoading(false);
-        }
-      });
+    setModalPersonLoading(true);
+    try {
+      const full = await api.fetchPersonCredits(member.id);
+      if (reqId !== personReqRef.current) {
+        return;
+      }
+      setModalPersonDetail(full);
+    } catch (err) {
+      if (reqId !== personReqRef.current) {
+        return;
+      }
+      setModalPersonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === personReqRef.current) {
+        setModalPersonLoading(false);
+      }
+    }
   }
 
-  const activeData = detail ?? item;
-  const displayTitle = activeData.title ?? activeData.name ?? "Untitled";
-  const topBar = (
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: "12px",
-      }}
-    >
-      <button type="button" className="btn" onClick={onBack}>
-        <ArrowLeft size={16} aria-hidden="true" />
-        <span>Back</span>
-      </button>
-    </div>
-  );
+  function closeCastModal() {
+    personReqRef.current += 1;
+    setModalPerson(null);
+    setModalPersonDetail(null);
+    setModalPersonError(null);
+  }
 
   if (isPerson) {
-    const profileUrl = resolveMediaImageUrl(
-      activeData.profile_path ?? activeData.poster_path,
-      "w500",
+    const p = personProfile ?? item;
+    const portraitUrl = resolveMediaImageUrl(p.profile_path ?? p.poster_path, "w500");
+    const creditsObj = (p.combined_credits ?? {}) as { cast?: MediaItem[]; crew?: MediaItem[] };
+    const credits = [...(creditsObj.cast ?? []), ...(creditsObj.crew ?? [])];
+    const uniqueCredits = credits.filter(
+      (entry, index, arr) => arr.findIndex((other) => other.id === entry.id) === index,
     );
-    const bio =
-      (typeof activeData.biography === "string" && activeData.biography) ||
-      activeData.overview ||
-      "";
-    const filmography = extractPersonFilmography(activeData);
+    const bio = (p.biography as string | undefined) || p.overview;
 
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
-        {topBar}
+      <div className="mx-auto flex w-full max-w-7xl flex-col gap-10 px-6 pt-24 pb-20 sm:px-10">
+        <div>
+          <Button variant="ghost" size="sm" onClick={onBack} className="-ml-3">
+            <ArrowLeft size={16} aria-hidden="true" />
+            <span>Back</span>
+          </Button>
+        </div>
 
+        <div className="grid gap-8 md:grid-cols-[200px_1fr] md:items-end">
+          <div className="aspect-[2/3] w-full max-w-[200px] overflow-hidden rounded-[4px] bg-surface">
+            {portraitUrl ? (
+              <img src={portraitUrl} alt={p.name ?? "Person"} className="h-full w-full object-cover" />
+            ) : null}
+          </div>
+          <div className="space-y-3">
+            <h1 className="font-display text-[40px] font-bold leading-none text-ink">
+              {p.name ?? p.title ?? "Person"}
+            </h1>
+            {p.known_for_department ? (
+              <p className="text-[13px] text-ink-muted">{p.known_for_department}</p>
+            ) : null}
+            {bio ? (
+              <p className="max-w-[62ch] text-[15px] leading-relaxed text-ink/85">{bio}</p>
+            ) : null}
+          </div>
+        </div>
+
+        {loading ? <p className="text-[15px] text-ink-muted">Loading filmography...</p> : null}
         {error ? (
-          <div className="panel" role="alert">
-            <span style={{ color: "#ff6b73" }}>{error}</span>
+          <div
+            role="alert"
+            className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+          >
+            {error}
           </div>
         ) : null}
 
-        <section className="detail-hero" aria-label="Person profile">
-          {profileUrl ? (
-            <img
-              src={profileUrl}
-              alt={displayTitle}
-              style={{
-                width: "200px",
-                aspectRatio: "2 / 3",
-                objectFit: "cover",
-                borderRadius: "var(--radius-lg)",
-                border: "1px solid var(--border-subtle)",
-                position: "relative",
-                zIndex: 1,
-              }}
-            />
-          ) : (
-            <div
-              style={{
-                width: "200px",
-                aspectRatio: "2 / 3",
-                borderRadius: "var(--radius-lg)",
-                backgroundColor: "var(--bg-elevated)",
-                display: "grid",
-                placeItems: "center",
-                color: "var(--text-muted)",
-              }}
-            >
-              <User size={40} aria-hidden="true" />
-            </div>
-          )}
-
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "12px",
-              position: "relative",
-              zIndex: 1,
-            }}
-          >
-            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-              <span className="badge badge-gold">
-                {activeData.known_for_department || "Person"}
-              </span>
-            </div>
-            <h1 style={{ margin: 0, fontSize: "clamp(1.6rem, 3vw, 2.3rem)" }}>
-              {displayTitle}
-            </h1>
-            {bio ? (
-              <p style={{ margin: 0, color: "var(--text-muted)" }}>{bio}</p>
-            ) : null}
-          </div>
-        </section>
-
-        <section className="shelf-section">
-          <div className="shelf-header">
-            <h2 className="shelf-title">Combined Filmography</h2>
-          </div>
-          {loading ? (
-            <div className="panel">
-              <span style={{ color: "var(--text-muted)" }}>
-                Loading filmography...
-              </span>
-            </div>
-          ) : filmography.length > 0 ? (
-            <div className="catalog-grid">
-              {filmography.map((credit) => (
+        {uniqueCredits.length > 0 ? (
+          <section className="flex flex-col gap-6 border-t border-white/[0.08] pt-8">
+            <h2 className="font-display text-[20px] font-semibold text-ink">Filmography</h2>
+            <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+              {uniqueCredits.map((credit) => (
                 <MediaCard
-                  key={`${credit.media_type ?? "m"}-${credit.id}`}
+                  key={`${credit.media_type ?? "c"}-${credit.id}`}
                   item={credit}
                   onSelect={onSelectMedia}
                 />
               ))}
             </div>
-          ) : (
-            <div className="panel">
-              <span style={{ color: "var(--text-muted)" }}>
-                No filmography credits available.
-              </span>
-            </div>
-          )}
-        </section>
+          </section>
+        ) : null}
       </div>
     );
   }
 
-  const posterUrl = resolveMediaImageUrl(
-    activeData.poster_path ?? activeData.backdrop_path,
-    "w500",
-  );
-  const backdropUrl = resolveMediaImageUrl(activeData.backdrop_path, "w1280");
-  const releaseDate =
-    activeData.release_date ?? activeData.first_air_date ?? "";
-  const year = releaseDate ? releaseDate.slice(0, 4) : "";
-  const seasons = mediaKind === "Tv" ? getTvSeasons(activeData) : [];
-  const runtimeSummary = formatRuntimeSummary(activeData, mediaKind, seasons);
-  const genres = Array.isArray(activeData.genres) ? activeData.genres : [];
-  const anilistSeasons = Array.isArray(activeData.anilist_seasons)
-    ? (activeData.anilist_seasons as AniListSeason[])
-    : [];
-  const cast = Array.isArray(
-    (activeData.credits as { cast?: CastMember[] } | undefined)?.cast,
-  )
-    ? ((activeData.credits as { cast: CastMember[] }).cast ?? []).slice(0, 10)
-    : [];
-  const recommendations = Array.isArray(
-    (activeData.recommendations as { results?: MediaItem[] } | undefined)
-      ?.results,
-  )
-    ? ((activeData.recommendations as { results: MediaItem[] }).results ?? [])
-    : [];
+  const active = detail ?? item;
+  const title = active.title ?? active.name ?? "Untitled";
+  const backdropUrl = resolveMediaImageUrl(active.backdrop_path ?? active.poster_path, "w1280");
+  const dateStr = active.release_date ?? active.first_air_date ?? "";
+  const year = dateStr.slice(0, 4);
+  const seasons = extractSeasons(detail);
+  const anilistSeasons = Array.isArray(active.anilist_seasons) ? active.anilist_seasons : [];
+
+  const creditsObj = (active.credits ?? {}) as { cast?: CastMember[] };
+  const cast = Array.isArray(creditsObj.cast) ? creditsObj.cast.slice(0, 10) : [];
+
+  const recsObj = (active.recommendations ?? {}) as { results?: MediaItem[] };
+  const recommendations = Array.isArray(recsObj.results) ? recsObj.results.slice(0, 10) : [];
+
+  const modalCreditsObj = (modalPersonDetail?.combined_credits ?? {}) as {
+    cast?: MediaItem[];
+    crew?: MediaItem[];
+  };
+  const modalCredits = [
+    ...(modalCreditsObj.cast ?? []),
+    ...(modalCreditsObj.crew ?? []),
+  ].filter((entry, idx, arr) => arr.findIndex((o) => o.id === entry.id) === idx);
+  const modalBio =
+    (modalPersonDetail?.biography as string | undefined) || modalPersonDetail?.overview;
+
+  const metaFacts: string[] = [];
+  if (year) {
+    metaFacts.push(year);
+  }
+  if (typeof active.runtime === "number" && active.runtime > 0) {
+    metaFacts.push(`${active.runtime} min`);
+  }
+  if (seasons.length > 0) {
+    metaFacts.push(`${seasons.length} ${seasons.length === 1 ? "season" : "seasons"}`);
+  }
+  if (Array.isArray(active.genres) && active.genres.length > 0) {
+    metaFacts.push(
+      active.genres
+        .slice(0, 2)
+        .map((g) => g.name)
+        .join(", "),
+    );
+  }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "26px" }}>
-      {topBar}
-
-      {error ? (
-        <div className="panel" role="alert">
-          <span style={{ color: "#ff6b73" }}>{error}</span>
-        </div>
-      ) : null}
-
-      <section className="detail-hero" aria-label="Media detail">
+    <div className="flex flex-col pb-20">
+      <section className="relative flex min-h-[440px] h-[56vh] max-h-[560px] w-full items-end overflow-hidden bg-void">
         {backdropUrl ? (
-          <>
-            <img
-              src={backdropUrl}
-              alt=""
-              aria-hidden="true"
-              style={{
-                position: "absolute",
-                inset: 0,
-                width: "100%",
-                height: "100%",
-                objectFit: "cover",
-                opacity: 0.28,
-                pointerEvents: "none",
-              }}
-            />
-            <div
-              aria-hidden="true"
-              style={{
-                position: "absolute",
-                inset: 0,
-                background:
-                  "linear-gradient(90deg, rgba(10,12,16,0.95) 0%, rgba(10,12,16,0.72) 60%, rgba(10,12,16,0.5) 100%)",
-                pointerEvents: "none",
-              }}
-            />
-          </>
-        ) : null}
-
-        {posterUrl ? (
           <img
-            src={posterUrl}
-            alt={displayTitle}
-            style={{
-              width: "200px",
-              aspectRatio: "2 / 3",
-              objectFit: "cover",
-              borderRadius: "var(--radius-lg)",
-              border: "1px solid var(--border-subtle)",
-              boxShadow: "var(--shadow-card)",
-              position: "relative",
-              zIndex: 1,
-            }}
+            src={backdropUrl}
+            alt={title}
+            className="absolute inset-0 h-full w-full object-cover object-center"
           />
-        ) : (
-          <div
-            style={{
-              width: "200px",
-              aspectRatio: "2 / 3",
-              borderRadius: "var(--radius-lg)",
-              backgroundColor: "var(--bg-elevated)",
-              display: "grid",
-              placeItems: "center",
-              color: "var(--text-muted)",
-              position: "relative",
-              zIndex: 1,
-            }}
-          >
-            {mediaKind === "Movie" ? (
-              <Film size={36} aria-hidden="true" />
-            ) : (
-              <Tv size={36} aria-hidden="true" />
-            )}
-          </div>
-        )}
-
+        ) : null}
         <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "12px",
-            position: "relative",
-            zIndex: 1,
-          }}
-        >
-          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-            <span className="badge">
-              {mediaKind === "Movie" ? "Movie" : "TV Series"}
-            </span>
-            {year ? <span className="badge">{year}</span> : null}
-            {runtimeSummary ? (
-              <span className="badge">{runtimeSummary}</span>
-            ) : null}
-            {typeof activeData.vote_average === "number" &&
-            activeData.vote_average > 0 ? (
-              <span className="badge badge-gold">
-                ★ {activeData.vote_average.toFixed(1)}
-              </span>
-            ) : null}
-            {activeData.is_anime ? (
-              <span className="badge badge-crimson">Anime</span>
-            ) : null}
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-t from-void via-void/45 to-void/30"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-gradient-to-r from-void/90 via-void/35 to-transparent"
+        />
+
+        <div className="relative z-10 mx-auto w-full max-w-7xl px-6 pb-10 pt-24 sm:px-10">
+          <div className="mb-6">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onBack}
+              className="-ml-3 text-ink/85 hover:text-ink"
+            >
+              <ArrowLeft size={16} aria-hidden="true" />
+              <span>Back</span>
+            </Button>
           </div>
 
-          <h1 style={{ margin: 0, fontSize: "clamp(1.65rem, 3vw, 2.4rem)" }}>
-            {displayTitle}
-          </h1>
+          <div className="max-w-2xl space-y-4">
+            <h1
+              className="font-display font-bold leading-[0.98] tracking-[-0.03em] text-ink"
+              style={{ fontSize: "clamp(2.25rem, 4.5vw, 3.75rem)" }}
+            >
+              {title}
+            </h1>
 
-          {genres.length > 0 ? (
-            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-              {genres.map((genre) => (
-                <span key={genre.id} className="badge">
-                  {genre.name}
-                </span>
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-[13px] text-ink-muted tabular-nums">
+              {metaFacts.map((fact) => (
+                <span key={fact}>{fact}</span>
               ))}
+              {typeof active.vote_average === "number" && active.vote_average > 0 ? (
+                <span className="font-medium text-brass">
+                  {active.vote_average.toFixed(1)} rating
+                </span>
+              ) : null}
             </div>
-          ) : null}
 
-          {activeData.overview ? (
-            <p style={{ margin: 0, color: "var(--text-muted)", maxWidth: "68ch" }}>
-              {activeData.overview}
-            </p>
-          ) : null}
+            {active.overview ? (
+              <p className="max-w-[60ch] text-[15px] leading-relaxed text-ink/85">
+                {active.overview}
+              </p>
+            ) : null}
 
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: "10px",
-              marginTop: "6px",
-            }}
-          >
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled
-              title="Available in Plan 3: Stremio Addons & Playback"
-            >
-              Stream &amp; Stremio Addons (Plan 3)
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled
-              title="Available in Plan 5: Library & Watchlist"
-            >
-              Add to Library (Plan 5)
-            </button>
+            {mediaKind === "Tv" && seasons.length > 0 ? (
+              <div className="pt-1">
+                <Button
+                  variant="primary"
+                  onClick={() =>
+                    episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" })
+                  }
+                >
+                  Browse episodes
+                </Button>
+              </div>
+            ) : null}
           </div>
         </div>
       </section>
 
-      {loading ? (
-        <div className="panel">
-          <span style={{ color: "var(--text-muted)" }}>
-            Loading full metadata...
-          </span>
-        </div>
-      ) : null}
-
-      {anilistSeasons.length > 0 ? (
-        <section className="panel" aria-label="AniList Season Guide">
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Sparkles size={16} aria-hidden="true" />
-            <h2 className="shelf-title">AniList Season Guide</h2>
+      <div className="mx-auto flex w-full max-w-7xl flex-col gap-12 px-6 pt-10 sm:px-10">
+        {loading ? <p className="text-[15px] text-ink-muted">Loading details...</p> : null}
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+          >
+            {error}
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "10px" }}>
-            {anilistSeasons.map((season) => (
-              <div
-                key={season.id}
-                style={{
-                  padding: "10px 14px",
-                  borderRadius: "var(--radius-md)",
-                  backgroundColor: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px",
-                  minWidth: "180px",
-                }}
-              >
-                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                  <span className="badge badge-crimson">S{season.season_num}</span>
-                  <span style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                    {season.year}
-                    {season.episodes !== null ? ` · ${season.episodes} eps` : ""}
-                  </span>
+        ) : null}
+
+        {anilistSeasons.length > 0 ? (
+          <section
+            aria-label="AniList season guide"
+            className="flex flex-col gap-4 border-t border-white/[0.08] pt-8"
+          >
+            <h2 className="font-display text-[20px] font-semibold text-ink">
+              AniList Season Guide
+            </h2>
+            <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
+              {anilistSeasons.map((season) => (
+                <div
+                  key={season.id}
+                  className="flex flex-wrap items-center justify-between gap-4 py-3 text-[15px]"
+                >
+                  <div className="flex items-baseline gap-4">
+                    <span className="w-8 text-[13px] font-semibold text-brass tabular-nums">
+                      S{season.season_num}
+                    </span>
+                    <span className="text-ink">{season.title}</span>
+                  </div>
+                  <div className="flex items-center gap-6 text-[13px] text-ink-muted tabular-nums">
+                    {season.episodes ? <span>{season.episodes} episodes</span> : null}
+                    {season.year < 9999 ? <span>{season.year}</span> : null}
+                  </div>
                 </div>
-                <strong style={{ fontSize: "0.88rem" }}>{season.title}</strong>
-              </div>
-            ))}
-          </div>
-        </section>
-      ) : null}
+              ))}
+            </div>
+          </section>
+        ) : null}
 
-      {mediaKind === "Tv" && seasons.length > 0 ? (
-        <section className="shelf-section" aria-label="Episodes">
-          <div className="shelf-header" style={{ flexWrap: "wrap" }}>
-            <h2 className="shelf-title">Episodes</h2>
-            <div className="tab-strip" role="tablist" aria-label="TV Seasons">
-              {seasons.map((season) => {
-                const isSelected = selectedSeason === season.season_number;
+        {mediaKind === "Tv" && seasons.length > 0 ? (
+          <section
+            ref={episodesSectionRef}
+            aria-label="Episodes"
+            className="flex flex-col gap-6 border-t border-white/[0.08] pt-8"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <h2 className="font-display text-[20px] font-semibold text-ink">Episodes</h2>
+              <Tabs
+                value={String(selectedSeason)}
+                onValueChange={(val) => setSelectedSeason(Number(val))}
+              >
+                <TabsList variant="underline" aria-label="TV seasons">
+                  {seasons.map((season) => (
+                    <TabsTrigger
+                      key={season.number}
+                      value={String(season.number)}
+                      variant="underline"
+                    >
+                      {season.label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+            </div>
+
+            {seasonError ? (
+              <div
+                role="alert"
+                className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+              >
+                {seasonError}
+              </div>
+            ) : null}
+
+            {seasonLoading ? (
+              <p className="text-[15px] text-ink-muted">Loading episodes...</p>
+            ) : !seasonError && (!seasonDetail || seasonDetail.episodes.length === 0) ? (
+              <p className="text-[15px] text-ink-muted">
+                No episode metadata available for this season.
+              </p>
+            ) : seasonDetail ? (
+              <div className="grid gap-8 md:grid-cols-2">
+                {seasonDetail.episodes.map((ep) => {
+                  const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
+                  return (
+                    <article key={ep.id} className="flex flex-col gap-3">
+                      <div className="aspect-video w-full overflow-hidden rounded-[4px] bg-surface">
+                        {stillUrl ? (
+                          <img
+                            src={stillUrl}
+                            alt={ep.name}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : null}
+                      </div>
+                      <div className="flex items-baseline justify-between gap-3">
+                        <h3 className="font-display text-[15px] font-semibold text-ink">
+                          <span className="mr-2 text-brass tabular-nums">
+                            {ep.episode_number}.
+                          </span>
+                          {ep.name}
+                        </h3>
+                        <span className="shrink-0 text-[13px] text-ink-muted tabular-nums">
+                          {ep.runtime ? `${ep.runtime} min` : ep.air_date ?? ""}
+                        </span>
+                      </div>
+                      {ep.overview ? (
+                        <p className="max-w-[58ch] text-[13px] leading-relaxed text-ink-muted">
+                          {ep.overview}
+                        </p>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {cast.length > 0 ? (
+          <section
+            aria-label="Cast"
+            className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
+          >
+            <h2 className="font-display text-[20px] font-semibold text-ink">Cast</h2>
+            <div className="cinema-rail grid auto-cols-[150px] grid-flow-col gap-5 overflow-x-auto pb-2">
+              {cast.map((member) => {
+                const profileUrl = resolveMediaImageUrl(member.profile_path, "w185");
                 return (
                   <button
-                    key={season.season_number}
+                    key={member.id}
                     type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={`tab-pill ${isSelected ? "is-active" : ""}`}
-                    onClick={() => setSelectedSeason(season.season_number)}
+                    onClick={() => void handleOpenCastMember(member)}
+                    className="group flex flex-col gap-2 bg-transparent p-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px]"
                   >
-                    {season.name || `Season ${season.season_number}`}
+                    <div className="aspect-[2/3] w-full overflow-hidden rounded-[4px] bg-surface">
+                      {profileUrl ? (
+                        <img
+                          src={profileUrl}
+                          alt={member.name ?? "Cast"}
+                          className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="grid h-full w-full place-items-center bg-elevated font-display text-[20px] font-semibold text-ink-muted">
+                          {(member.name ?? "?").slice(0, 2)}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="truncate text-[15px] font-medium text-ink transition-colors duration-150 group-hover:text-brass">
+                        {member.name ?? "Unknown"}
+                      </div>
+                      {member.character ? (
+                        <div className="truncate text-[13px] text-ink-muted">
+                          {member.character}
+                        </div>
+                      ) : null}
+                    </div>
                   </button>
                 );
               })}
             </div>
+          </section>
+        ) : null}
+
+        {recommendations.length > 0 ? (
+          <section
+            aria-label="Recommendations"
+            className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
+          >
+            <h2 className="font-display text-[20px] font-semibold text-ink">More like this</h2>
+            <div className="cinema-rail grid auto-cols-[164px] grid-flow-col gap-5 overflow-x-auto pb-2 sm:auto-cols-[182px]">
+              {recommendations.map((rec) => (
+                <MediaCard
+                  key={`${rec.media_type ?? "rec"}-${rec.id}`}
+                  item={rec}
+                  onSelect={onSelectMedia}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </div>
+
+      <Dialog open={!!modalPerson} onOpenChange={(nextOpen) => (!nextOpen ? closeCastModal() : undefined)}>
+        <DialogContent aria-label="Actor filmography" className="max-w-xl max-h-[82vh] overflow-y-auto">
+          <div className="flex items-start justify-between gap-4">
+            <DialogTitle>{modalPerson?.name ?? "Filmography"}</DialogTitle>
+            <button
+              type="button"
+              aria-label="Close filmography"
+              onClick={closeCastModal}
+              className="rounded-[4px] p-1 text-ink-muted transition-colors duration-150 hover:text-ink"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
           </div>
 
-          {seasonError ? (
-            <div className="panel" role="alert">
-              <span style={{ color: "#ff6b73" }}>{seasonError}</span>
-            </div>
-          ) : null}
-
-          {seasonLoading ? (
-            <div className="panel">
-              <span style={{ color: "var(--text-muted)" }}>
-                Loading season {selectedSeason} episodes...
-              </span>
-            </div>
-          ) : seasonDetail && seasonDetail.episodes.length > 0 ? (
-            <div className="episode-grid">
-              {seasonDetail.episodes.map((ep) => {
-                const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
-                const metaParts = [
-                  ep.air_date || null,
-                  typeof ep.runtime === "number" && ep.runtime > 0
-                    ? `${ep.runtime} min`
-                    : null,
-                ].filter(Boolean);
-
-                return (
-                  <article key={ep.id} className="episode-card">
-                    {stillUrl ? (
-                      <img
-                        src={stillUrl}
-                        alt={ep.name}
-                        className="episode-still"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div
-                        className="episode-still"
-                        style={{
-                          display: "grid",
-                          placeItems: "center",
-                          color: "var(--text-muted)",
-                          fontWeight: 700,
-                        }}
-                      >
-                        E{ep.episode_number}
-                      </div>
-                    )}
-                    <div className="episode-body">
-                      <strong style={{ fontSize: "0.95rem" }}>
-                        {ep.episode_number}. {ep.name}
-                      </strong>
-                      {metaParts.length > 0 ? (
-                        <span
-                          style={{
-                            fontSize: "0.78rem",
-                            color: "var(--text-muted)",
-                          }}
-                        >
-                          {metaParts.join(" · ")}
-                        </span>
-                      ) : null}
-                      {ep.overview ? (
-                        <p
-                          style={{
-                            margin: 0,
-                            fontSize: "0.84rem",
-                            color: "var(--text-muted)",
-                          }}
-                        >
-                          {ep.overview}
-                        </p>
-                      ) : null}
-                    </div>
-                  </article>
-                );
-              })}
+          {modalPersonLoading ? (
+            <p className="mt-4 text-[15px] text-ink-muted">Loading filmography...</p>
+          ) : modalPersonError ? (
+            <div
+              role="alert"
+              className="mt-4 rounded-[4px] border border-red-400/25 bg-red-500/10 px-3.5 py-2.5 text-[13px] text-red-300"
+            >
+              {modalPersonError}
             </div>
           ) : (
-            <div className="panel">
-              <span style={{ color: "var(--text-muted)" }}>
-                No episode metadata available for this season.
-              </span>
+            <div className="mt-4 flex flex-col gap-5">
+              {modalBio ? (
+                <p className="text-[15px] leading-relaxed text-ink-muted">{modalBio}</p>
+              ) : null}
+
+              {modalCredits.length === 0 ? (
+                <p className="text-[13px] text-ink-muted">No credits found.</p>
+              ) : (
+                <div className="flex flex-col divide-y divide-white/[0.06] border-y border-white/[0.06]">
+                  {modalCredits.map((credit) => {
+                    const creditTitle = credit.title ?? credit.name ?? "Untitled";
+                    const creditYear = (
+                      credit.release_date ??
+                      credit.first_air_date ??
+                      ""
+                    ).slice(0, 4);
+                    return (
+                      <button
+                        key={`${credit.media_type ?? "mc"}-${credit.id}`}
+                        type="button"
+                        onClick={() => {
+                          closeCastModal();
+                          onSelectMedia(credit);
+                        }}
+                        className="flex w-full items-center justify-between gap-4 py-3 text-left transition-colors duration-150 hover:text-brass"
+                      >
+                        <span className="text-[15px] font-medium">{creditTitle}</span>
+                        <span className="text-[13px] text-ink-muted tabular-nums">
+                          {creditYear}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
-        </section>
-      ) : null}
-
-      {cast.length > 0 ? (
-        <section className="shelf-section" aria-label="Cast">
-          <div className="shelf-header">
-            <h2 className="shelf-title">Cast</h2>
-          </div>
-          <div className="shelf-row">
-            {cast.map((member) => {
-              const avatarUrl = resolveMediaImageUrl(
-                member.profile_path,
-                "w185",
-              );
-              return (
-                <button
-                  key={member.id}
-                  type="button"
-                  className="media-card"
-                  onClick={() => handleOpenPersonModal(member)}
-                >
-                  <div className="media-card-poster-wrap">
-                    {avatarUrl ? (
-                      <img
-                        src={avatarUrl}
-                        alt={member.name}
-                        className="media-card-poster"
-                        loading="lazy"
-                      />
-                    ) : (
-                      <div
-                        className="media-card-poster"
-                        style={{
-                          display: "grid",
-                          placeItems: "center",
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        <User size={28} aria-hidden="true" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="media-card-body">
-                    <h3 className="media-card-title" title={member.name}>
-                      {member.name}
-                    </h3>
-                    {member.character ? (
-                      <span className="media-card-meta">{member.character}</span>
-                    ) : null}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
-
-      {recommendations.length > 0 ? (
-        <section className="shelf-section" aria-label="Recommendations">
-          <div className="shelf-header">
-            <h2 className="shelf-title">Recommendations</h2>
-          </div>
-          <div className="shelf-row">
-            {recommendations.map((rec) => (
-              <MediaCard
-                key={`${rec.media_type ?? "m"}-${rec.id}`}
-                item={rec}
-                onSelect={onSelectMedia}
-              />
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {modalPerson ? (
-        <div
-          className="modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              setModalPerson(null);
-            }
-          }}
-        >
-          <div
-            className="modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${modalPerson.name} Filmography`}
-            style={{ width: "min(760px, 100%)", maxHeight: "84vh" }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-              }}
-            >
-              <div>
-                <h2 style={{ margin: 0, fontSize: "1.25rem" }}>
-                  {modalPersonDetail?.name ?? modalPerson.name}
-                </h2>
-                <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-                  {modalPersonDetail?.known_for_department ??
-                    modalPerson.known_for_department ??
-                    "Filmography"}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setModalPerson(null)}
-                aria-label="Close filmography"
-              >
-                <X size={18} aria-hidden="true" />
-              </button>
-            </div>
-
-            {modalPersonError ? (
-              <div role="alert" style={{ color: "#ff6b73" }}>
-                {modalPersonError}
-              </div>
-            ) : null}
-
-            {modalPersonLoading ? (
-              <div style={{ color: "var(--text-muted)" }}>
-                Loading filmography...
-              </div>
-            ) : modalPersonDetail ? (
-              <div
-                style={{
-                  overflowY: "auto",
-                  maxHeight: "60vh",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "14px",
-                }}
-              >
-                {modalPersonDetail.overview ? (
-                  <p style={{ margin: 0, color: "var(--text-muted)", fontSize: "0.9rem" }}>
-                    {modalPersonDetail.overview}
-                  </p>
-                ) : null}
-                <div className="catalog-grid">
-                  {extractPersonFilmography(modalPersonDetail).map((credit) => (
-                    <MediaCard
-                      key={`modal-${credit.media_type ?? "m"}-${credit.id}`}
-                      item={credit}
-                      onSelect={(next) => {
-                        setModalPerson(null);
-                        onSelectMedia(next);
-                      }}
-                    />
-                  ))}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

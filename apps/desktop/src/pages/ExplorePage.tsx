@@ -1,25 +1,28 @@
 import { useEffect, useRef, useState } from "react";
-import { MediaCard } from "../components/MediaCard";
-import { api } from "../lib/ipc";
+import { MediaCard } from "@/components/MediaCard";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api } from "@/lib/ipc";
 import type {
   DiscoverMode,
   DiscoverSort,
   ExploreFilters,
   MediaItem,
-} from "../types/catalog";
+} from "@/types/catalog";
 
-export interface ExplorePageProps {
+interface ExplorePageProps {
   onOpenDetail: (item: MediaItem) => void;
 }
 
 const MODE_OPTIONS: Array<{ value: DiscoverMode; label: string }> = [
   { value: "Movie", label: "Movies" },
-  { value: "Tv", label: "TV Series" },
-  { value: "AnimeTv", label: "Anime Series" },
-  { value: "AnimeMovie", label: "Anime Movies" },
+  { value: "Tv", label: "TV series" },
+  { value: "AnimeTv", label: "Anime series" },
+  { value: "AnimeMovie", label: "Anime movies" },
 ];
 
-const GENRE_CHIPS: Array<{ id: number; label: string }> = [
+const GENRE_OPTIONS: Array<{ id: number; label: string }> = [
+  { id: 0, label: "All genres" },
   { id: 28, label: "Action" },
   { id: 12, label: "Adventure" },
   { id: 16, label: "Animation" },
@@ -30,8 +33,8 @@ const GENRE_CHIPS: Array<{ id: number; label: string }> = [
   { id: 53, label: "Thriller" },
 ];
 
-const YEAR_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "", label: "All Years" },
+const YEAR_OPTIONS = [
+  { value: "", label: "Any year" },
   { value: "2026", label: "2026" },
   { value: "2025", label: "2025" },
   { value: "2024", label: "2024" },
@@ -39,35 +42,35 @@ const YEAR_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "2010s", label: "2010s" },
   { value: "2000s", label: "2000s" },
   { value: "1990s", label: "1990s" },
-  { value: "classic", label: "Classic (<=1989)" },
+  { value: "classic", label: "Before 1990" },
 ];
 
-const RATING_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 0, label: "Any Rating" },
-  { value: 6, label: "6.0+" },
-  { value: 7, label: "7.0+" },
-  { value: 7.5, label: "7.5+" },
-  { value: 8, label: "8.0+" },
-  { value: 8.5, label: "8.5+" },
+const RATING_OPTIONS = [
+  { value: 0, label: "Any rating" },
+  { value: 6, label: "6.0 and above" },
+  { value: 7, label: "7.0 and above" },
+  { value: 7.5, label: "7.5 and above" },
+  { value: 8, label: "8.0 and above" },
+  { value: 8.5, label: "8.5 and above" },
 ];
 
-const PROVIDER_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "", label: "All Providers" },
-  { value: "8", label: "Netflix" },
-  { value: "9", label: "Prime Video" },
-  { value: "337", label: "Disney+" },
-  { value: "1899", label: "Max" },
-  { value: "350", label: "Apple TV+" },
-  { value: "283", label: "Crunchyroll" },
-  { value: "15", label: "Hulu" },
-  { value: "531", label: "Paramount+" },
+const PROVIDER_OPTIONS: Array<{ id: number | null; label: string }> = [
+  { id: null, label: "All services" },
+  { id: 8, label: "Netflix" },
+  { id: 9, label: "Prime Video" },
+  { id: 337, label: "Disney+" },
+  { id: 1899, label: "Max" },
+  { id: 350, label: "Apple TV+" },
+  { id: 283, label: "Crunchyroll" },
+  { id: 15, label: "Hulu" },
+  { id: 531, label: "Paramount+" },
 ];
 
 const SORT_OPTIONS: Array<{ value: DiscoverSort; label: string }> = [
-  { value: "PopularityDesc", label: "Most Popular" },
-  { value: "VoteAverageDesc", label: "Highest Rated" },
-  { value: "ReleaseDateDesc", label: "Newest Releases" },
-  { value: "VoteCountDesc", label: "Most Voted" },
+  { value: "PopularityDesc", label: "Most popular" },
+  { value: "VoteAverageDesc", label: "Highest rated" },
+  { value: "ReleaseDateDesc", label: "Newest releases" },
+  { value: "VoteCountDesc", label: "Most voted" },
 ];
 
 const DEFAULT_FILTERS: ExploreFilters = {
@@ -80,243 +83,224 @@ const DEFAULT_FILTERS: ExploreFilters = {
   sort_by: "PopularityDesc",
 };
 
+const selectClass =
+  "h-9 rounded-[4px] border border-white/10 bg-surface px-3 text-[13px] text-ink focus:border-brass focus:outline-none";
+
 export function ExplorePage({ onOpenDetail }: ExplorePageProps) {
   const [filters, setFilters] = useState<ExploreFilters>(DEFAULT_FILTERS);
   const [results, setResults] = useState<MediaItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
   const requestIdRef = useRef(0);
 
   useEffect(() => {
     let active = true;
     const requestId = ++requestIdRef.current;
-    setLoading(true);
-    setError(null);
 
-    api
-      .discoverCatalog(filters, 1, "US", null)
-      .then((res) => {
+    async function runDiscover() {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.discoverCatalog(filters, 1, "US");
         if (!active || requestId !== requestIdRef.current) {
           return;
         }
         setResults(res.results);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!active || requestId !== requestIdRef.current) {
           return;
         }
         setResults([]);
-        setError(err instanceof Error ? err.message : "Failed to load catalog.");
-      })
-      .finally(() => {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
         if (active && requestId === requestIdRef.current) {
           setLoading(false);
         }
-      });
+      }
+    }
 
+    void runDiscover();
     return () => {
       active = false;
     };
   }, [filters]);
 
-  function toggleGenre(genreId: number) {
-    setFilters((prev) => {
-      const exists = prev.genres.includes(genreId);
-      return {
-        ...prev,
-        genres: exists
-          ? prev.genres.filter((id) => id !== genreId)
-          : [...prev.genres, genreId],
-      };
-    });
-  }
-
   function handleSurpriseMe() {
     if (results.length === 0) {
       return;
     }
-    const index = Math.floor(Math.random() * results.length);
-    onOpenDetail(results[index]);
+    const idx = Math.floor(Math.random() * results.length);
+    const chosen = results[Math.min(results.length - 1, Math.max(0, idx))];
+    if (chosen) {
+      onOpenDetail(chosen);
+    }
   }
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
-      <div
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "12px",
-        }}
-      >
-        <div className="tab-strip" role="tablist" aria-label="Catalog mode">
-          {MODE_OPTIONS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              role="tab"
-              aria-selected={filters.mode === option.value}
-              className={`tab-pill ${filters.mode === option.value ? "is-active" : ""}`}
-              onClick={() =>
-                setFilters((prev) => ({ ...prev, mode: option.value }))
-              }
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
+  const selectedGenre = filters.genres[0] ?? 0;
 
-        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setFilters(DEFAULT_FILTERS)}
+  return (
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-8 px-6 pt-24 pb-20 sm:px-10">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-6">
+        <h1 className="font-display text-[36px] font-bold leading-none text-ink">
+          Explore
+        </h1>
+
+        <Tabs
+          value={filters.mode}
+          onValueChange={(nextMode) =>
+            setFilters((prev) => ({ ...prev, mode: nextMode as DiscoverMode }))
+          }
+          className="w-full sm:w-auto"
+        >
+          <TabsList
+            variant="segmented"
+            aria-label="Catalog mode"
+            className="grid w-full grid-cols-2 sm:inline-flex sm:w-auto"
           >
-            Reset Filters
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={handleSurpriseMe}
-            disabled={results.length === 0}
-          >
-            Surprise Me
-          </button>
-        </div>
+            {MODE_OPTIONS.map((option) => (
+              <TabsTrigger key={option.value} value={option.value} variant="segmented">
+                {option.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
       </div>
 
-      <div className="filter-bar">
-        <select
-          className="select"
-          aria-label="Year"
-          value={filters.year_preset}
-          onChange={(e) =>
-            setFilters((prev) => ({ ...prev, year_preset: e.target.value }))
-          }
-        >
-          {YEAR_OPTIONS.map((option) => (
-            <option key={option.value || "all"} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <select
+            aria-label="Genre filter"
+            className={selectClass}
+            value={selectedGenre}
+            onChange={(e) => {
+              const id = Number(e.target.value);
+              setFilters((prev) => ({
+                ...prev,
+                genres: id > 0 ? [id] : [],
+              }));
+            }}
+          >
+            {GENRE_OPTIONS.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.label}
+              </option>
+            ))}
+          </select>
 
-        <select
-          className="select"
-          aria-label="Minimum Rating"
-          value={String(filters.min_rating)}
-          onChange={(e) =>
-            setFilters((prev) => ({
-              ...prev,
-              min_rating: Number(e.target.value),
-            }))
-          }
-        >
-          {RATING_OPTIONS.map((option) => (
-            <option key={option.value} value={String(option.value)}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Year filter"
+            className={selectClass}
+            value={filters.year_preset}
+            onChange={(e) =>
+              setFilters((prev) => ({ ...prev, year_preset: e.target.value }))
+            }
+          >
+            {YEAR_OPTIONS.map((opt) => (
+              <option key={opt.value || "any"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
 
-        <select
-          className="select"
-          aria-label="Watch Provider"
-          value={filters.provider_id === null ? "" : String(filters.provider_id)}
-          onChange={(e) =>
-            setFilters((prev) => ({
-              ...prev,
-              provider_id: e.target.value ? Number(e.target.value) : null,
-            }))
-          }
-        >
-          {PROVIDER_OPTIONS.map((option) => (
-            <option key={option.value || "all"} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Minimum rating filter"
+            className={selectClass}
+            value={filters.min_rating}
+            onChange={(e) =>
+              setFilters((prev) => ({
+                ...prev,
+                min_rating: Number(e.target.value),
+              }))
+            }
+          >
+            {RATING_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
 
-        <select
-          className="select"
-          aria-label="Sort By"
-          value={filters.sort_by}
-          onChange={(e) =>
-            setFilters((prev) => ({
-              ...prev,
-              sort_by: e.target.value as DiscoverSort,
-            }))
-          }
-        >
-          {SORT_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Watch provider filter"
+            className={selectClass}
+            value={filters.provider_id ?? ""}
+            onChange={(e) =>
+              setFilters((prev) => ({
+                ...prev,
+                provider_id: e.target.value ? Number(e.target.value) : null,
+              }))
+            }
+          >
+            {PROVIDER_OPTIONS.map((opt) => (
+              <option key={opt.label} value={opt.id ?? ""}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
 
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "6px",
-            width: "100%",
-          }}
-          aria-label="Genre filters"
-        >
-          {GENRE_CHIPS.map((genre) => {
-            const active = filters.genres.includes(genre.id);
-            return (
-              <button
-                key={genre.id}
-                type="button"
-                aria-pressed={active}
-                className={`badge ${active ? "badge-crimson" : ""}`}
-                style={{ cursor: "pointer", padding: "5px 11px" }}
-                onClick={() => toggleGenre(genre.id)}
-              >
-                {genre.label}
-              </button>
-            );
-          })}
+          <select
+            aria-label="Sort order"
+            className={selectClass}
+            value={filters.sort_by}
+            onChange={(e) =>
+              setFilters((prev) => ({
+                ...prev,
+                sort_by: e.target.value as DiscoverSort,
+              }))
+            }
+          >
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setFilters(DEFAULT_FILTERS)}
+            className="px-2 text-[13px] text-ink-muted transition-colors duration-150 hover:text-ink"
+          >
+            Reset
+          </button>
         </div>
+
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={handleSurpriseMe}
+          disabled={loading || results.length === 0}
+        >
+          Surprise me
+        </Button>
       </div>
 
       {error ? (
-        <div className="panel" role="alert">
-          <span style={{ color: "#ff6b73" }}>{error}</span>
+        <div
+          role="alert"
+          className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+        >
+          {error}
         </div>
       ) : null}
 
-      {loading && results.length === 0 ? (
-        <div className="panel">
-          <span style={{ color: "var(--text-muted)" }}>
-            Discovering titles...
-          </span>
-        </div>
-      ) : null}
-
-      {!loading && !error && results.length === 0 ? (
-        <div className="panel">
-          <span style={{ color: "var(--text-muted)" }}>
-            No titles match the current filters. Try resetting filters.
-          </span>
-        </div>
-      ) : null}
-
-      {results.length > 0 ? (
-        <div className="catalog-grid">
+      {loading ? (
+        <p className="py-12 text-[15px] text-ink-muted">Loading catalog...</p>
+      ) : results.length === 0 ? (
+        <p className="py-12 text-[15px] text-ink-muted">
+          No titles match these filters. Try clearing a filter or switching mode.
+        </p>
+      ) : (
+        <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
           {results.map((item) => (
             <MediaCard
-              key={`${item.media_type ?? "m"}-${item.id}`}
+              key={`${item.media_type ?? filters.mode}-${item.id}`}
               item={item}
               onSelect={onOpenDetail}
             />
           ))}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

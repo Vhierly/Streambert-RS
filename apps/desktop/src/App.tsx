@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
-import { Compass, Film, Home, Search, Settings, Shield } from "lucide-react";
-import { SearchModal } from "./components/SearchModal";
-import { TokenSetupModal } from "./components/TokenSetupModal";
-import { api, isDemoMode } from "./lib/ipc";
-import { DetailPage } from "./pages/DetailPage";
-import { ExplorePage } from "./pages/ExplorePage";
-import { HomePage } from "./pages/HomePage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { Search, X } from "lucide-react";
+import { SearchModal } from "@/components/SearchModal";
+import { TokenSetupModal } from "@/components/TokenSetupModal";
+import { api } from "@/lib/ipc";
+import { DetailPage } from "@/pages/DetailPage";
+import { ExplorePage } from "@/pages/ExplorePage";
+import { HomePage } from "@/pages/HomePage";
+import { SettingsPage } from "@/pages/SettingsPage";
 import type {
   BootstrapStatus,
+  DohSettings,
   HomeTrendingResponse,
   MediaItem,
-} from "./types/catalog";
+} from "@/types/catalog";
+
+type BasePage = "home" | "explore" | "settings";
 
 type AppRoute =
-  | { page: "home" }
-  | { page: "explore" }
-  | { page: "settings" }
-  | { page: "detail"; item: MediaItem; returnPage: "home" | "explore" };
+  | { page: BasePage }
+  | { page: "detail"; item: MediaItem; returnPage: BasePage };
 
 export function App() {
   const [route, setRoute] = useState<AppRoute>({ page: "home" });
@@ -27,16 +28,26 @@ export function App() {
   const [appError, setAppError] = useState<string | null>(null);
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [demoPreviewActive, setDemoPreviewActive] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
 
   const loadHome = useCallback(async () => {
     setHomeLoading(true);
+    setAppError(null);
     try {
       const trending = await api.fetchHomeTrending();
       setHomeData(trending);
     } finally {
       setHomeLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    function onScroll() {
+      setScrolled(window.scrollY > 24);
+    }
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
   useEffect(() => {
@@ -50,7 +61,6 @@ export function App() {
         if (!active) {
           return;
         }
-        setAppError(null);
         setBootstrap(boot);
         if (trending) {
           setHomeData(trending);
@@ -62,11 +72,7 @@ export function App() {
         if (!active) {
           return;
         }
-        setAppError(
-          err instanceof Error
-            ? err.message
-            : "Failed to initialize Streambert-RS.",
-        );
+        setAppError(err instanceof Error ? err.message : String(err));
       } finally {
         if (active) {
           setHomeLoading(false);
@@ -108,24 +114,19 @@ export function App() {
   async function handleSaveToken(token: string) {
     const updated = await api.setTmdbToken(token);
     setBootstrap(updated);
-    setDemoPreviewActive(false);
-    setAppError(null);
     setShowTokenModal(false);
-    void loadHome().catch((err) => {
-      setAppError(
-        err instanceof Error ? err.message : "Failed to load catalog.",
-      );
-    });
+    try {
+      await loadHome();
+    } catch (err) {
+      setAppError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   function handleEnableDemoPreview() {
-    setDemoPreviewActive(true);
     setShowTokenModal(false);
     if (!homeData) {
       void loadHome().catch((err) => {
-        setAppError(
-          err instanceof Error ? err.message : "Failed to load demo catalog.",
-        );
+        setAppError(err instanceof Error ? err.message : String(err));
       });
     }
   }
@@ -135,179 +136,141 @@ export function App() {
     setRoute((prev) => ({
       page: "detail",
       item,
-      returnPage:
-        prev.page === "explore"
-          ? "explore"
-          : prev.page === "detail"
-            ? prev.returnPage
-            : "home",
+      returnPage: prev.page === "detail" ? prev.returnPage : prev.page,
     }));
+    if (!navigator.userAgent.includes("jsdom")) {
+      window.scrollTo?.({ top: 0 });
+    }
+  }
+
+  function handleDohUpdated(nextDoh: DohSettings) {
+    setBootstrap((prev) => (prev ? { ...prev, doh: nextDoh } : prev));
   }
 
   const dohEnabled = bootstrap?.doh.enabled ?? false;
-  const pageTitle =
-    route.page === "home"
-      ? "Home"
-      : route.page === "explore"
-        ? "Explore"
-        : route.page === "settings"
-          ? "Settings"
-          : (route.item.title ?? route.item.name ?? "Detail");
+  const isHeroRoute = route.page === "home" || (route.page === "detail" && route.item.media_type !== "person");
+  const headerSolid = !isHeroRoute || scrolled;
 
   return (
-    <div className="app-shell">
-      <aside className="app-sidebar">
-        <div className="app-brand">
-          <span className="app-brand-mark" aria-hidden="true">
-            <Film size={16} />
-          </span>
-          <span>Streambert-RS</span>
-        </div>
-
-        <nav className="app-nav-list" aria-label="Main navigation">
-          <button
-            type="button"
-            className={`app-nav-item ${route.page === "home" ? "is-active" : ""}`}
-            onClick={() => setRoute({ page: "home" })}
-          >
-            <Home size={18} aria-hidden="true" />
-            <span>Home</span>
-          </button>
-
-          <button
-            type="button"
-            className={`app-nav-item ${route.page === "explore" ? "is-active" : ""}`}
-            onClick={() => setRoute({ page: "explore" })}
-          >
-            <Compass size={18} aria-hidden="true" />
-            <span style={{ flex: 1 }}>Explore</span>
-            <span className="badge" style={{ fontSize: "0.7rem" }}>
-              Ctrl+E
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className={`app-nav-item ${route.page === "settings" ? "is-active" : ""}`}
-            onClick={() => setRoute({ page: "settings" })}
-          >
-            <Settings size={18} aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-        </nav>
-      </aside>
-
-      <div className="app-main">
-        <header className="app-topbar">
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <strong style={{ fontSize: "1rem" }}>{pageTitle}</strong>
-            {isDemoMode() || demoPreviewActive ? (
-              <span className="badge badge-gold">Demo Mode</span>
-            ) : null}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <span
-              className={`badge ${dohEnabled ? "badge-emerald" : ""}`}
-              title={
-                dohEnabled
-                  ? `DNS-over-HTTPS active (${bootstrap?.doh.provider})`
-                  : "DNS-over-HTTPS disabled"
-              }
-            >
-              <Shield size={13} aria-hidden="true" />
-              {dohEnabled ? "DoH Active" : "DoH Off"}
-            </span>
-
-            {!bootstrap?.has_tmdb_token ? (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowTokenModal(true)}
-              >
-                Set TMDB Token
-              </button>
-            ) : null}
-
+    <div className="min-h-screen bg-void text-ink">
+      <header
+        className={`fixed inset-x-0 top-0 z-30 h-16 transition-colors duration-200 ${
+          headerSolid
+            ? "border-b border-white/[0.08] bg-void/90 backdrop-blur-md"
+            : "bg-gradient-to-b from-void/80 to-transparent"
+        }`}
+      >
+        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-3 px-4 sm:gap-6 sm:px-10">
+          <div className="flex min-w-0 items-center gap-4 sm:gap-8">
             <button
               type="button"
-              className="btn"
-              onClick={() => setSearchOpen(true)}
+              onClick={() => setRoute({ page: "home" })}
+              className="shrink-0 font-display text-[20px] font-bold tracking-tight text-ink transition-colors duration-150 hover:text-brass focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px]"
             >
-              <Search size={15} aria-hidden="true" />
-              <span>Search</span>
-              <span className="badge" style={{ fontSize: "0.7rem" }}>
-                Ctrl+F
-              </span>
+              Streambert
             </button>
-          </div>
-        </header>
 
-        <main className="app-content">
-          {appError ? (
-            <div
-              className="panel"
-              role="alert"
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                borderColor: "rgba(229, 9, 20, 0.45)",
-              }}
-            >
-              <span style={{ color: "#ff6b73" }}>{appError}</span>
+            <nav aria-label="Main navigation" className="flex items-center gap-3.5 sm:gap-6">
               <button
                 type="button"
-                className="btn btn-ghost"
-                onClick={() => setAppError(null)}
+                aria-current={route.page === "home" ? "page" : undefined}
+                onClick={() => setRoute({ page: "home" })}
+                className={`text-[13px] font-medium transition-colors duration-150 ${
+                  route.page === "home" ? "text-ink" : "text-ink-muted hover:text-ink"
+                }`}
               >
-                Dismiss
+                Home
+              </button>
+              <button
+                type="button"
+                aria-current={route.page === "explore" ? "page" : undefined}
+                onClick={() => setRoute({ page: "explore" })}
+                className={`text-[13px] font-medium transition-colors duration-150 ${
+                  route.page === "explore" ? "text-ink" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                Explore
+              </button>
+              <button
+                type="button"
+                aria-current={route.page === "settings" ? "page" : undefined}
+                onClick={() => setRoute({ page: "settings" })}
+                className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
+                  route.page === "settings" ? "text-ink" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                <span>Settings</span>
+                {dohEnabled ? (
+                  <span
+                    aria-label="Encrypted DNS active"
+                    title="Encrypted DNS (DoH) active"
+                    className="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                  />
+                ) : null}
+              </button>
+            </nav>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            aria-label="Search"
+            className="inline-flex items-center gap-2 text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px] px-2 py-1"
+          >
+            <Search size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">Search</span>
+          </button>
+        </div>
+      </header>
+
+      <main>
+        {appError ? (
+          <div className="mx-auto max-w-7xl px-6 pt-20 sm:px-10">
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-4 rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+            >
+              <span>{appError}</span>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setAppError(null)}
+                className="text-red-200 hover:text-white"
+              >
+                <X size={15} aria-hidden="true" />
               </button>
             </div>
-          ) : null}
+          </div>
+        ) : null}
 
-          {route.page === "home" ? (
-            <HomePage
-              data={homeData}
-              loading={homeLoading}
-              onOpenDetail={handleOpenDetail}
-              onOpenExplore={() => setRoute({ page: "explore" })}
-            />
-          ) : null}
+        {route.page === "home" ? (
+          <HomePage
+            data={homeData}
+            loading={homeLoading}
+            onOpenDetail={handleOpenDetail}
+            onOpenExplore={() => setRoute({ page: "explore" })}
+          />
+        ) : null}
 
-          {route.page === "explore" ? (
-            <ExplorePage onOpenDetail={handleOpenDetail} />
-          ) : null}
+        {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
 
-          {route.page === "detail" ? (
-            <DetailPage
-              item={route.item}
-              onBack={() => setRoute({ page: route.returnPage })}
-              onSelectMedia={handleOpenDetail}
-            />
-          ) : null}
+        {route.page === "detail" ? (
+          <DetailPage
+            item={route.item}
+            onBack={() => setRoute({ page: route.returnPage })}
+            onSelectMedia={handleOpenDetail}
+          />
+        ) : null}
 
-          {route.page === "settings" ? (
-            <SettingsPage
-              bootstrap={bootstrap}
-              onBootstrapUpdated={(next) => setBootstrap(next)}
-              onDohUpdated={(nextDoh) =>
-                setBootstrap((prev) =>
-                  prev
-                    ? { ...prev, doh: nextDoh }
-                    : {
-                        has_tmdb_token: false,
-                        tmdb_language: "en-US",
-                        doh: nextDoh,
-                        app_version: "0.1.0",
-                      },
-                )
-              }
-              onOpenTokenModal={() => setShowTokenModal(true)}
-            />
-          ) : null}
-        </main>
-      </div>
+        {route.page === "settings" ? (
+          <SettingsPage
+            bootstrap={bootstrap}
+            onBootstrapUpdated={(next) => setBootstrap(next)}
+            onDohUpdated={handleDohUpdated}
+            onOpenTokenModal={() => setShowTokenModal(true)}
+          />
+        ) : null}
+      </main>
 
       <TokenSetupModal
         open={showTokenModal}

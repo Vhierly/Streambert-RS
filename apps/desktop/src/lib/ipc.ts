@@ -21,7 +21,6 @@ import {
   DEMO_PEOPLE,
   DEMO_TV_SEASONS,
   DEMO_TV_SERIES,
-  makeCinemaBackdropSvg,
   type DemoCatalogItem,
 } from "./demoData";
 
@@ -246,14 +245,14 @@ function filterDemoSearch(query: string, tab: SearchTab): MediaItem[] {
 
 export const api = {
   async bootstrap(): Promise<BootstrapStatus> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<BootstrapStatus>("bootstrap", {});
     }
     return cloneBootstrapStatus();
   },
 
   async setTmdbToken(token: string): Promise<BootstrapStatus> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<BootstrapStatus>("set_tmdb_token", { token });
     }
     if (!token.trim()) {
@@ -264,7 +263,7 @@ export const api = {
   },
 
   async clearTmdbToken(): Promise<BootstrapStatus> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<BootstrapStatus>("clear_tmdb_token", {});
     }
     demoState.hasTmdbToken = false;
@@ -272,7 +271,7 @@ export const api = {
   },
 
   async setTmdbLanguage(language: string): Promise<string> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<string>("set_tmdb_language", { language });
     }
     const trimmed = language.trim();
@@ -284,14 +283,14 @@ export const api = {
   },
 
   async getDohSettings(): Promise<DohSettings> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<DohSettings>("get_doh_settings", {});
     }
     return { ...demoState.doh };
   },
 
   async setDohSettings(settings: DohSettings): Promise<DohApplyResult> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<DohApplyResult>("set_doh_settings", { settings });
     }
     const normalized: DohSettings = {
@@ -309,7 +308,7 @@ export const api = {
   },
 
   async testDohConnection(): Promise<DohProbeDto> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<DohProbeDto>("test_doh_connection", {});
     }
     const activeServer = resolveDemoDohEndpoint(demoState.doh);
@@ -322,7 +321,7 @@ export const api = {
   },
 
   async fetchHomeTrending(): Promise<HomeTrendingResponse> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<HomeTrendingResponse>("fetch_home_trending", {});
     }
     const trendingAll = [DEMO_MOVIES[0], DEMO_ANIME[0], DEMO_TV_SERIES[0], DEMO_TV_SERIES[1], DEMO_MOVIES[1], DEMO_ANIME[2]];
@@ -340,7 +339,7 @@ export const api = {
     watchRegion = "US",
     todayYmd: string | null = null,
   ): Promise<DiscoverResponse> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<DiscoverResponse>("discover_catalog", {
         filters,
         page,
@@ -363,7 +362,7 @@ export const api = {
     page = 1,
     tab: SearchTab = "All",
   ): Promise<SmartSearchResponse> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<SmartSearchResponse>("smart_search", {
         query,
         page,
@@ -379,7 +378,7 @@ export const api = {
   },
 
   async fetchMediaDetail(mediaKind: MediaKind, id: number): Promise<MediaItem> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<MediaItem>("fetch_media_detail", {
         mediaKind,
         id,
@@ -408,7 +407,7 @@ export const api = {
   },
 
   async fetchTvSeason(tvId: number, seasonNumber: number): Promise<TvSeasonDetail> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<TvSeasonDetail>("fetch_tv_season", {
         tvId,
         seasonNumber,
@@ -435,21 +434,14 @@ export const api = {
           air_date: show?.first_air_date ?? "2024-01-01",
           runtime: 24,
           vote_average: show?.vote_average ?? 8.2,
-          still_path: makeCinemaBackdropSvg({
-            title: `S${seasonNumber} · Ep 1`,
-            subtitle: showTitle,
-            badge: `SEASON ${seasonNumber}`,
-            accent: "#e50914",
-            bgLeft: "#1a202d",
-            bgRight: "#0a0c10",
-          }),
+          still_path: "/demo-art/still-frieren-1.jpg",
         },
       ],
     };
   },
 
   async fetchPersonCredits(personId: number): Promise<MediaItem> {
-    if (isTauriRuntime()) {
+    if (!isDemoMode()) {
       return invoke<MediaItem>("fetch_person_credits", {
         personId,
       });

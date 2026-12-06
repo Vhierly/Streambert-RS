@@ -84,11 +84,11 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
 
     render(<App />);
 
-    await screen.findByText("Trending Today");
+    await screen.findByText("Trending today");
 
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
 
-    const searchDialog = await screen.findByRole("dialog", { name: "Smart Search" });
+    const searchDialog = await screen.findByRole("dialog", { name: "Smart search" });
     const searchInput = within(searchDialog).getByPlaceholderText(
       "Search movies, series, anime, people...",
     );
@@ -101,6 +101,7 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     });
 
     const animeTab = within(searchDialog).getByRole("tab", { name: "Anime" });
+    fireEvent.mouseDown(animeTab);
     fireEvent.click(animeTab);
 
     await waitFor(() => {
@@ -154,7 +155,7 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     fireEvent.keyDown(searchInput, { key: "Enter" });
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "Smart Search" }),
+        screen.queryByRole("dialog", { name: "Smart search" }),
       ).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Back/i })).toBeInTheDocument();
     });
@@ -162,12 +163,12 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     // Re-open with Ctrl+F and verify Escape closes the SearchModal
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     expect(
-      await screen.findByRole("dialog", { name: "Smart Search" }),
+      await screen.findByRole("dialog", { name: "Smart search" }),
     ).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(
-        screen.queryByRole("dialog", { name: "Smart Search" }),
+        screen.queryByRole("dialog", { name: "Smart search" }),
       ).not.toBeInTheDocument();
     });
   });
@@ -179,11 +180,12 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     const discoverSpy = vi.spyOn(api, "discoverCatalog");
 
     render(<App />);
-    await screen.findByText("Trending Today");
+    await screen.findByText("Trending today");
 
     fireEvent.keyDown(window, { key: "e", ctrlKey: true });
 
-    const animeSeriesTab = await screen.findByRole("tab", { name: "Anime Series" });
+    const animeSeriesTab = await screen.findByRole("tab", { name: "Anime series" });
+    fireEvent.mouseDown(animeSeriesTab);
     fireEvent.click(animeSeriesTab);
 
     await waitFor(() => {
@@ -191,7 +193,6 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
         expect.objectContaining({ mode: "AnimeTv" }),
         1,
         "US",
-        null,
       );
     });
 
@@ -223,9 +224,9 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     expect(
       screen.getByRole("heading", { level: 1, name: "Dune: Part Two" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Trending Today")).toBeInTheDocument();
-    expect(screen.getByText("Popular Movies")).toBeInTheDocument();
-    expect(screen.getByText("Popular TV & Anime")).toBeInTheDocument();
+    expect(screen.getByText("Trending today")).toBeInTheDocument();
+    expect(screen.getByText("Popular films")).toBeInTheDocument();
+    expect(screen.getByText("Series and anime")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /View Details/i }));
     expect(onOpenDetail).toHaveBeenCalledWith(data.hero);

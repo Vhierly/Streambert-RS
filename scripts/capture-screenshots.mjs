@@ -43,6 +43,7 @@ Options:
   --height <px>    Viewport height in pixels (default: 800)
   --scale <n>      Device scale factor (default: 2)
   --build          Force running "npm run build" in apps/desktop before capture
+  --qa             Also capture desktop scrolled & 390x844 mobile QA views into .superpowers/qa-shots
   --help           Show this help message and exit
 
 Environment:
@@ -66,6 +67,7 @@ function parseCliOptions() {
       height: { type: "string" },
       scale: { type: "string" },
       build: { type: "boolean", default: false },
+      qa: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
     strict: true,
@@ -85,6 +87,7 @@ function parseCliOptions() {
     height: values.height ? parsePositiveInt(values.height, "--height") : 800,
     scale: values.scale ? parsePositiveInt(values.scale, "--scale") : 2,
     forceBuild: Boolean(values.build),
+    qa: Boolean(values.qa),
   };
 }
 
@@ -265,18 +268,44 @@ async function startStaticServer() {
 
 async function waitForVisibleImages(page) {
   await page.evaluate(async () => {
+    if (document.fonts && document.fonts.ready) {
+      await document.fonts.ready;
+    }
     const imgs = Array.from(document.querySelectorAll("img"));
     await Promise.all(
       imgs.map((img) => {
+        if (img.loading === "lazy") {
+          img.loading = "eager";
+        }
         if (img.complete) {
           return Promise.resolve();
         }
         return new Promise((resolve) => {
-          img.addEventListener("load", resolve, { once: true });
-          img.addEventListener("error", resolve, { once: true });
+          const timer = window.setTimeout(resolve, 5000);
+          img.addEventListener(
+            "load",
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+          img.addEventListener(
+            "error",
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
         });
       }),
     );
+    for (const img of imgs) {
+      if (img.getAttribute("src") && img.complete && img.naturalWidth === 0) {
+        throw new Error(`Broken image failed to load: ${img.getAttribute("src")}`);
+      }
+    }
   });
 }
 
@@ -330,22 +359,33 @@ async function main() {
     });
 
     // 1. Home & Daily Trending
-    await page.locator(".hero-banner").waitFor({ state: "visible" });
-    await page.locator(".media-card").first().waitFor({ state: "visible" });
+    await page.getByRole("heading", { level: 1, name: "Dune: Part Two" }).waitFor({ state: "visible" });
+    await page.getByRole("button", { name: "Oppenheimer" }).first().waitFor({ state: "visible" });
     await saveScreenshot(page, options.outDir, "home.png");
+
+    let qaDir = null;
+    if (options.qa) {
+      qaDir = path.join(REPO_ROOT, ".superpowers", "qa-shots");
+      await fsp.mkdir(qaDir, { recursive: true });
+      await page.evaluate(() => window.scrollTo(0, 760));
+      await page.waitForTimeout(250);
+      await saveScreenshot(page, qaDir, "home-scrolled.png");
+      await page.evaluate(() => window.scrollTo(0, 0));
+    }
 
     // 2. Explore & Anime Discovery
     await page
       .getByRole("navigation", { name: "Main navigation" })
-      .getByRole("button", { name: /Explore/i })
+      .getByRole("button", { name: "Explore" })
       .click();
-    const animeTab = page.getByRole("tab", { name: "Anime Series" });
+    const animeTab = page.getByRole("tab", { name: "Anime series" });
     await animeTab.waitFor({ state: "visible" });
     await animeTab.click();
     await page
-      .locator(".media-card", { hasText: "Frieren: Beyond Journey's End" })
+      .getByRole("button", { name: "Frieren: Beyond Journey's End" })
       .first()
       .waitFor({ state: "visible" });
+    await page.waitForTimeout(200);
     await saveScreenshot(page, options.outDir, "explore.png");
 
     // 3. Smart Search (Ctrl+F)
@@ -355,38 +395,87 @@ async function main() {
     );
     await searchInput.waitFor({ state: "visible" });
     await searchInput.fill("Frieren");
-    const frierenOption = page
+    const frierenResult = page
       .locator('[role="dialog"]')
-      .getByRole("option", { name: /Frieren: Beyond Journey's End/i })
+      .getByRole("button", { name: /Frieren: Beyond Journey's End/i })
       .first();
-    await frierenOption.waitFor({ state: "visible" });
+    await frierenResult.waitFor({ state: "visible" });
     await saveScreenshot(page, options.outDir, "search.png");
 
     // 4. Media Detail, AniList Seasons & Episodes
-    await frierenOption.click();
-    await page.locator(".detail-hero").waitFor({ state: "visible" });
-    await page.locator(".episode-card").first().waitFor({ state: "visible" });
+    await frierenResult.click();
+    await page
+      .getByRole("heading", { level: 1, name: "Frieren: Beyond Journey's End" })
+      .waitFor({ state: "visible" });
+    await page.getByText("The Journey's End").first().waitFor({ state: "visible" });
     await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(200);
     await saveScreenshot(page, options.outDir, "detail.png");
+
+    if (qaDir) {
+      await page.evaluate(() => window.scrollTo(0, 560));
+      await page.waitForTimeout(250);
+      await saveScreenshot(page, qaDir, "detail-scrolled.png");
+      await page.evaluate(() => window.scrollTo(0, 0));
+    }
 
     // 5. Settings & Live Anti-ISP DoH Probe
     await page
       .getByRole("navigation", { name: "Main navigation" })
       .getByRole("button", { name: "Settings" })
       .click();
-    const dohToggle = page.getByLabel("Enable Anti-ISP Encrypted DNS (DoH)");
+    const dohToggle = page.getByRole("switch", {
+      name: "Enable Anti-ISP Encrypted DNS (DoH)",
+    });
     await dohToggle.waitFor({ state: "visible" });
-    if (!(await dohToggle.isChecked())) {
-      await dohToggle.check();
+    if ((await dohToggle.getAttribute("aria-checked")) !== "true") {
+      await dohToggle.click();
     }
-    await page.getByText("DoH Active", { exact: true }).waitFor({
+    await page.getByText(/Active: https:\/\//i).waitFor({
       state: "visible",
     });
-    await page.getByRole("button", { name: /Test Latency/i }).click();
-    const latencyBadge = page.getByText(/Connected · \d+ ms/);
+    await page.getByRole("button", { name: /Test latency/i }).click();
+    const latencyBadge = page.getByText(/Connected\s+\d+ ms/i);
     await latencyBadge.waitFor({ state: "visible" });
     await latencyBadge.scrollIntoViewIfNeeded();
     await saveScreenshot(page, options.outDir, "settings-doh.png");
+
+    if (qaDir) {
+      const mobileContext = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        deviceScaleFactor: 2,
+        colorScheme: "dark",
+      });
+      try {
+        const mobilePage = await mobileContext.newPage();
+        mobilePage.on("pageerror", (err) => {
+          pageErrors.push(err);
+        });
+        await mobilePage.goto(`http://127.0.0.1:${port}/?demo=1`, {
+          waitUntil: "networkidle",
+        });
+        await mobilePage
+          .getByRole("heading", { level: 1, name: "Dune: Part Two" })
+          .waitFor({ state: "visible" });
+        await saveScreenshot(mobilePage, qaDir, "home-mobile-390x844.png");
+
+        await mobilePage
+          .getByRole("navigation", { name: "Main navigation" })
+          .getByRole("button", { name: "Explore" })
+          .click();
+        await mobilePage
+          .getByRole("tab", { name: "Anime series" })
+          .click();
+        await mobilePage
+          .getByRole("button", { name: "Frieren: Beyond Journey's End" })
+          .first()
+          .waitFor({ state: "visible" });
+        await mobilePage.waitForTimeout(200);
+        await saveScreenshot(mobilePage, qaDir, "explore-mobile-390x844.png");
+      } finally {
+        await mobileContext.close();
+      }
+    }
 
     if (pageErrors.length > 0) {
       const messages = pageErrors.map((err) => err.message || String(err));
@@ -394,7 +483,11 @@ async function main() {
     }
   } finally {
     if (browser) {
-      await browser.close();
+      try {
+        await browser.close();
+      } catch (closeErr) {
+        console.error("Failed to close browser cleanly:", closeErr);
+      }
     }
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

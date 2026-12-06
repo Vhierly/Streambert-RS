@@ -144,7 +144,12 @@ export function resolveMediaImageUrl(
   if (!trimmed) {
     return null;
   }
-  if (trimmed.startsWith("data:") || trimmed.startsWith("http")) {
+  if (
+    trimmed.startsWith("/demo-art/") ||
+    trimmed.startsWith("data:") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://")
+  ) {
     return trimmed;
   }
   const normalizedPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;

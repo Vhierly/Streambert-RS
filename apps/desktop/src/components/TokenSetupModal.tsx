@@ -1,8 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
-export interface TokenSetupModalProps {
+interface TokenSetupModalProps {
   open: boolean;
-  onSaveToken: (token: string) => Promise<void> | void;
+  onSaveToken: (token: string) => Promise<void>;
   onEnableDemoPreview: () => void;
   onClose: () => void;
 }
@@ -24,15 +31,17 @@ export function TokenSetupModal({
     }
   }, [open]);
 
-  if (!open) {
-    return null;
+  function handleClose() {
+    setToken("");
+    setError(null);
+    onClose();
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     const trimmed = token.trim();
     if (!trimmed) {
-      setError("Please enter a TMDB Read Access Token.");
+      setError("Enter a TMDB read access token to continue.");
       return;
     }
 
@@ -42,144 +51,74 @@ export function TokenSetupModal({
       await onSaveToken(trimmed);
       setToken("");
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to save TMDB token.",
-      );
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
   }
 
-  function handleClose() {
-    setToken("");
-    setError(null);
-    onClose();
-  }
-
-  function handleDemoPreview() {
-    setToken("");
-    setError(null);
-    onEnableDemoPreview();
-  }
-
   return (
-    <div
-      className="modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !saving) {
-          handleClose();
-        }
-      }}
-    >
-      <div
-        className="modal-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="token-setup-title"
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "12px",
-          }}
-        >
-          <h2 id="token-setup-title" style={{ margin: 0, fontSize: "1.25rem" }}>
-            Connect TMDB Catalog
-          </h2>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={handleClose}
-            disabled={saving}
-            aria-label="Close"
-          >
-            ✕
-          </button>
+    <Dialog open={open} onOpenChange={(nextOpen) => (!nextOpen ? handleClose() : undefined)}>
+      <DialogContent className="max-w-lg" aria-label="Configure TMDB token">
+        <div className="flex flex-col gap-1.5">
+          <DialogTitle>Connect TMDB metadata</DialogTitle>
+          <DialogDescription>
+            Paste your TMDB API read access token. It is encrypted inside your operating system
+            keychain and never leaves this device.
+          </DialogDescription>
         </div>
 
-        <p style={{ margin: 0, color: "var(--text-muted)", fontSize: "0.9rem" }}>
-          Enter your TMDB v4 Read Access Token to unlock live movies, series,
-          anime metadata, and watch providers. Your token stays local and is
-          never echoed back.
-        </p>
-
-        <form
-          onSubmit={handleSubmit}
-          style={{ display: "flex", flexDirection: "column", gap: "14px" }}
-        >
-          <label
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "6px",
-              fontSize: "0.85rem",
-              fontWeight: 600,
-            }}
-          >
-            <span>TMDB Read Access Token</span>
+        <form onSubmit={handleSubmit} className="mt-5 flex flex-col gap-4">
+          <label className="flex flex-col gap-2 text-[13px] font-medium text-ink">
+            <span>TMDB read access token</span>
             <input
               type="password"
-              className="input"
-              aria-label="TMDB Read Access Token"
-              placeholder="Paste your TMDB Read Access Token..."
               autoComplete="off"
+              spellCheck={false}
+              aria-label="TMDB Read Access Token"
+              placeholder="Paste token from TMDB account settings"
               value={token}
               onChange={(e) => setToken(e.target.value)}
               disabled={saving}
+              className="h-10 rounded-[4px] border border-white/10 bg-elevated px-3.5 text-[15px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
             />
           </label>
 
           {error ? (
             <div
               role="alert"
-              style={{
-                color: "#ff6b73",
-                fontSize: "0.85rem",
-                backgroundColor: "rgba(229, 9, 20, 0.12)",
-                border: "1px solid rgba(229, 9, 20, 0.35)",
-                borderRadius: "var(--radius-md)",
-                padding: "8px 12px",
-              }}
+              className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-3.5 py-2.5 text-[13px] text-red-300"
             >
               {error}
             </div>
           ) : null}
 
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              justifyContent: "space-between",
-              gap: "10px",
-              marginTop: "4px",
-            }}
-          >
-            <button
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <Button
               type="button"
-              className="btn"
-              onClick={handleDemoPreview}
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setToken("");
+                setError(null);
+                onEnableDemoPreview();
+              }}
               disabled={saving}
             >
-              Preview Demo Catalog
-            </button>
-            <div style={{ display: "flex", gap: "8px" }}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={handleClose}
-                disabled={saving}
-              >
-                Later
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={saving}>
-                {saving ? "Saving..." : "Save Token"}
-              </button>
+              Preview demo catalog
+            </Button>
+
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="ghost" onClick={handleClose} disabled={saving}>
+                Cancel
+              </Button>
+              <Button type="submit" variant="primary" disabled={saving}>
+                {saving ? "Saving..." : "Save token"}
+              </Button>
             </div>
           </div>
         </form>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -50,15 +50,9 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
     ).toBeInTheDocument();
     expect(screen.getByText(/Science Fiction/i)).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Stream & Stremio Addons \(Plan 3\)/i }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: /Add to Library \(Plan 5\)/i }),
-    ).toBeDisabled();
 
     // Recommendations shelf
-    expect(screen.getByText(/Recommendations/i)).toBeInTheDocument();
+    expect(screen.getByText(/More like this/i)).toBeInTheDocument();
     const recButton = screen.getByRole("button", { name: /Oppenheimer/i });
     fireEvent.click(recButton);
     expect(onSelectMedia).toHaveBeenCalledWith(
@@ -87,11 +81,10 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       }),
     ).toBeInTheDocument();
 
-    // Anime badge and AniList season guide
-    expect(screen.getByText("Anime")).toBeInTheDocument();
+    // AniList season guide
     expect(screen.getByText("AniList Season Guide")).toBeInTheDocument();
-    expect(screen.getByText(/28 eps/i)).toBeInTheDocument();
-    expect(screen.getByText(/12 eps/i)).toBeInTheDocument();
+    expect(screen.getByText(/28 episodes/i)).toBeInTheDocument();
+    expect(screen.getByText(/12 episodes/i)).toBeInTheDocument();
 
     // Loads TV Season 1 episodes initially
     await waitFor(() => {
@@ -101,6 +94,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     // Switch to Season 2 tab
     const season2Tab = screen.getByRole("tab", { name: /Season 2/i });
+    fireEvent.mouseDown(season2Tab);
     fireEvent.click(season2Tab);
 
     await waitFor(() => {
@@ -208,7 +202,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
 
     // Switch provider to quad9
-    const providerSelect = screen.getByLabelText("DoH Provider");
+    const providerSelect = screen.getByLabelText("DoH provider");
     fireEvent.change(providerSelect, { target: { value: "quad9" } });
 
     await waitFor(() => {
@@ -229,7 +223,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     await waitFor(() => {
       expect(probeSpy).toHaveBeenCalled();
     });
-    expect(await screen.findByText(/Connected · \d+ ms/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Connected\s+\d+ ms/i)).toBeInTheDocument();
 
     // Reject invalid http:// custom URL without clobbering saved state
     const callCountBeforeInvalid = onDohUpdated.mock.calls.length;
@@ -248,7 +242,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(onDohUpdated.mock.calls.length).toBe(callCountBeforeInvalid);
 
     // Change TMDB language to id-ID
-    const langSelect = screen.getByLabelText("TMDB Metadata Language");
+    const langSelect = screen.getByLabelText("Metadata language");
     fireEvent.change(langSelect, { target: { value: "id-ID" } });
 
     await waitFor(() => {
@@ -289,9 +283,9 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     resetDemoState();
 
     render(<App />);
-    await screen.findByText("Trending Today");
+    await screen.findByText("Trending today");
 
-    // Navigate to Explore via sidebar nav
+    // Navigate to Explore via header nav
     const nav = screen.getByRole("navigation", { name: "Main navigation" });
     fireEvent.click(within(nav).getByRole("button", { name: /Explore/i }));
     const duneCard = await screen.findByRole("button", {
@@ -312,14 +306,14 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     // Navigate to Settings and enable DoH
     fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
-    expect(screen.getByText("DoH Off")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Encrypted DNS active")).not.toBeInTheDocument();
 
     const dohToggle = await screen.findByLabelText(
       "Enable Anti-ISP Encrypted DNS (DoH)",
     );
     fireEvent.click(dohToggle);
 
-    expect(await screen.findByText("DoH Active")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Encrypted DNS active")).toBeInTheDocument();
   });
 
   it("handles bootstrap failure without hanging homeLoading, and clears TokenSetupModal input on Escape", async () => {

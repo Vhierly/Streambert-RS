@@ -1,19 +1,36 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api } from "../lib/ipc";
-import {
-  resolveMediaImageUrl,
-  type MediaItem,
-  type SearchTab,
-} from "../types/catalog";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Search, X } from "lucide-react";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api } from "@/lib/ipc";
+import { resolveMediaImageUrl, type MediaItem, type SearchTab } from "@/types/catalog";
 
-export interface SearchModalProps {
+interface SearchModalProps {
   open: boolean;
   onClose: () => void;
   onSelectItem: (item: MediaItem) => void;
 }
 
-const SEARCH_TABS: SearchTab[] = ["All", "Movie", "Tv", "Anime", "Person"];
-const DEBOUNCE_MS = 180;
+const SEARCH_TABS: Array<{ id: SearchTab; label: string }> = [
+  { id: "All", label: "All" },
+  { id: "Movie", label: "Movies" },
+  { id: "Tv", label: "TV" },
+  { id: "Anime", label: "Anime" },
+  { id: "Person", label: "People" },
+];
+
+function getItemLabel(item: MediaItem): string {
+  return item.title ?? item.name ?? "Untitled";
+}
+
+function getItemKindAndYear(item: MediaItem): string {
+  if (item.media_type === "person") {
+    return item.known_for_department ?? "Person";
+  }
+  const year = (item.release_date ?? item.first_air_date ?? "").slice(0, 4);
+  const kind = item.is_anime ? "Anime" : item.media_type === "tv" ? "Series" : "Film";
+  return year ? `${kind}  ${year}` : kind;
+}
 
 export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
   const [query, setQuery] = useState("");
@@ -25,317 +42,210 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const requestIdRef = useRef(0);
-  const timerRef = useRef<number | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
 
-  const clearPendingTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  }, []);
-
-  const executeSearch = useCallback(
-    async (searchQuery: string, searchTab: SearchTab) => {
-      clearPendingTimer();
-      const requestId = ++requestIdRef.current;
-      const trimmed = searchQuery.trim();
-
-      if (!trimmed) {
-        setResults([]);
-        setLoading(false);
-        setError(null);
-        setActiveIndex(0);
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-      try {
-        const response = await api.smartSearch(trimmed, 1, searchTab);
-        if (!openRef.current || requestId !== requestIdRef.current) {
-          return;
-        }
-        setResults(response.results);
-        setActiveIndex(0);
-      } catch (err) {
-        if (!openRef.current || requestId !== requestIdRef.current) {
-          return;
-        }
-        setResults([]);
-        setError(err instanceof Error ? err.message : "Search failed.");
-      } finally {
-        if (openRef.current && requestId === requestIdRef.current) {
-          setLoading(false);
-        }
-      }
-    },
-    [clearPendingTimer],
-  );
-
   useEffect(() => {
-    if (open) {
-      inputRef.current?.focus();
-    } else {
-      clearPendingTimer();
+    if (!open) {
       requestIdRef.current += 1;
-      setQuery("");
-      setTab("All");
-      setResults([]);
       setLoading(false);
-      setError(null);
-      setActiveIndex(0);
-    }
-    return () => {
-      clearPendingTimer();
-    };
-  }, [open, clearPendingTimer]);
-
-  if (!open) {
-    return null;
-  }
-
-  function handleQueryChange(nextQuery: string) {
-    setQuery(nextQuery);
-    clearPendingTimer();
-    if (!nextQuery.trim()) {
-      void executeSearch("", tab);
       return;
     }
-    timerRef.current = window.setTimeout(() => {
-      void executeSearch(nextQuery, tab);
-    }, DEBOUNCE_MS);
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  async function executeSearch(searchQuery: string, searchTab: SearchTab) {
+    const trimmed = searchQuery.trim();
+    const requestId = ++requestIdRef.current;
+
+    if (!trimmed) {
+      setResults([]);
+      setError(null);
+      setLoading(false);
+      setActiveIndex(0);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await api.smartSearch(trimmed, 1, searchTab);
+      if (!openRef.current || requestId !== requestIdRef.current) {
+        return;
+      }
+      setResults(response.results);
+      setActiveIndex(0);
+    } catch (err) {
+      if (!openRef.current || requestId !== requestIdRef.current) {
+        return;
+      }
+      setResults([]);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (openRef.current && requestId === requestIdRef.current) {
+        setLoading(false);
+      }
+    }
   }
 
-  function handleTabChange(nextTab: SearchTab) {
-    setTab(nextTab);
-    void executeSearch(query, nextTab);
-  }
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const trimmed = query.trim();
+    if (!trimmed) {
+      requestIdRef.current += 1;
+      setResults([]);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void executeSearch(trimmed, tab);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query, open]);
 
-  function handleSelect(item: MediaItem) {
-    onSelectItem(item);
-    onClose();
+  function handleTabChange(nextTab: string) {
+    const typed = nextTab as SearchTab;
+    setTab(typed);
+    if (open && query.trim()) {
+      void executeSearch(query, typed);
+    }
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-      return;
-    }
     if (event.key === "ArrowDown") {
       if (results.length > 0) {
         event.preventDefault();
         setActiveIndex((prev) => (prev + 1) % results.length);
       }
-      return;
-    }
-    if (event.key === "ArrowUp") {
+    } else if (event.key === "ArrowUp") {
       if (results.length > 0) {
         event.preventDefault();
         setActiveIndex((prev) => (prev - 1 + results.length) % results.length);
       }
-      return;
-    }
-    if (event.key === "Enter") {
-      event.preventDefault();
-      if (results.length > 0 && results[activeIndex]) {
-        handleSelect(results[activeIndex]);
-      } else if (query.trim()) {
-        void executeSearch(query, tab);
+    } else if (event.key === "Enter") {
+      if (!loading && results[activeIndex]) {
+        event.preventDefault();
+        onSelectItem(results[activeIndex]);
       }
     }
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          onClose();
-        }
-      }}
-    >
-      <div
-        className="modal-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Smart Search"
+    <Dialog open={open} onOpenChange={(nextOpen) => (!nextOpen ? onClose() : undefined)}>
+      <DialogContent
+        aria-label="Smart search"
         onKeyDown={handleKeyDown}
-        style={{ width: "min(680px, 100%)", maxHeight: "82vh" }}
+        className="max-w-2xl p-0 overflow-hidden"
       >
-        <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+        <DialogTitle className="sr-only">Smart search</DialogTitle>
+
+        <div className="flex items-center gap-3 border-b border-white/[0.08] px-5 py-3.5">
+          <Search size={18} className="shrink-0 text-ink-muted" aria-hidden="true" />
           <input
             ref={inputRef}
-            type="search"
-            className="input"
+            type="text"
+            aria-label="Search query"
             placeholder="Search movies, series, anime, people..."
-            aria-label="Search catalog"
             value={query}
-            onChange={(e) => handleQueryChange(e.target.value)}
-            style={{ flex: 1 }}
+            onChange={(e) => setQuery(e.target.value)}
+            className="w-full bg-transparent text-[15px] text-ink placeholder:text-ink-muted focus:outline-none"
           />
           <button
             type="button"
-            className="btn btn-ghost"
-            onClick={onClose}
             aria-label="Close search"
+            onClick={onClose}
+            className="rounded-[4px] p-1 text-ink-muted transition-colors duration-150 hover:text-ink"
           >
-            Esc
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="tab-strip" role="tablist" aria-label="Search categories">
-          {SEARCH_TABS.map((itemTab) => (
-            <button
-              key={itemTab}
-              type="button"
-              role="tab"
-              aria-selected={tab === itemTab}
-              className={`tab-pill ${tab === itemTab ? "is-active" : ""}`}
-              onClick={() => handleTabChange(itemTab)}
-            >
-              {itemTab}
-            </button>
-          ))}
+        <div className="px-5 pt-3">
+          <Tabs value={tab} onValueChange={handleTabChange}>
+            <TabsList variant="underline" aria-label="Search categories">
+              {SEARCH_TABS.map((t) => (
+                <TabsTrigger key={t.id} value={t.id} variant="underline">
+                  {t.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
         </div>
 
-        <div
-          style={{
-            overflowY: "auto",
-            maxHeight: "52vh",
-            display: "flex",
-            flexDirection: "column",
-            gap: "8px",
-          }}
-        >
-          {loading ? (
-            <div style={{ color: "var(--text-muted)", padding: "12px 4px" }}>
-              Searching...
-            </div>
-          ) : null}
-
+        <div className="max-h-[420px] overflow-y-auto px-3 py-3">
           {error ? (
-            <div role="alert" style={{ color: "#ff6b73", padding: "8px 4px" }}>
+            <div
+              role="alert"
+              className="mx-2 rounded-[4px] border border-red-400/25 bg-red-500/10 px-3.5 py-2.5 text-[13px] text-red-300"
+            >
               {error}
             </div>
           ) : null}
 
-          {!loading && !error && query.trim() && results.length === 0 ? (
-            <div style={{ color: "var(--text-muted)", padding: "12px 4px" }}>
-              No matches found for &ldquo;{query.trim()}&rdquo;.
-            </div>
-          ) : null}
-
           {!query.trim() ? (
-            <div style={{ color: "var(--text-muted)", padding: "12px 4px", fontSize: "0.9rem" }}>
-              Type a title or person name. Use ↑ / ↓ and Enter to open, or switch
-              tabs to filter.
-            </div>
-          ) : null}
-
-          {results.length > 0 ? (
-            <div
-              role="listbox"
-              aria-label="Search results"
-              style={{ display: "flex", flexDirection: "column", gap: "6px" }}
-            >
+            <p className="px-3 py-8 text-center text-[13px] text-ink-muted">
+              Type a title, anime, or person to search across the catalog.
+            </p>
+          ) : loading ? (
+            <p className="px-3 py-8 text-center text-[13px] text-ink-muted">Searching...</p>
+          ) : results.length === 0 ? (
+            <p className="px-3 py-8 text-center text-[13px] text-ink-muted">
+              No results matched your filter.
+            </p>
+          ) : (
+            <div className="flex flex-col divide-y divide-white/[0.06]">
               {results.map((item, idx) => {
-                const title = item.title ?? item.name ?? "Untitled";
+                const title = getItemLabel(item);
                 const thumb = resolveMediaImageUrl(
                   item.poster_path ?? item.profile_path ?? item.backdrop_path,
                   "w185",
                 );
-                const year = (item.release_date ?? item.first_air_date ?? "").slice(0, 4);
-                const kind = item.is_anime
-                  ? "Anime"
-                  : item.media_type === "person"
-                    ? item.known_for_department || "Person"
-                    : item.media_type === "tv"
-                      ? "Series"
-                      : "Movie";
                 const isSelected = idx === activeIndex;
-
                 return (
                   <button
-                    key={`${item.media_type ?? "media"}-${item.id}`}
+                    key={`${item.media_type ?? "item"}-${item.id}`}
                     type="button"
-                    role="option"
                     aria-selected={isSelected}
-                    onClick={() => handleSelect(item)}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "12px",
-                      padding: "8px 10px",
-                      borderRadius: "var(--radius-md)",
-                      border: `1px solid ${isSelected ? "var(--accent-gold)" : "var(--border-subtle)"}`,
-                      backgroundColor: isSelected
-                        ? "var(--bg-elevated)"
-                        : "transparent",
-                      textAlign: "left",
-                      width: "100%",
-                    }}
+                    onClick={() => onSelectItem(item)}
+                    className={`flex w-full items-center gap-4 rounded-[4px] px-3 py-2.5 text-left transition-colors duration-150 ${
+                      isSelected ? "bg-elevated" : "hover:bg-white/[0.04]"
+                    }`}
                   >
-                    {thumb ? (
-                      <img
-                        src={thumb}
-                        alt=""
-                        style={{
-                          width: "40px",
-                          height: "56px",
-                          objectFit: "cover",
-                          borderRadius: "var(--radius-sm)",
-                          flexShrink: 0,
-                        }}
-                      />
-                    ) : (
-                      <div
-                        style={{
-                          width: "40px",
-                          height: "56px",
-                          borderRadius: "var(--radius-sm)",
-                          backgroundColor: "var(--bg-elevated)",
-                          display: "grid",
-                          placeItems: "center",
-                          color: "var(--text-muted)",
-                          fontWeight: 700,
-                          flexShrink: 0,
-                        }}
-                      >
-                        {title.slice(0, 1).toUpperCase()}
-                      </div>
-                    )}
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontWeight: 600,
-                          color: "var(--text-primary)",
-                          whiteSpace: "nowrap",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                        }}
-                      >
+                    <div className="h-14 w-10 shrink-0 overflow-hidden rounded-[3px] bg-elevated">
+                      {thumb ? (
+                        <img
+                          src={thumb}
+                          alt={title}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : null}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[15px] font-medium text-ink">
                         {title}
                       </div>
-                      <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                        {[kind, year].filter(Boolean).join(" · ")}
+                      <div className="text-[13px] text-ink-muted tabular-nums">
+                        {getItemKindAndYear(item)}
                       </div>
                     </div>
                     {typeof item.vote_average === "number" && item.vote_average > 0 ? (
-                      <span className="badge badge-gold">
-                        ★ {item.vote_average.toFixed(1)}
+                      <span className="shrink-0 text-[13px] font-medium text-brass tabular-nums">
+                        {item.vote_average.toFixed(1)}
                       </span>
                     ) : null}
                   </button>
                 );
               })}
             </div>
-          ) : null}
+          )}
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
