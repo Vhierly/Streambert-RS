@@ -71,6 +71,9 @@ cd ../..
 
 # 2. Build the Rust workspace (core crate + Tauri v2 desktop backend)
 cargo build --workspace
+
+# 3. Build a standalone release executable (embeds apps/desktop/dist, no Vite server required)
+cargo build --release -p streambert-desktop --features custom-protocol
 ```
 
 To launch the desktop app in Tauri dev mode:
