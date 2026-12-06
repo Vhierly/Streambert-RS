@@ -163,8 +163,13 @@ interface UseGamepadNavigationOptions {
   onOpenSearch: () => void;
 }
 
-function collectVisibleFocusables(): HTMLElement[] {
-  const nodes = document.querySelectorAll<HTMLElement>(
+export function collectVisibleFocusables(root?: ParentNode | null): HTMLElement[] {
+  const scope: ParentNode =
+    root ??
+    document.querySelector<HTMLElement>('[data-streambert-player="true"]') ??
+    Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]')).pop() ??
+    document;
+  const nodes = scope.querySelectorAll<HTMLElement>(
     'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
   );
   return Array.from(nodes).filter((el) => {
@@ -193,6 +198,7 @@ export function useGamepadNavigation({
         (p): p is Gamepad => Boolean(p && p.connected),
       );
       if (pads.length === 0) {
+        prevPressed = [];
         rafId = null;
         return;
       }

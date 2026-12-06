@@ -94,16 +94,34 @@ npm --prefix apps/desktop run preview -- --port 4173
 # Open http://localhost:4173/?demo=1
 ```
 
-### Running Tests
+### Running Tests & Verification
 
 ```bash
-# Rust workspace unit & integration tests (offline)
-cargo test --workspace --offline
+# Rust formatting & Clippy lints
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Desktop React/TypeScript tests & typecheck
-npm --prefix apps/desktop run test
+# Rust workspace unit & integration tests (requires local loopback TCP for wiremock tests)
+cargo test --workspace
+
+# Verify desktop custom-protocol build
+cargo check -p streambert-desktop --features custom-protocol
+
+# Desktop React/TypeScript typecheck, unit tests, and production bundle
 npm --prefix apps/desktop run typecheck
+npm --prefix apps/desktop run test
+npm --prefix apps/desktop run build
 ```
+
+> **Note:** Several integration tests bind ephemeral `127.0.0.1` `wiremock` servers and require local loopback TCP access (not blocked by a restrictive sandbox).
+
+---
+
+## CI & Release Packaging
+
+- **Continuous Integration (`.github/workflows/ci.yml`):** Runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`), plus a `security-audit` job running `npm --prefix apps/desktop audit --omit=dev --audit-level=high` and `rustsec/audit-check@v2`.
+- **Dependency Audit Status:** Production runtime npm dependencies report `0` vulnerabilities (`npm --prefix apps/desktop audit --omit=dev`). Full `npm audit` reports 6 dev/test-only advisories (3 moderate, 1 high, 2 critical) inside `vitest` / `@vitest/mocker` / `esbuild` / `vite` / `vite-node` / `tinypool` (requiring a breaking `vitest@5.1.2` upgrade; not shipped in the desktop bundle).
+- **Cross-Platform Release (`.github/workflows/release.yml`):** Builds Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.dmg`), and Linux (`.AppImage`, `.deb`) installers on tagged releases (`v*`), verifies non-empty outputs, checks for filename collisions, and publishes `SHA256SUMS.txt` alongside all installers (`sha256sum -c SHA256SUMS.txt`).
 
 ---
 
@@ -156,9 +174,10 @@ streambert-rs/
 │   │   │   ├── lib.rs                 # Public core API surface
 │   │   │   ├── discord_rpc.rs         # Native Discord Rich Presence IPC client
 │   │   │   ├── error.rs               # Typed core error definitions
-│   │   │   ├── privacy.rs             # Ad/tracker domain filter & block counter
-│   │   │   ├── storage.rs             # SQLite WAL storage + scheduled backups
-│   │   │   ├── secrets.rs             # OS Keychain SecretStore wrapper
+│   │   │   ├── privacy.rs             # Ad/tracker domain filter & atomic block counter
+│   │   │   ├── storage.rs             # SQLite WAL storage + atomic backups/restore
+│   │   │   ├── secrets.rs             # OS Keychain SecretStore + zeroizing SecretString
+│   │   │   ├── url_guard.rs           # Shared SSRF, IP-range, redirect & body-size guards
 │   │   │   ├── discover.rs            # Explore filter builder & Smart Search classifier
 │   │   │   ├── doh/
 │   │   │   │   ├── mod.rs
@@ -236,12 +255,24 @@ streambert-rs/
 
 ---
 
-## Privacy & Ethical Scope
+## Security, Privacy & Reliability Architecture
 
-- **Zero Telemetry & Zero Tracking:** Streambert-RS collects no analytics, crash reports, or usage telemetry.
-- **OS Keychain Secret Storage:** Your TMDB Read Access Token is stored via `SecretStore` in your operating system's native credential vault rather than plaintext config files.
-- **Anti-ISP Encrypted DNS (DoH):** Optional RFC 8484 DNS-over-HTTPS resolution (Cloudflare, Google, Quad9, AdGuard, or Custom HTTPS) prevents plaintext DNS snooping and ISP DNS blocking on catalog queries.
-- **No Piracy Scrapers or Unlicensed Indexers:** Streambert-RS intentionally excludes hardcoded piracy scrapers and unlicensed torrent indexers.
+- **Strict Tauri CSP & WebView2 Hardening:** Enforces a strict Content Security Policy in `apps/desktop/src-tauri/tauri.conf.json` (`object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, explicit `ipc:` / loopback / media / YouTube-nocookie allowances) while keeping Microsoft SmartScreen enabled in `additionalBrowserArgs`.
+- **SSRF & Redirect Protection:** Production HTTP clients (`StremioClient`, `SubtitleSearchClient`, `DownloadManager`, OAuth/sync, and `DohResolver`) enforce `streambert_core::url_guard` (`UrlPolicy::PublicOnly`), blocking loopback, private/RFC 1918, link-local (`169.254.0.0/16`), metadata, and userinfo URLs across initial requests and redirects.
+- **IPC & Local Media Boundaries:** `apps/desktop/src-tauri/src/commands.rs` validates string/batch/import/backup bounds, rejects null bytes and non-finite numbers, redacts sensitive tokens via `sanitize_ipc_error`, and offloads synchronous SQLite, OS keyring, Discord IPC, and external player work onto `tokio::task::spawn_blocking`. `register_local_media` canonicalizes paths and rejects relative/`..` traversal, internal `app_data_dir` files, and OS system directories.
+- **Backup & Restore Integrity:** Settings exposes Backup & Restore (`export_app_backup`, `preview_app_backup`, `restore_app_backup`, `list_local_backups`, `restore_local_backup`) using checksummed v2 JSON envelopes (SHA-256 verified, excluding secrets/tokens), Merge vs Full Replace preview, and automatic pre-restore safety JSON + SQLite `VACUUM INTO` backups under `data_dir/backups`.
+- **Frontend Code Splitting:** `apps/desktop/vite.config.ts` splits vendor chunks (`react-vendor`, `radix-ui`, `lucide`, `hls`), `App.tsx` lazy-loads secondary pages via `React.lazy`, and `VideoPlayerModal` is lazy-loaded and dynamically imports `hls.js` only for HLS streams.
+- **Hardened Loopback Media & FFmpeg:** `LocalMediaServer` validates `Host` and explicit CORS origins, removes `.m3u8` from local registration, and bounds concurrent connections/FFmpeg workers (terminating active FFmpeg children on `shutdown()`). `ensure_ffmpeg` verifies `Content-Length`, PE header, and pinned SHA-256 (`FFMPEG_STATIC_WIN64_SHA256`), and FFmpeg invocations enforce `-protocol_whitelist file,http,tcp,pipe`.
+- **Keychain & Memory Hygiene:** User tokens (TMDB, AniList, Trakt) live in OS credential storage via `SecretStore`, with `SecretString` implementing `Zeroize` on `Drop`.
+- **Data Integrity & Graceful Shutdown:** All SQLite stores use `Arc<Mutex<Connection>>` + WAL mode with `PRAGMA busy_timeout = 5000` and `PRAGMA synchronous = NORMAL`; `DownloadManager` enforces HTTP EOF completeness, `ETag`/`Last-Modified`/`If-Range` resume, HLS `#EXT-X-MAP`/`#EXT-X-BYTERANGE`, and P2P fastresume; `LibraryStore` runs transactional imports/snapshots and PKCE OAuth polling + manual code completion; `AppState::shutdown()` drains downloads, torrents, media server, OAuth listeners, and Discord RPC on exit.
+- **No Piracy Scrapers or Telemetry:** Streambert-RS collects zero analytics/telemetry and intentionally excludes piracy scrapers or unlicensed torrent indexers.
+
+## Troubleshooting & Known Limitations
+
+- **Cross-Platform Verification Scope:** CI compiles and tests Windows, macOS, and Linux targets, while local end-to-end desktop runtime verification was executed on Windows; macOS and Linux runtime behavior has not been executed locally on a macOS/Linux host.
+- **Installer Code Signing:** Release installers include `SHA256SUMS.txt` integrity checksums, but Windows Authenticode and Apple Developer signing/notarization require repository signing secrets; unsigned builds may trigger OS SmartScreen or Gatekeeper prompts.
+- **DoH & Privacy Scope:** Rust backend HTTP clients (TMDB, AniList, Stremio addons, OpenSubtitles, HTTP/HLS downloads, and OAuth sync) route through `DohResolver` when DoH is enabled (and Settings shows a live "DNS-over-HTTPS Scope" breakdown). Browser-rendered WebView2 requests (TMDB images, YouTube trailer embeds, direct HTML5/HLS playback) and `librqbit` BitTorrent P2P/DHT/tracker traffic use the host network stack and bypass `DohResolver` (P2P swarms also expose the host IP to peers/trackers).
+- **In-App Demo Mode:** If you do not have a TMDB token yet, click **Preview demo catalog** inside the setup modal (or open `?demo=1` in Vite preview) to explore offline sample data.
 
 ---
 

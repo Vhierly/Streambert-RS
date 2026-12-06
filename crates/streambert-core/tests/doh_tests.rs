@@ -459,3 +459,158 @@ async fn test_doh_resolver_queries_caches_and_probes() {
     assert!(!err_probe.ok);
     assert!(err_probe.error.is_some());
 }
+
+#[tokio::test]
+async fn test_doh_wire_id_tc_pointer_bounds_and_public_policy() {
+    use streambert_core::doh::wire::decode_response_for_id;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::task::JoinSet;
+
+    let query = encode_query(0x1337, "example.com", RecordType::A).unwrap();
+    let valid_resp = build_dns_response(&query, 0, &[(&[0xC0, 0x0C], 1, 60, &[93, 184, 216, 34])]);
+
+    assert!(decode_response_for_id(&valid_resp, 0x1337).is_ok());
+    assert!(matches!(
+        decode_response_for_id(&valid_resp, 0xDEAD),
+        Err(CoreError::Dns(_))
+    ));
+
+    // Truncated TC=1 bit (0x0200) must fail
+    let mut tc_resp = valid_resp.clone();
+    tc_resp[2] |= 0x02;
+    assert!(matches!(
+        decode_response_for_id(&tc_resp, 0x1337),
+        Err(CoreError::Dns(_))
+    ));
+
+    // Pointer into 12-byte DNS header (ptr = 2) must fail
+    let hdr_ptr_resp = build_dns_response(&query, 0, &[(&[0xC0, 0x02], 1, 60, &[1, 2, 3, 4])]);
+    assert!(matches!(
+        decode_response(&hdr_ptr_resp),
+        Err(CoreError::Dns(_))
+    ));
+
+    // Custom DoH settings reject private/loopback/userinfo endpoints
+    for bad in [
+        "https://127.0.0.1/dns-query",
+        "https://169.254.169.254/dns-query",
+        "https://user:pass@dns.example/dns-query",
+    ] {
+        let s = DohSettings {
+            enabled: true,
+            provider: DohProvider::Custom,
+            custom_url: bad.to_owned(),
+        };
+        assert!(matches!(
+            s.resolve_endpoint(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+    }
+
+    // Singleflight deduplication & PublicOnly rejection of loopback answers
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 60,
+            rdata: vec![127, 0, 0, 1],
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolver = Arc::new(
+        DohResolver::new_with_policy(
+            Url::parse(&format!("{}/dns-query", server.uri())).unwrap(),
+            Duration::from_secs(2),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .unwrap(),
+    );
+    let mut set = JoinSet::new();
+    for _ in 0..6 {
+        let r = Arc::clone(&resolver);
+        set.spawn(async move { r.resolve_host("dedup.example").await });
+    }
+    while let Some(res) = set.join_next().await {
+        assert_eq!(
+            res.unwrap().unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]
+        );
+    }
+    server.verify().await;
+
+    // PublicOnly rejects resolved loopback/private IPs and blocks HTTP redirects to metadata IPs.
+    let public_client = build_http_client(&DohSettings::default(), Duration::from_secs(2)).unwrap();
+    let redir_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redir-meta"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+        )
+        .mount(&redir_server)
+        .await;
+    let redir_err = public_client
+        .get(format!("{}/redir-meta", redir_server.uri()))
+        .send()
+        .await
+        .expect_err("build_http_client must block redirect to metadata IP");
+    assert!(redir_err.is_redirect());
+
+    // Cancelling a leader resolve_host future mid-flight must not wedge future lookups for the host.
+    let cancel_server = MockServer::start().await;
+    struct DelayedDnsResponder {
+        delay_ms: u64,
+    }
+    impl Respond for DelayedDnsResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body =
+                build_dns_response(&request.body, 0, &[(&[0xC0, 0x0C], 1, 60, &[127, 0, 0, 1])]);
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/dns-message")
+                .set_body_bytes(body)
+                .set_delay(Duration::from_millis(self.delay_ms))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DelayedDnsResponder { delay_ms: 250 })
+        .mount(&cancel_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&cancel_server)
+        .await;
+
+    let cancel_resolver = DohResolver::new_with_policy(
+        Url::parse(&format!("{}/dns-query", cancel_server.uri())).unwrap(),
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(30),
+        cancel_resolver.resolve_host("cancel-recovery.example"),
+    )
+    .await;
+    assert!(timed_out.is_err());
+
+    let recovered = cancel_resolver
+        .resolve_host("cancel-recovery.example")
+        .await
+        .expect("host must not remain wedged in in_flight after cancellation");
+    assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+}

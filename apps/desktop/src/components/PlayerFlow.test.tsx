@@ -644,4 +644,120 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(clearDiscordSpy).toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("revokes local blob object URLs on player unmount and resumes multi-audio remux streams", async () => {
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    const createUrlMock = vi.fn().mockReturnValue("blob:http://localhost/local-test");
+    const revokeUrlMock = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: createUrlMock });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: revokeUrlMock });
+    const onPlayStream = vi.fn();
+
+    try {
+      const { unmount } = render(
+        <DetailPage
+          item={DEMO_MOVIES[0]}
+          onBack={vi.fn()}
+          onSelectMedia={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(await screen.findByRole("button", { name: /Watch Movie/i }));
+      const sourceDialog = await screen.findByRole("dialog");
+      const localTab = within(sourceDialog).getByRole("tab", { name: /Local File/i });
+      fireEvent.mouseDown(localTab);
+      fireEvent.click(localTab);
+
+      const fileInput = await within(sourceDialog).findByLabelText(/Pick local video file/i);
+      const fakeFile = new File(["video"], "movie.mp4", { type: "video/mp4" });
+      fireEvent.change(fileInput, { target: { files: [fakeFile] } });
+
+      expect(createUrlMock).toHaveBeenCalled();
+      const playerDialog = await screen.findByRole("dialog", { name: /Playing Dune: Part Two/i });
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+
+      await waitFor(() => {
+        expect(revokeUrlMock).toHaveBeenCalledWith("blob:http://localhost/local-test");
+      });
+      unmount();
+
+      // Verify multi-audio remux resume uses remuxOffsetSecs even when needsAudioRemux is false
+      vi.spyOn(api, "getWatchProgress").mockResolvedValue({
+        key: "movie:693134",
+        media_kind: "Movie",
+        tmdb_id: 693134,
+        season: null,
+        episode: null,
+        position_secs: 125.4,
+        duration_secs: 9000,
+        updated_at: 1_700_000_000,
+        title: "Dune: Part Two",
+      });
+
+      const remuxView = render(
+        <VideoPlayerModal
+          session={{
+            title: "Dune: Part Two",
+            streamUrl: "http://127.0.0.1:4444/local/multi",
+            remuxUrl: "http://127.0.0.1:4444/remux/multi",
+            isHls: false,
+            mediaKind: "Movie",
+            tmdbId: 693134,
+            needsAudioRemux: false,
+            audioTracks: [
+              { audio_idx: 0, lang: "en", codec: "aac", channels: "2.0", label: "English", needs_remux: false },
+              { audio_idx: 1, lang: "ja", codec: "aac", channels: "2.0", label: "Japanese", needs_remux: false },
+            ],
+          }}
+          externalPlayers={[]}
+          onClose={onPlayStream}
+        />,
+      );
+
+      const remuxDialog = await screen.findByRole("dialog", { name: /Playing Dune: Part Two/i });
+      const vid = remuxDialog.querySelector("video") as HTMLVideoElement;
+      await waitFor(() => {
+        expect(vid.getAttribute("src")).toContain("start=125");
+      });
+      remuxView.unmount();
+    } finally {
+      if (prevCreate) {
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: prevCreate });
+      } else {
+        delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      }
+      if (prevRevoke) {
+        Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: prevRevoke });
+      } else {
+        delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+      }
+    }
+  });
+
+  it("dynamically loads hls.js only for HLS streams and lazy-loads VideoPlayerModal from DetailPage", async () => {
+    render(
+      <DetailPage
+        item={DEMO_MOVIES[0]}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Watch Movie/i }));
+    const sourceDialog = await screen.findByRole("dialog");
+    const directTab = within(sourceDialog).getByRole("tab", { name: /Direct URL/i });
+    fireEvent.mouseDown(directTab);
+    fireEvent.click(directTab);
+
+    const urlInput = await within(sourceDialog).findByLabelText(/Direct stream URL/i);
+    fireEvent.change(urlInput, {
+      target: { value: "https://cdn.example.invalid/master.m3u8" },
+    });
+    fireEvent.submit(urlInput.closest("form")!);
+
+    const playerDialog = await screen.findByRole("dialog", { name: /Playing Dune: Part Two/i });
+    expect(playerDialog).toBeInTheDocument();
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+  });
 });

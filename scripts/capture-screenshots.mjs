@@ -223,18 +223,60 @@ async function readRequestBody(req, maxBytes = 32768) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    ...extraHeaders,
+  });
+  res.end(typeof payload === "string" ? payload : JSON.stringify(payload));
+}
+
+function sendText(res, statusCode, text) {
+  res.writeHead(statusCode, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  res.end(text);
+}
+
 async function handleTmdbProxy(reqUrl, tmdbToken, res) {
   const parsed = new URL(reqUrl, "http://127.0.0.1");
-  const upstreamPath = parsed.pathname.slice("/__tmdb_proxy".length) + parsed.search;
-  if (
-    !ALLOWED_TMDB_PREFIXES.some((prefix) => upstreamPath.startsWith(prefix)) ||
-    upstreamPath.includes("..")
-  ) {
-    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ error: "Disallowed TMDB proxy path" }));
+  let decodedPathname;
+  try {
+    decodedPathname = decodeURIComponent(parsed.pathname);
+  } catch {
+    sendJson(res, 400, { error: "Malformed URL encoding in TMDB proxy path" });
     return;
   }
 
+  const rawSubpath = decodedPathname.slice("/__tmdb_proxy".length);
+  if (
+    !rawSubpath ||
+    rawSubpath.includes("\\") ||
+    rawSubpath.includes("\0") ||
+    rawSubpath.startsWith("//") ||
+    rawSubpath.split("/").some((seg) => seg === ".." || seg === ".") ||
+    /[\r\n]/.test(parsed.search)
+  ) {
+    sendJson(res, 403, { error: "Disallowed TMDB proxy path" });
+    return;
+  }
+
+  const normalizedPath = path.posix.normalize(rawSubpath);
+  if (
+    normalizedPath !== rawSubpath ||
+    !ALLOWED_TMDB_PREFIXES.some((prefix) => normalizedPath.startsWith(prefix))
+  ) {
+    sendJson(res, 403, { error: "Disallowed TMDB proxy path" });
+    return;
+  }
+
+  const upstreamPath = `${normalizedPath}${parsed.search}`;
   const upstreamRes = await fetch(`https://api.themoviedb.org/3${upstreamPath}`, {
     headers: {
       Authorization: `Bearer ${tmdbToken}`,
@@ -243,70 +285,102 @@ async function handleTmdbProxy(reqUrl, tmdbToken, res) {
     signal: AbortSignal.timeout(15000),
   });
   const body = await upstreamRes.text();
-  res.writeHead(upstreamRes.status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  res.end(body);
+  sendJson(res, upstreamRes.status, body);
 }
 
 async function handleAnilistProxy(req, res) {
+  const contentType = req.headers["content-type"] ?? "";
+  if (contentType && !contentType.toLowerCase().includes("application/json")) {
+    sendJson(res, 415, { error: "Content-Type must be application/json" });
+    return;
+  }
+
+  let parsedBody;
   try {
-    const bodyText = await readRequestBody(req);
+    const bodyText = await readRequestBody(req, 16384);
+    parsedBody = JSON.parse(bodyText);
+  } catch {
+    sendJson(res, 400, { error: "Invalid GraphQL JSON request body" });
+    return;
+  }
+
+  if (
+    !parsedBody ||
+    typeof parsedBody !== "object" ||
+    Array.isArray(parsedBody) ||
+    typeof parsedBody.query !== "string" ||
+    !parsedBody.query.trim() ||
+    /^\s*(mutation|subscription)\b/i.test(parsedBody.query)
+  ) {
+    sendJson(res, 400, { error: "Only read-only GraphQL queries are permitted" });
+    return;
+  }
+
+  const safePayload = {
+    query: parsedBody.query,
+    ...(parsedBody.variables &&
+    typeof parsedBody.variables === "object" &&
+    !Array.isArray(parsedBody.variables)
+      ? { variables: parsedBody.variables }
+      : {}),
+  };
+
+  try {
     const upstreamRes = await fetch("https://graphql.anilist.co", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
       },
-      body: bodyText,
+      body: JSON.stringify(safePayload),
       signal: AbortSignal.timeout(10000),
     });
     const text = await upstreamRes.text();
-    res.writeHead(upstreamRes.status, {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    res.end(text);
+    sendJson(res, upstreamRes.status, text);
   } catch {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ data: { Media: null } }));
+    sendJson(res, 200, { data: { Media: null } });
   }
 }
 
 async function startStaticServer(tmdbToken) {
   const server = http.createServer(async (req, res) => {
     if (!req.url) {
-      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Bad Request");
+      sendText(res, 400, "Bad Request");
       return;
     }
 
-    if (tmdbToken && req.url.startsWith("/__tmdb_proxy/") && req.method === "GET") {
+    let reqPath;
+    try {
+      reqPath = new URL(req.url, "http://127.0.0.1").pathname;
+    } catch {
+      sendText(res, 400, "Bad Request");
+      return;
+    }
+
+    if (tmdbToken && reqPath.startsWith("/__tmdb_proxy/") && req.method === "GET") {
       try {
         await handleTmdbProxy(req.url, tmdbToken, res);
       } catch (err) {
-        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "TMDB proxy failed" }));
+        sendJson(res, 502, {
+          error: err instanceof Error ? err.message : "TMDB proxy failed",
+        });
       }
       return;
     }
 
-    if (tmdbToken && req.url === "/__anilist_proxy" && req.method === "POST") {
+    if (tmdbToken && reqPath === "/__anilist_proxy" && req.method === "POST") {
       await handleAnilistProxy(req, res);
       return;
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") {
-      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Method Not Allowed");
+      sendText(res, 405, "Method Not Allowed");
       return;
     }
 
     const resolved = resolveSafeDistPath(req.url);
     if (!resolved) {
-      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Forbidden");
+      sendText(res, 403, "Forbidden");
       return;
     }
 
@@ -318,8 +392,7 @@ async function startStaticServer(tmdbToken) {
       }
     } catch {
       if (resolved.hasExtension) {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-        res.end("Not Found");
+        sendText(res, 404, "Not Found");
         return;
       }
       targetPath = path.join(resolved.distRoot, "index.html");
@@ -333,6 +406,8 @@ async function startStaticServer(tmdbToken) {
         "Content-Type": mimeType,
         "Content-Length": data.byteLength,
         "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
       });
       if (req.method === "HEAD") {
         res.end();
@@ -340,8 +415,7 @@ async function startStaticServer(tmdbToken) {
         res.end(data);
       }
     } catch {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Not Found");
+      sendText(res, 404, "Not Found");
     }
   });
 
@@ -506,7 +580,7 @@ async function main() {
     await searchInput.fill("Frieren");
     const frierenResult = page
       .locator('[role="dialog"]')
-      .getByRole("button", { name: /Frieren/i })
+      .getByRole("option", { name: /Frieren/i })
       .first();
     await frierenResult.waitFor({ state: "visible" });
     await page.waitForTimeout(250);
@@ -519,7 +593,7 @@ async function main() {
       .filter({ hasText: /Frieren/i })
       .waitFor({ state: "visible" });
     await page
-      .locator('section[aria-label="Episodes"] article')
+      .locator('section[aria-label="Episodes"] button[aria-label^="Play episode"]')
       .first()
       .waitFor({ state: "visible" });
     await page.evaluate(() => window.scrollTo(0, 0));

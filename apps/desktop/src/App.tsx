@@ -1,19 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Search, X } from "lucide-react";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
-import { api } from "@/lib/ipc";
+import { api, isDemoMode, setDemoPreview } from "@/lib/ipc";
 import {
   GAMEPAD_EVENT_NAME,
   isGamepadEnabled,
   useGamepadNavigation,
 } from "@/lib/gamepad";
-import { DetailPage } from "@/pages/DetailPage";
-import { DownloadsPage } from "@/pages/DownloadsPage";
-import { ExplorePage } from "@/pages/ExplorePage";
 import { HomePage } from "@/pages/HomePage";
-import { LibraryPage } from "@/pages/LibraryPage";
-import { SettingsPage } from "@/pages/SettingsPage";
 import type {
   BootstrapStatus,
   DohSettings,
@@ -21,6 +16,22 @@ import type {
   MediaItem,
 } from "@/types/catalog";
 import type { WatchProgress } from "@/types/player";
+
+const ExplorePage = lazy(() =>
+  import("@/pages/ExplorePage").then((m) => ({ default: m.ExplorePage })),
+);
+const LibraryPage = lazy(() =>
+  import("@/pages/LibraryPage").then((m) => ({ default: m.LibraryPage })),
+);
+const DownloadsPage = lazy(() =>
+  import("@/pages/DownloadsPage").then((m) => ({ default: m.DownloadsPage })),
+);
+const DetailPage = lazy(() =>
+  import("@/pages/DetailPage").then((m) => ({ default: m.DetailPage })),
+);
+const SettingsPage = lazy(() =>
+  import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
 
 type BasePage = "home" | "explore" | "library" | "downloads" | "settings";
 
@@ -65,18 +76,31 @@ export function App() {
     let active = true;
     async function init() {
       try {
-        const [boot, trending, history, dlSnap] = await Promise.all([
-          api.bootstrap(),
-          api.fetchHomeTrending().catch(() => null),
+        const boot = await api.bootstrap();
+        if (!active) {
+          return;
+        }
+        setBootstrap(boot);
+        const shouldSurfaceTrendingError = boot.has_tmdb_token || isDemoMode();
+        let trendingError: string | null = null;
+
+        const [trending, history, dlSnap] = await Promise.all([
+          api.fetchHomeTrending().catch((err) => {
+            if (shouldSurfaceTrendingError) {
+              trendingError = err instanceof Error ? err.message : String(err);
+            }
+            return null;
+          }),
           api.listWatchProgress().catch(() => []),
           api.getDownloadsSnapshot().catch(() => null),
         ]);
         if (!active) {
           return;
         }
-        setBootstrap(boot);
         if (trending) {
           setHomeData(trending);
+        } else if (trendingError) {
+          setAppError(trendingError);
         }
         setContinueWatching(history);
         if (dlSnap) {
@@ -106,6 +130,10 @@ export function App() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      const playerOpen = Boolean(document.querySelector('[data-streambert-player="true"]'));
+      if (playerOpen) {
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         setSearchOpen(true);
@@ -131,6 +159,7 @@ export function App() {
   }, [searchOpen, showTokenModal]);
 
   async function handleSaveToken(token: string) {
+    setDemoPreview(false);
     const updated = await api.setTmdbToken(token);
     setBootstrap(updated);
     setShowTokenModal(false);
@@ -142,12 +171,11 @@ export function App() {
   }
 
   function handleEnableDemoPreview() {
+    setDemoPreview(true);
     setShowTokenModal(false);
-    if (!homeData) {
-      void loadHome().catch((err) => {
-        setAppError(err instanceof Error ? err.message : String(err));
-      });
-    }
+    void loadHome().catch((err) => {
+      setAppError(err instanceof Error ? err.message : String(err));
+    });
   }
 
   function handleOpenDetail(item: MediaItem) {
@@ -168,6 +196,31 @@ export function App() {
       .then((list) => setContinueWatching(list))
       .catch(() => {});
   }, []);
+
+  const refreshDownloadCount = useCallback(() => {
+    void api
+      .getDownloadsSnapshot()
+      .then((snap) =>
+        setActiveDownloadCount(
+          snap.jobs.filter((j) => j.status === "queued" || j.status === "downloading").length,
+        ),
+      )
+      .catch(() => {});
+  }, []);
+
+  const navigateTo = useCallback(
+    (page: BasePage) => {
+      setSearchOpen(false);
+      setRoute({ page });
+      if (page === "home") {
+        refreshContinueWatching();
+      }
+      if (!navigator.userAgent.includes("jsdom")) {
+        window.scrollTo?.({ top: 0 });
+      }
+    },
+    [refreshContinueWatching],
+  );
 
   function handleRemoveContinueWatching(key: string) {
     void api
@@ -193,6 +246,9 @@ export function App() {
   }, []);
 
   const handleCycleTab = useCallback((delta: -1 | 1) => {
+    if (document.querySelector('[data-streambert-player="true"]')) {
+      return;
+    }
     const order: BasePage[] = ["home", "explore", "library", "downloads", "settings"];
     setSearchOpen(false);
     setRoute((prev) => {
@@ -204,6 +260,10 @@ export function App() {
   }, []);
 
   const handleGamepadBack = useCallback(() => {
+    if (document.querySelector('[data-streambert-player="true"]')) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      return;
+    }
     if (searchOpen) {
       setSearchOpen(false);
       return;
@@ -212,12 +272,21 @@ export function App() {
       setShowTokenModal(false);
       return;
     }
+    const activeDialog = document.querySelector('[role="dialog"]');
+    if (activeDialog) {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      activeDialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      return;
+    }
     setRoute((prev) =>
       prev.page === "detail" ? { page: prev.returnPage } : prev,
     );
   }, [searchOpen, showTokenModal]);
 
   const handleGamepadSearch = useCallback(() => {
+    if (document.querySelector('[data-streambert-player="true"]')) {
+      return;
+    }
     setSearchOpen(true);
   }, []);
 
@@ -229,7 +298,9 @@ export function App() {
   });
 
   const dohEnabled = bootstrap?.doh.enabled ?? false;
-  const isHeroRoute = route.page === "home" || (route.page === "detail" && route.item.media_type !== "person");
+  const isHeroRoute =
+    (route.page === "home" && Boolean(homeData?.hero)) ||
+    (route.page === "detail" && route.item.media_type !== "person");
   const headerSolid = !isHeroRoute || scrolled;
 
   return (
@@ -245,18 +316,18 @@ export function App() {
           <div className="flex min-w-0 items-center gap-4 sm:gap-8">
             <button
               type="button"
-              onClick={() => setRoute({ page: "home" })}
+              onClick={() => navigateTo("home")}
               className="shrink-0 font-display text-[20px] font-bold tracking-tight text-ink transition-colors duration-150 hover:text-brass focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px]"
             >
               Streambert
             </button>
 
-            <nav aria-label="Main navigation" className="flex items-center gap-3.5 sm:gap-6">
+            <nav aria-label="Main navigation" className="flex min-w-0 items-center gap-3 overflow-x-auto sm:gap-6">
               <button
                 type="button"
                 aria-current={route.page === "home" ? "page" : undefined}
-                onClick={() => setRoute({ page: "home" })}
-                className={`text-[13px] font-medium transition-colors duration-150 ${
+                onClick={() => navigateTo("home")}
+                className={`shrink-0 text-[13px] font-medium transition-colors duration-150 ${
                   route.page === "home" ? "text-ink" : "text-ink-muted hover:text-ink"
                 }`}
               >
@@ -265,8 +336,8 @@ export function App() {
               <button
                 type="button"
                 aria-current={route.page === "explore" ? "page" : undefined}
-                onClick={() => setRoute({ page: "explore" })}
-                className={`text-[13px] font-medium transition-colors duration-150 ${
+                onClick={() => navigateTo("explore")}
+                className={`shrink-0 text-[13px] font-medium transition-colors duration-150 ${
                   route.page === "explore" ? "text-ink" : "text-ink-muted hover:text-ink"
                 }`}
               >
@@ -275,8 +346,8 @@ export function App() {
               <button
                 type="button"
                 aria-current={route.page === "library" ? "page" : undefined}
-                onClick={() => setRoute({ page: "library" })}
-                className={`text-[13px] font-medium transition-colors duration-150 ${
+                onClick={() => navigateTo("library")}
+                className={`shrink-0 text-[13px] font-medium transition-colors duration-150 ${
                   route.page === "library" ? "text-ink" : "text-ink-muted hover:text-ink"
                 }`}
               >
@@ -285,8 +356,8 @@ export function App() {
               <button
                 type="button"
                 aria-current={route.page === "downloads" ? "page" : undefined}
-                onClick={() => setRoute({ page: "downloads" })}
-                className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
+                onClick={() => navigateTo("downloads")}
+                className={`inline-flex shrink-0 items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
                   route.page === "downloads" ? "text-ink" : "text-ink-muted hover:text-ink"
                 }`}
               >
@@ -300,8 +371,8 @@ export function App() {
               <button
                 type="button"
                 aria-current={route.page === "settings" ? "page" : undefined}
-                onClick={() => setRoute({ page: "settings" })}
-                className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
+                onClick={() => navigateTo("settings")}
+                className={`inline-flex shrink-0 items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
                   route.page === "settings" ? "text-ink" : "text-ink-muted hover:text-ink"
                 }`}
               >
@@ -360,33 +431,50 @@ export function App() {
           />
         ) : null}
 
-        {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
+        <Suspense
+          fallback={
+            <div className="mx-auto max-w-7xl px-6 pt-28 pb-16 text-[14px] text-ink-muted">
+              Loading view...
+            </div>
+          }
+        >
+          {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
 
-        {route.page === "library" ? <LibraryPage /> : null}
+          {route.page === "library" ? <LibraryPage onOpenDetail={handleOpenDetail} /> : null}
 
-        {route.page === "downloads" ? (
-          <DownloadsPage onQueueChanged={setActiveDownloadCount} />
-        ) : null}
+          {route.page === "downloads" ? (
+            <DownloadsPage
+              onQueueChanged={setActiveDownloadCount}
+              onPlaybackClosed={refreshContinueWatching}
+            />
+          ) : null}
 
-        {route.page === "detail" ? (
-          <DetailPage
-            item={route.item}
-            onBack={() => {
-              refreshContinueWatching();
-              setRoute({ page: route.returnPage });
-            }}
-            onSelectMedia={handleOpenDetail}
-          />
-        ) : null}
+          {route.page === "detail" ? (
+            <DetailPage
+              item={route.item}
+              onBack={() => {
+                refreshContinueWatching();
+                setRoute({ page: route.returnPage });
+              }}
+              onSelectMedia={handleOpenDetail}
+              onDownloadQueued={refreshDownloadCount}
+            />
+          ) : null}
 
-        {route.page === "settings" ? (
-          <SettingsPage
-            bootstrap={bootstrap}
-            onBootstrapUpdated={(next) => setBootstrap(next)}
-            onDohUpdated={handleDohUpdated}
-            onOpenTokenModal={() => setShowTokenModal(true)}
-          />
-        ) : null}
+          {route.page === "settings" ? (
+            <SettingsPage
+              bootstrap={bootstrap}
+              onBootstrapUpdated={(next) => {
+                setBootstrap(next);
+                if (bootstrap && next.tmdb_language !== bootstrap.tmdb_language) {
+                  void loadHome().catch(() => {});
+                }
+              }}
+              onDohUpdated={handleDohUpdated}
+              onOpenTokenModal={() => setShowTokenModal(true)}
+            />
+          ) : null}
+        </Suspense>
       </main>
 
       <TokenSetupModal

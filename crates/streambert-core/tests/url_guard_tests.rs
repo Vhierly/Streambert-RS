@@ -1,0 +1,140 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use streambert_core::error::CoreError;
+use streambert_core::url_guard::{
+    is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, validate_http_url,
+    validate_resolved_ips, UrlPolicy,
+};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[test]
+fn test_validate_http_url_policies_and_ip_ranges() {
+    // Public HTTPS succeeds
+    let ok = validate_http_url(
+        "https://api.themoviedb.org/3/trending",
+        true,
+        UrlPolicy::PublicOnly,
+    )
+    .expect("public https should pass");
+    assert_eq!(ok.host_str(), Some("api.themoviedb.org"));
+
+    // Forbidden schemes, credentials, control chars
+    for bad in [
+        "",
+        "   ",
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        "http://example.com/path",
+        "https://user:pass@example.com/path",
+        "https://example.com/path\r\nX-Inject: 1",
+        "https://localhost/dns-query",
+        "https://sub.localhost/dns-query",
+        "https://printer.local/api",
+        "https://metadata.internal/latest",
+        "https://127.0.0.1/dns-query",
+        "https://10.0.0.1/admin",
+        "https://172.16.5.4/admin",
+        "https://192.168.1.1/admin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://100.64.0.1/cgnat",
+        "https://0.0.0.0/",
+        "https://[::1]/dns-query",
+        "https://[fe80::1]/",
+        "https://[fc00::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://2130706433/", // decimal 127.0.0.1
+    ] {
+        let res = validate_http_url(bad, true, UrlPolicy::PublicOnly);
+        assert!(
+            matches!(res, Err(CoreError::InvalidConfig(_))),
+            "expected PublicOnly rejection for {bad:?}, got {res:?}"
+        );
+    }
+
+    // Loopback allowed under AllowLoopbackForTests when require_https = false
+    let loopback = validate_http_url(
+        "http://127.0.0.1:8080/test",
+        false,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("loopback should pass under AllowLoopbackForTests");
+    assert_eq!(loopback.port(), Some(8080));
+
+    // Private non-loopback still rejected under AllowLoopbackForTests
+    assert!(validate_http_url(
+        "http://169.254.169.254/latest",
+        false,
+        UrlPolicy::AllowLoopbackForTests
+    )
+    .is_err());
+
+    // Direct IP checks
+    assert!(!is_forbidden_ip(
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        false
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        false
+    ));
+    assert!(!is_forbidden_ip(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        true
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V6(Ipv6Addr::from_str("::ffff:10.1.2.3").unwrap()),
+        true
+    ));
+    assert!(validate_resolved_ips(
+        &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+        UrlPolicy::PublicOnly
+    )
+    .is_err());
+    assert!(validate_resolved_ips(
+        &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        UrlPolicy::PublicOnly
+    )
+    .is_ok());
+}
+
+#[tokio::test]
+async fn test_safe_redirect_policy_and_bounded_reader() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/redir-ssrf"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "http://169.254.169.254/meta"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2048]))
+        .mount(&server)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .redirect(safe_redirect_policy(UrlPolicy::PublicOnly, 3))
+        .build()
+        .unwrap();
+
+    let redir_err = client
+        .get(format!("{}/redir-ssrf", server.uri()))
+        .send()
+        .await
+        .expect_err("redirect to metadata IP must be blocked");
+    assert!(redir_err.is_redirect());
+
+    let resp = client
+        .get(format!("{}/big", server.uri()))
+        .send()
+        .await
+        .unwrap();
+    let too_big = read_bounded_bytes(resp, 512).await;
+    assert!(matches!(too_big, Err(CoreError::Parse(_))));
+}

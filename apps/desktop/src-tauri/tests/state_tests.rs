@@ -581,7 +581,10 @@ async fn app_state_manages_offline_downloads_and_settings() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert_eq!(final_status, streambert_downloads::DownloadStatus::Completed);
+    assert_eq!(
+        final_status,
+        streambert_downloads::DownloadStatus::Completed
+    );
     assert_eq!(std::fs::read(&final_path).unwrap(), b"OFFLINE_VIDEO_BYTES");
 }
 
@@ -622,10 +625,11 @@ async fn app_state_manages_library_collections_import_and_sync() {
     let col = state
         .create_custom_collection("Must Watch", Some("Top picks"))
         .unwrap();
-    state
-        .add_entry_to_collection(&col.id, &entry.id)
-        .unwrap();
-    assert_eq!(state.list_custom_collections().unwrap()[0].entry_ids.len(), 1);
+    state.add_entry_to_collection(&col.id, &entry.id).unwrap();
+    assert_eq!(
+        state.list_custom_collections().unwrap()[0].entry_ids.len(),
+        1
+    );
 
     let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
         tt15239678,9,\"Dune: Part Two\",movie,166,\"Action, Adventure, Sci-Fi\"\n";
@@ -675,7 +679,10 @@ fn test_privacy_filter_and_discord_rpc_state() {
         })
         .unwrap();
     assert_eq!(stats.blocked_total, 1);
-    assert_eq!(stats.custom_domains, vec!["tracker.custom.invalid".to_owned()]);
+    assert_eq!(
+        stats.custom_domains,
+        vec!["tracker.custom.invalid".to_owned()]
+    );
     assert!(state
         .check_privacy_url("https://sub.tracker.custom.invalid/ping")
         .unwrap());
@@ -706,4 +713,344 @@ fn test_privacy_filter_and_discord_rpc_state() {
     assert!(updated.enabled);
     let cleared = state.clear_discord_activity();
     assert!(cleared.current_activity.is_none());
+}
+
+#[tokio::test]
+async fn test_wave3b_url_policy_local_media_privacy_atomicity_trending_and_shutdown() {
+    use streambert_core::error::Result as CoreResult;
+    use streambert_core::secrets::{SecretStore, SecretString};
+    use streambert_core::url_guard::UrlPolicy;
+    use streambert_downloads::EnqueueDownloadRequest;
+
+    // 1. PublicOnly in for_app_data_dir blocks SSRF while AppState::new uses AllowLoopbackForTests.
+    let app_dir = tempfile::tempdir().unwrap();
+    let prod_state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+    assert_eq!(prod_state.url_policy(), UrlPolicy::PublicOnly);
+
+    assert!(prod_state
+        .add_stremio_addon("http://127.0.0.1:9999/manifest.json")
+        .await
+        .is_err());
+    assert!(prod_state
+        .fetch_subtitle_vtt("http://169.254.169.254/latest/meta-data/")
+        .await
+        .is_err());
+    assert!(prod_state
+        .enqueue_download(EnqueueDownloadRequest {
+            title: "SSRF".to_owned(),
+            url: "http://127.0.0.1:8080/video.mp4".to_owned(),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .is_err());
+
+    // 2. register_local_media rejects relative, .., internal data_dir files; allows data_dir/downloads/*.mp4.
+    assert!(prod_state
+        .register_local_media("relative/video.mp4")
+        .await
+        .is_err());
+    assert!(prod_state
+        .register_local_media(&format!("{}/../clip.mp4", app_dir.path().display()))
+        .await
+        .is_err());
+    let internal_file = app_dir.path().join("internal.mp4");
+    std::fs::write(&internal_file, b"INTERNAL").unwrap();
+    assert!(prod_state
+        .register_local_media(&internal_file.to_string_lossy())
+        .await
+        .is_err());
+
+    let dl_dir = app_dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let dl_file = dl_dir.join("offline.mp4");
+    std::fs::write(&dl_file, b"OFFLINE_OK").unwrap();
+    let reg = prod_state
+        .register_local_media(&dl_file.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(reg.url.starts_with("http://127.0.0.1:"));
+
+    // 3. Privacy filter blocks tracker URLs on download enqueue and batch enqueue.
+    assert!(prod_state
+        .enqueue_download(EnqueueDownloadRequest {
+            title: "Blocked".to_owned(),
+            url: "https://ads.doubleclick.net/video.mp4".to_owned(),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .is_err());
+
+    // 4. Shutdown cleanly closes media server and stops serving registered tokens.
+    prod_state.shutdown().await;
+    assert!(reqwest::get(&reg.url).await.is_err());
+
+    // 5. set_doh_settings atomicity: SecretStore failure on rebuild does not save DohSettings.
+    struct FailAfterInitSecretStore(std::sync::atomic::AtomicUsize);
+    impl SecretStore for FailAfterInitSecretStore {
+        fn get(&self, _key: &str) -> CoreResult<Option<SecretString>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(None)
+            } else {
+                Err(CoreError::SecretStore("keyring locked".to_owned()))
+            }
+        }
+        fn set(&self, _key: &str, _value: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+    let atomic_state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(FailAfterInitSecretStore(
+            std::sync::atomic::AtomicUsize::new(0),
+        )),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+    let doh_err = atomic_state.set_doh_settings(DohSettings {
+        enabled: true,
+        provider: DohProvider::Cloudflare,
+        custom_url: String::new(),
+    });
+    assert!(doh_err.is_err());
+    assert_eq!(
+        atomic_state.get_doh_settings().unwrap(),
+        DohSettings::default()
+    );
+
+    // 6. fetch_home_trending partial resilience (one 500 preserves other feeds, 401 propagates).
+    let tmdb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/trending/all/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 101, "media_type": "movie", "backdrop_path": "/ok.jpg" }]
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/movie/day"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream boom"))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/tv/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 202, "name": "TV OK" }]
+        })))
+        .mount(&tmdb_server)
+        .await;
+
+    let partial_state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        tmdb_server.uri(),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+    partial_state.set_tmdb_token("tok").unwrap();
+
+    let home = partial_state.fetch_home_trending().await.unwrap();
+    assert_eq!(home.trending_all.len(), 1);
+    assert!(home.trending_movies.is_empty());
+    assert_eq!(home.trending_tv.len(), 1);
+
+    tmdb_server.reset().await;
+    partial_state.set_tmdb_token("tok-invalid").unwrap();
+    Mock::given(method("GET"))
+        .and(path("/trending/all/day"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/movie/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/tv/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .mount(&tmdb_server)
+        .await;
+    let auth_err = partial_state.fetch_home_trending().await.unwrap_err();
+    assert!(matches!(auth_err, CoreError::Unauthorized(401)));
+    partial_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_round2_backup_restore_and_app_state_clone_concurrency() {
+    use tokio::task::JoinSet;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let state_a = AppState::for_app_data_dir(dir_a.path()).unwrap();
+
+    state_a.set_tmdb_language("ja-JP").unwrap();
+    state_a
+        .set_doh_settings(DohSettings {
+            enabled: true,
+            provider: DohProvider::Quad9,
+            custom_url: String::new(),
+        })
+        .unwrap();
+    let entry = state_a
+        .upsert_library_entry(streambert_library::UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(693134),
+            external_id: Some("tt15239678".to_owned()),
+            title: "Dune: Part Two".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: streambert_library::LibraryStatus::Completed,
+            rating: Some(9),
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: Some(166),
+            genres: vec!["Sci-Fi".to_owned()],
+            next_air_date: None,
+            notes: Some("IMAX".to_owned()),
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let col = state_a
+        .create_custom_collection("Favorites", Some("Sci-Fi picks"))
+        .unwrap();
+    state_a.add_entry_to_collection(&col.id, &entry.id).unwrap();
+
+    // 1. Export backup and verify no secrets leak + valid SHA-256 preview
+    let exported = state_a.export_app_backup().await.unwrap();
+    assert!(!exported.backup_json.contains("tmdb_read_token"));
+    assert_eq!(exported.library_entries_count, 1);
+    assert_eq!(exported.collections_count, 1);
+    assert!(exported.settings_count >= 2);
+    assert!(std::path::Path::new(&exported.saved_path).exists());
+
+    let preview = state_a
+        .preview_app_backup(&exported.backup_json)
+        .await
+        .unwrap();
+    assert_eq!(preview.version, 2);
+    assert!(preview.sha256_verified);
+    assert_eq!(preview.library_entries_count, 1);
+    assert_eq!(preview.collections_count, 1);
+    assert!(preview.has_download_settings);
+
+    // 2. Tampered SHA-256 must fail preview and restore
+    let mut tampered: serde_json::Value = serde_json::from_str(&exported.backup_json).unwrap();
+    tampered["data"]["settings"]["tmdb_language"] = json!("fr-FR");
+    let tampered_str = serde_json::to_string(&tampered).unwrap();
+    assert!(state_a.preview_app_backup(&tampered_str).await.is_err());
+    assert!(state_a
+        .restore_app_backup(&tampered_str, false)
+        .await
+        .is_err());
+
+    // 3. Merge restore into a fresh AppState with pre-existing items preserves existing items
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_b = AppState::for_app_data_dir(dir_b.path()).unwrap();
+    state_b
+        .upsert_library_entry(streambert_library::UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(209867),
+            external_id: None,
+            title: "Frieren".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: streambert_library::LibraryStatus::Watching,
+            rating: Some(10),
+            episodes_watched: 12,
+            total_episodes: Some(28),
+            runtime_mins: Some(24),
+            genres: vec!["Animation".to_owned()],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    let merge_res = state_b
+        .restore_app_backup(&exported.backup_json, false)
+        .await
+        .unwrap();
+    assert_eq!(merge_res.library_entries_restored, 1);
+    assert_eq!(merge_res.collections_restored, 1);
+    assert!(std::path::Path::new(&merge_res.safety_backup_path).exists());
+    assert_eq!(state_b.bootstrap().unwrap().tmdb_language, "ja-JP");
+    assert_eq!(
+        state_b.get_doh_settings().unwrap().provider,
+        DohProvider::Quad9
+    );
+    assert_eq!(state_b.list_library_entries(None).unwrap().len(), 2);
+
+    // 4. Full replace restore clears pre-existing entries & reloads live settings
+    let replace_res = state_b
+        .restore_app_backup(&exported.backup_json, true)
+        .await
+        .unwrap();
+    assert_eq!(replace_res.library_entries_restored, 1);
+    let entries_after = state_b.list_library_entries(None).unwrap();
+    assert_eq!(entries_after.len(), 1);
+    assert_eq!(entries_after[0].id, entry.id);
+
+    // 5. list_local_backups & restore_local_backup path-traversal validation
+    let local_list = state_b.list_local_backups().await.unwrap();
+    assert!(!local_list.is_empty());
+    for bad_name in [
+        "../outside.json",
+        "..\\outside.json",
+        "sub/file.json",
+        ".hidden.json",
+        "not_json.txt",
+        "missing.json",
+    ] {
+        assert!(
+            state_b.restore_local_backup(bad_name, false).await.is_err(),
+            "expected rejection for {bad_name:?}"
+        );
+    }
+    // The newest local backup is the pre-replace safety backup containing both entries.
+    let restored_local = state_b
+        .restore_local_backup(&local_list[0].file_name, false)
+        .await
+        .unwrap();
+    assert_eq!(restored_local.library_entries_restored, 2);
+    assert_eq!(state_b.list_library_entries(None).unwrap().len(), 2);
+
+    // 6. Concurrent AppState::clone() spawn_blocking stress test (no deadlocks)
+    let mut set = JoinSet::new();
+    for idx in 0..12_u32 {
+        let s = state_b.clone();
+        set.spawn_blocking(move || {
+            let _ = s.bootstrap().unwrap();
+            let _ = s
+                .check_privacy_url(&format!("https://ads-{idx}.doubleclick.net/px"))
+                .unwrap();
+            let _ = s.list_library_entries(None).unwrap();
+            let _ = s.get_downloads_snapshot().unwrap();
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
+
+    state_a.shutdown().await;
+    state_b.shutdown().await;
 }

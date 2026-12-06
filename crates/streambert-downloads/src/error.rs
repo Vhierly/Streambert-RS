@@ -12,7 +12,9 @@ pub enum DownloadError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
-    #[error("disk quota exceeded: needs {required_bytes} bytes, only {available_bytes} bytes available")]
+    #[error(
+        "disk quota exceeded: needs {required_bytes} bytes, only {available_bytes} bytes available"
+    )]
     QuotaExceeded {
         required_bytes: u64,
         available_bytes: u64,
@@ -38,6 +40,24 @@ pub enum DownloadError {
 
     #[error("download cancelled")]
     Cancelled,
+}
+
+impl DownloadError {
+    /// Formats a `reqwest::Error` including its source chain so redirect/SSRF causes remain visible.
+    pub fn from_reqwest(err: &reqwest::Error) -> Self {
+        use std::error::Error as _;
+        let mut msg = err.to_string();
+        let mut cur = err.source();
+        while let Some(src) = cur {
+            let s = src.to_string();
+            if !msg.contains(&s) {
+                msg.push_str(": ");
+                msg.push_str(&s);
+            }
+            cur = src.source();
+        }
+        Self::Http(msg)
+    }
 }
 
 impl From<serde_json::Error> for DownloadError {

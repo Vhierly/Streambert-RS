@@ -101,7 +101,9 @@ export function HomePage({
   const trendingMovies = data?.trending_movies ?? [];
   const trendingTv = data?.trending_tv ?? [];
   const animeSpotlight = [...trendingTv, ...trendingAll].filter(
-    (item, idx, arr) => item.is_anime && arr.findIndex((o) => o.id === item.id) === idx,
+    (item, idx, arr) =>
+      item.is_anime &&
+      arr.findIndex((o) => o.id === item.id && o.media_type === item.media_type) === idx,
   );
 
   const featureSpotlight =
@@ -252,7 +254,7 @@ export function HomePage({
                           type="button"
                           aria-label={`Remove ${cardTitle} from Continue watching`}
                           onClick={() => onRemoveContinueWatching(entry.key)}
-                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100"
+                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                         >
                           <X size={14} aria-hidden="true" />
                         </button>

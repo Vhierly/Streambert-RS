@@ -131,7 +131,11 @@ fn normalize_introdb_response(json: &Value) -> Vec<SkipSegment> {
                 .and_then(Value::as_f64)
                 .map(|ms| ms / 1000.0);
             if let (Some(start_secs), Some(end_secs)) = (start, end) {
-                if end_secs > start_secs {
+                if start_secs.is_finite()
+                    && end_secs.is_finite()
+                    && start_secs >= 0.0
+                    && end_secs > start_secs
+                {
                     out.push(SkipSegment {
                         kind,
                         start_secs,
@@ -165,7 +169,11 @@ fn normalize_aniskip_response(json: &Value) -> Vec<SkipSegment> {
         let start_secs = entry.pointer("/interval/startTime").and_then(Value::as_f64);
         let end_secs = entry.pointer("/interval/endTime").and_then(Value::as_f64);
         if let (Some(start_secs), Some(end_secs)) = (start_secs, end_secs) {
-            if end_secs > start_secs {
+            if start_secs.is_finite()
+                && end_secs.is_finite()
+                && start_secs >= 0.0
+                && end_secs > start_secs
+            {
                 out.push(SkipSegment {
                     kind,
                     start_secs,

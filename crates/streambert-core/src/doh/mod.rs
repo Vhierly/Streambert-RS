@@ -6,6 +6,7 @@ use url::Url;
 
 use crate::error::{CoreError, Result};
 use crate::storage::Storage;
+use crate::url_guard::{validate_http_url, UrlPolicy};
 
 const DOH_SETTINGS_KEY: &str = "doh_settings";
 const MAX_CUSTOM_URL_LEN: usize = 512;
@@ -59,21 +60,18 @@ impl DohSettings {
             return Ok(None);
         }
 
-        let url_str = match self.provider {
-            DohProvider::Custom => validate_custom_url(&self.custom_url)?,
-            preset => preset.preset_url().ok_or_else(|| {
-                CoreError::InvalidConfig("missing preset URL for DoH provider".to_owned())
-            })?,
+        let parsed = match self.provider {
+            DohProvider::Custom => {
+                let url_str = validate_custom_url(&self.custom_url)?;
+                validate_http_url(url_str, true, UrlPolicy::PublicOnly)?
+            }
+            preset => {
+                let url_str = preset.preset_url().ok_or_else(|| {
+                    CoreError::InvalidConfig("missing preset URL for DoH provider".to_owned())
+                })?;
+                validate_http_url(url_str, true, UrlPolicy::PublicOnly)?
+            }
         };
-
-        let parsed = Url::parse(url_str)
-            .map_err(|e| CoreError::InvalidConfig(format!("invalid DoH endpoint URL: {e}")))?;
-
-        if parsed.scheme() != "https" || parsed.host_str().is_none() {
-            return Err(CoreError::InvalidConfig(
-                "DoH endpoint URL must use https:// with a valid host".to_owned(),
-            ));
-        }
 
         Ok(Some(parsed))
     }

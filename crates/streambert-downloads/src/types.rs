@@ -2,9 +2,20 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use streambert_core::discover::MediaKind;
+use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use url::Url;
 
 use crate::error::{DownloadError, Result};
+
+const KNOWN_MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "mpg", "mpeg", "flv", "wmv", "ogg",
+    "ogv", "mp3", "aac", "flac", "wav", "m4a", "opus", "srt", "vtt", "ass", "ssa",
+];
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
 
 /// Underlying transport kind for a queued download.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,12 +35,17 @@ impl DownloadKind {
         }
     }
 
-    pub fn from_str_lossy(raw: &str) -> Self {
+    pub fn from_str_strict(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "hls" => Self::Hls,
-            "magnet" => Self::Magnet,
-            _ => Self::Http,
+            "http" => Ok(Self::Http),
+            "hls" => Ok(Self::Hls),
+            "magnet" => Ok(Self::Magnet),
+            other => Err(format!("unknown download kind: {other}")),
         }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::from_str_strict(raw).unwrap_or(Self::Http)
     }
 }
 
@@ -57,15 +73,20 @@ impl DownloadStatus {
         }
     }
 
-    pub fn from_str_lossy(raw: &str) -> Self {
+    pub fn from_str_strict(raw: &str) -> std::result::Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "downloading" => Self::Downloading,
-            "paused" => Self::Paused,
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            _ => Self::Queued,
+            "queued" => Ok(Self::Queued),
+            "downloading" => Ok(Self::Downloading),
+            "paused" => Ok(Self::Paused),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown download status: {other}")),
         }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::from_str_strict(raw).unwrap_or(Self::Queued)
     }
 }
 
@@ -96,6 +117,10 @@ pub struct DownloadJob {
     pub speed_bps: u64,
     pub retries: u32,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -210,6 +235,14 @@ pub fn validate_download_url(raw: &str) -> Result<Url> {
 
 /// Validates HTTP, HTTPS, or BitTorrent `magnet:?` download sources.
 pub fn validate_download_source(raw: &str) -> Result<(String, DownloadKind)> {
+    validate_download_source_with_policy(raw, UrlPolicy::AllowLoopbackForTests)
+}
+
+/// Validates HTTP, HTTPS, or BitTorrent `magnet:?` download sources under the given [`UrlPolicy`].
+pub fn validate_download_source_with_policy(
+    raw: &str,
+    policy: UrlPolicy,
+) -> Result<(String, DownloadKind)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DownloadError::InvalidUrl("URL cannot be empty".to_owned()));
@@ -220,6 +253,7 @@ pub fn validate_download_source(raw: &str) -> Result<(String, DownloadKind)> {
         return Ok((enriched, DownloadKind::Magnet));
     }
     let parsed = validate_download_url(trimmed)?;
+    validate_http_url(parsed.as_str(), false, policy)?;
     let kind = infer_download_kind(&parsed);
     Ok((parsed.to_string(), kind))
 }
@@ -235,19 +269,13 @@ pub fn infer_download_kind(url: &Url) -> DownloadKind {
     }
 }
 
-/// Sanitizes an untrusted filename into a safe single-segment filename.
+/// Sanitizes an untrusted filename or media title into a safe single-segment filename.
 pub fn sanitize_filename(raw: &str, fallback_stem: &str, default_ext: &str) -> String {
-    let last_segment = raw
-        .trim()
-        .split(['/', '\\'])
-        .rfind(|part| !part.trim().is_empty())
-        .unwrap_or("")
-        .replace("..", "_");
-
-    let cleaned = strip_unsafe_chars(&last_segment);
+    let without_traversal = raw.trim().replace("..", "_");
+    let cleaned = strip_unsafe_chars(&without_traversal);
     let cleaned = cleaned.trim_matches(['.', ' ', '_']);
 
-    let ext_clean = strip_unsafe_chars(default_ext.trim_start_matches('.'));
+    let ext_clean = strip_unsafe_chars(default_ext.trim_start_matches('.')).to_ascii_lowercase();
     let ext = if ext_clean.is_empty() {
         "mp4".to_owned()
     } else {
@@ -255,7 +283,7 @@ pub fn sanitize_filename(raw: &str, fallback_stem: &str, default_ext: &str) -> S
     };
 
     let (stem, chosen_ext) = split_safe_extension(cleaned, &ext);
-    let final_stem = if stem.is_empty() {
+    let mut final_stem = if stem.is_empty() {
         let fb = strip_unsafe_chars(fallback_stem);
         let fb = fb.trim_matches(['.', ' ', '_']);
         if fb.is_empty() {
@@ -267,37 +295,61 @@ pub fn sanitize_filename(raw: &str, fallback_stem: &str, default_ext: &str) -> S
         truncate_chars(stem, 100)
     };
 
+    if is_windows_reserved_name(&final_stem) {
+        final_stem.push_str("_file");
+    }
+
     format!("{final_stem}.{chosen_ext}")
 }
 
 fn split_safe_extension<'a>(name: &'a str, default_ext: &str) -> (&'a str, String) {
     if let Some((stem, ext)) = name.rsplit_once('.') {
-        let clean_ext = ext.trim();
-        let valid_ext = !clean_ext.is_empty()
-            && clean_ext.len() <= 6
-            && clean_ext.chars().all(|c| c.is_ascii_alphanumeric());
-        if valid_ext && !stem.trim().is_empty() {
-            return (stem.trim_matches(['.', ' ', '_']), clean_ext.to_ascii_lowercase());
+        let clean_ext = ext.trim().to_ascii_lowercase();
+        let is_known_ext = !clean_ext.is_empty()
+            && (clean_ext == default_ext || KNOWN_MEDIA_EXTENSIONS.contains(&clean_ext.as_str()));
+        if is_known_ext && !stem.trim_matches(['.', ' ', '_']).is_empty() {
+            return (stem.trim_matches(['.', ' ', '_']), clean_ext);
         }
     }
     (name, default_ext.to_ascii_lowercase())
 }
 
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+}
+
 fn strip_unsafe_chars(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            {
-                '_'
-            } else {
-                c
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if c.is_control()
+            || matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'
+            )
+        {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    let joined = out.split_whitespace().collect::<Vec<_>>().join("_");
+    let mut collapsed = String::with_capacity(joined.len());
+    let mut prev_underscore = false;
+    for c in joined.chars() {
+        if c == '_' {
+            if !prev_underscore {
+                collapsed.push('_');
+                prev_underscore = true;
             }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("_")
+        } else {
+            collapsed.push(c);
+            prev_underscore = false;
+        }
+    }
+    collapsed
 }
 
 fn truncate_chars(input: &str, max_chars: usize) -> String {
