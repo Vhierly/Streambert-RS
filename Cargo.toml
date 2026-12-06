@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/streambert-core"]
+resolver = "2"
