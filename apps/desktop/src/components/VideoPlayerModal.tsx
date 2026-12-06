@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Hls from "hls.js";
 import {
   ArrowLeft,
@@ -124,6 +125,8 @@ export function VideoPlayerModal({
   const [currentLevel, setCurrentLevel] = useState(-1);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<AudioTrackOption[]>([]);
   const [currentHlsAudio, setCurrentHlsAudio] = useState(-1);
+  const [nativeAudioTracks, setNativeAudioTracks] = useState<AudioTrackOption[]>([]);
+  const [currentNativeAudio, setCurrentNativeAudio] = useState(0);
 
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [magnetStatus, setMagnetStatus] = useState<MagnetStreamStatus | null>(null);
@@ -226,8 +229,13 @@ export function VideoPlayerModal({
 
   useEffect(() => {
     const onWinMouseMove = () => scheduleHideHud();
+    const onWinResize = () => scheduleHideHud();
     window.addEventListener("mousemove", onWinMouseMove);
-    return () => window.removeEventListener("mousemove", onWinMouseMove);
+    window.addEventListener("resize", onWinResize);
+    return () => {
+      window.removeEventListener("mousemove", onWinMouseMove);
+      window.removeEventListener("resize", onWinResize);
+    };
   }, [scheduleHideHud]);
 
   useEffect(() => {
@@ -347,8 +355,10 @@ export function VideoPlayerModal({
     setPlaying(false);
     setLevels([]);
     setHlsAudioTracks([]);
+    setNativeAudioTracks([]);
     setCurrentLevel(-1);
     setCurrentHlsAudio(-1);
+    setCurrentNativeAudio(0);
 
     const wantsHls =
       !useRemux && (session.isHls || activeStreamUrl.toLowerCase().includes(".m3u8"));
@@ -898,13 +908,54 @@ export function VideoPlayerModal({
     }
   }
 
+  const syncNativeAudioTracks = useCallback(
+    (vid: HTMLVideoElement, preferredIdx: number) => {
+      type NativeAudioTrackLike = {
+        enabled: boolean;
+        label?: string;
+        language?: string;
+      };
+      const nativeList = (vid as unknown as { audioTracks?: ArrayLike<NativeAudioTrackLike> })
+        .audioTracks;
+      if (!nativeList || nativeList.length <= 1) {
+        setNativeAudioTracks([]);
+        return;
+      }
+      const targetIdx = preferredIdx < nativeList.length ? preferredIdx : 0;
+      const options: AudioTrackOption[] = [];
+      for (let i = 0; i < nativeList.length; i += 1) {
+        const track = nativeList[i];
+        track.enabled = i === targetIdx;
+        const lang = track.language?.trim();
+        const label = track.label?.trim();
+        options.push({
+          index: i,
+          label:
+            label && lang
+              ? `${lang.toUpperCase()} • ${label}`
+              : label || (lang ? lang.toUpperCase() : `Track ${i + 1}`),
+        });
+      }
+      setNativeAudioTracks(options);
+      setCurrentNativeAudio(targetIdx);
+    },
+    [],
+  );
+
+  function handleNativeAudioSelect(trackIdx: number) {
+    setCurrentNativeAudio(trackIdx);
+    if (videoRef.current) {
+      syncNativeAudioTracks(videoRef.current, trackIdx);
+    }
+  }
+
   const playedPct = effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
   const bufferedPct =
     effectiveDuration > 0 ? Math.min(100, (bufferedEnd / effectiveDuration) * 100) : 0;
   const probedAudioTracks = session.audioTracks ?? [];
   const embeddedSubs = session.embeddedSubs ?? [];
 
-  return (
+  const modalContent = (
     <div
       ref={containerRef}
       role="dialog"
@@ -912,15 +963,14 @@ export function VideoPlayerModal({
       aria-label={`Playing ${session.title}`}
       onMouseMove={scheduleHideHud}
       onPointerMove={scheduleHideHud}
-      className="fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black text-ink select-none"
+      className="fixed inset-0 z-[9999] h-screen w-screen overflow-hidden bg-black text-ink select-none"
     >
       <video
         ref={videoRef}
         playsInline
         disablePictureInPicture
         controlsList="nofullscreen noplaybackrate"
-        className="absolute inset-0 z-0 h-full w-full max-h-screen max-w-screen object-contain"
-        onClick={togglePlay}
+        className="pointer-events-none absolute inset-0 z-0 h-full w-full max-h-screen max-w-screen object-contain"
         onLoadedMetadata={(e) => {
           const vid = e.currentTarget;
           if (!useRemux && Number.isFinite(vid.duration) && vid.duration > 0) {
@@ -930,20 +980,13 @@ export function VideoPlayerModal({
             vid.currentTime = resumeTargetRef.current;
             resumeTargetRef.current = null;
           }
-          const nativeAudio = (
-            vid as unknown as { audioTracks?: ArrayLike<{ enabled: boolean }> }
-          ).audioTracks;
-          if (nativeAudio && nativeAudio.length > 1) {
-            const targetIdx = remuxAudioIdx < nativeAudio.length ? remuxAudioIdx : 0;
-            for (let i = 0; i < nativeAudio.length; i += 1) {
-              nativeAudio[i].enabled = i === targetIdx;
-            }
-          }
+          syncNativeAudioTracks(vid, currentNativeAudio);
           vid.playbackRate = playbackRate;
           setBuffering(false);
         }}
         onWaiting={() => setBuffering(true)}
-        onPlaying={() => {
+        onPlaying={(e) => {
+          syncNativeAudioTracks(e.currentTarget, currentNativeAudio);
           setBuffering(false);
           setPlaying(true);
         }}
@@ -992,6 +1035,16 @@ export function VideoPlayerModal({
         }}
       />
 
+      {/* Interactive Surface above <video> so hardware video overlays never swallow events */}
+      <div
+        aria-hidden="true"
+        onClick={togglePlay}
+        onDoubleClick={() => void toggleFullscreen()}
+        onMouseMove={scheduleHideHud}
+        onPointerMove={scheduleHideHud}
+        className="absolute inset-0 z-10 cursor-pointer"
+      />
+
       {/* Top HUD */}
       <div
         className={`pointer-events-none absolute inset-x-0 top-0 z-20 [transform:translateZ(0)] flex items-center justify-between gap-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-6 py-5 transition-opacity duration-200 ${
@@ -1021,6 +1074,14 @@ export function VideoPlayerModal({
               className="rounded-[4px] border border-white/15 bg-black/70 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-brass/60 hover:text-brass"
             >
               Audio: {probedAudioTracks[remuxAudioIdx]?.label ?? `Track ${remuxAudioIdx + 1}`}
+            </button>
+          ) : !useRemux && nativeAudioTracks.length > 1 ? (
+            <button
+              type="button"
+              onClick={() => setOpenMenu("settings")}
+              className="rounded-[4px] border border-white/15 bg-black/70 px-2.5 py-1 text-[11px] font-medium text-ink transition-colors hover:border-brass/60 hover:text-brass"
+            >
+              Audio: {nativeAudioTracks[currentNativeAudio]?.label ?? `Track ${currentNativeAudio + 1}`}
             </button>
           ) : null}
           {useRemux ? (
@@ -1647,6 +1708,28 @@ export function VideoPlayerModal({
                     ))}
                   </div>
                 </div>
+              ) : !useRemux && nativeAudioTracks.length > 1 ? (
+                <div className="border-t border-white/[0.08] pt-2">
+                  <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
+                    Audio track
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {nativeAudioTracks.map((tr) => (
+                      <button
+                        key={tr.index}
+                        type="button"
+                        onClick={() => handleNativeAudioSelect(tr.index)}
+                        className={`rounded-[4px] px-2 py-1 text-left ${
+                          currentNativeAudio === tr.index
+                            ? "bg-brass text-void font-medium"
+                            : "bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {tr.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               ) : null}
             </div>
           ) : null}
@@ -1654,4 +1737,6 @@ export function VideoPlayerModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalContent, document.body) : modalContent;
 }

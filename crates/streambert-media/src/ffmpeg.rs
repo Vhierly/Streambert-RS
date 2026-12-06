@@ -141,27 +141,65 @@ pub async fn ensure_ffmpeg(http: &reqwest::Client, app_data_dir: &Path) -> Resul
     Ok(target)
 }
 
+/// Returns true when the release filename indicates MKV, multi-audio, or non-AAC surround codecs.
+pub fn filename_suggests_audio_remux(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".mkv")
+        || [
+            "multi", "dual", "ddp", "dd+", "eac3", "ac3", "dts", "truehd", "atmos", "5.1", "7.1",
+            "flac",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+/// Returns true when the release filename indicates an HEVC / H.265 video stream.
+pub fn filename_suggests_hevc(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    ["h.265", "h265", "x265", "hevc"]
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
 /// Probes duration, video codec, audio tracks, and embedded text subtitles from `ffmpeg -i` stderr.
 pub async fn probe_media(ffmpeg_bin: &Path, input_url: &str) -> MediaProbeResult {
+    probe_media_with_hint(ffmpeg_bin, input_url, false).await
+}
+
+/// Probes stream metadata with an optional sequential-read hint for uncached P2P MKV streams.
+pub async fn probe_media_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    prefer_sequential: bool,
+) -> MediaProbeResult {
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
-    cmd.args([
-        "-hide_banner",
-        "-seekable",
-        "1",
-        "-multiple_requests",
-        "1",
-        "-analyzeduration",
-        "5000000",
-        "-probesize",
-        "5000000",
-        "-i",
-        input_url,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    let mut args = vec!["-hide_banner".to_owned()];
+    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+        if prefer_sequential {
+            args.extend(["-seekable".to_owned(), "0".to_owned()]);
+        } else {
+            args.extend([
+                "-seekable".to_owned(),
+                "1".to_owned(),
+                "-multiple_requests".to_owned(),
+                "1".to_owned(),
+            ]);
+        }
+    }
+    args.extend([
+        "-analyzeduration".to_owned(),
+        "5000000".to_owned(),
+        "-probesize".to_owned(),
+        "5000000".to_owned(),
+        "-i".to_owned(),
+        input_url.to_owned(),
+    ]);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let Ok(output) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
         return MediaProbeResult::default();
@@ -263,11 +301,8 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             result.video_codec = codec_tok.clone();
-            let lower = video_rest.to_ascii_lowercase();
-            let is_dv =
-                lower.contains("dvhe") || lower.contains("dvh1") || lower.contains("dolby vision");
             let browser_video = matches!(codec_tok.as_str(), "h264" | "hevc" | "vp9" | "av1");
-            result.needs_video_transcode = is_dv || (!codec_tok.is_empty() && !browser_video);
+            result.needs_video_transcode = !codec_tok.is_empty() && !browser_video;
             continue;
         }
 
@@ -481,6 +516,7 @@ pub fn spawn_remux_process(
     start_secs: f64,
     audio_idx: usize,
     vtranscode: bool,
+    is_hevc: bool,
 ) -> Result<Child> {
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
@@ -489,16 +525,22 @@ pub fn spawn_remux_process(
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-fflags".to_owned(),
+        "+genpts".to_owned(),
     ];
     if start_secs.is_finite() && start_secs > 0.5 {
         args.push("-ss".to_owned());
         args.push(format!("{start_secs:.3}"));
     }
+    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+        args.extend([
+            "-seekable".to_owned(),
+            "1".to_owned(),
+            "-multiple_requests".to_owned(),
+            "1".to_owned(),
+        ]);
+    }
     args.extend([
-        "-seekable".to_owned(),
-        "1".to_owned(),
-        "-multiple_requests".to_owned(),
-        "1".to_owned(),
         "-i".to_owned(),
         input_url.to_owned(),
         "-map".to_owned(),
@@ -522,6 +564,9 @@ pub fn spawn_remux_process(
         ]);
     } else {
         args.extend(["-c:v".to_owned(), "copy".to_owned()]);
+        if is_hevc {
+            args.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
+        }
     }
 
     args.extend([
@@ -531,6 +576,8 @@ pub fn spawn_remux_process(
         "2".to_owned(),
         "-b:a".to_owned(),
         "192k".to_owned(),
+        "-max_muxing_queue_size".to_owned(),
+        "1024".to_owned(),
         "-avoid_negative_ts".to_owned(),
         "make_zero".to_owned(),
         "-movflags".to_owned(),

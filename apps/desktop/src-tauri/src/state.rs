@@ -27,8 +27,8 @@ use streambert_media::external::{
     launch_external_player as spawn_external_player, ExternalPlayerInfo, ExternalPlayerKind,
 };
 use streambert_media::ffmpeg::{
-    ensure_ffmpeg as download_or_resolve_ffmpeg, extract_embedded_subtitle_vtt, probe_media,
-    resolve_ffmpeg_path, FfmpegStatus,
+    ensure_ffmpeg as download_or_resolve_ffmpeg, extract_embedded_subtitle_vtt,
+    filename_suggests_audio_remux, probe_media, resolve_ffmpeg_path, FfmpegStatus,
 };
 use streambert_media::progress::{
     get_watch_progress as read_watch_progress, list_watch_progress as read_all_watch_progress,
@@ -599,14 +599,19 @@ impl AppState {
         let server = self.ensure_media_server().await?;
         let mut reg = server.register_media_file(&PathBuf::from(file_path))?;
         if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
-            let probe = probe_media(&ffmpeg_bin, &reg.url).await;
-            let is_mkv = reg.file_name.to_ascii_lowercase().ends_with(".mkv");
+            let probe = probe_media(&ffmpeg_bin, file_path).await;
+            if !probe.video_codec.is_empty() {
+                server.set_token_video_codec(&reg.token, &probe.video_codec);
+            }
             reg.duration_secs = probe.duration_secs;
-            reg.needs_audio_remux =
-                probe.needs_audio_remux || (is_mkv && probe.audio_tracks.is_empty());
+            reg.needs_audio_remux = probe.needs_audio_remux
+                || probe.audio_tracks.len() > 1
+                || (probe.audio_tracks.is_empty() && filename_suggests_audio_remux(&reg.file_name));
             reg.needs_video_transcode = probe.needs_video_transcode;
             reg.audio_tracks = probe.audio_tracks;
             reg.embedded_subs = probe.embedded_subs;
+        } else if filename_suggests_audio_remux(&reg.file_name) {
+            reg.needs_audio_remux = true;
         }
         Ok(reg)
     }

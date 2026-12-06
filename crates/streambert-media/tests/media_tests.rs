@@ -4,7 +4,9 @@ use serde_json::json;
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
 use streambert_media::external::{build_launch_args, ExternalPlayerKind};
-use streambert_media::ffmpeg::parse_ffmpeg_probe_output;
+use streambert_media::ffmpeg::{
+    filename_suggests_audio_remux, filename_suggests_hevc, parse_ffmpeg_probe_output,
+};
 use streambert_media::progress::{
     get_watch_progress, list_watch_progress, progress_key, remove_watch_progress,
     save_watch_progress, WatchProgress,
@@ -493,4 +495,26 @@ fn test_ffmpeg_probe_preserves_sub_idx_past_pgs_bitmap_tracks() {
     assert_eq!(probe.embedded_subs[0].sub_idx, 1);
     assert_eq!(probe.embedded_subs[0].lang, "ind");
     assert!(probe.embedded_subs[0].label.contains("Indonesian Full"));
+}
+
+#[test]
+fn test_filename_heuristics_and_dv_hevc_copy_remux() {
+    assert!(filename_suggests_audio_remux(
+        "The.Man.with.the.Bag.2026.MULTi.2160p.AMZN.WEB-DL.DV.HDR.H.265.DDP5.1.Atmos-K83.mp4"
+    ));
+    assert!(filename_suggests_hevc(
+        "The.Man.with.the.Bag.2026.2160p.AMZN.WEB-DL.DDP5.1.Atmos.H.265-playWEB.mkv"
+    ));
+
+    let dv_stderr = r#"
+  Stream #0:0(eng): Video: hevc (Main 10), yuv420p10le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, dvh1 (Dolby Vision Profile 8.1)
+  Stream #0:1(eng): Audio: eac3 (Dolby Digital Plus + Dolby Atmos), 48000 Hz, 5.1(side), fltp
+  Stream #0:2(fra): Audio: eac3 (Dolby Digital Plus + Dolby Atmos), 48000 Hz, 5.1(side), fltp
+"#;
+
+    let probe = parse_ffmpeg_probe_output(dv_stderr);
+    assert_eq!(probe.video_codec, "hevc");
+    assert!(!probe.needs_video_transcode);
+    assert!(probe.needs_audio_remux);
+    assert_eq!(probe.audio_tracks.len(), 2);
 }

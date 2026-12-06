@@ -497,4 +497,43 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(container.querySelector(".overflow-x-auto")).toBeNull();
     expect(container.querySelector(".cinema-rail")).toBeNull();
   });
+
+  it("disables extra native audioTracks on direct multi-audio playback and allows switching", async () => {
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "The Man with the Bag",
+          streamUrl: "http://127.0.0.1:4444/torrent/native-multi",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 999001,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing The Man with the Bag/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    const mockTracks = [
+      { enabled: true, language: "eng", label: "English" },
+      { enabled: true, language: "fra", label: "French" },
+    ];
+    Object.defineProperty(videoEl, "audioTracks", {
+      configurable: true,
+      get: () => mockTracks,
+    });
+
+    fireEvent.loadedMetadata(videoEl);
+    expect(mockTracks[0].enabled).toBe(true);
+    expect(mockTracks[1].enabled).toBe(false);
+    expect(within(playerDialog).getByText("Audio: ENG • English")).toBeInTheDocument();
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Playback settings/i }));
+    fireEvent.click(within(playerDialog).getByRole("button", { name: "FRA • French" }));
+
+    expect(mockTracks[0].enabled).toBe(false);
+    expect(mockTracks[1].enabled).toBe(true);
+    expect(within(playerDialog).getByText("Audio: FRA • French")).toBeInTheDocument();
+  });
 });

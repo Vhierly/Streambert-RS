@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
-    spawn_remux_process, spawn_subtitle_extract_process, AudioTrackInfo, EmbeddedSubtitleInfo,
+    filename_suggests_hevc, spawn_remux_process, spawn_subtitle_extract_process, AudioTrackInfo,
+    EmbeddedSubtitleInfo,
 };
 
 const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
@@ -57,6 +58,7 @@ pub struct RegisteredSubtitle {
 struct RegisteredTorrentStream {
     handle: Arc<ManagedTorrent>,
     file_id: usize,
+    file_name: String,
     mime_type: String,
     size_bytes: u64,
 }
@@ -67,6 +69,7 @@ struct ServerRegistry {
     media_files: RwLock<HashMap<String, PathBuf>>,
     subtitles: RwLock<HashMap<String, String>>,
     torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
+    video_codecs: RwLock<HashMap<String, String>>,
     ffmpeg_bin: RwLock<Option<PathBuf>>,
 }
 
@@ -137,6 +140,18 @@ impl LocalMediaServer {
     /// Resolves the loopback raw stream URL for a registered media or torrent token.
     pub fn resolve_token_loopback_url(&self, token: &str) -> Option<String> {
         resolve_source_url_for_token(&self.registry, token)
+    }
+
+    /// Stores the probed video codec for a registered stream token.
+    pub fn set_token_video_codec(&self, token: &str, codec: &str) {
+        if codec.trim().is_empty() {
+            return;
+        }
+        self.registry
+            .video_codecs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.to_owned(), codec.to_ascii_lowercase());
     }
 
     /// Validates an existing local media file and issues a token URL (`/media/{token}`).
@@ -214,6 +229,7 @@ impl LocalMediaServer {
                 RegisteredTorrentStream {
                     handle,
                     file_id,
+                    file_name: file_name.clone(),
                     mime_type: mime_type.clone(),
                     size_bytes,
                 },
@@ -238,6 +254,11 @@ impl LocalMediaServer {
     pub fn unregister_torrent_stream(&self, token: &str) {
         self.registry
             .torrent_streams
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        self.registry
+            .video_codecs
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token);
@@ -578,31 +599,59 @@ async fn serve_remux(
     let mut start_secs = 0.0_f64;
     let mut audio_idx = 0_usize;
     let mut vtranscode = false;
+    let mut hevc_hint = false;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
                 "start" => start_secs = v.parse::<f64>().unwrap_or(0.0).max(0.0),
                 "audio" => audio_idx = v.parse::<usize>().unwrap_or(0),
                 "vtranscode" => vtranscode = v == "1" || v.eq_ignore_ascii_case("true"),
+                "hevc" => hevc_hint = v == "1" || v.eq_ignore_ascii_case("true"),
                 _ => {}
             }
         }
     }
 
-    let mut child =
-        match spawn_remux_process(&ffmpeg_bin, &source_url, start_secs, audio_idx, vtranscode) {
-            Ok(c) => c,
-            Err(err) => {
-                write_simple_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    err.to_string().as_bytes(),
-                )
-                .await?;
-                return Ok(());
-            }
-        };
+    let is_hevc = hevc_hint
+        || registry
+            .video_codecs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .is_some_and(|c| c == "hevc")
+        || registry
+            .torrent_streams
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .is_some_and(|ts| filename_suggests_hevc(&ts.file_name))
+        || registry
+            .media_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .is_some_and(|p| filename_suggests_hevc(&p.to_string_lossy()));
+
+    let mut child = match spawn_remux_process(
+        &ffmpeg_bin,
+        &source_url,
+        start_secs,
+        audio_idx,
+        vtranscode,
+        is_hevc,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            write_simple_response(
+                stream,
+                500,
+                "Internal Server Error",
+                err.to_string().as_bytes(),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     let Some(mut stdout) = child.stdout.take() else {
         write_simple_response(stream, 500, "Internal Server Error", b"No FFmpeg stdout").await?;

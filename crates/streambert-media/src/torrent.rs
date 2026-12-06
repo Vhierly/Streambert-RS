@@ -12,7 +12,9 @@ use tokio::sync::OnceCell;
 use url::{form_urlencoded, Url};
 
 use crate::error::{MediaError, Result};
-use crate::ffmpeg::{probe_media, AudioTrackInfo, EmbeddedSubtitleInfo};
+use crate::ffmpeg::{
+    filename_suggests_audio_remux, probe_media_with_hint, AudioTrackInfo, EmbeddedSubtitleInfo,
+};
 use crate::server::{mime_for_media_path, LocalMediaServer};
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
@@ -200,14 +202,18 @@ impl MagnetStreamer {
             size_bytes,
         );
 
+        let is_mkv = file_name.to_ascii_lowercase().ends_with(".mkv");
         let probe = if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
-            probe_media(&ffmpeg_bin, &reg.url).await
+            probe_media_with_hint(&ffmpeg_bin, &reg.url, is_mkv).await
         } else {
             Default::default()
         };
-        let is_mkv = file_name.to_ascii_lowercase().ends_with(".mkv");
-        let needs_audio_remux =
-            probe.needs_audio_remux || (is_mkv && probe.audio_tracks.is_empty());
+        if !probe.video_codec.is_empty() {
+            server.set_token_video_codec(&reg.token, &probe.video_codec);
+        }
+        let needs_audio_remux = probe.needs_audio_remux
+            || probe.audio_tracks.len() > 1
+            || (probe.audio_tracks.is_empty() && filename_suggests_audio_remux(&file_name));
 
         let stats_snap = read_stats_snapshot(&handle, file_id, size_bytes);
         self.active
