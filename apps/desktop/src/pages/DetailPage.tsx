@@ -92,6 +92,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     season?: number;
     episode?: number;
     subtitleLabel?: string;
+    episodeName?: string;
     durationHintSecs?: number | null;
   } | null>(null);
   const [playbackSession, setPlaybackSession] = useState<PlaybackSession | null>(null);
@@ -378,6 +379,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
       season: epSeason,
       episode: epNum,
       subtitleLabel: targetEp ? `S${epSeason} E${epNum} — ${targetEp.name}` : `S${epSeason} E${epNum}`,
+      episodeName: targetEp?.name,
       durationHintSecs: targetEp?.runtime ? targetEp.runtime * 60 : null,
     });
   }
@@ -766,6 +768,9 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
         episode={sourcePickerTarget?.episode}
         isAnime={Boolean(active.is_anime)}
         imdbId={imdbId}
+        posterPath={active.poster_path ?? null}
+        backdropPath={active.backdrop_path ?? null}
+        episodeName={sourcePickerTarget?.episodeName ?? null}
         durationHintSecs={sourcePickerTarget?.durationHintSecs}
         externalPlayers={externalPlayers}
         onPlayStream={(session) => setPlaybackSession(session)}

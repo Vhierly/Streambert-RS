@@ -3,10 +3,12 @@ use serde_json::Value;
 use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
 use streambert_core::doh::DohSettings;
 use streambert_media::external::{ExternalPlayerInfo, ExternalPlayerKind};
+use streambert_media::ffmpeg::FfmpegStatus;
 use streambert_media::progress::WatchProgress;
 use streambert_media::server::RegisteredMedia;
 use streambert_media::skip::SkipSegment;
 use streambert_media::stremio::{AddonHealthResult, ResolvedStream, StremioAddon};
+use streambert_media::subtitles::OnlineSubtitleItem;
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
 use tauri::State;
 
@@ -283,8 +285,9 @@ pub fn get_watch_progress(
         .map_err(|e| e.to_string())
 }
 
-/// Saves playback position for a movie or episode.
+/// Saves playback position and metadata for a movie or episode.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn save_watch_progress(
     state: State<'_, AppState>,
     media_kind: MediaKind,
@@ -293,6 +296,10 @@ pub fn save_watch_progress(
     episode: Option<u32>,
     position_secs: f64,
     duration_secs: f64,
+    title: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    episode_name: Option<String>,
 ) -> Result<WatchProgress, String> {
     state
         .save_watch_progress(
@@ -302,7 +309,74 @@ pub fn save_watch_progress(
             episode,
             position_secs,
             duration_secs,
+            title,
+            poster_path,
+            backdrop_path,
+            episode_name,
         )
+        .map_err(|e| e.to_string())
+}
+
+/// Lists all Continue Watching entries ordered most-recent first.
+#[tauri::command]
+pub fn list_watch_progress(state: State<'_, AppState>) -> Result<Vec<WatchProgress>, String> {
+    state.list_watch_progress().map_err(|e| e.to_string())
+}
+
+/// Deletes a Continue Watching entry by key.
+#[tauri::command]
+pub fn remove_watch_progress(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Vec<WatchProgress>, String> {
+    state.remove_watch_progress(&key).map_err(|e| e.to_string())
+}
+
+/// Checks whether FFmpeg is installed on PATH or in local app bin storage.
+#[tauri::command]
+pub fn get_ffmpeg_status(state: State<'_, AppState>) -> FfmpegStatus {
+    state.get_ffmpeg_status()
+}
+
+/// Ensures FFmpeg binary is available (downloading static build on Windows if missing).
+#[tauri::command]
+pub async fn ensure_ffmpeg(state: State<'_, AppState>) -> Result<FfmpegStatus, String> {
+    state.ensure_ffmpeg().await.map_err(|e| e.to_string())
+}
+
+/// Searches OpenSubtitles v3 and enabled Stremio addon subtitle endpoints.
+#[tauri::command]
+pub async fn search_online_subtitles(
+    state: State<'_, AppState>,
+    media_kind: MediaKind,
+    imdb_id: String,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<Vec<OnlineSubtitleItem>, String> {
+    Ok(state
+        .search_online_subtitles(media_kind, &imdb_id, season, episode)
+        .await)
+}
+
+/// Downloads and converts an online SRT/ASS/VTT subtitle URL into WebVTT.
+#[tauri::command]
+pub async fn fetch_subtitle_vtt(state: State<'_, AppState>, url: String) -> Result<String, String> {
+    state
+        .fetch_subtitle_vtt(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Extracts an embedded text subtitle track from an active local or torrent stream token.
+#[tauri::command]
+pub async fn extract_embedded_subtitle(
+    state: State<'_, AppState>,
+    token: String,
+    sub_idx: usize,
+) -> Result<String, String> {
+    state
+        .extract_embedded_subtitle(&token, sub_idx)
+        .await
         .map_err(|e| e.to_string())
 }
 

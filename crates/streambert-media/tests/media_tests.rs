@@ -4,8 +4,10 @@ use serde_json::json;
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
 use streambert_media::external::{build_launch_args, ExternalPlayerKind};
+use streambert_media::ffmpeg::parse_ffmpeg_probe_output;
 use streambert_media::progress::{
-    get_watch_progress, list_watch_progress, progress_key, save_watch_progress, WatchProgress,
+    get_watch_progress, list_watch_progress, progress_key, remove_watch_progress,
+    save_watch_progress, WatchProgress,
 };
 use streambert_media::server::LocalMediaServer;
 use streambert_media::skip::{SkipClient, SkipKind};
@@ -13,7 +15,9 @@ use streambert_media::stremio::{
     build_magnet_uri, build_stream_url, detect_stream_quality, load_addons, normalize_addon_url,
     remove_addon, toggle_addon, upsert_addon, StremioClient,
 };
-use streambert_media::subtitles::{parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt};
+use streambert_media::subtitles::{
+    parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt, SubtitleSearchClient,
+};
 use streambert_media::torrent::{enrich_magnet_uri, select_video_file};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -338,13 +342,19 @@ fn test_external_player_args_sanitization_and_watch_progress() {
             position_secs: 420.5,
             duration_secs: 1440.0,
             updated_at: 1_700_000_123,
+            title: "Frieren: Beyond Journey's End".to_owned(),
+            poster_path: Some("/frieren.jpg".to_owned()),
+            backdrop_path: Some("/frieren-bg.jpg".to_owned()),
+            episode_name: Some("Killing Magic".to_owned()),
         },
     )
     .unwrap();
     assert_eq!(saved.key, key);
     let loaded = get_watch_progress(&storage, &key).unwrap().unwrap();
     assert!((loaded.position_secs - 420.5).abs() < 0.01);
+    assert_eq!(loaded.title, "Frieren: Beyond Journey's End");
     assert_eq!(list_watch_progress(&storage).unwrap().len(), 1);
+    assert!(remove_watch_progress(&storage, &key).unwrap().is_empty());
 }
 
 #[test]
@@ -378,4 +388,71 @@ fn test_magnet_enrichment_and_video_file_selection() {
     // Ignores sample.mkv and picks largest non-sample video when fileIdx is absent
     let picked_largest = select_video_file(&files, None).unwrap();
     assert_eq!(picked_largest.0, 3);
+}
+
+#[test]
+fn test_ffmpeg_probe_parser_audio_remux_and_embedded_subs() {
+    let sample_stderr = r#"
+Input #0, matroska,webm, from 'http://127.0.0.1:4555/torrent/abc':
+  Duration: 02:46:10.50, start: 0.000000, bitrate: 8120 kb/s
+  Stream #0:0(eng): Video: hevc (Main 10), yuv420p10le(tv), 1920x1080
+  Stream #0:1(eng): Audio: eac3, 48000 Hz, 5.1(side), fltp, 640 kb/s (default)
+  Stream #0:2(jpn): Audio: aac (LC), 48000 Hz, stereo, fltp, 192 kb/s
+  Stream #0:3(ind): Subtitle: subrip (default)
+  Stream #0:4(eng): Subtitle: ass (forced)
+"#;
+
+    let probe = parse_ffmpeg_probe_output(sample_stderr);
+    assert!((probe.duration_secs - 9970.5).abs() < 0.1);
+    assert_eq!(probe.video_codec, "hevc");
+    assert!(!probe.needs_video_transcode);
+    assert!(probe.needs_audio_remux);
+    assert_eq!(probe.audio_tracks.len(), 2);
+    assert!(probe.audio_tracks[0].needs_remux);
+    assert_eq!(probe.audio_tracks[0].codec, "eac3");
+    assert!(!probe.audio_tracks[1].needs_remux);
+    assert_eq!(probe.embedded_subs.len(), 2);
+    assert_eq!(probe.embedded_subs[0].lang, "ind");
+    assert_eq!(probe.embedded_subs[1].lang, "eng");
+    assert!(probe.embedded_subs[1].label.contains("(Forced)"));
+}
+
+#[tokio::test]
+async fn test_online_subtitle_search_and_vtt_fetch() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/subtitles/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subtitles": [
+                { "id": "s1", "lang": "eng", "url": format!("{}/sub/en.srt", server.uri()) },
+                { "id": "s2", "lang": "ind", "url": format!("{}/sub/id.srt", server.uri()) }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sub/id.srt"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("1\r\n00:00:02,000 --> 00:00:04,500\r\nHalo dunia\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = SubtitleSearchClient::with_base(reqwest::Client::new(), server.uri());
+    let results = client
+        .search(MediaKind::Movie, "tt15239678", None, None, &[])
+        .await;
+    assert_eq!(results.len(), 2);
+    // Indonesian should be prioritized first
+    assert_eq!(results[0].lang, "id");
+    assert_eq!(results[0].lang_label, "Indonesian");
+    assert_eq!(results[1].lang, "en");
+
+    let vtt = client.fetch_vtt(&results[0].url).await.unwrap();
+    assert!(vtt.starts_with("WEBVTT\n\n"));
+    assert!(vtt.contains("00:00:02.000 --> 00:00:04.500"));
+    assert!(vtt.contains("Halo dunia"));
 }

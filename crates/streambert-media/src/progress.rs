@@ -9,7 +9,7 @@ pub const WATCH_PROGRESS_KEY: &str = "watch_progress_v1";
 
 const MAX_WATCH_PROGRESS_ENTRIES: usize = 200;
 
-/// Saved playback position for resuming a movie or TV episode.
+/// Saved playback position and card metadata for resuming a movie or TV episode.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WatchProgress {
     pub key: String,
@@ -20,6 +20,14 @@ pub struct WatchProgress {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub episode_name: Option<String>,
 }
 
 /// Builds a canonical progress key (`movie:<id>` or `tv:<id>:s<S>e<E>`).
@@ -69,4 +77,12 @@ pub fn save_watch_progress(storage: &Storage, mut entry: WatchProgress) -> Resul
     entries.truncate(MAX_WATCH_PROGRESS_ENTRIES);
     storage.set_setting(WATCH_PROGRESS_KEY, &entries)?;
     Ok(entry)
+}
+
+/// Deletes a saved watch progress entry by key and returns the updated list.
+pub fn remove_watch_progress(storage: &Storage, key: &str) -> Result<Vec<WatchProgress>> {
+    let mut entries = list_watch_progress(storage)?;
+    entries.retain(|existing| existing.key != key);
+    storage.set_setting(WATCH_PROGRESS_KEY, &entries)?;
+    Ok(entries)
 }

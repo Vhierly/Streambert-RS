@@ -23,6 +23,7 @@ import type {
   ExternalPlayerInfo,
   LoadedSubtitleTrack,
   MagnetStreamStatus,
+  OnlineSubtitleItem,
   PlaybackSession,
   SkipSegment,
 } from "@/types/player";
@@ -51,6 +52,13 @@ const SUB_SIZES = [
   { id: "M", px: 21 },
   { id: "L", px: 26 },
   { id: "XL", px: 32 },
+];
+const SUB_LANG_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "id", label: "ID" },
+  { id: "en", label: "EN" },
+  { id: "ms", label: "MS" },
+  { id: "ja", label: "JP" },
 ];
 
 function formatClock(sec: number): string {
@@ -82,6 +90,15 @@ export function VideoPlayerModal({
   const resumeTargetRef = useRef<number | null>(null);
   const keepMagnetAliveRef = useRef<boolean>(false);
 
+  const [remuxEnabled, setRemuxEnabled] = useState<boolean>(
+    Boolean(session.remuxUrl && session.needsAudioRemux),
+  );
+  const [remuxOffsetSecs, setRemuxOffsetSecs] = useState<number>(0);
+  const [remuxAudioIdx, setRemuxAudioIdx] = useState<number>(0);
+  const [forceVideoTranscode, setForceVideoTranscode] = useState<boolean>(
+    Boolean(session.needsVideoTranscode),
+  );
+
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
@@ -99,16 +116,33 @@ export function VideoPlayerModal({
 
   const [levels, setLevels] = useState<QualityLevelOption[]>([]);
   const [currentLevel, setCurrentLevel] = useState(-1);
-  const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
-  const [currentAudio, setCurrentAudio] = useState(-1);
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<AudioTrackOption[]>([]);
+  const [currentHlsAudio, setCurrentHlsAudio] = useState(-1);
 
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [magnetStatus, setMagnetStatus] = useState<MagnetStreamStatus | null>(null);
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
+  const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleItem[]>([]);
+  const [subLangFilter, setSubLangFilter] = useState<string>("all");
+  const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
   const [subOffsetSecs, setSubOffsetSecs] = useState(0);
   const [subSizePx, setSubSizePx] = useState(21);
+
+  const useRemux = Boolean(session.remuxUrl && remuxEnabled);
+  const activeStreamUrl = useMemo(() => {
+    if (!useRemux || !session.remuxUrl) {
+      return session.streamUrl;
+    }
+    const startParam = Math.max(0, Math.floor(remuxOffsetSecs));
+    return `${session.remuxUrl}?start=${startParam}&audio=${remuxAudioIdx}&vtranscode=${
+      forceVideoTranscode ? 1 : 0
+    }`;
+  }, [useRemux, session.remuxUrl, session.streamUrl, remuxOffsetSecs, remuxAudioIdx, forceVideoTranscode]);
+
+  const effectiveDuration = Math.max(duration, session.durationHintSecs ?? 0);
 
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
@@ -122,11 +156,27 @@ export function VideoPlayerModal({
           session.season,
           session.episode,
           pos,
-          dur,
+          Math.max(dur, session.durationHintSecs ?? 0),
+          {
+            title: session.title,
+            posterPath: session.posterPath ?? null,
+            backdropPath: session.backdropPath ?? null,
+            episodeName: session.episodeName ?? null,
+          },
         )
         .catch(() => {});
     },
-    [session.mediaKind, session.tmdbId, session.season, session.episode],
+    [
+      session.mediaKind,
+      session.tmdbId,
+      session.season,
+      session.episode,
+      session.durationHintSecs,
+      session.title,
+      session.posterPath,
+      session.backdropPath,
+      session.episodeName,
+    ],
   );
 
   const scheduleHideHud = useCallback(() => {
@@ -154,6 +204,9 @@ export function VideoPlayerModal({
   useEffect(() => {
     let active = true;
     resumeTargetRef.current = null;
+    setOnlineSubs([]);
+    setSubError(null);
+
     api
       .getWatchProgress(session.mediaKind, session.tmdbId, session.season, session.episode)
       .then((saved) => {
@@ -162,15 +215,31 @@ export function VideoPlayerModal({
         }
         const safeCeiling = saved.duration_secs > 30 ? saved.duration_secs - 15 : saved.duration_secs;
         if (saved.position_secs > 5 && saved.position_secs < safeCeiling) {
-          resumeTargetRef.current = saved.position_secs;
-          const video = videoRef.current;
-          if (video && video.readyState >= 1) {
-            video.currentTime = saved.position_secs;
-            resumeTargetRef.current = null;
+          if (session.remuxUrl && session.needsAudioRemux) {
+            setRemuxOffsetSecs(Math.floor(saved.position_secs));
+            setCurrentTime(saved.position_secs);
+          } else {
+            resumeTargetRef.current = saved.position_secs;
+            const video = videoRef.current;
+            if (video && video.readyState >= 1) {
+              video.currentTime = saved.position_secs;
+              resumeTargetRef.current = null;
+            }
           }
         }
       })
       .catch(() => {});
+
+    if (session.imdbId) {
+      api
+        .searchOnlineSubtitles(session.mediaKind, session.imdbId, session.season, session.episode)
+        .then((subs) => {
+          if (active) {
+            setOnlineSubs(subs);
+          }
+        })
+        .catch(() => {});
+    }
 
     if (session.mediaKind === "Tv") {
       const lenHint = session.durationHintSecs ? Math.round(session.durationHintSecs) : null;
@@ -200,8 +269,11 @@ export function VideoPlayerModal({
     session.tmdbId,
     session.season,
     session.episode,
+    session.imdbId,
     session.malId,
     session.durationHintSecs,
+    session.remuxUrl,
+    session.needsAudioRemux,
   ]);
 
   useEffect(() => {
@@ -237,21 +309,20 @@ export function VideoPlayerModal({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !session.streamUrl) {
+    if (!video || !activeStreamUrl) {
       return;
     }
 
     setError(null);
     setBuffering(true);
     setPlaying(false);
-    setCurrentTime(0);
-    setBufferedEnd(0);
     setLevels([]);
-    setAudioTracks([]);
+    setHlsAudioTracks([]);
     setCurrentLevel(-1);
-    setCurrentAudio(-1);
+    setCurrentHlsAudio(-1);
 
-    const wantsHls = session.isHls || session.streamUrl.toLowerCase().includes(".m3u8");
+    const wantsHls =
+      !useRemux && (session.isHls || activeStreamUrl.toLowerCase().includes(".m3u8"));
     let hls: Hls | null = null;
 
     if (wantsHls && Hls.isSupported()) {
@@ -260,7 +331,7 @@ export function VideoPlayerModal({
         lowLatencyMode: false,
       });
       hlsRef.current = hls;
-      hls.loadSource(session.streamUrl);
+      hls.loadSource(activeStreamUrl);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
@@ -273,8 +344,8 @@ export function VideoPlayerModal({
           index: idx,
           label: tr.name || tr.lang || `Audio ${idx + 1}`,
         }));
-        setAudioTracks(tracks);
-        setCurrentAudio(hls?.audioTrack ?? -1);
+        setHlsAudioTracks(tracks);
+        setCurrentHlsAudio(hls?.audioTrack ?? -1);
         const playPromise = video.play?.();
         if (playPromise && typeof playPromise.catch === "function") {
           playPromise.catch(() => {});
@@ -292,7 +363,7 @@ export function VideoPlayerModal({
         }
       });
     } else {
-      video.src = session.streamUrl;
+      video.src = activeStreamUrl;
       const playPromise = video.play?.();
       if (playPromise && typeof playPromise.catch === "function") {
         playPromise.catch(() => {});
@@ -300,15 +371,32 @@ export function VideoPlayerModal({
     }
 
     return () => {
-      const currentPos = video.currentTime || 0;
-      const totalDur = video.duration || 0;
-      persistProgress(currentPos, totalDur);
+      const pos = useRemux
+        ? remuxOffsetSecs + (video.currentTime || 0)
+        : video.currentTime || 0;
+      const totalDur = Math.max(video.duration || 0, session.durationHintSecs ?? 0);
+      persistProgress(pos, totalDur);
       if (hls) {
         hls.destroy();
       }
       hlsRef.current = null;
     };
-  }, [session.streamUrl, session.isHls, persistProgress]);
+  }, [activeStreamUrl, useRemux, session.isHls, session.durationHintSecs, remuxOffsetSecs, persistProgress]);
+
+  const seekTo = useCallback(
+    (targetSecs: number) => {
+      const maxDur = effectiveDuration > 0 ? effectiveDuration : Infinity;
+      const clamped = Math.max(0, Math.min(maxDur, targetSecs));
+      setCurrentTime(clamped);
+      if (useRemux) {
+        setRemuxOffsetSecs(Math.floor(clamped));
+      } else if (videoRef.current) {
+        videoRef.current.currentTime = clamped;
+      }
+      scheduleHideHud();
+    },
+    [effectiveDuration, useRemux, scheduleHideHud],
+  );
 
   const togglePlay = useCallback(() => {
     const video = videoRef.current;
@@ -328,17 +416,9 @@ export function VideoPlayerModal({
 
   const seekBy = useCallback(
     (deltaSecs: number) => {
-      const video = videoRef.current;
-      if (!video) {
-        return;
-      }
-      const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
-      const next = Math.max(0, Math.min(maxDur || Infinity, (video.currentTime || 0) + deltaSecs));
-      video.currentTime = next;
-      setCurrentTime(next);
-      scheduleHideHud();
+      seekTo(currentTime + deltaSecs);
     },
-    [duration, scheduleHideHud],
+    [currentTime, seekTo],
   );
 
   const toggleMute = useCallback(() => {
@@ -491,11 +571,20 @@ export function VideoPlayerModal({
     return hit?.text ?? "";
   }, [activeCues, currentTime]);
 
+  const filteredOnlineSubs = useMemo(() => {
+    const list =
+      subLangFilter === "all"
+        ? onlineSubs
+        : onlineSubs.filter((s) => s.lang === subLangFilter);
+    return list.slice(0, 12);
+  }, [onlineSubs, subLangFilter]);
+
   async function handleSubtitleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) {
       return;
     }
+    setSubError(null);
     try {
       const raw = await file.text();
       const vtt = await api.convertSubtitleText(raw);
@@ -508,28 +597,72 @@ export function VideoPlayerModal({
     }
   }
 
+  async function handleSelectOnlineSub(sub: OnlineSubtitleItem) {
+    const existing = subTracks.find((t) => t.id === `online-${sub.id}`);
+    if (existing) {
+      setSelectedSubId(existing.id);
+      return;
+    }
+    setLoadingSubId(sub.id);
+    setSubError(null);
+    try {
+      const vtt = await api.fetchSubtitleVtt(sub.url);
+      const trackId = `online-${sub.id}`;
+      setSubTracks((prev) => [
+        ...prev,
+        { id: trackId, label: `${sub.lang_label} (${sub.source})`, vtt },
+      ]);
+      setSelectedSubId(trackId);
+    } catch (err) {
+      setSubError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSubId(null);
+    }
+  }
+
+  async function handleSelectEmbeddedSub(subIdx: number, label: string) {
+    const trackId = `emb-${subIdx}`;
+    const existing = subTracks.find((t) => t.id === trackId);
+    if (existing) {
+      setSelectedSubId(existing.id);
+      return;
+    }
+    const token = session.remuxToken ?? session.magnetToken;
+    if (!token) {
+      return;
+    }
+    setLoadingSubId(trackId);
+    setSubError(null);
+    try {
+      const vtt = await api.extractEmbeddedSubtitle(token, subIdx);
+      setSubTracks((prev) => [...prev, { id: trackId, label, vtt }]);
+      setSelectedSubId(trackId);
+    } catch (err) {
+      setSubError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSubId(null);
+    }
+  }
+
   function handleScrubClick(event: React.MouseEvent<HTMLDivElement>) {
     const bar = scrubRef.current;
-    const video = videoRef.current;
-    if (!bar || !video || !duration) {
+    if (!bar || !effectiveDuration) {
       return;
     }
     const rect = bar.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
-    const target = ratio * duration;
-    video.currentTime = target;
-    setCurrentTime(target);
+    seekTo(ratio * effectiveDuration);
   }
 
   function handleScrubMove(event: React.MouseEvent<HTMLDivElement>) {
     const bar = scrubRef.current;
-    if (!bar || !duration) {
+    if (!bar || !effectiveDuration) {
       return;
     }
     const rect = bar.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
     setHoverPct(ratio * 100);
-    setHoverTime(ratio * duration);
+    setHoverTime(ratio * effectiveDuration);
   }
 
   function handleRateChange(rate: number) {
@@ -546,15 +679,18 @@ export function VideoPlayerModal({
     }
   }
 
-  function handleAudioSelect(trackIdx: number) {
-    setCurrentAudio(trackIdx);
+  function handleHlsAudioSelect(trackIdx: number) {
+    setCurrentHlsAudio(trackIdx);
     if (hlsRef.current) {
       hlsRef.current.audioTrack = trackIdx;
     }
   }
 
-  const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-  const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
+  const playedPct = effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
+  const bufferedPct =
+    effectiveDuration > 0 ? Math.min(100, (bufferedEnd / effectiveDuration) * 100) : 0;
+  const probedAudioTracks = session.audioTracks ?? [];
+  const embeddedSubs = session.embeddedSubs ?? [];
 
   return (
     <div
@@ -572,13 +708,14 @@ export function VideoPlayerModal({
         onClick={togglePlay}
         onLoadedMetadata={(e) => {
           const vid = e.currentTarget;
-          if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          if (!useRemux && Number.isFinite(vid.duration) && vid.duration > 0) {
             setDuration(vid.duration);
           }
-          if (resumeTargetRef.current !== null) {
+          if (!useRemux && resumeTargetRef.current !== null) {
             vid.currentTime = resumeTargetRef.current;
             resumeTargetRef.current = null;
           }
+          vid.playbackRate = playbackRate;
           setBuffering(false);
         }}
         onWaiting={() => setBuffering(true)}
@@ -590,23 +727,28 @@ export function VideoPlayerModal({
           setPlaying(false);
           setHudVisible(true);
           if (videoRef.current) {
-            persistProgress(videoRef.current.currentTime, videoRef.current.duration);
+            const pos = useRemux
+              ? remuxOffsetSecs + (videoRef.current.currentTime || 0)
+              : videoRef.current.currentTime || 0;
+            persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
           }
         }}
         onTimeUpdate={(e) => {
           const vid = e.currentTarget;
-          const nowPos = vid.currentTime || 0;
-          setCurrentTime(nowPos);
-          if (Number.isFinite(vid.duration) && vid.duration > 0) {
+          const rawPos = vid.currentTime || 0;
+          const effectivePos = useRemux ? remuxOffsetSecs + rawPos : rawPos;
+          setCurrentTime(effectivePos);
+          if (!useRemux && Number.isFinite(vid.duration) && vid.duration > 0) {
             setDuration(vid.duration);
           }
           if (vid.buffered && vid.buffered.length > 0) {
-            setBufferedEnd(vid.buffered.end(vid.buffered.length - 1));
+            const end = vid.buffered.end(vid.buffered.length - 1);
+            setBufferedEnd(useRemux ? remuxOffsetSecs + end : end);
           }
           const nowMs = Date.now();
           if (nowMs - lastSavedAtRef.current >= 10000) {
             lastSavedAtRef.current = nowMs;
-            persistProgress(nowPos, vid.duration || duration);
+            persistProgress(effectivePos, effectiveDuration || vid.duration || 0);
           }
         }}
         onEnded={() => {
@@ -618,7 +760,11 @@ export function VideoPlayerModal({
         }}
         onError={() => {
           setBuffering(false);
-          setError("Could not decode or stream this video URL.");
+          if (useRemux) {
+            setError("FFmpeg audio remux could not start. Check FFmpeg in Settings or use MPV/VLC.");
+          } else {
+            setError("Could not decode or stream this video URL.");
+          }
         }}
       />
 
@@ -634,7 +780,10 @@ export function VideoPlayerModal({
             size="sm"
             onClick={() => {
               if (videoRef.current) {
-                persistProgress(videoRef.current.currentTime, videoRef.current.duration);
+                const pos = useRemux
+                  ? remuxOffsetSecs + (videoRef.current.currentTime || 0)
+                  : videoRef.current.currentTime || 0;
+                persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
               }
               onClose();
             }}
@@ -653,6 +802,11 @@ export function VideoPlayerModal({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          {useRemux ? (
+            <span className="rounded-[4px] border border-brass/35 bg-brass/15 px-2.5 py-1 text-[11px] font-medium text-brass">
+              AAC Audio Remux
+            </span>
+          ) : null}
           {magnetStatus ? (
             <span className="rounded-[4px] border border-white/10 bg-black/60 px-2.5 py-1 text-[12px] text-ink-muted tabular-nums">
               {magnetStatus.peers} peers • {(magnetStatus.download_speed_bps / (1024 * 1024)).toFixed(1)} MB/s
@@ -690,20 +844,44 @@ export function VideoPlayerModal({
             </h3>
             <p className="text-[14px] text-ink-muted">{error}</p>
             <div className="flex flex-wrap gap-2">
+              {useRemux ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setError(null);
+                    setRemuxEnabled(false);
+                  }}
+                >
+                  Try direct stream
+                </Button>
+              ) : session.remuxUrl ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setError(null);
+                    setRemuxEnabled(true);
+                  }}
+                >
+                  Try AAC remux
+                </Button>
+              ) : null}
               {externalPlayers.map((player) => (
                 <Button
                   key={player.kind}
                   variant="secondary"
                   size="sm"
-                  onClick={() =>
+                  onClick={() => {
+                    keepMagnetAliveRef.current = true;
                     void api.launchExternalPlayer(
                       player.kind,
                       session.streamUrl,
                       currentTime,
                       session.title,
                       session.referer ?? null,
-                    )
-                  }
+                    );
+                  }}
                 >
                   Open in {player.name}
                 </Button>
@@ -745,12 +923,7 @@ export function VideoPlayerModal({
           <Button
             variant="primary"
             size="sm"
-            onClick={() => {
-              if (videoRef.current) {
-                videoRef.current.currentTime = activeSkipSegment.end_secs;
-                setCurrentTime(activeSkipSegment.end_secs);
-              }
-            }}
+            onClick={() => seekTo(activeSkipSegment.end_secs)}
           >
             Skip {activeSkipSegment.kind === "outro" ? "Outro" : activeSkipSegment.kind === "recap" ? "Recap" : "Intro"}
           </Button>
@@ -763,13 +936,12 @@ export function VideoPlayerModal({
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}
       >
-        {/* Scrub bar */}
         <div
           ref={scrubRef}
           role="slider"
           aria-label="Seek timeline"
           aria-valuemin={0}
-          aria-valuemax={Math.round(duration)}
+          aria-valuemax={Math.round(effectiveDuration)}
           aria-valuenow={Math.round(currentTime)}
           tabIndex={0}
           onClick={handleScrubClick}
@@ -790,12 +962,15 @@ export function VideoPlayerModal({
               className="absolute inset-y-0 left-0 bg-white/30"
               style={{ width: `${bufferedPct}%` }}
             />
-            {duration > 0
+            {effectiveDuration > 0
               ? skipSegments.map((seg, idx) => {
-                  const left = Math.max(0, Math.min(100, (seg.start_secs / duration) * 100));
+                  const left = Math.max(0, Math.min(100, (seg.start_secs / effectiveDuration) * 100));
                   const width = Math.max(
                     0.5,
-                    Math.min(100 - left, ((seg.end_secs - seg.start_secs) / duration) * 100),
+                    Math.min(
+                      100 - left,
+                      ((seg.end_secs - seg.start_secs) / effectiveDuration) * 100,
+                    ),
                   );
                   return (
                     <div
@@ -813,7 +988,6 @@ export function VideoPlayerModal({
           </div>
         </div>
 
-        {/* Control row */}
         <div className="relative flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2 sm:gap-3">
             <Button
@@ -869,7 +1043,7 @@ export function VideoPlayerModal({
             />
 
             <span className="ml-1 text-[13px] text-ink-muted tabular-nums">
-              {formatClock(currentTime)} / {formatClock(duration)}
+              {formatClock(currentTime)} / {formatClock(effectiveDuration)}
             </span>
           </div>
 
@@ -914,7 +1088,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Subtitle controls"
-              className="absolute right-12 bottom-12 z-30 flex w-72 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="absolute right-12 bottom-12 z-30 flex max-h-[70vh] w-80 flex-col gap-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div className="flex items-center justify-between">
                 <span className="font-display text-[14px] font-semibold text-ink">Subtitles</span>
@@ -934,6 +1108,12 @@ export function VideoPlayerModal({
                   <span>Load file</span>
                 </Button>
               </div>
+
+              {subError ? (
+                <div className="rounded-[4px] bg-red-500/15 px-2.5 py-1.5 text-[12px] text-red-300">
+                  {subError}
+                </div>
+              ) : null}
 
               <div className="flex flex-col gap-1">
                 <button
@@ -962,6 +1142,81 @@ export function VideoPlayerModal({
                   </button>
                 ))}
               </div>
+
+              {embeddedSubs.length > 0 ? (
+                <div className="flex flex-col gap-1 border-t border-white/[0.08] pt-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                    Embedded Tracks
+                  </span>
+                  {embeddedSubs.map((sub) => {
+                    const tid = `emb-${sub.sub_idx}`;
+                    return (
+                      <button
+                        key={sub.sub_idx}
+                        type="button"
+                        disabled={loadingSubId === tid}
+                        onClick={() => void handleSelectEmbeddedSub(sub.sub_idx, sub.label)}
+                        className={`truncate rounded-[4px] px-2.5 py-1.5 text-left ${
+                          selectedSubId === tid
+                            ? "bg-brass text-void font-medium"
+                            : "bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {loadingSubId === tid ? "Extracting..." : sub.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {onlineSubs.length > 0 ? (
+                <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
+                      Online Subtitles
+                    </span>
+                    <div className="flex gap-1">
+                      {SUB_LANG_FILTERS.map((lf) => (
+                        <button
+                          key={lf.id}
+                          type="button"
+                          onClick={() => setSubLangFilter(lf.id)}
+                          className={`rounded-[3px] px-1.5 py-0.5 text-[11px] ${
+                            subLangFilter === lf.id
+                              ? "bg-brass text-void font-medium"
+                              : "bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {lf.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex max-h-36 flex-col gap-1 overflow-y-auto">
+                    {filteredOnlineSubs.map((sub) => {
+                      const tid = `online-${sub.id}`;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          disabled={loadingSubId === sub.id}
+                          onClick={() => void handleSelectOnlineSub(sub)}
+                          className={`flex items-center justify-between gap-2 rounded-[4px] px-2.5 py-1.5 text-left ${
+                            selectedSubId === tid
+                              ? "bg-brass text-void font-medium"
+                              : "bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          <span className="truncate">{sub.lang_label}</span>
+                          <span className="shrink-0 text-[11px] opacity-75">
+                            {loadingSubId === sub.id ? "Loading..." : sub.source}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="flex items-center justify-between border-t border-white/[0.08] pt-2">
                 <span className="text-ink-muted">Timing offset</span>
@@ -1011,7 +1266,7 @@ export function VideoPlayerModal({
             <div
               role="region"
               aria-label="Playback settings panel"
-              className="absolute right-0 bottom-12 z-30 flex w-64 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
+              className="absolute right-0 bottom-12 z-30 flex w-72 flex-col gap-3 rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
             >
               <div>
                 <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
@@ -1034,6 +1289,71 @@ export function VideoPlayerModal({
                   ))}
                 </div>
               </div>
+
+              {session.remuxUrl ? (
+                <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
+                  <div className="font-display text-[13px] font-semibold text-ink">
+                    Audio & Codec Engine
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRemuxOffsetSecs(Math.floor(currentTime));
+                      setRemuxEnabled((prev) => !prev);
+                    }}
+                    className={`rounded-[4px] px-2.5 py-1.5 text-left ${
+                      remuxEnabled
+                        ? "bg-brass text-void font-medium"
+                        : "bg-surface text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    AAC Audio Remux: {remuxEnabled ? "On (Fixed AC3/DTS)" : "Off (Direct)"}
+                  </button>
+                  {remuxEnabled ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemuxOffsetSecs(Math.floor(currentTime));
+                        setForceVideoTranscode((prev) => !prev);
+                      }}
+                      className={`rounded-[4px] px-2.5 py-1.5 text-left ${
+                        forceVideoTranscode
+                          ? "bg-brass text-void font-medium"
+                          : "bg-surface text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      H.264 Video Fallback: {forceVideoTranscode ? "On" : "Copy"}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {probedAudioTracks.length > 0 && useRemux ? (
+                <div className="border-t border-white/[0.08] pt-2">
+                  <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
+                    Audio track
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {probedAudioTracks.map((tr) => (
+                      <button
+                        key={tr.audio_idx}
+                        type="button"
+                        onClick={() => {
+                          setRemuxOffsetSecs(Math.floor(currentTime));
+                          setRemuxAudioIdx(tr.audio_idx);
+                        }}
+                        className={`rounded-[4px] px-2 py-1 text-left ${
+                          remuxAudioIdx === tr.audio_idx
+                            ? "bg-brass text-void font-medium"
+                            : "bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {tr.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
               {levels.length > 0 ? (
                 <div className="border-t border-white/[0.08] pt-2">
@@ -1070,19 +1390,19 @@ export function VideoPlayerModal({
                 </div>
               ) : null}
 
-              {audioTracks.length > 1 ? (
+              {hlsAudioTracks.length > 1 ? (
                 <div className="border-t border-white/[0.08] pt-2">
                   <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
                     Audio track
                   </div>
                   <div className="flex flex-col gap-1">
-                    {audioTracks.map((tr) => (
+                    {hlsAudioTracks.map((tr) => (
                       <button
                         key={tr.index}
                         type="button"
-                        onClick={() => handleAudioSelect(tr.index)}
+                        onClick={() => handleHlsAudioSelect(tr.index)}
                         className={`rounded-[4px] px-2 py-1 text-left ${
-                          currentAudio === tr.index
+                          currentHlsAudio === tr.index
                             ? "bg-brass text-void font-medium"
                             : "bg-surface text-ink-muted hover:text-ink"
                         }`}

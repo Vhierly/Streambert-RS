@@ -1,0 +1,472 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+
+use crate::error::{MediaError, Result};
+
+/// Verified standalone Windows x64 FFmpeg binary release URL.
+pub const FFMPEG_STATIC_WIN64_URL: &str =
+    "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64";
+
+const BROWSER_SAFE_AUDIO: &[&str] = &["aac", "mp3", "vorbis", "opus"];
+const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Detected audio track metadata from FFmpeg stream probing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioTrackInfo {
+    pub audio_idx: usize,
+    pub lang: String,
+    pub codec: String,
+    pub channels: String,
+    pub label: String,
+    pub needs_remux: bool,
+}
+
+/// Detected embedded text subtitle track inside MKV/MP4 media.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbeddedSubtitleInfo {
+    pub sub_idx: usize,
+    pub lang: String,
+    pub codec: String,
+    pub label: String,
+}
+
+/// Aggregated media stream probe summary used to decide AAC audio remuxing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MediaProbeResult {
+    pub duration_secs: f64,
+    pub video_codec: String,
+    pub needs_audio_remux: bool,
+    pub needs_video_transcode: bool,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub embedded_subs: Vec<EmbeddedSubtitleInfo>,
+}
+
+/// Availability status of the local FFmpeg engine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FfmpegStatus {
+    pub available: bool,
+    pub executable_path: Option<String>,
+}
+
+/// Searches executable directory, app data `bin/`, `PATH`, and common install folders for FFmpeg.
+pub fn resolve_ffmpeg_path(app_data_dir: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    let managed = app_data_dir.join("bin").join(exe_name);
+    if managed.is_file() {
+        return Some(managed);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    fallback_ffmpeg_paths()
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Returns existing FFmpeg binary path or downloads the standalone static binary on Windows.
+pub async fn ensure_ffmpeg(http: &reqwest::Client, app_data_dir: &Path) -> Result<PathBuf> {
+    if let Some(existing) = resolve_ffmpeg_path(app_data_dir) {
+        return Ok(existing);
+    }
+
+    if !cfg!(target_os = "windows") {
+        return Err(MediaError::Process(
+            "FFmpeg executable was not found on PATH".to_owned(),
+        ));
+    }
+
+    let bin_dir = app_data_dir.join("bin");
+    tokio::fs::create_dir_all(&bin_dir).await?;
+    let target = bin_dir.join("ffmpeg.exe");
+    let temp_target = bin_dir.join("ffmpeg.exe.tmp");
+
+    let mut response = http
+        .get(FFMPEG_STATIC_WIN64_URL)
+        .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|err| MediaError::Network(err.to_string()))?;
+
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(MediaError::HttpStatus { status, body });
+    }
+
+    let mut file = tokio::fs::File::create(&temp_target).await?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| MediaError::Network(err.to_string()))?
+    {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    if target.exists() {
+        let _ = tokio::fs::remove_file(&target).await;
+    }
+    tokio::fs::rename(&temp_target, &target).await?;
+
+    Ok(target)
+}
+
+/// Probes duration, video codec, audio tracks, and embedded text subtitles from `ffmpeg -i` stderr.
+pub async fn probe_media(ffmpeg_bin: &Path, input_url: &str) -> MediaProbeResult {
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-seekable",
+        "1",
+        "-multiple_requests",
+        "1",
+        "-analyzeduration",
+        "5000000",
+        "-probesize",
+        "5000000",
+        "-i",
+        input_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let Ok(output) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
+        return MediaProbeResult::default();
+    };
+    let Ok(output) = output else {
+        return MediaProbeResult::default();
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_ffmpeg_probe_output(&stderr)
+}
+
+/// Parses FFmpeg `-i` stderr output into structured duration, audio track, and subtitle lists.
+pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
+    let mut result = MediaProbeResult::default();
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+
+        if let Some(after) = trimmed.strip_prefix("Duration:") {
+            if let Some(dur_tok) = after.trim_start().split(',').next() {
+                if let Some(secs) = parse_hms_duration(dur_tok.trim()) {
+                    result.duration_secs = secs;
+                }
+            }
+            continue;
+        }
+
+        if !trimmed.starts_with("Stream #0:") {
+            continue;
+        }
+
+        if let Some((_, video_rest)) = trimmed.split_once(": Video:") {
+            let codec_tok = video_rest
+                .trim_start()
+                .split([' ', ','])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            result.video_codec = codec_tok.clone();
+            let lower = video_rest.to_ascii_lowercase();
+            let is_dv =
+                lower.contains("dvhe") || lower.contains("dvh1") || lower.contains("dolby vision");
+            let browser_video = matches!(codec_tok.as_str(), "h264" | "hevc" | "vp9" | "av1");
+            result.needs_video_transcode = is_dv || (!codec_tok.is_empty() && !browser_video);
+            continue;
+        }
+
+        if let Some((prefix, audio_rest)) = trimmed.split_once(": Audio:") {
+            let lang = extract_stream_lang(prefix)
+                .unwrap_or_else(|| format!("Track {}", result.audio_tracks.len() + 1));
+            let clean_rest = audio_rest.trim();
+            let codec = clean_rest
+                .split([' ', ','])
+                .next()
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            let lower = clean_rest.to_ascii_lowercase();
+            let is_multichannel = lower.contains("5.1")
+                || lower.contains("7.1")
+                || lower.contains("6 channels")
+                || lower.contains("8 channels");
+            let channels = if lower.contains("7.1") {
+                "7.1"
+            } else if is_multichannel {
+                "5.1"
+            } else {
+                "Stereo"
+            }
+            .to_owned();
+            let needs_remux = !BROWSER_SAFE_AUDIO.contains(&codec.as_str()) || is_multichannel;
+            if needs_remux {
+                result.needs_audio_remux = true;
+            }
+            let audio_idx = result.audio_tracks.len();
+            let label = format!(
+                "{} ({}{})",
+                lang.to_ascii_uppercase(),
+                codec.to_ascii_uppercase(),
+                if is_multichannel {
+                    format!(" {channels}")
+                } else {
+                    String::new()
+                }
+            );
+            result.audio_tracks.push(AudioTrackInfo {
+                audio_idx,
+                lang,
+                codec,
+                channels,
+                label,
+                needs_remux,
+            });
+            continue;
+        }
+
+        if let Some((prefix, sub_rest)) = trimmed.split_once(": Subtitle:") {
+            let lang = extract_stream_lang(prefix)
+                .unwrap_or_else(|| format!("Sub {}", result.embedded_subs.len() + 1));
+            let codec = sub_rest
+                .trim_start()
+                .split([' ', ','])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if TEXT_SUB_CODECS.contains(&codec.as_str()) {
+                let sub_idx = result.embedded_subs.len();
+                let forced = sub_rest.to_ascii_lowercase().contains("forced");
+                let label = format!(
+                    "Embedded • {}{}",
+                    lang.to_ascii_uppercase(),
+                    if forced { " (Forced)" } else { "" }
+                );
+                result.embedded_subs.push(EmbeddedSubtitleInfo {
+                    sub_idx,
+                    lang,
+                    codec,
+                    label,
+                });
+            }
+        }
+    }
+
+    result
+}
+
+/// Extracts an embedded text subtitle track into WebVTT via FFmpeg.
+pub async fn extract_embedded_subtitle_vtt(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+) -> Result<String> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-seekable",
+        "1",
+        "-multiple_requests",
+        "1",
+        "-i",
+        input_url,
+        "-map",
+        &format!("0:s:{sub_idx}"),
+        "-f",
+        "webvtt",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(SUB_EXTRACT_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| MediaError::Process("Timed out extracting embedded subtitle".to_owned()))??;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(MediaError::Process(if err.is_empty() {
+            "Failed to extract embedded subtitle track".to_owned()
+        } else {
+            err
+        }));
+    }
+
+    let vtt = String::from_utf8_lossy(&output.stdout).into_owned();
+    if vtt.trim().is_empty() {
+        return Err(MediaError::NotFound(
+            "Selected subtitle track produced empty WebVTT output".to_owned(),
+        ));
+    }
+    Ok(vtt)
+}
+
+/// Spawns FFmpeg writing fragmented MP4 with Stereo AAC audio cleanly to `stdout`.
+pub fn spawn_remux_process(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+) -> Result<Child> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+    ];
+    if start_secs.is_finite() && start_secs > 0.5 {
+        args.push("-ss".to_owned());
+        args.push(format!("{start_secs:.3}"));
+    }
+    args.extend([
+        "-seekable".to_owned(),
+        "1".to_owned(),
+        "-multiple_requests".to_owned(),
+        "1".to_owned(),
+        "-i".to_owned(),
+        input_url.to_owned(),
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        format!("0:a:{audio_idx}?"),
+    ]);
+
+    if vtranscode {
+        args.extend([
+            "-c:v".to_owned(),
+            "libx264".to_owned(),
+            "-preset".to_owned(),
+            "ultrafast".to_owned(),
+            "-crf".to_owned(),
+            "23".to_owned(),
+            "-pix_fmt".to_owned(),
+            "yuv420p".to_owned(),
+        ]);
+    } else {
+        args.extend(["-c:v".to_owned(), "copy".to_owned()]);
+    }
+
+    args.extend([
+        "-c:a".to_owned(),
+        "aac".to_owned(),
+        "-ac".to_owned(),
+        "2".to_owned(),
+        "-b:a".to_owned(),
+        "192k".to_owned(),
+        "-avoid_negative_ts".to_owned(),
+        "make_zero".to_owned(),
+        "-movflags".to_owned(),
+        "frag_keyframe+empty_moov+default_base_moof".to_owned(),
+        "-f".to_owned(),
+        "mp4".to_owned(),
+        "pipe:1".to_owned(),
+    ]);
+
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    cmd.spawn()
+        .map_err(|err| MediaError::Process(err.to_string()))
+}
+
+fn configure_hidden_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+fn extract_stream_lang(prefix: &str) -> Option<String> {
+    let start = prefix.rfind('(')?;
+    let end = prefix[start + 1..].find(')')?;
+    let lang = prefix[start + 1..start + 1 + end].trim();
+    if lang.is_empty() {
+        None
+    } else {
+        Some(lang.to_owned())
+    }
+}
+
+fn parse_hms_duration(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+fn fallback_ffmpeg_paths() -> Vec<PathBuf> {
+    if cfg!(target_os = "windows") {
+        let mut paths = vec![
+            PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
+            PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+        ];
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            paths.push(PathBuf::from(profile).join(r"scoop\shims\ffmpeg.exe"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
+        }
+        paths
+    } else if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+        ]
+    } else {
+        vec![
+            PathBuf::from("/usr/bin/ffmpeg"),
+            PathBuf::from("/usr/local/bin/ffmpeg"),
+        ]
+    }
+}

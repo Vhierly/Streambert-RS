@@ -13,21 +13,37 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
+use crate::ffmpeg::{
+    extract_embedded_subtitle_vtt, spawn_remux_process, AudioTrackInfo, EmbeddedSubtitleInfo,
+};
 
 const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "m3u8",
 ];
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const REMUX_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Registered local video asset served on `127.0.0.1` via opaque token.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RegisteredMedia {
     pub token: String,
     pub url: String,
     pub file_name: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub remux_url: Option<String>,
+    #[serde(default)]
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub needs_audio_remux: bool,
+    #[serde(default)]
+    pub needs_video_transcode: bool,
+    #[serde(default)]
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    #[serde(default)]
+    pub embedded_subs: Vec<EmbeddedSubtitleInfo>,
 }
 
 /// Registered in-memory WebVTT track served on `127.0.0.1` via opaque token.
@@ -47,9 +63,11 @@ struct RegisteredTorrentStream {
 
 #[derive(Default)]
 struct ServerRegistry {
+    port: RwLock<u16>,
     media_files: RwLock<HashMap<String, PathBuf>>,
     subtitles: RwLock<HashMap<String, String>>,
     torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
+    ffmpeg_bin: RwLock<Option<PathBuf>>,
 }
 
 /// Ephemeral loopback HTTP/1.1 Range (`206 Partial Content`) server for local media and WebVTT.
@@ -71,6 +89,7 @@ impl LocalMediaServer {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let registry = Arc::new(ServerRegistry::default());
+        *registry.port.write().unwrap_or_else(|e| e.into_inner()) = addr.port();
         let task_registry = Arc::clone(&registry);
 
         let task = tokio::spawn(async move {
@@ -95,6 +114,29 @@ impl LocalMediaServer {
     /// Returns the base origin URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// Configures the host FFmpeg executable path used for live AAC audio remuxing.
+    pub fn set_ffmpeg_bin(&self, path: PathBuf) {
+        *self
+            .registry
+            .ffmpeg_bin
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    /// Returns the currently configured host FFmpeg executable path, if any.
+    pub fn ffmpeg_bin(&self) -> Option<PathBuf> {
+        self.registry
+            .ffmpeg_bin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Resolves the loopback raw stream URL for a registered media or torrent token.
+    pub fn resolve_token_loopback_url(&self, token: &str) -> Option<String> {
+        resolve_source_url_for_token(&self.registry, token)
     }
 
     /// Validates an existing local media file and issues a token URL (`/media/{token}`).
@@ -122,12 +164,20 @@ impl LocalMediaServer {
             .unwrap_or_else(|e| e.into_inner())
             .insert(token.clone(), canonical);
 
+        let url = format!("{}/media/{token}", self.base_url());
+        let remux_url = Some(format!("{}/remux/{token}", self.base_url()));
         Ok(RegisteredMedia {
-            url: format!("{}/media/{token}", self.base_url()),
             token,
+            url,
             file_name,
             mime_type: mime_type.to_owned(),
             size_bytes,
+            remux_url,
+            duration_secs: 0.0,
+            needs_audio_remux: false,
+            needs_video_transcode: false,
+            audio_tracks: Vec::new(),
+            embedded_subs: Vec::new(),
         })
     }
 
@@ -171,10 +221,16 @@ impl LocalMediaServer {
 
         RegisteredMedia {
             url: format!("{}/torrent/{token}", self.base_url()),
+            remux_url: Some(format!("{}/remux/{token}", self.base_url())),
             token,
             file_name,
             mime_type,
             size_bytes,
+            duration_secs: 0.0,
+            needs_audio_remux: false,
+            needs_video_transcode: false,
+            audio_tracks: Vec::new(),
+            embedded_subs: Vec::new(),
         }
     }
 
@@ -239,7 +295,9 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or("/");
+    let (path, query) = raw_target
+        .split_once('?')
+        .map_or((raw_target, ""), |(p, q)| (p, q));
 
     if method == "OPTIONS" {
         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n";
@@ -289,6 +347,21 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
         )
         .await?;
         return Ok(());
+    }
+
+    if let Some(token) = path.strip_prefix("/remux/") {
+        serve_remux(&mut stream, &registry, token, query, method == "HEAD").await?;
+        return Ok(());
+    }
+
+    if let Some(sub_path) = path.strip_prefix("/extract-sub/") {
+        if let Some((token, idx_str)) = sub_path.split_once('/') {
+            if let Ok(sub_idx) = idx_str.trim_end_matches(".vtt").parse::<usize>() {
+                serve_extracted_subtitle(&mut stream, &registry, token, sub_idx, method == "HEAD")
+                    .await?;
+                return Ok(());
+            }
+        }
     }
 
     if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
@@ -465,6 +538,157 @@ async fn serve_subtitle(
         stream.write_all(&body).await?;
     }
     Ok(())
+}
+
+async fn serve_remux(
+    stream: &mut TcpStream,
+    registry: &ServerRegistry,
+    token: &str,
+    query: &str,
+    head_only: bool,
+) -> Result<()> {
+    let Some(ffmpeg_bin) = registry
+        .ffmpeg_bin
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        write_simple_response(stream, 503, "Service Unavailable", b"FFmpeg not configured").await?;
+        return Ok(());
+    };
+
+    let Some(source_url) = resolve_source_url_for_token(registry, token) else {
+        write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
+        return Ok(());
+    };
+
+    if head_only {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let mut start_secs = 0.0_f64;
+    let mut audio_idx = 0_usize;
+    let mut vtranscode = false;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "start" => start_secs = v.parse::<f64>().unwrap_or(0.0).max(0.0),
+                "audio" => audio_idx = v.parse::<usize>().unwrap_or(0),
+                "vtranscode" => vtranscode = v == "1" || v.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+    }
+
+    let mut child =
+        match spawn_remux_process(&ffmpeg_bin, &source_url, start_secs, audio_idx, vtranscode) {
+            Ok(c) => c,
+            Err(err) => {
+                write_simple_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    err.to_string().as_bytes(),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        write_simple_response(stream, 500, "Internal Server Error", b"No FFmpeg stdout").await?;
+        return Ok(());
+    };
+
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes()).await?;
+
+    let mut buf = vec![0u8; REMUX_CHUNK_BYTES];
+    loop {
+        let read = stdout.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        let chunk_header = format!("{read:X}\r\n");
+        if stream.write_all(chunk_header.as_bytes()).await.is_err()
+            || stream.write_all(&buf[..read]).await.is_err()
+            || stream.write_all(b"\r\n").await.is_err()
+        {
+            let _ = child.kill().await;
+            return Ok(());
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = child.wait().await;
+    Ok(())
+}
+
+async fn serve_extracted_subtitle(
+    stream: &mut TcpStream,
+    registry: &ServerRegistry,
+    token: &str,
+    sub_idx: usize,
+    head_only: bool,
+) -> Result<()> {
+    let Some(ffmpeg_bin) = registry
+        .ffmpeg_bin
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        write_simple_response(stream, 503, "Service Unavailable", b"FFmpeg not configured").await?;
+        return Ok(());
+    };
+
+    let Some(source_url) = resolve_source_url_for_token(registry, token) else {
+        write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
+        return Ok(());
+    };
+
+    let vtt = match extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await {
+        Ok(v) => v,
+        Err(err) => {
+            write_simple_response(stream, 404, "Not Found", err.to_string().as_bytes()).await?;
+            return Ok(());
+        }
+    };
+
+    let body = vtt.into_bytes();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(&body).await?;
+    }
+    Ok(())
+}
+
+fn resolve_source_url_for_token(registry: &ServerRegistry, token: &str) -> Option<String> {
+    let port = *registry.port.read().unwrap_or_else(|e| e.into_inner());
+    if port == 0 {
+        return None;
+    }
+    if registry
+        .torrent_streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(token)
+    {
+        return Some(format!("http://127.0.0.1:{port}/torrent/{token}"));
+    }
+    if registry
+        .media_files
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(token)
+    {
+        return Some(format!("http://127.0.0.1:{port}/media/{token}"));
+    }
+    None
 }
 
 async fn stream_file_range<R>(

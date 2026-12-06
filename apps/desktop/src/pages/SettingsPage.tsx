@@ -9,7 +9,7 @@ import type {
   DohProvider,
   DohSettings,
 } from "@/types/catalog";
-import type { ExternalPlayerInfo, StremioAddon } from "@/types/player";
+import type { ExternalPlayerInfo, FfmpegStatus, StremioAddon } from "@/types/player";
 
 interface SettingsPageProps {
   bootstrap: BootstrapStatus | null;
@@ -87,18 +87,22 @@ export function SettingsPage({
   const [addonError, setAddonError] = useState<string | null>(null);
   const [addonPingStatus, setAddonPingStatus] = useState<Record<string, string>>({});
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [ffmpegBusy, setFfmpegBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
     Promise.all([
       api.listStremioAddons().catch(() => []),
       api.detectExternalPlayers().catch(() => []),
-    ]).then(([loadedAddons, players]) => {
+      api.getFfmpegStatus().catch(() => ({ available: false, executable_path: null })),
+    ]).then(([loadedAddons, players, ff]) => {
       if (!active) {
         return;
       }
       setAddons((prev) => (prev.length > 0 ? prev : loadedAddons));
       setExternalPlayers(players);
+      setFfmpegStatus(ff);
     });
     return () => {
       active = false;
@@ -162,6 +166,19 @@ export function SettingsPage({
   async function handleRefreshExternalPlayers() {
     const players = await api.detectExternalPlayers().catch(() => []);
     setExternalPlayers(players);
+  }
+
+  async function handleEnsureFfmpeg() {
+    setFfmpegBusy(true);
+    setAddonError(null);
+    try {
+      const next = await api.ensureFfmpeg();
+      setFfmpegStatus(next);
+    } catch (err) {
+      setAddonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFfmpegBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -554,6 +571,31 @@ export function SettingsPage({
               ))}
             </div>
           )}
+
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
+            <div>
+              <div className="text-[15px] font-medium text-ink">
+                FFmpeg Audio Remux Engine (AC3 / DTS to AAC)
+              </div>
+              <div className="text-[13px] text-ink-muted">
+                {ffmpegStatus?.available
+                  ? `Ready (${ffmpegStatus.executable_path})`
+                  : "Not installed yet (auto-downloads when playing MKV/AC3 streams)"}
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={ffmpegBusy}
+              onClick={() => void handleEnsureFfmpeg()}
+            >
+              {ffmpegBusy
+                ? "Checking..."
+                : ffmpegStatus?.available
+                  ? "Verify FFmpeg"
+                  : "Install FFmpeg"}
+            </Button>
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-4">
             <div>

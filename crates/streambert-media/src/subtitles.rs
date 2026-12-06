@@ -1,4 +1,228 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use streambert_core::discover::MediaKind;
+use tokio::task::JoinSet;
+use url::form_urlencoded;
+
+use crate::error::{MediaError, Result};
+
+/// Default free Stremio-protocol OpenSubtitles v3 endpoint requiring no API key.
+pub const DEFAULT_OPENSUBTITLES_STREMIO_BASE: &str = "https://opensubtitles-v3.strem.io";
+
+const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Online subtitle candidate returned from Stremio subtitle endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OnlineSubtitleItem {
+    pub id: String,
+    pub lang: String,
+    pub lang_label: String,
+    pub url: String,
+    pub source: String,
+}
+
+/// Async client querying free Stremio-compatible subtitle endpoints and converting to WebVTT.
+#[derive(Clone)]
+pub struct SubtitleSearchClient {
+    http: Client,
+    default_base: String,
+}
+
+impl SubtitleSearchClient {
+    /// Creates a [`SubtitleSearchClient`] backed by the shared DoH-aware HTTP client.
+    pub fn new(http: Client) -> Self {
+        Self::with_base(http, DEFAULT_OPENSUBTITLES_STREMIO_BASE)
+    }
+
+    /// Creates a [`SubtitleSearchClient`] with an explicit base URL (for offline `wiremock` tests).
+    pub fn with_base(http: Client, default_base: impl Into<String>) -> Self {
+        Self {
+            http,
+            default_base: default_base.into().trim_end_matches('/').to_owned(),
+        }
+    }
+
+    /// Searches OpenSubtitles v3 and any extra Stremio addon bases for subtitles matching `imdb_id`.
+    pub async fn search(
+        &self,
+        media_kind: MediaKind,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+        extra_addon_bases: &[String],
+    ) -> Vec<OnlineSubtitleItem> {
+        let trimmed_imdb = imdb_id.trim();
+        let valid_imdb = trimmed_imdb
+            .strip_prefix("tt")
+            .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()));
+        if !valid_imdb {
+            return Vec::new();
+        }
+
+        let (stremio_type, video_id) = match media_kind {
+            MediaKind::Movie => ("movie", trimmed_imdb.to_owned()),
+            MediaKind::Tv => (
+                "series",
+                format!(
+                    "{trimmed_imdb}:{}:{}",
+                    season.unwrap_or(1).max(1),
+                    episode.unwrap_or(1).max(1)
+                ),
+            ),
+        };
+        let encoded_id: String = form_urlencoded::byte_serialize(video_id.as_bytes()).collect();
+
+        let mut bases = vec![self.default_base.clone()];
+        for extra in extra_addon_bases {
+            let clean = extra.trim().trim_end_matches('/').to_owned();
+            if (clean.starts_with("https://") || clean.starts_with("http://"))
+                && !bases.contains(&clean)
+            {
+                bases.push(clean);
+            }
+        }
+
+        let mut join_set = JoinSet::new();
+        for base in bases {
+            let client = self.http.clone();
+            let req_url = format!("{base}/subtitles/{stremio_type}/{encoded_id}.json");
+            let source_label = if base == self.default_base {
+                "OpenSubtitles v3".to_owned()
+            } else {
+                base.clone()
+            };
+            join_set.spawn(async move {
+                fetch_subtitles_endpoint(&client, &req_url, &source_label).await
+            });
+        }
+
+        let mut items = Vec::new();
+        let mut seen_urls = HashSet::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(list) = joined {
+                for item in list {
+                    if seen_urls.insert(item.url.clone()) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+
+        items.sort_by_key(|item| subtitle_lang_priority(&item.lang));
+        items
+    }
+
+    /// Downloads an SRT/ASS/VTT subtitle URL and normalizes it to WebVTT.
+    pub async fn fetch_vtt(&self, url: &str) -> Result<String> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            return Err(MediaError::InvalidUrl(
+                "subtitle URL must use http:// or https://".to_owned(),
+            ));
+        }
+        let resp = self
+            .http
+            .get(trimmed)
+            .timeout(SUBTITLE_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| MediaError::Network(err.to_string()))?;
+
+        let status = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(MediaError::HttpStatus { status, body });
+        }
+
+        let raw = resp
+            .text()
+            .await
+            .map_err(|err| MediaError::Parse(err.to_string()))?;
+        Ok(srt_to_vtt(&raw))
+    }
+}
+
+async fn fetch_subtitles_endpoint(
+    http: &Client,
+    url: &str,
+    source_label: &str,
+) -> Vec<OnlineSubtitleItem> {
+    let Ok(resp) = http.get(url).timeout(SUBTITLE_REQUEST_TIMEOUT).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(arr) = json.get("subtitles").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let sub_url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?
+                .to_owned();
+            let raw_lang = entry
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("unk")
+                .trim();
+            let (lang, lang_label) = normalize_subtitle_lang(raw_lang);
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{source_label}:{idx}"));
+            Some(OnlineSubtitleItem {
+                id,
+                lang,
+                lang_label,
+                url: sub_url,
+                source: source_label.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Maps 2/3-letter ISO subtitle language codes into canonical short codes and display names.
+pub fn normalize_subtitle_lang(raw: &str) -> (String, String) {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ind" | "id" => ("id".to_owned(), "Indonesian".to_owned()),
+        "eng" | "en" => ("en".to_owned(), "English".to_owned()),
+        "may" | "msa" | "ms" => ("ms".to_owned(), "Malay".to_owned()),
+        "jpn" | "ja" => ("ja".to_owned(), "Japanese".to_owned()),
+        "kor" | "ko" => ("ko".to_owned(), "Korean".to_owned()),
+        "chi" | "zho" | "zh" | "zh-cn" => ("zh".to_owned(), "Chinese".to_owned()),
+        "spa" | "es" => ("es".to_owned(), "Spanish".to_owned()),
+        "ara" | "ar" => ("ar".to_owned(), "Arabic".to_owned()),
+        "fre" | "fra" | "fr" => ("fr".to_owned(), "French".to_owned()),
+        "ger" | "deu" | "de" => ("de".to_owned(), "German".to_owned()),
+        _ => (lower.clone(), lower.to_ascii_uppercase()),
+    }
+}
+
+fn subtitle_lang_priority(lang: &str) -> u8 {
+    match lang {
+        "id" => 0,
+        "en" => 1,
+        "ms" => 2,
+        "ja" => 3,
+        "ko" => 4,
+        _ => 10,
+    }
+}
 
 /// A single parsed subtitle cue for custom overlay rendering.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

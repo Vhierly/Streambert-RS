@@ -23,6 +23,9 @@ interface StreamSourceModalProps {
   episode?: number;
   isAnime?: boolean;
   imdbId?: string | null;
+  posterPath?: string | null;
+  backdropPath?: string | null;
+  episodeName?: string | null;
   durationHintSecs?: number | null;
   externalPlayers: ExternalPlayerInfo[];
   onPlayStream: (session: PlaybackSession) => void;
@@ -39,6 +42,9 @@ export function StreamSourceModal({
   episode,
   isAnime,
   imdbId,
+  posterPath,
+  backdropPath,
+  episodeName,
   durationHintSecs,
   externalPlayers,
   onPlayStream,
@@ -140,6 +146,9 @@ export function StreamSourceModal({
       episode,
       isAnime,
       imdbId,
+      posterPath,
+      backdropPath,
+      episodeName,
       durationHintSecs,
       referer: stream.headers?.Referer ?? stream.headers?.referer ?? null,
     });
@@ -165,8 +174,17 @@ export function StreamSourceModal({
         episode,
         isAnime,
         imdbId,
-        durationHintSecs,
+        posterPath,
+        backdropPath,
+        episodeName,
+        durationHintSecs: info.duration_secs || durationHintSecs,
         magnetToken: info.token,
+        remuxUrl: info.remux_url ?? null,
+        remuxToken: info.token,
+        needsAudioRemux: info.needs_audio_remux ?? false,
+        needsVideoTranscode: info.needs_video_transcode ?? false,
+        audioTracks: info.audio_tracks ?? [],
+        embeddedSubs: info.embedded_subs ?? [],
       });
     } catch (err) {
       setAddonError(err instanceof Error ? err.message : String(err));
@@ -228,6 +246,9 @@ export function StreamSourceModal({
       episode,
       isAnime,
       imdbId,
+      posterPath,
+      backdropPath,
+      episodeName,
       durationHintSecs,
       referer: directReferer.trim() || null,
     });
@@ -256,7 +277,16 @@ export function StreamSourceModal({
         episode,
         isAnime,
         imdbId,
-        durationHintSecs,
+        posterPath,
+        backdropPath,
+        episodeName,
+        durationHintSecs: registered.duration_secs || durationHintSecs,
+        remuxUrl: registered.remux_url ?? null,
+        remuxToken: registered.token,
+        needsAudioRemux: registered.needs_audio_remux ?? false,
+        needsVideoTranscode: registered.needs_video_transcode ?? false,
+        audioTracks: registered.audio_tracks ?? [],
+        embeddedSubs: registered.embedded_subs ?? [],
       });
     } catch (err) {
       setSourceError(err instanceof Error ? err.message : String(err));
@@ -283,6 +313,9 @@ export function StreamSourceModal({
       episode,
       isAnime,
       imdbId,
+      posterPath,
+      backdropPath,
+      episodeName,
       durationHintSecs,
     });
     event.target.value = "";
@@ -355,7 +388,7 @@ export function StreamSourceModal({
 
             {resolvingMagnetId ? (
               <div className="rounded-[4px] border border-brass/35 bg-brass/10 px-3.5 py-2.5 text-[13px] text-brass">
-                Connecting to P2P swarm and resolving magnet metadata...
+                Connecting to P2P swarm, probing audio codecs, and preparing stream...
               </div>
             ) : null}
 

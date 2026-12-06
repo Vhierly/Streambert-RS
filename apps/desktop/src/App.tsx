@@ -13,6 +13,7 @@ import type {
   HomeTrendingResponse,
   MediaItem,
 } from "@/types/catalog";
+import type { WatchProgress } from "@/types/player";
 
 type BasePage = "home" | "explore" | "settings";
 
@@ -24,6 +25,7 @@ export function App() {
   const [route, setRoute] = useState<AppRoute>({ page: "home" });
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
   const [homeData, setHomeData] = useState<HomeTrendingResponse | null>(null);
+  const [continueWatching, setContinueWatching] = useState<WatchProgress[]>([]);
   const [homeLoading, setHomeLoading] = useState(true);
   const [appError, setAppError] = useState<string | null>(null);
   const [showTokenModal, setShowTokenModal] = useState(false);
@@ -54,9 +56,10 @@ export function App() {
     let active = true;
     async function init() {
       try {
-        const [boot, trending] = await Promise.all([
+        const [boot, trending, history] = await Promise.all([
           api.bootstrap(),
           api.fetchHomeTrending().catch(() => null),
+          api.listWatchProgress().catch(() => []),
         ]);
         if (!active) {
           return;
@@ -65,6 +68,7 @@ export function App() {
         if (trending) {
           setHomeData(trending);
         }
+        setContinueWatching(history);
         if (!boot.has_tmdb_token) {
           setShowTokenModal(true);
         }
@@ -141,6 +145,20 @@ export function App() {
     if (!navigator.userAgent.includes("jsdom")) {
       window.scrollTo?.({ top: 0 });
     }
+  }
+
+  const refreshContinueWatching = useCallback(() => {
+    void api
+      .listWatchProgress()
+      .then((list) => setContinueWatching(list))
+      .catch(() => {});
+  }, []);
+
+  function handleRemoveContinueWatching(key: string) {
+    void api
+      .removeWatchProgress(key)
+      .then((list) => setContinueWatching(list))
+      .catch(() => {});
   }
 
   function handleDohUpdated(nextDoh: DohSettings) {
@@ -247,6 +265,8 @@ export function App() {
           <HomePage
             data={homeData}
             loading={homeLoading}
+            continueWatching={continueWatching}
+            onRemoveContinueWatching={handleRemoveContinueWatching}
             onOpenDetail={handleOpenDetail}
             onOpenExplore={() => setRoute({ page: "explore" })}
           />
@@ -257,7 +277,10 @@ export function App() {
         {route.page === "detail" ? (
           <DetailPage
             item={route.item}
-            onBack={() => setRoute({ page: route.returnPage })}
+            onBack={() => {
+              refreshContinueWatching();
+              setRoute({ page: route.returnPage });
+            }}
             onSelectMedia={handleOpenDetail}
           />
         ) : null}

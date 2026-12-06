@@ -45,12 +45,47 @@ export interface SkipSegment {
   end_secs: number;
 }
 
+export interface AudioTrackInfo {
+  audio_idx: number;
+  lang: string;
+  codec: string;
+  channels: string;
+  label: string;
+  needs_remux: boolean;
+}
+
+export interface EmbeddedSubtitleInfo {
+  sub_idx: number;
+  lang: string;
+  codec: string;
+  label: string;
+}
+
+export interface FfmpegStatus {
+  available: boolean;
+  executable_path: string | null;
+}
+
+export interface OnlineSubtitleItem {
+  id: string;
+  lang: string;
+  lang_label: string;
+  url: string;
+  source: string;
+}
+
 export interface RegisteredMedia {
   token: string;
   url: string;
   file_name: string;
   mime_type: string;
   size_bytes: number;
+  remux_url?: string | null;
+  duration_secs?: number;
+  needs_audio_remux?: boolean;
+  needs_video_transcode?: boolean;
+  audio_tracks?: AudioTrackInfo[];
+  embedded_subs?: EmbeddedSubtitleInfo[];
 }
 
 export type ExternalPlayerKind = "mpv" | "vlc";
@@ -70,6 +105,10 @@ export interface WatchProgress {
   position_secs: number;
   duration_secs: number;
   updated_at: number;
+  title: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  episode_name?: string | null;
 }
 
 export interface SubtitleCue {
@@ -99,15 +138,30 @@ export interface PlaybackSession {
   durationHintSecs?: number | null;
   referer?: string | null;
   magnetToken?: string | null;
+  remuxUrl?: string | null;
+  remuxToken?: string | null;
+  needsAudioRemux?: boolean;
+  needsVideoTranscode?: boolean;
+  audioTracks?: AudioTrackInfo[];
+  embeddedSubs?: EmbeddedSubtitleInfo[];
+  posterPath?: string | null;
+  backdropPath?: string | null;
+  episodeName?: string | null;
 }
 
 export interface MagnetStreamInfo {
   token: string;
   torrent_id: number;
   stream_url: string;
+  remux_url?: string | null;
   file_name: string;
   mime_type: string;
   size_bytes: number;
+  duration_secs?: number;
+  needs_audio_remux?: boolean;
+  needs_video_transcode?: boolean;
+  audio_tracks?: AudioTrackInfo[];
+  embedded_subs?: EmbeddedSubtitleInfo[];
   peers: number;
   download_speed_bps: number;
   downloaded_bytes: number;

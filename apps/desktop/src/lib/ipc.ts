@@ -19,8 +19,10 @@ import type {
   AddonHealthResult,
   ExternalPlayerInfo,
   ExternalPlayerKind,
+  FfmpegStatus,
   MagnetStreamInfo,
   MagnetStreamStatus,
+  OnlineSubtitleItem,
   RegisteredMedia,
   ResolvedStream,
   SkipSegment,
@@ -82,7 +84,38 @@ function createInitialDemoState(): DemoRuntimeState {
       custom_url: "",
     },
     addons: [],
-    watchProgress: {},
+    watchProgress: hasDemoQueryFlag()
+      ? {
+          "movie:693134": {
+            key: "movie:693134",
+            media_kind: "Movie",
+            tmdb_id: 693134,
+            season: null,
+            episode: null,
+            position_secs: 4180,
+            duration_secs: 9960,
+            updated_at: 1_700_000_200,
+            title: "Dune: Part Two",
+            poster_path: "/demo-art/poster-dune.jpg",
+            backdrop_path: "/demo-art/backdrop-dune.jpg",
+            episode_name: null,
+          },
+          "tv:209867:s1e1": {
+            key: "tv:209867:s1e1",
+            media_kind: "Tv",
+            tmdb_id: 209867,
+            season: 1,
+            episode: 1,
+            position_secs: 980,
+            duration_secs: 1440,
+            updated_at: 1_700_000_100,
+            title: "Frieren: Beyond Journey's End",
+            poster_path: "/demo-art/poster-frieren.jpg",
+            backdrop_path: "/demo-art/backdrop-frieren.jpg",
+            episode_name: "The Journey's End",
+          },
+        }
+      : {},
   };
 }
 
@@ -1007,9 +1040,15 @@ export const api = {
       token: "demo-magnet-token",
       torrent_id: 1,
       stream_url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      remux_url: null,
       file_name: "Demo.P2P.1080p.mp4",
       mime_type: "video/mp4",
       size_bytes: 158_000_000,
+      duration_secs: 596,
+      needs_audio_remux: false,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
       peers: 12,
       download_speed_bps: 2_600_000,
       downloaded_bytes: 8_400_000,
@@ -1039,6 +1078,81 @@ export const api = {
     }
   },
 
+  async getFfmpegStatus(): Promise<FfmpegStatus> {
+    if (!isDemoMode()) {
+      return invoke<FfmpegStatus>("get_ffmpeg_status", {});
+    }
+    return { available: false, executable_path: null };
+  },
+
+  async ensureFfmpeg(): Promise<FfmpegStatus> {
+    if (!isDemoMode()) {
+      return invoke<FfmpegStatus>("ensure_ffmpeg", {});
+    }
+    return { available: true, executable_path: "ffmpeg (demo)" };
+  },
+
+  async searchOnlineSubtitles(
+    mediaKind: MediaKind,
+    imdbId: string,
+    season?: number,
+    episode?: number,
+  ): Promise<OnlineSubtitleItem[]> {
+    if (!isDemoMode()) {
+      return invoke<OnlineSubtitleItem[]>("search_online_subtitles", {
+        mediaKind,
+        imdbId,
+        season: season ?? null,
+        episode: episode ?? null,
+      });
+    }
+    return [
+      {
+        id: "demo-sub-id",
+        lang: "id",
+        lang_label: "Indonesian",
+        url: "https://subs.example.invalid/id.srt",
+        source: "OpenSubtitles v3",
+      },
+      {
+        id: "demo-sub-en",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/en.srt",
+        source: "OpenSubtitles v3",
+      },
+    ];
+  },
+
+  async fetchSubtitleVtt(url: string): Promise<string> {
+    if (!isDemoMode()) {
+      return invoke<string>("fetch_subtitle_vtt", { url });
+    }
+    return "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nDemo subtitle line\n";
+  },
+
+  async extractEmbeddedSubtitle(token: string, subIdx: number): Promise<string> {
+    if (!isDemoMode()) {
+      return invoke<string>("extract_embedded_subtitle", { token, subIdx });
+    }
+    return "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nEmbedded demo subtitle\n";
+  },
+
+  async listWatchProgress(): Promise<WatchProgress[]> {
+    if (!isDemoMode()) {
+      return invoke<WatchProgress[]>("list_watch_progress", {});
+    }
+    return Object.values(demoState.watchProgress).sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async removeWatchProgress(key: string): Promise<WatchProgress[]> {
+    if (!isDemoMode()) {
+      return invoke<WatchProgress[]>("remove_watch_progress", { key });
+    }
+    delete demoState.watchProgress[key];
+    return Object.values(demoState.watchProgress).sort((a, b) => b.updated_at - a.updated_at);
+  },
+
   async saveWatchProgress(
     mediaKind: MediaKind,
     tmdbId: number,
@@ -1046,6 +1160,12 @@ export const api = {
     episode: number | undefined,
     positionSecs: number,
     durationSecs: number,
+    meta?: {
+      title?: string;
+      posterPath?: string | null;
+      backdropPath?: string | null;
+      episodeName?: string | null;
+    },
   ): Promise<WatchProgress> {
     if (!isDemoMode()) {
       return invoke<WatchProgress>("save_watch_progress", {
@@ -1055,6 +1175,10 @@ export const api = {
         episode: episode ?? null,
         positionSecs,
         durationSecs,
+        title: meta?.title ?? null,
+        posterPath: meta?.posterPath ?? null,
+        backdropPath: meta?.backdropPath ?? null,
+        episodeName: meta?.episodeName ?? null,
       });
     }
     const key =
@@ -1070,6 +1194,10 @@ export const api = {
       position_secs: positionSecs,
       duration_secs: durationSecs,
       updated_at: Math.floor(Date.now() / 1000),
+      title: meta?.title ?? "",
+      poster_path: meta?.posterPath ?? null,
+      backdrop_path: meta?.backdropPath ?? null,
+      episode_name: meta?.episodeName ?? null,
     };
     demoState.watchProgress[key] = entry;
     return entry;

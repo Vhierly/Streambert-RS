@@ -12,6 +12,7 @@ use tokio::sync::OnceCell;
 use url::{form_urlencoded, Url};
 
 use crate::error::{MediaError, Result};
+use crate::ffmpeg::{probe_media, AudioTrackInfo, EmbeddedSubtitleInfo};
 use crate::server::{mime_for_media_path, LocalMediaServer};
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
@@ -37,9 +38,15 @@ pub struct MagnetStreamInfo {
     pub token: String,
     pub torrent_id: usize,
     pub stream_url: String,
+    pub remux_url: Option<String>,
     pub file_name: String,
     pub mime_type: String,
     pub size_bytes: u64,
+    pub duration_secs: f64,
+    pub needs_audio_remux: bool,
+    pub needs_video_transcode: bool,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub embedded_subs: Vec<EmbeddedSubtitleInfo>,
     pub peers: u32,
     pub download_speed_bps: u64,
     pub downloaded_bytes: u64,
@@ -193,6 +200,15 @@ impl MagnetStreamer {
             size_bytes,
         );
 
+        let probe = if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
+            probe_media(&ffmpeg_bin, &reg.url).await
+        } else {
+            Default::default()
+        };
+        let is_mkv = file_name.to_ascii_lowercase().ends_with(".mkv");
+        let needs_audio_remux =
+            probe.needs_audio_remux || (is_mkv && probe.audio_tracks.is_empty());
+
         let stats_snap = read_stats_snapshot(&handle, file_id, size_bytes);
         self.active
             .lock()
@@ -212,9 +228,15 @@ impl MagnetStreamer {
             token: reg.token,
             torrent_id,
             stream_url: reg.url,
+            remux_url: reg.remux_url,
             file_name,
             mime_type,
             size_bytes,
+            duration_secs: probe.duration_secs,
+            needs_audio_remux,
+            needs_video_transcode: probe.needs_video_transcode,
+            audio_tracks: probe.audio_tracks,
+            embedded_subs: probe.embedded_subs,
             peers: stats_snap.0,
             download_speed_bps: stats_snap.1,
             downloaded_bytes: stats_snap.2,

@@ -26,8 +26,13 @@ use streambert_media::external::{
     detect_external_players as detect_host_players,
     launch_external_player as spawn_external_player, ExternalPlayerInfo, ExternalPlayerKind,
 };
+use streambert_media::ffmpeg::{
+    ensure_ffmpeg as download_or_resolve_ffmpeg, extract_embedded_subtitle_vtt, probe_media,
+    resolve_ffmpeg_path, FfmpegStatus,
+};
 use streambert_media::progress::{
-    get_watch_progress as read_watch_progress, progress_key,
+    get_watch_progress as read_watch_progress, list_watch_progress as read_all_watch_progress,
+    progress_key, remove_watch_progress as delete_watch_progress,
     save_watch_progress as write_watch_progress, WatchProgress,
 };
 use streambert_media::server::{LocalMediaServer, RegisteredMedia};
@@ -36,7 +41,7 @@ use streambert_media::stremio::{
     load_addons, remove_addon, toggle_addon, upsert_addon, AddonHealthResult, ResolvedStream,
     StremioAddon, StremioClient,
 };
-use streambert_media::subtitles::srt_to_vtt;
+use streambert_media::subtitles::{srt_to_vtt, OnlineSubtitleItem, SubtitleSearchClient};
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus, MagnetStreamer};
 use tokio::sync::OnceCell;
 
@@ -116,8 +121,10 @@ pub struct AppState {
     anilist: RwLock<AniListClient>,
     stremio: RwLock<StremioClient>,
     skip: RwLock<SkipClient>,
+    subtitles: RwLock<SubtitleSearchClient>,
     media_server: OnceCell<Arc<LocalMediaServer>>,
     magnet_streamer: Arc<MagnetStreamer>,
+    data_dir: PathBuf,
     tmdb_base_url: String,
     anilist_url: String,
     probe_url: String,
@@ -165,6 +172,7 @@ impl AppState {
         let anilist_client = AniListClient::new(http.clone(), anilist_url.clone());
         let stremio_client = StremioClient::new(http.clone());
         let skip_client = SkipClient::new(http.clone());
+        let subtitle_client = SubtitleSearchClient::new(http.clone());
 
         Ok(Self {
             storage,
@@ -174,8 +182,10 @@ impl AppState {
             anilist: RwLock::new(anilist_client),
             stremio: RwLock::new(stremio_client),
             skip: RwLock::new(skip_client),
+            subtitles: RwLock::new(subtitle_client),
             media_server: OnceCell::new(),
             magnet_streamer: Arc::new(MagnetStreamer::new()),
+            data_dir: std::env::temp_dir().join("streambert-rs-app"),
             tmdb_base_url,
             anilist_url,
             probe_url,
@@ -186,13 +196,15 @@ impl AppState {
     pub fn for_app_data_dir(dir: &Path) -> Result<Self> {
         let storage = Storage::open(dir.join("streambert.db"))?;
         let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
-        Self::new(
+        let mut state = Self::new(
             storage,
             secrets,
             DEFAULT_TMDB_BASE,
             DEFAULT_ANILIST_URL,
             DEFAULT_PROBE_URL,
-        )
+        )?;
+        state.data_dir = dir.to_path_buf();
+        Ok(state)
     }
 
     /// Returns bootstrap metadata without exposing any stored credentials.
@@ -277,6 +289,8 @@ impl AppState {
         *self.stremio.write().unwrap_or_else(|e| e.into_inner()) =
             StremioClient::new(new_http.clone());
         *self.skip.write().unwrap_or_else(|e| e.into_inner()) = SkipClient::new(new_http.clone());
+        *self.subtitles.write().unwrap_or_else(|e| e.into_inner()) =
+            SubtitleSearchClient::new(new_http.clone());
 
         let language = read_tmdb_language(&self.storage)?;
         let rebuilt_tmdb =
@@ -583,7 +597,18 @@ impl AppState {
         file_path: &str,
     ) -> std::result::Result<RegisteredMedia, MediaError> {
         let server = self.ensure_media_server().await?;
-        server.register_media_file(&PathBuf::from(file_path))
+        let mut reg = server.register_media_file(&PathBuf::from(file_path))?;
+        if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
+            let probe = probe_media(&ffmpeg_bin, &reg.url).await;
+            let is_mkv = reg.file_name.to_ascii_lowercase().ends_with(".mkv");
+            reg.duration_secs = probe.duration_secs;
+            reg.needs_audio_remux =
+                probe.needs_audio_remux || (is_mkv && probe.audio_tracks.is_empty());
+            reg.needs_video_transcode = probe.needs_video_transcode;
+            reg.audio_tracks = probe.audio_tracks;
+            reg.embedded_subs = probe.embedded_subs;
+        }
+        Ok(reg)
     }
 
     /// Starts sequential P2P streaming for a magnet URI and returns its loopback HTTP URL.
@@ -593,6 +618,9 @@ impl AppState {
         file_idx: Option<usize>,
     ) -> std::result::Result<MagnetStreamInfo, MediaError> {
         let server = self.ensure_media_server().await?;
+        if server.ffmpeg_bin().is_none() {
+            let _ = self.ensure_ffmpeg().await;
+        }
         self.magnet_streamer
             .start_stream(magnet_uri, file_idx, server)
             .await
@@ -610,6 +638,82 @@ impl AppState {
     pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
         let server = self.media_server.get().map(|arc| arc.as_ref());
         self.magnet_streamer.stop_stream(token, server).await
+    }
+
+    /// Checks whether FFmpeg is currently available on the host or inside app storage.
+    pub fn get_ffmpeg_status(&self) -> FfmpegStatus {
+        let path = resolve_ffmpeg_path(&self.data_dir);
+        FfmpegStatus {
+            available: path.is_some(),
+            executable_path: path.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Resolves or downloads the standalone FFmpeg binary and attaches it to the media server.
+    pub async fn ensure_ffmpeg(&self) -> std::result::Result<FfmpegStatus, MediaError> {
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let bin = download_or_resolve_ffmpeg(&http, &self.data_dir).await?;
+        if let Some(server) = self.media_server.get() {
+            server.set_ffmpeg_bin(bin.clone());
+        }
+        Ok(FfmpegStatus {
+            available: true,
+            executable_path: Some(bin.to_string_lossy().into_owned()),
+        })
+    }
+
+    /// Searches free OpenSubtitles v3 and enabled Stremio addon subtitle endpoints.
+    pub async fn search_online_subtitles(
+        &self,
+        media_kind: MediaKind,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Vec<OnlineSubtitleItem> {
+        let extra_bases: Vec<String> = load_addons(&self.storage)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.base_url)
+            .collect();
+        let client = self
+            .subtitles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        client
+            .search(media_kind, imdb_id, season, episode, &extra_bases)
+            .await
+    }
+
+    /// Downloads an online subtitle URL and converts SRT/ASS to WebVTT.
+    pub async fn fetch_subtitle_vtt(&self, url: &str) -> std::result::Result<String, MediaError> {
+        let client = self
+            .subtitles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        client.fetch_vtt(url).await
+    }
+
+    /// Extracts an embedded subtitle track from an active registered media or torrent token.
+    pub async fn extract_embedded_subtitle(
+        &self,
+        token: &str,
+        sub_idx: usize,
+    ) -> std::result::Result<String, MediaError> {
+        let server = self.ensure_media_server().await?;
+        let Some(ffmpeg_bin) = server.ffmpeg_bin() else {
+            return Err(MediaError::Process(
+                "FFmpeg executable not found".to_owned(),
+            ));
+        };
+        let Some(source_url) = server.resolve_token_loopback_url(token) else {
+            return Err(MediaError::NotFound(format!(
+                "media stream token not found: {token}"
+            )));
+        };
+        extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
     }
 
     /// Converts SRT/ASS/VTT subtitle text into WebVTT.
@@ -634,6 +738,19 @@ impl AppState {
         spawn_external_player(kind, target, start_secs, title, referer)
     }
 
+    /// Lists all saved watch progress entries ordered most-recent first.
+    pub fn list_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        read_all_watch_progress(&self.storage)
+    }
+
+    /// Removes a watch progress entry by canonical key.
+    pub fn remove_watch_progress(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        delete_watch_progress(&self.storage, key)
+    }
+
     /// Reads saved watch progress for a movie or episode.
     pub fn get_watch_progress(
         &self,
@@ -646,7 +763,8 @@ impl AppState {
         read_watch_progress(&self.storage, &key)
     }
 
-    /// Persists watch progress for resuming playback.
+    /// Persists watch progress and rich card metadata for Continue Watching.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_watch_progress(
         &self,
         media_kind: MediaKind,
@@ -655,6 +773,10 @@ impl AppState {
         episode: Option<u32>,
         position_secs: f64,
         duration_secs: f64,
+        title: Option<String>,
+        poster_path: Option<String>,
+        backdrop_path: Option<String>,
+        episode_name: Option<String>,
     ) -> std::result::Result<WatchProgress, MediaError> {
         let entry = WatchProgress {
             key: progress_key(media_kind, tmdb_id, season, episode),
@@ -665,13 +787,23 @@ impl AppState {
             position_secs,
             duration_secs,
             updated_at: Utc::now().timestamp(),
+            title: title.unwrap_or_default(),
+            poster_path,
+            backdrop_path,
+            episode_name,
         };
         write_watch_progress(&self.storage, entry)
     }
 
     async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {
         self.media_server
-            .get_or_try_init(|| async { LocalMediaServer::start().await.map(Arc::new) })
+            .get_or_try_init(|| async {
+                let server = LocalMediaServer::start().await?;
+                if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+                    server.set_ffmpeg_bin(ffmpeg_bin);
+                }
+                Ok::<_, MediaError>(Arc::new(server))
+            })
             .await
     }
 

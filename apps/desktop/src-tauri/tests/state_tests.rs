@@ -484,13 +484,29 @@ async fn test_media_player_state_addons_local_server_and_progress() {
     assert_eq!(resp.text().await.unwrap(), "0123456789");
 
     state
-        .save_watch_progress(MediaKind::Movie, 693134, None, None, 315.0, 9960.0)
+        .save_watch_progress(
+            MediaKind::Movie,
+            693134,
+            None,
+            None,
+            315.0,
+            9960.0,
+            Some("Dune: Part Two".to_owned()),
+            Some("/dune.jpg".to_owned()),
+            Some("/dune-bg.jpg".to_owned()),
+            None,
+        )
         .unwrap();
     let loaded = state
         .get_watch_progress(MediaKind::Movie, 693134, None, None)
         .unwrap()
         .unwrap();
     assert!((loaded.position_secs - 315.0).abs() < 0.01);
+    assert_eq!(state.list_watch_progress().unwrap().len(), 1);
+    assert!(state
+        .remove_watch_progress("movie:693134")
+        .unwrap()
+        .is_empty());
 
     assert!(
         !state
