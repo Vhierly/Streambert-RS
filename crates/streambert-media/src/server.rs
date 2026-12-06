@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
-    extract_embedded_subtitle_vtt, spawn_remux_process, AudioTrackInfo, EmbeddedSubtitleInfo,
+    spawn_remux_process, spawn_subtitle_extract_process, AudioTrackInfo, EmbeddedSubtitleInfo,
 };
 
 const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &[
@@ -357,8 +357,15 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
     if let Some(sub_path) = path.strip_prefix("/extract-sub/") {
         if let Some((token, idx_str)) = sub_path.split_once('/') {
             if let Ok(sub_idx) = idx_str.trim_end_matches(".vtt").parse::<usize>() {
-                serve_extracted_subtitle(&mut stream, &registry, token, sub_idx, method == "HEAD")
-                    .await?;
+                serve_extracted_subtitle(
+                    &mut stream,
+                    &registry,
+                    token,
+                    sub_idx,
+                    query,
+                    method == "HEAD",
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -557,7 +564,7 @@ async fn serve_remux(
         return Ok(());
     };
 
-    let Some(source_url) = resolve_source_url_for_token(registry, token) else {
+    let Some(source_url) = resolve_ffmpeg_input_for_token(registry, token) else {
         write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
         return Ok(());
     };
@@ -630,6 +637,7 @@ async fn serve_extracted_subtitle(
     registry: &ServerRegistry,
     token: &str,
     sub_idx: usize,
+    query: &str,
     head_only: bool,
 ) -> Result<()> {
     let Some(ffmpeg_bin) = registry
@@ -642,29 +650,77 @@ async fn serve_extracted_subtitle(
         return Ok(());
     };
 
-    let Some(source_url) = resolve_source_url_for_token(registry, token) else {
+    let Some(source_input) = resolve_ffmpeg_input_for_token(registry, token) else {
         write_simple_response(stream, 404, "Not Found", b"Stream token not found").await?;
         return Ok(());
     };
 
-    let vtt = match extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await {
-        Ok(v) => v,
-        Err(err) => {
-            write_simple_response(stream, 404, "Not Found", err.to_string().as_bytes()).await?;
-            return Ok(());
+    if head_only {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let mut start_secs = 0.0_f64;
+    for pair in query.split('&') {
+        if let Some(("start", v)) = pair.split_once('=') {
+            start_secs = v.parse::<f64>().unwrap_or(0.0).max(0.0);
         }
+    }
+
+    let mut child =
+        match spawn_subtitle_extract_process(&ffmpeg_bin, &source_input, sub_idx, start_secs) {
+            Ok(c) => c,
+            Err(err) => {
+                write_simple_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    err.to_string().as_bytes(),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        write_simple_response(stream, 500, "Internal Server Error", b"No FFmpeg stdout").await?;
+        return Ok(());
     };
 
-    let body = vtt.into_bytes();
-    let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     stream.write_all(headers.as_bytes()).await?;
-    if !head_only {
-        stream.write_all(&body).await?;
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let read = stdout.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        let chunk_header = format!("{read:X}\r\n");
+        if stream.write_all(chunk_header.as_bytes()).await.is_err()
+            || stream.write_all(&buf[..read]).await.is_err()
+            || stream.write_all(b"\r\n").await.is_err()
+        {
+            let _ = child.kill().await;
+            return Ok(());
+        }
     }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = child.wait().await;
     Ok(())
+}
+
+fn resolve_ffmpeg_input_for_token(registry: &ServerRegistry, token: &str) -> Option<String> {
+    if let Some(path) = registry
+        .media_files
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+    {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    resolve_source_url_for_token(registry, token)
 }
 
 fn resolve_source_url_for_token(registry: &ServerRegistry, token: &str) -> Option<String> {

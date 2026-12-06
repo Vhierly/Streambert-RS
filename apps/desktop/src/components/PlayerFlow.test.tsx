@@ -439,6 +439,8 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
       );
 
       const playerDialog = screen.getByRole("dialog", { name: /Playing Dune: Part Two/i });
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(document.documentElement.style.overflow).toBe("hidden");
       fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
       const idBtn = await within(playerDialog).findByRole("button", { name: /Indonesian/i });
       fireEvent.click(idBtn);

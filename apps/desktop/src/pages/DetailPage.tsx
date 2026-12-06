@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Film, Play, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, Film, Play, Search, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
 import { VideoPlayerModal } from "@/components/VideoPlayerModal";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/ipc";
 import {
   resolveMediaImageUrl,
@@ -595,61 +594,6 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
           </div>
         ) : null}
 
-        {anilistSeasons.length > 0 ? (
-          <section
-            aria-label="AniList season guide"
-            className="flex flex-col gap-4 border-t border-white/[0.08] pt-8"
-          >
-            <div className="flex items-center justify-between gap-4">
-              <h2 className="font-display text-[20px] font-semibold text-ink">
-                AniList Season Guide
-              </h2>
-              <span className="text-[12px] text-ink-muted tabular-nums">
-                {anilistSeasons.length} {anilistSeasons.length === 1 ? "arc" : "arcs"}
-              </span>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {anilistSeasons.map((season) => {
-                const matchedTmdb = seasons.find((s) => s.number === season.season_num);
-                const isActive = matchedTmdb?.number === selectedSeason;
-                return (
-                  <button
-                    key={season.id}
-                    type="button"
-                    disabled={!matchedTmdb}
-                    onClick={() => {
-                      if (matchedTmdb) {
-                        selectSeason(matchedTmdb.number);
-                        episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" });
-                      }
-                    }}
-                    className={`flex flex-col justify-between gap-2 rounded-[6px] border p-3.5 text-left transition-colors ${
-                      isActive
-                        ? "border-brass/60 bg-brass/10"
-                        : "border-white/[0.08] bg-surface/50 hover:border-white/20 hover:bg-surface"
-                    } disabled:cursor-default disabled:opacity-80`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="rounded-[4px] bg-white/[0.07] px-2 py-0.5 text-[11px] font-semibold text-brass tabular-nums">
-                        S{season.season_num}
-                      </span>
-                      <span className="text-[12px] text-ink-muted tabular-nums">
-                        {season.year < 9999 ? season.year : ""}
-                      </span>
-                    </div>
-                    <div className="line-clamp-2 text-[14px] font-medium text-ink">
-                      {season.title}
-                    </div>
-                    <div className="text-[12px] text-ink-muted tabular-nums">
-                      {season.episodes ? `${season.episodes} episodes` : "Series entry"}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        ) : null}
-
         {mediaKind === "Tv" && seasons.length > 0 ? (
           <section
             ref={episodesSectionRef}
@@ -657,52 +601,41 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             className="flex flex-col gap-5 border-t border-white/[0.08] pt-8"
           >
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-baseline gap-3">
-                <h2 className="font-display text-[20px] font-semibold text-ink">Episodes</h2>
-                {allSeasonEpisodes.length > 0 ? (
-                  <span className="text-[13px] text-ink-muted tabular-nums">
-                    {allSeasonEpisodes.length}{" "}
-                    {allSeasonEpisodes.length === 1 ? "episode" : "episodes"}
-                  </span>
-                ) : null}
+              <div>
+                <h2 className="font-display text-[22px] font-bold text-ink">Episodes</h2>
+                <p className="text-[13px] text-ink-muted tabular-nums">
+                  {seasons.find((s) => s.number === selectedSeason)?.label ??
+                    `Season ${selectedSeason}`}
+                  {allSeasonEpisodes.length > 0
+                    ? ` • ${allSeasonEpisodes.length} ${
+                        allSeasonEpisodes.length === 1 ? "episode" : "episodes"
+                      }`
+                    : ""}
+                </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                {seasons.length > 6 ? (
-                  <select
-                    aria-label="Jump to season"
-                    value={selectedSeason}
-                    onChange={(e) => selectSeason(Number(e.target.value))}
-                    className="h-9 rounded-[4px] border border-white/15 bg-surface px-3 text-[13px] text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
-                  >
-                    {seasons.map((season) => (
-                      <option key={season.number} value={season.number}>
-                        {season.label}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-
-                <Tabs
-                  value={String(selectedSeason)}
-                  onValueChange={(val) => selectSeason(Number(val))}
+              <div className="relative">
+                <select
+                  aria-label="Select season"
+                  value={selectedSeason}
+                  onChange={(e) => selectSeason(Number(e.target.value))}
+                  className="h-10 appearance-none rounded-[4px] border border-white/20 bg-surface pr-10 pl-4 text-[14px] font-semibold text-ink transition-colors hover:border-white/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
                 >
-                  <TabsList variant="segmented" aria-label="TV seasons">
-                    {seasons.map((season) => (
-                      <TabsTrigger
-                        key={season.number}
-                        value={String(season.number)}
-                        variant="segmented"
-                      >
-                        {season.label}
-                      </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
+                  {seasons.map((season) => (
+                    <option key={season.number} value={season.number}>
+                      {season.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  size={16}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-ink-muted"
+                />
               </div>
             </div>
 
-            {allSeasonEpisodes.length > 6 ? (
+            {allSeasonEpisodes.length > 12 ? (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="relative w-full sm:max-w-xs">
                   <Search
@@ -770,7 +703,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
             ) : visibleEpisodes.length === 0 ? (
               <p className="text-[14px] text-ink-muted">No episodes match your filter.</p>
             ) : (
-              <div className="divide-y divide-white/[0.06] overflow-hidden rounded-[8px] border border-white/[0.08] bg-surface/40">
+              <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
                 {visibleEpisodes.map((ep) => {
                   const stillUrl = resolveMediaImageUrl(ep.still_path, "w500");
                   const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
@@ -787,16 +720,18 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                   const epCode = String(ep.episode_number).padStart(2, "0");
 
                   return (
-                    <article
+                    <button
                       key={ep.id}
-                      className="group grid items-center gap-4 p-3.5 transition-colors hover:bg-white/[0.03] sm:grid-cols-[192px_1fr_auto]"
+                      type="button"
+                      aria-label={`Play episode ${ep.episode_number}: ${ep.name}`}
+                      onClick={() => openWatchPicker(ep)}
+                      className="group grid w-full grid-cols-[28px_136px_1fr] items-center gap-4 px-2 py-5 text-left transition-colors hover:bg-white/[0.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass sm:grid-cols-[44px_196px_1fr] sm:gap-5 sm:px-4"
                     >
-                      <button
-                        type="button"
-                        aria-label={`Play episode ${ep.episode_number}: ${ep.name}`}
-                        onClick={() => openWatchPicker(ep)}
-                        className="relative aspect-video w-full overflow-hidden rounded-[4px] border border-white/10 bg-elevated text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass sm:w-[192px]"
-                      >
+                      <span className="text-center font-display text-[20px] font-semibold text-ink-muted tabular-nums transition-colors group-hover:text-ink sm:text-[24px]">
+                        {ep.episode_number}
+                      </span>
+
+                      <div className="relative aspect-video w-full overflow-hidden rounded-[4px] bg-surface">
                         {stillUrl ? (
                           <img
                             src={stillUrl}
@@ -808,59 +743,98 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                             EP {epCode}
                           </div>
                         )}
-                        <div className="absolute inset-0 flex items-center justify-center bg-void/40 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                          <span className="grid h-9 w-9 place-items-center rounded-full bg-brass text-void shadow-md">
-                            <Play size={14} aria-hidden="true" />
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                          <span className="grid h-10 w-10 place-items-center rounded-full border border-white/85 bg-black/60 text-white shadow-lg">
+                            <Play size={16} aria-hidden="true" />
                           </span>
                         </div>
-                        <span className="pointer-events-none absolute bottom-2 left-2 rounded-[3px] bg-void/85 px-1.5 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
-                          E{epCode}
-                        </span>
                         {pct > 0 ? (
-                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/20">
+                          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-white/25">
                             <div className="h-full bg-brass" style={{ width: `${pct}%` }} />
                           </div>
                         ) : null}
-                      </button>
+                      </div>
 
-                      <div className="min-w-0 space-y-1">
+                      <div className="min-w-0 space-y-1.5">
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
-                          <h3 className="font-display text-[15px] font-semibold text-ink">
-                            <span className="mr-2 text-brass tabular-nums">
-                              {ep.episode_number}.
-                            </span>
+                          <h3 className="truncate font-display text-[15px] font-semibold text-ink sm:text-[16px]">
                             {ep.name}
                           </h3>
-                          <div className="flex items-center gap-3 text-[12px] text-ink-muted tabular-nums">
-                            {ep.runtime ? <span>{ep.runtime} min</span> : null}
-                            {ep.air_date ? <span>{ep.air_date}</span> : null}
-                            {pct > 0 ? <span className="text-brass">{pct}% watched</span> : null}
+                          <div className="flex shrink-0 items-center gap-3 text-[13px] text-ink-muted tabular-nums">
+                            {pct > 0 ? (
+                              <span className="font-medium text-brass">
+                                {epProgress.position_secs > 10 ? `Resume • ${pct}%` : `${pct}%`}
+                              </span>
+                            ) : null}
+                            {ep.runtime ? <span>{ep.runtime}m</span> : ep.air_date ? <span>{ep.air_date}</span> : null}
                           </div>
                         </div>
                         {ep.overview ? (
-                          <p className="line-clamp-2 max-w-[66ch] text-[13px] leading-relaxed text-ink-muted">
+                          <p className="line-clamp-2 max-w-[70ch] text-[13.5px] leading-relaxed text-ink-muted">
                             {ep.overview}
                           </p>
                         ) : null}
                       </div>
-
-                      <div className="flex justify-end">
-                        <Button
-                          variant={epProgress && epProgress.position_secs > 10 ? "primary" : "secondary"}
-                          size="sm"
-                          onClick={() => openWatchPicker(ep)}
-                        >
-                          <Play size={13} aria-hidden="true" />
-                          <span>
-                            {epProgress && epProgress.position_secs > 10 ? "Resume" : "Watch"}
-                          </span>
-                        </Button>
-                      </div>
-                    </article>
+                    </button>
                   );
                 })}
               </div>
             )}
+          </section>
+        ) : null}
+
+        {anilistSeasons.length > 0 ? (
+          <section
+            aria-label="AniList season guide"
+            className="flex flex-col gap-4 border-t border-white/[0.08] pt-8"
+          >
+            <div className="flex items-center justify-between gap-4">
+              <h2 className="font-display text-[20px] font-semibold text-ink">
+                AniList Season Guide
+              </h2>
+              <span className="text-[12px] text-ink-muted tabular-nums">
+                {anilistSeasons.length} {anilistSeasons.length === 1 ? "arc" : "arcs"}
+              </span>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {anilistSeasons.map((season) => {
+                const matchedTmdb = seasons.find((s) => s.number === season.season_num);
+                const isActive = matchedTmdb?.number === selectedSeason;
+                return (
+                  <button
+                    key={season.id}
+                    type="button"
+                    disabled={!matchedTmdb}
+                    onClick={() => {
+                      if (matchedTmdb) {
+                        selectSeason(matchedTmdb.number);
+                        episodesSectionRef.current?.scrollIntoView?.({ behavior: "smooth" });
+                      }
+                    }}
+                    className={`flex flex-col justify-between gap-2 rounded-[6px] border p-3.5 text-left transition-colors ${
+                      isActive
+                        ? "border-brass/60 bg-brass/10"
+                        : "border-white/[0.08] bg-surface/50 hover:border-white/20 hover:bg-surface"
+                    } disabled:cursor-default disabled:opacity-80`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="rounded-[4px] bg-white/[0.07] px-2 py-0.5 text-[11px] font-semibold text-brass tabular-nums">
+                        S{season.season_num}
+                      </span>
+                      <span className="text-[12px] text-ink-muted tabular-nums">
+                        {season.year < 9999 ? season.year : ""}
+                      </span>
+                    </div>
+                    <div className="line-clamp-2 text-[14px] font-medium text-ink">
+                      {season.title}
+                    </div>
+                    <div className="text-[12px] text-ink-muted tabular-nums">
+                      {season.episodes ? `${season.episodes} episodes` : "Series entry"}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </section>
         ) : null}
 

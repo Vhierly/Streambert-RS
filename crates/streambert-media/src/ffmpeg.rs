@@ -15,7 +15,7 @@ pub const FFMPEG_STATIC_WIN64_URL: &str =
 const BROWSER_SAFE_AUDIO: &[&str] = &["aac", "mp3", "vorbis", "opus"];
 const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
+const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Detected audio track metadata from FFmpeg stream probing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,6 +183,7 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
 
     let mut result = MediaProbeResult::default();
     let mut last_stream: Option<LastStream> = None;
+    let mut total_sub_streams: usize = 0;
 
     for line in stderr.lines() {
         let trimmed = line.trim();
@@ -328,8 +329,9 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let sub_idx = total_sub_streams;
+            total_sub_streams += 1;
             if TEXT_SUB_CODECS.contains(&codec.as_str()) {
-                let sub_idx = result.embedded_subs.len();
                 let forced = sub_rest.to_ascii_lowercase().contains("forced");
                 let label = format!(
                     "Embedded • {}{}",
@@ -342,7 +344,7 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
                     codec,
                     label,
                 });
-                last_stream = Some(LastStream::Sub(sub_idx));
+                last_stream = Some(LastStream::Sub(result.embedded_subs.len() - 1));
             }
         }
     }
@@ -362,26 +364,36 @@ pub async fn extract_embedded_subtitle_vtt(
 ) -> Result<String> {
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-seekable",
-        "1",
-        "-multiple_requests",
-        "1",
-        "-i",
-        input_url,
-        "-map",
-        &format!("0:s:{sub_idx}"),
-        "-f",
-        "webvtt",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+    ];
+    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+        args.extend([
+            "-seekable".to_owned(),
+            "1".to_owned(),
+            "-multiple_requests".to_owned(),
+            "1".to_owned(),
+        ]);
+    }
+    args.extend([
+        "-i".to_owned(),
+        input_url.to_owned(),
+        "-vn".to_owned(),
+        "-an".to_owned(),
+        "-dn".to_owned(),
+        "-map".to_owned(),
+        format!("0:s:{sub_idx}"),
+        "-f".to_owned(),
+        "webvtt".to_owned(),
+        "pipe:1".to_owned(),
+    ]);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(SUB_EXTRACT_TIMEOUT, cmd.output())
         .await
@@ -403,6 +415,63 @@ pub async fn extract_embedded_subtitle_vtt(
         ));
     }
     Ok(vtt)
+}
+
+/// Spawns FFmpeg writing an embedded subtitle track incrementally as WebVTT to `stdout`.
+pub fn spawn_subtitle_extract_process(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+    start_secs: f64,
+) -> Result<Child> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+    let has_seek = start_secs.is_finite() && start_secs > 0.5;
+
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+    ];
+    if has_seek {
+        args.push("-ss".to_owned());
+        args.push(format!("{start_secs:.3}"));
+    }
+    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+        args.extend([
+            "-seekable".to_owned(),
+            "1".to_owned(),
+            "-multiple_requests".to_owned(),
+            "1".to_owned(),
+        ]);
+    }
+    args.extend(["-i".to_owned(), input_url.to_owned()]);
+    if has_seek {
+        args.push("-copyts".to_owned());
+    }
+    args.extend([
+        "-vn".to_owned(),
+        "-an".to_owned(),
+        "-dn".to_owned(),
+        "-map".to_owned(),
+        format!("0:s:{sub_idx}"),
+        "-c:s".to_owned(),
+        "webvtt".to_owned(),
+        "-f".to_owned(),
+        "webvtt".to_owned(),
+        "-flush_packets".to_owned(),
+        "1".to_owned(),
+        "pipe:1".to_owned(),
+    ]);
+
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    cmd.spawn()
+        .map_err(|err| MediaError::Process(err.to_string()))
 }
 
 /// Spawns FFmpeg writing fragmented MP4 with Stereo AAC audio cleanly to `stdout`.

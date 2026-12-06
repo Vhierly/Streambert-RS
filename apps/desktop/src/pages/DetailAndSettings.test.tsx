@@ -92,10 +92,9 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
     expect(await screen.findByText(/The Journey's End/i)).toBeInTheDocument();
 
-    // Switch to Season 2 tab
-    const season2Tab = screen.getByRole("tab", { name: /Season 2/i });
-    fireEvent.mouseDown(season2Tab);
-    fireEvent.click(season2Tab);
+    // Switch to Season 2 via Netflix-style season dropdown
+    const seasonSelect = screen.getByLabelText(/Select season/i);
+    fireEvent.change(seasonSelect, { target: { value: "2" } });
 
     await waitFor(() => {
       expect(fetchSeasonSpy).toHaveBeenCalledWith(209867, 2);

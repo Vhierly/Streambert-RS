@@ -476,3 +476,21 @@ fn test_ffmpeg_probe_multi_audio_forces_single_track_remux() {
     assert!(probe.audio_tracks[0].label.contains("Japanese"));
     assert!(probe.audio_tracks[1].label.contains("English Dub"));
 }
+
+#[test]
+fn test_ffmpeg_probe_preserves_sub_idx_past_pgs_bitmap_tracks() {
+    let sample_stderr = r#"
+  Stream #0:0(eng): Video: hevc (Main 10), yuv420p10le(tv), 1920x1080
+  Stream #0:1(eng): Audio: eac3, 48000 Hz, 5.1(side), fltp
+  Stream #0:2(eng): Subtitle: hdmv_pgs_subtitle
+  Stream #0:3(ind): Subtitle: subrip
+    Metadata:
+      title           : Indonesian Full
+"#;
+
+    let probe = parse_ffmpeg_probe_output(sample_stderr);
+    assert_eq!(probe.embedded_subs.len(), 1);
+    assert_eq!(probe.embedded_subs[0].sub_idx, 1);
+    assert_eq!(probe.embedded_subs[0].lang, "ind");
+    assert!(probe.embedded_subs[0].label.contains("Indonesian Full"));
+}

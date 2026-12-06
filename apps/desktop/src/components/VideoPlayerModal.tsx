@@ -90,6 +90,11 @@ export function VideoPlayerModal({
   const lastSavedAtRef = useRef<number>(0);
   const resumeTargetRef = useRef<number | null>(null);
   const keepMagnetAliveRef = useRef<boolean>(false);
+  const embeddedSubAbortRef = useRef<AbortController | null>(null);
+  const activeEmbeddedRef = useRef<{ subIdx: number; label: string; startSecs: number } | null>(
+    null,
+  );
+  const subTracksRef = useRef<LoadedSubtitleTrack[]>([]);
 
   const [remuxEnabled, setRemuxEnabled] = useState<boolean>(
     Boolean(session.remuxUrl && (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1)),
@@ -127,6 +132,7 @@ export function VideoPlayerModal({
   const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleItem[]>([]);
   const [subLangFilter, setSubLangFilter] = useState<string>("all");
   const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
+  const [embeddedStreaming, setEmbeddedStreaming] = useState<boolean>(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
   const [subOffsetSecs, setSubOffsetSecs] = useState(0);
@@ -201,6 +207,22 @@ export function VideoPlayerModal({
       }
     };
   }, [scheduleHideHud]);
+
+  useEffect(() => {
+    subTracksRef.current = subTracks;
+  }, [subTracks]);
+
+  useEffect(() => {
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    document.documentElement.style.overflow = "hidden";
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+      embeddedSubAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const onWinMouseMove = () => scheduleHideHud();
@@ -390,6 +412,124 @@ export function VideoPlayerModal({
     };
   }, [activeStreamUrl, useRemux, session.isHls, session.durationHintSecs, remuxOffsetSecs, persistProgress]);
 
+  const startEmbeddedSubStream = useCallback(
+    async (subIdx: number, label: string, startSecs: number) => {
+      const token = session.remuxToken ?? session.magnetToken;
+      if (!token) {
+        return;
+      }
+      const trackId = `emb-${subIdx}`;
+      embeddedSubAbortRef.current?.abort();
+      const controller = new AbortController();
+      embeddedSubAbortRef.current = controller;
+      activeEmbeddedRef.current = { subIdx, label, startSecs };
+
+      setSubError(null);
+      setLoadingSubId(trackId);
+      setSelectedSubId(trackId);
+
+      const priorTrack = subTracksRef.current.find((t) => t.id === trackId);
+      const baseVtt =
+        priorTrack && priorTrack.vtt.trim().length > 10 ? priorTrack.vtt.trimEnd() + "\n\n" : "";
+
+      if (!session.remuxUrl) {
+        try {
+          const vtt = await api.extractEmbeddedSubtitle(token, subIdx);
+          if (controller.signal.aborted) {
+            return;
+          }
+          setSubTracks((prev) => {
+            const others = prev.filter((t) => t.id !== trackId);
+            return [...others, { id: trackId, label, vtt }];
+          });
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            setSubError(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (!controller.signal.aborted) {
+            setLoadingSubId(null);
+          }
+        }
+        return;
+      }
+
+      const streamOrigin = new URL(session.remuxUrl).origin;
+      const startParam = Math.max(0, Math.floor(startSecs));
+      const extractUrl = `${streamOrigin}/extract-sub/${token}/${subIdx}.vtt?start=${startParam}`;
+
+      setSubTracks((prev) => {
+        if (prev.some((t) => t.id === trackId)) {
+          return prev;
+        }
+        return [...prev, { id: trackId, label, vtt: "WEBVTT\n\n" }];
+      });
+
+      try {
+        const res = await fetch(extractUrl, { signal: controller.signal });
+        if (!res.ok) {
+          const msg = await res.text().catch(() => "");
+          throw new Error(msg || `Embedded subtitle failed (${res.status})`);
+        }
+        setLoadingSubId(null);
+        setEmbeddedStreaming(true);
+
+        const reader = res.body?.getReader();
+        if (!reader) {
+          const fullText = await res.text();
+          if (!controller.signal.aborted && fullText.trim()) {
+            const stripped = baseVtt
+              ? fullText.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "")
+              : fullText;
+            const merged = baseVtt ? `${baseVtt}${stripped}` : fullText;
+            setSubTracks((prev) => {
+              const others = prev.filter((t) => t.id !== trackId);
+              return [...others, { id: trackId, label, vtt: merged }];
+            });
+          }
+          return;
+        }
+
+        const decoder = new TextDecoder();
+        let accumulated = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) {
+            break;
+          }
+          if (value && value.length > 0) {
+            accumulated += decoder.decode(value, { stream: true });
+            const stripped = baseVtt
+              ? accumulated.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "")
+              : accumulated;
+            const nextVtt = baseVtt ? `${baseVtt}${stripped}` : accumulated;
+            if (nextVtt.trim().length > 0) {
+              setSubTracks((prev) => {
+                const idx = prev.findIndex((t) => t.id === trackId);
+                if (idx === -1) {
+                  return [...prev, { id: trackId, label, vtt: nextVtt }];
+                }
+                const next = [...prev];
+                next[idx] = { id: trackId, label, vtt: nextVtt };
+                return next;
+              });
+            }
+          }
+        }
+      } catch (err) {
+        if ((err as Error)?.name !== "AbortError") {
+          setSubError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (embeddedSubAbortRef.current === controller) {
+          setLoadingSubId(null);
+          setEmbeddedStreaming(false);
+        }
+      }
+    },
+    [session.remuxToken, session.magnetToken, session.remuxUrl],
+  );
+
   const seekTo = useCallback(
     (targetSecs: number) => {
       const maxDur = effectiveDuration > 0 ? effectiveDuration : Infinity;
@@ -400,9 +540,34 @@ export function VideoPlayerModal({
       } else if (videoRef.current) {
         videoRef.current.currentTime = clamped;
       }
+      const emb = activeEmbeddedRef.current;
+      if (
+        emb &&
+        session.remuxUrl &&
+        selectedSubId === `emb-${emb.subIdx}` &&
+        Math.abs(clamped - emb.startSecs) > 15
+      ) {
+        const track = subTracksRef.current.find((t) => t.id === `emb-${emb.subIdx}`);
+        const hasCueAtTarget = track
+          ? parseVttCues(shiftVttClient(track.vtt, subOffsetSecs)).some(
+              (c) => clamped >= c.startSecs && clamped <= c.endSecs + 5,
+            )
+          : false;
+        if (!hasCueAtTarget) {
+          void startEmbeddedSubStream(emb.subIdx, emb.label, Math.max(0, clamped - 5));
+        }
+      }
       scheduleHideHud();
     },
-    [effectiveDuration, useRemux, scheduleHideHud],
+    [
+      effectiveDuration,
+      useRemux,
+      scheduleHideHud,
+      session.remuxUrl,
+      selectedSubId,
+      subOffsetSecs,
+      startEmbeddedSubStream,
+    ],
   );
 
   const togglePlay = useCallback(() => {
@@ -639,6 +804,9 @@ export function VideoPlayerModal({
     if (!file) {
       return;
     }
+    embeddedSubAbortRef.current?.abort();
+    activeEmbeddedRef.current = null;
+    setEmbeddedStreaming(false);
     setSubError(null);
     try {
       const raw = await file.text();
@@ -653,6 +821,9 @@ export function VideoPlayerModal({
   }
 
   async function handleSelectOnlineSub(sub: OnlineSubtitleItem) {
+    embeddedSubAbortRef.current?.abort();
+    activeEmbeddedRef.current = null;
+    setEmbeddedStreaming(false);
     const existing = subTracks.find((t) => t.id === `online-${sub.id}`);
     if (existing) {
       setSelectedSubId(existing.id);
@@ -677,26 +848,12 @@ export function VideoPlayerModal({
 
   async function handleSelectEmbeddedSub(subIdx: number, label: string) {
     const trackId = `emb-${subIdx}`;
-    const existing = subTracks.find((t) => t.id === trackId);
-    if (existing) {
+    const existing = subTracks.find((t) => t.id === trackId && t.vtt.trim().length > 20);
+    if (existing && activeEmbeddedRef.current?.subIdx !== subIdx) {
       setSelectedSubId(existing.id);
       return;
     }
-    const token = session.remuxToken ?? session.magnetToken;
-    if (!token) {
-      return;
-    }
-    setLoadingSubId(trackId);
-    setSubError(null);
-    try {
-      const vtt = await api.extractEmbeddedSubtitle(token, subIdx);
-      setSubTracks((prev) => [...prev, { id: trackId, label, vtt }]);
-      setSelectedSubId(trackId);
-    } catch (err) {
-      setSubError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingSubId(null);
-    }
+    await startEmbeddedSubStream(subIdx, label, Math.max(0, currentTime - 5));
   }
 
   function handleScrubClick(event: React.MouseEvent<HTMLDivElement>) {
@@ -755,14 +912,14 @@ export function VideoPlayerModal({
       aria-label={`Playing ${session.title}`}
       onMouseMove={scheduleHideHud}
       onPointerMove={scheduleHideHud}
-      className="fixed inset-0 z-50 overflow-hidden bg-black text-ink select-none"
+      className="fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black text-ink select-none"
     >
       <video
         ref={videoRef}
         playsInline
         disablePictureInPicture
         controlsList="nofullscreen noplaybackrate"
-        className="absolute inset-0 z-0 h-full w-full object-contain"
+        className="absolute inset-0 z-0 h-full w-full max-h-screen max-w-screen object-contain"
         onClick={togglePlay}
         onLoadedMetadata={(e) => {
           const vid = e.currentTarget;
@@ -1186,7 +1343,12 @@ export function VideoPlayerModal({
               <div className="flex flex-col gap-1">
                 <button
                   type="button"
-                  onClick={() => setSelectedSubId("off")}
+                  onClick={() => {
+                    embeddedSubAbortRef.current?.abort();
+                    activeEmbeddedRef.current = null;
+                    setEmbeddedStreaming(false);
+                    setSelectedSubId("off");
+                  }}
                   className={`rounded-[4px] px-2.5 py-1.5 text-left ${
                     selectedSubId === "off"
                       ? "bg-brass text-void font-medium"
@@ -1230,7 +1392,11 @@ export function VideoPlayerModal({
                             : "bg-surface text-ink-muted hover:text-ink"
                         }`}
                       >
-                        {loadingSubId === tid ? "Extracting..." : sub.label}
+                        {loadingSubId === tid
+                          ? "Connecting..."
+                          : embeddedStreaming && selectedSubId === tid
+                            ? `${sub.label} • Streaming`
+                            : sub.label}
                       </button>
                     );
                   })}
