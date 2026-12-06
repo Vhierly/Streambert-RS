@@ -1,0 +1,461 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use streambert_core::doh::resolver::{
+    build_http_client, probe_doh_connection, DohResolver, DEFAULT_PROBE_URL,
+};
+use streambert_core::doh::wire::{decode_response, encode_query, DnsAnswer, RecordType};
+use streambert_core::doh::{DohProvider, DohSettings};
+use streambert_core::error::CoreError;
+use streambert_core::storage::Storage;
+use url::Url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
+
+fn build_dns_response(query: &[u8], rcode: u8, answers: &[(&[u8], u16, u32, &[u8])]) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    // Copy ID from query or use 0x1234
+    if query.len() >= 2 {
+        pkt.extend_from_slice(&query[0..2]);
+    } else {
+        pkt.extend_from_slice(&[0x12, 0x34]);
+    }
+    // Flags: QR=1, RD=1, RA=1, RCODE=rcode
+    pkt.push(0x81);
+    pkt.push(0x80 | (rcode & 0x0F));
+    // QDCOUNT = 1 (if query has question) or 0
+    let question_slice = if query.len() > 12 { &query[12..] } else { &[] };
+    let qdcount: u16 = if question_slice.is_empty() { 0 } else { 1 };
+    pkt.extend_from_slice(&qdcount.to_be_bytes());
+    pkt.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&0_u16.to_be_bytes()); // NSCOUNT
+    pkt.extend_from_slice(&0_u16.to_be_bytes()); // ARCOUNT
+    pkt.extend_from_slice(question_slice);
+
+    for (name, rtype, ttl, rdata) in answers {
+        pkt.extend_from_slice(name);
+        pkt.extend_from_slice(&rtype.to_be_bytes());
+        pkt.extend_from_slice(&1_u16.to_be_bytes()); // CLASS IN
+        pkt.extend_from_slice(&ttl.to_be_bytes());
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(rdata);
+    }
+    pkt
+}
+
+struct QtypeMatcher(u16);
+
+impl Match for QtypeMatcher {
+    fn matches(&self, request: &Request) -> bool {
+        let body = &request.body;
+        if body.len() < 12 + 5 {
+            return false;
+        }
+        // Skip QNAME starting at offset 12
+        let mut idx = 12;
+        while idx < body.len() {
+            let len = body[idx];
+            if len == 0 {
+                idx += 1;
+                break;
+            }
+            idx += 1 + (len as usize);
+        }
+        if idx + 4 > body.len() {
+            return false;
+        }
+        let qtype = u16::from_be_bytes([body[idx], body[idx + 1]]);
+        qtype == self.0
+    }
+}
+
+struct DnsResponder {
+    rtype: u16,
+    ttl: u32,
+    rdata: Vec<u8>,
+}
+
+impl Respond for DnsResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body = build_dns_response(
+            &request.body,
+            0,
+            &[(&[0xC0, 0x0C], self.rtype, self.ttl, &self.rdata)],
+        );
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/dns-message")
+            .set_body_bytes(body)
+    }
+}
+
+#[test]
+fn test_wire_encode_and_decode_a_record() {
+    let query = encode_query(0xABCD, "api.themoviedb.org", RecordType::A).unwrap();
+    assert_eq!(&query[0..2], &[0xAB, 0xCD]);
+    assert_eq!(&query[2..4], &[0x01, 0x00]); // RD=1
+    assert_eq!(&query[4..6], &[0x00, 0x01]); // QDCOUNT=1
+    assert_eq!(
+        &query[12..],
+        &[
+            3, b'a', b'p', b'i', 10, b't', b'h', b'e', b'm', b'o', b'v', b'i', b'e', b'd', b'b', 3,
+            b'o', b'r', b'g', 0, 0x00, 0x01, 0x00, 0x01
+        ]
+    );
+
+    let a_resp = build_dns_response(
+        &query,
+        0,
+        &[
+            (&[0xC0, 0x0C], 5, 60, &[0xC0, 0x0C]), // CNAME record skipped cleanly
+            (&[0xC0, 0x0C], 1, 120, &[13, 224, 1, 2]),
+        ],
+    );
+    let answers = decode_response(&a_resp).unwrap();
+    assert_eq!(
+        answers,
+        vec![DnsAnswer {
+            ip: IpAddr::V4(Ipv4Addr::new(13, 224, 1, 2)),
+            ttl_secs: 120,
+        }]
+    );
+
+    // Also verify AAAA encoding & decoding
+    let aaaa_query = encode_query(0x1122, "api.themoviedb.org", RecordType::Aaaa).unwrap();
+    assert_eq!(
+        &aaaa_query[aaaa_query.len() - 4..],
+        &[0x00, 0x1C, 0x00, 0x01]
+    );
+
+    let v6 = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    let aaaa_resp = build_dns_response(&aaaa_query, 0, &[(&[0xC0, 0x0C], 28, 300, &v6.octets())]);
+    let aaaa_answers = decode_response(&aaaa_resp).unwrap();
+    assert_eq!(
+        aaaa_answers,
+        vec![DnsAnswer {
+            ip: IpAddr::V6(v6),
+            ttl_secs: 300,
+        }]
+    );
+
+    // Invalid hostnames must fail cleanly
+    assert!(matches!(
+        encode_query(1, "", RecordType::A),
+        Err(CoreError::Dns(_))
+    ));
+    assert!(matches!(
+        encode_query(1, "a..b", RecordType::A),
+        Err(CoreError::Dns(_))
+    ));
+    let long_label = "a".repeat(64);
+    assert!(matches!(
+        encode_query(1, &long_label, RecordType::A),
+        Err(CoreError::Dns(_))
+    ));
+}
+
+#[test]
+fn test_wire_rejects_compression_loop_and_error_rcode() {
+    let query = encode_query(0x4242, "example.com", RecordType::A).unwrap();
+
+    // Non-zero RCODE (NXDOMAIN = 3)
+    let err_pkt = build_dns_response(&query, 3, &[]);
+    assert!(matches!(decode_response(&err_pkt), Err(CoreError::Dns(_))));
+
+    // Truncated packet
+    assert!(matches!(
+        decode_response(&[0x00; 11]),
+        Err(CoreError::Dns(_))
+    ));
+
+    // Self-referential 0xC0 compression loop in answer NAME
+    let answer_offset = query.len() as u16;
+    let ptr = (0xC000_u16 | answer_offset).to_be_bytes();
+    let loop_pkt = build_dns_response(&query, 0, &[(&ptr, 1, 60, &[1, 2, 3, 4])]);
+    assert!(matches!(decode_response(&loop_pkt), Err(CoreError::Dns(_))));
+
+    // Two-hop pointer cycle inside answer NAME
+    let mut cycle_pkt = build_dns_response(&query, 0, &[]);
+    // Set ANCOUNT = 1
+    cycle_pkt[6] = 0;
+    cycle_pkt[7] = 1;
+    let off_a = cycle_pkt.len() as u16;
+    let off_b = off_a + 2;
+    cycle_pkt.extend_from_slice(&(0xC000_u16 | off_b).to_be_bytes());
+    cycle_pkt.extend_from_slice(&(0xC000_u16 | off_a).to_be_bytes());
+    cycle_pkt.extend_from_slice(&1_u16.to_be_bytes()); // TYPE A
+    cycle_pkt.extend_from_slice(&1_u16.to_be_bytes()); // CLASS IN
+    cycle_pkt.extend_from_slice(&60_u32.to_be_bytes()); // TTL
+    cycle_pkt.extend_from_slice(&4_u16.to_be_bytes()); // RDLENGTH
+    cycle_pkt.extend_from_slice(&[1, 2, 3, 4]);
+    assert!(matches!(
+        decode_response(&cycle_pkt),
+        Err(CoreError::Dns(_))
+    ));
+}
+
+#[test]
+fn test_custom_url_validation_and_settings_storage() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    // Missing key returns default
+    let loaded_default = DohSettings::load(&storage).unwrap();
+    assert_eq!(loaded_default, DohSettings::default());
+    assert!(!loaded_default.enabled);
+    assert_eq!(loaded_default.provider, DohProvider::Cloudflare);
+    assert_eq!(loaded_default.resolve_endpoint().unwrap(), None);
+
+    // Preset endpoints
+    let quad9 = DohSettings {
+        enabled: true,
+        provider: DohProvider::Quad9,
+        custom_url: String::new(),
+    };
+    assert_eq!(
+        quad9.resolve_endpoint().unwrap().unwrap().as_str(),
+        "https://9.9.9.9:5053/dns-query"
+    );
+
+    let cloudflare = DohSettings {
+        enabled: true,
+        provider: DohProvider::Cloudflare,
+        custom_url: String::new(),
+    };
+    assert_eq!(
+        cloudflare.resolve_endpoint().unwrap().unwrap().as_str(),
+        "https://1.1.1.1/dns-query"
+    );
+
+    let google = DohSettings {
+        enabled: true,
+        provider: DohProvider::Google,
+        custom_url: String::new(),
+    };
+    assert_eq!(
+        google.resolve_endpoint().unwrap().unwrap().as_str(),
+        "https://8.8.8.8/dns-query"
+    );
+
+    let adguard = DohSettings {
+        enabled: true,
+        provider: DohProvider::AdGuard,
+        custom_url: String::new(),
+    };
+    assert_eq!(
+        adguard.resolve_endpoint().unwrap().unwrap().as_str(),
+        "https://94.140.14.14/dns-query"
+    );
+
+    // Custom URL validations
+    let http_custom = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: "http://dns.example/dns-query".into(),
+    };
+    assert!(matches!(
+        http_custom.resolve_endpoint(),
+        Err(CoreError::InvalidConfig(_))
+    ));
+
+    let too_long = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: format!("https://example.com/{}", "a".repeat(500)),
+    };
+    assert!(matches!(
+        too_long.resolve_endpoint(),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        too_long.save(&storage),
+        Err(CoreError::InvalidConfig(_))
+    ));
+
+    let empty_custom = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: "   ".into(),
+    };
+    assert!(matches!(
+        empty_custom.resolve_endpoint(),
+        Err(CoreError::InvalidConfig(_))
+    ));
+
+    // Valid custom URL trims whitespace and roundtrips via Storage
+    let valid_custom = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: "  https://dns.example/dns-query  ".into(),
+    };
+    assert_eq!(
+        valid_custom.resolve_endpoint().unwrap().unwrap().as_str(),
+        "https://dns.example/dns-query"
+    );
+    valid_custom.save(&storage).unwrap();
+
+    let reloaded = DohSettings::load(&storage).unwrap();
+    assert!(reloaded.enabled);
+    assert_eq!(reloaded.provider, DohProvider::Custom);
+    assert_eq!(reloaded.custom_url, "https://dns.example/dns-query");
+}
+
+#[tokio::test]
+async fn test_doh_resolver_queries_caches_and_probes() {
+    assert_eq!(DEFAULT_PROBE_URL, "https://1.1.1.1/cdn-cgi/trace");
+
+    let server = MockServer::start().await;
+    let endpoint = Url::parse(&format!("{}/dns-query", server.uri())).unwrap();
+
+    let v4 = Ipv4Addr::new(93, 184, 216, 34);
+    let v6 = Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946);
+
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(header("content-type", "application/dns-message"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 60,
+            rdata: v4.octets().to_vec(),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(header("content-type", "application/dns-message"))
+        .and(QtypeMatcher(28))
+        .respond_with(DnsResponder {
+            rtype: 28,
+            ttl: 60,
+            rdata: v6.octets().to_vec(),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let resolver = DohResolver::new(endpoint, Duration::from_secs(2)).unwrap();
+
+    // First call hits mock server once for A and once for AAAA
+    let ips_first = resolver.resolve_host("example.com").await.unwrap();
+    assert!(ips_first.contains(&IpAddr::V4(v4)));
+    assert!(ips_first.contains(&IpAddr::V6(v6)));
+
+    // Second call must be served from in-memory cache (expect(1) verifies no second HTTP call)
+    let ips_second = resolver.resolve_host("example.com").await.unwrap();
+    assert_eq!(ips_first, ips_second);
+
+    // Ensure DohResolver works end-to-end as a reqwest::dns::Resolve implementation
+    let api_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ping"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("pong"))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+
+    let api_port = Url::parse(&api_server.uri()).unwrap().port().unwrap();
+    let e2e_doh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 60,
+            rdata: vec![127, 0, 0, 1],
+        })
+        .mount(&e2e_doh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&e2e_doh)
+        .await;
+
+    let e2e_resolver = Arc::new(
+        DohResolver::new(
+            Url::parse(&format!("{}/dns-query", e2e_doh.uri())).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
+    let e2e_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .dns_resolver(e2e_resolver)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let pong = e2e_client
+        .get(format!("http://mock-api.test:{api_port}/ping"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(pong, "pong");
+    api_server.verify().await;
+
+    // Ensure DohResolver implements reqwest::dns::Resolve cleanly
+    let _trait_obj: Arc<dyn reqwest::dns::Resolve> = Arc::new(resolver);
+    server.verify().await;
+
+    // Verify build_http_client succeeds with DoH enabled
+    let enabled_settings = DohSettings {
+        enabled: true,
+        provider: DohProvider::Cloudflare,
+        custom_url: String::new(),
+    };
+    assert!(build_http_client(&enabled_settings, Duration::from_secs(2)).is_ok());
+
+    // Error handling on 500 response
+    let failing_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing_server)
+        .await;
+    let failing_endpoint = Url::parse(&format!("{}/dns-query", failing_server.uri())).unwrap();
+    let failing_resolver = DohResolver::new(failing_endpoint, Duration::from_secs(1)).unwrap();
+    assert!(matches!(
+        failing_resolver.resolve_host("broken.example").await,
+        Err(CoreError::Dns(_))
+    ));
+
+    // Probe test against wiremock /trace
+    let probe_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/trace"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("fl=123\nip=127.0.0.1\n"))
+        .mount(&probe_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trace-fail"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&probe_server)
+        .await;
+
+    let client = build_http_client(&DohSettings::default(), Duration::from_secs(2)).unwrap();
+    let ok_probe = probe_doh_connection(
+        &client,
+        &format!("{}/trace", probe_server.uri()),
+        Some("Cloudflare".into()),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(ok_probe.ok);
+    assert_eq!(ok_probe.active_server.as_deref(), Some("Cloudflare"));
+    assert_eq!(ok_probe.error, None);
+
+    let err_probe = probe_doh_connection(
+        &client,
+        &format!("{}/trace-fail", probe_server.uri()),
+        Some("Cloudflare".into()),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(!err_probe.ok);
+    assert!(err_probe.error.is_some());
+}
