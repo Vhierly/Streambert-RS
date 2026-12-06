@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 export interface TokenSetupModalProps {
   open: boolean;
@@ -16,6 +16,13 @@ export function TokenSetupModal({
   const [token, setToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setToken("");
+      setError(null);
+    }
+  }, [open]);
 
   if (!open) {
     return null;

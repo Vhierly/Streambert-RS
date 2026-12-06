@@ -3,8 +3,10 @@ import { Compass, Film, Home, Search, Settings, Shield } from "lucide-react";
 import { SearchModal } from "./components/SearchModal";
 import { TokenSetupModal } from "./components/TokenSetupModal";
 import { api, isDemoMode } from "./lib/ipc";
+import { DetailPage } from "./pages/DetailPage";
 import { ExplorePage } from "./pages/ExplorePage";
 import { HomePage } from "./pages/HomePage";
+import { SettingsPage } from "./pages/SettingsPage";
 import type {
   BootstrapStatus,
   HomeTrendingResponse,
@@ -15,13 +17,14 @@ type AppRoute =
   | { page: "home" }
   | { page: "explore" }
   | { page: "settings" }
-  | { page: "detail"; item: MediaItem };
+  | { page: "detail"; item: MediaItem; returnPage: "home" | "explore" };
 
 export function App() {
   const [route, setRoute] = useState<AppRoute>({ page: "home" });
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
   const [homeData, setHomeData] = useState<HomeTrendingResponse | null>(null);
   const [homeLoading, setHomeLoading] = useState(true);
+  const [appError, setAppError] = useState<string | null>(null);
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [demoPreviewActive, setDemoPreviewActive] = useState(false);
@@ -39,20 +42,35 @@ export function App() {
   useEffect(() => {
     let active = true;
     async function init() {
-      const [boot, trending] = await Promise.all([
-        api.bootstrap(),
-        api.fetchHomeTrending().catch(() => null),
-      ]);
-      if (!active) {
-        return;
-      }
-      setBootstrap(boot);
-      if (trending) {
-        setHomeData(trending);
-      }
-      setHomeLoading(false);
-      if (!boot.has_tmdb_token) {
-        setShowTokenModal(true);
+      try {
+        const [boot, trending] = await Promise.all([
+          api.bootstrap(),
+          api.fetchHomeTrending().catch(() => null),
+        ]);
+        if (!active) {
+          return;
+        }
+        setAppError(null);
+        setBootstrap(boot);
+        if (trending) {
+          setHomeData(trending);
+        }
+        if (!boot.has_tmdb_token) {
+          setShowTokenModal(true);
+        }
+      } catch (err) {
+        if (!active) {
+          return;
+        }
+        setAppError(
+          err instanceof Error
+            ? err.message
+            : "Failed to initialize Streambert-RS.",
+        );
+      } finally {
+        if (active) {
+          setHomeLoading(false);
+        }
       }
     }
     void init();
@@ -91,21 +109,39 @@ export function App() {
     const updated = await api.setTmdbToken(token);
     setBootstrap(updated);
     setDemoPreviewActive(false);
+    setAppError(null);
     setShowTokenModal(false);
-    await loadHome();
+    void loadHome().catch((err) => {
+      setAppError(
+        err instanceof Error ? err.message : "Failed to load catalog.",
+      );
+    });
   }
 
   function handleEnableDemoPreview() {
     setDemoPreviewActive(true);
     setShowTokenModal(false);
     if (!homeData) {
-      void loadHome();
+      void loadHome().catch((err) => {
+        setAppError(
+          err instanceof Error ? err.message : "Failed to load demo catalog.",
+        );
+      });
     }
   }
 
   function handleOpenDetail(item: MediaItem) {
     setSearchOpen(false);
-    setRoute({ page: "detail", item });
+    setRoute((prev) => ({
+      page: "detail",
+      item,
+      returnPage:
+        prev.page === "explore"
+          ? "explore"
+          : prev.page === "detail"
+            ? prev.returnPage
+            : "home",
+    }));
   }
 
   const dohEnabled = bootstrap?.doh.enabled ?? false;
@@ -208,6 +244,28 @@ export function App() {
         </header>
 
         <main className="app-content">
+          {appError ? (
+            <div
+              className="panel"
+              role="alert"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                borderColor: "rgba(229, 9, 20, 0.45)",
+              }}
+            >
+              <span style={{ color: "#ff6b73" }}>{appError}</span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setAppError(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : null}
+
           {route.page === "home" ? (
             <HomePage
               data={homeData}
@@ -222,67 +280,31 @@ export function App() {
           ) : null}
 
           {route.page === "detail" ? (
-            <section className="panel" aria-label="Media detail">
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "12px",
-                }}
-              >
-                <h1 style={{ margin: 0, fontSize: "1.5rem" }}>
-                  {route.item.title ?? route.item.name ?? "Untitled"}
-                </h1>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setRoute({ page: "home" })}
-                >
-                  Back
-                </button>
-              </div>
-              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                <span className="badge">
-                  {route.item.media_type ?? "media"}
-                </span>
-                {route.item.is_anime ? (
-                  <span className="badge badge-crimson">Anime</span>
-                ) : null}
-                {typeof route.item.vote_average === "number" &&
-                route.item.vote_average > 0 ? (
-                  <span className="badge badge-gold">
-                    ★ {route.item.vote_average.toFixed(1)}
-                  </span>
-                ) : null}
-              </div>
-              {route.item.overview ? (
-                <p style={{ margin: 0, color: "var(--text-muted)" }}>
-                  {route.item.overview}
-                </p>
-              ) : null}
-            </section>
+            <DetailPage
+              item={route.item}
+              onBack={() => setRoute({ page: route.returnPage })}
+              onSelectMedia={handleOpenDetail}
+            />
           ) : null}
 
           {route.page === "settings" ? (
-            <section className="panel" aria-label="Settings">
-              <h1 style={{ margin: 0, fontSize: "1.4rem" }}>Settings</h1>
-              <p style={{ margin: 0, color: "var(--text-muted)" }}>
-                TMDB Token:{" "}
-                {bootstrap?.has_tmdb_token ? "Configured" : "Not configured"} ·
-                Language: {bootstrap?.tmdb_language ?? "en-US"} · DoH:{" "}
-                {dohEnabled ? `Enabled (${bootstrap?.doh.provider})` : "Off"}
-              </p>
-              <div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => setShowTokenModal(true)}
-                >
-                  Configure TMDB Token
-                </button>
-              </div>
-            </section>
+            <SettingsPage
+              bootstrap={bootstrap}
+              onBootstrapUpdated={(next) => setBootstrap(next)}
+              onDohUpdated={(nextDoh) =>
+                setBootstrap((prev) =>
+                  prev
+                    ? { ...prev, doh: nextDoh }
+                    : {
+                        has_tmdb_token: false,
+                        tmdb_language: "en-US",
+                        doh: nextDoh,
+                        app_version: "0.1.0",
+                      },
+                )
+              }
+              onOpenTokenModal={() => setShowTokenModal(true)}
+            />
           ) : null}
         </main>
       </div>

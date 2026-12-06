@@ -1,0 +1,404 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import App from "../App";
+import { TokenSetupModal } from "../components/TokenSetupModal";
+import { DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE } from "../lib/demoData";
+import { api, resetDemoState } from "../lib/ipc";
+import type { BootstrapStatus } from "../types/catalog";
+import { DetailPage } from "./DetailPage";
+import { SettingsPage } from "./SettingsPage";
+
+describe("DetailPage, SettingsPage & Shell Polish", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    delete (window as unknown as Record<string, unknown>).__TAURI__;
+    resetDemoState();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders movie detail, roadmap actions, and recommendations in DetailPage", async () => {
+    const detailSpy = vi.spyOn(api, "fetchMediaDetail");
+    const onBack = vi.fn();
+    const onSelectMedia = vi.fn();
+
+    render(
+      <DetailPage
+        item={DEMO_MOVIES[0]}
+        onBack={onBack}
+        onSelectMedia={onSelectMedia}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(detailSpy).toHaveBeenCalledWith("Movie", DEMO_MOVIES[0].id);
+    });
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Science Fiction/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Stream & Stremio Addons \(Plan 3\)/i }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /Add to Library \(Plan 5\)/i }),
+    ).toBeDisabled();
+
+    // Recommendations shelf
+    expect(screen.getByText(/Recommendations/i)).toBeInTheDocument();
+    const recButton = screen.getByRole("button", { name: /Oppenheimer/i });
+    fireEvent.click(recButton);
+    expect(onSelectMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 872585 }),
+    );
+  });
+
+  it("renders anime detail, AniList season guide, switches TV seasons, and opens cast filmography drawer", async () => {
+    const fetchSeasonSpy = vi.spyOn(api, "fetchTvSeason");
+    const fetchPersonSpy = vi.spyOn(api, "fetchPersonCredits");
+    const onBack = vi.fn();
+    const onSelectMedia = vi.fn();
+
+    render(
+      <DetailPage
+        item={DEMO_ANIME[0]}
+        onBack={onBack}
+        onSelectMedia={onSelectMedia}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Frieren: Beyond Journey's End",
+      }),
+    ).toBeInTheDocument();
+
+    // Anime badge and AniList season guide
+    expect(screen.getByText("Anime")).toBeInTheDocument();
+    expect(screen.getByText("AniList Season Guide")).toBeInTheDocument();
+    expect(screen.getByText(/28 eps/i)).toBeInTheDocument();
+    expect(screen.getByText(/12 eps/i)).toBeInTheDocument();
+
+    // Loads TV Season 1 episodes initially
+    await waitFor(() => {
+      expect(fetchSeasonSpy).toHaveBeenCalledWith(209867, 1);
+    });
+    expect(await screen.findByText(/The Journey's End/i)).toBeInTheDocument();
+
+    // Switch to Season 2 tab
+    const season2Tab = screen.getByRole("tab", { name: /Season 2/i });
+    fireEvent.click(season2Tab);
+
+    await waitFor(() => {
+      expect(fetchSeasonSpy).toHaveBeenCalledWith(209867, 2);
+    });
+    expect(await screen.findByText(/Northern Plateau/i)).toBeInTheDocument();
+
+    // Click a cast member to open Filmography drawer
+    const castButton = screen.getByRole("button", {
+      name: /Denis Villeneuve/i,
+    });
+    fireEvent.click(castButton);
+
+    await waitFor(() => {
+      expect(fetchPersonSpy).toHaveBeenCalledWith(137427);
+    });
+
+    const personDialog = await screen.findByRole("dialog");
+    expect(within(personDialog).getByText("Denis Villeneuve")).toBeInTheDocument();
+    const creditCard = await within(personDialog).findByRole("button", {
+      name: /Blade Runner 2049/i,
+    });
+    fireEvent.click(creditCard);
+
+    expect(onSelectMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 335984 }),
+    );
+  });
+
+  it("renders person profile and combined filmography when DetailPage opens a person item", async () => {
+    const fetchPersonSpy = vi.spyOn(api, "fetchPersonCredits");
+    const onSelectMedia = vi.fn();
+
+    render(
+      <DetailPage
+        item={DEMO_PEOPLE[0]}
+        onBack={vi.fn()}
+        onSelectMedia={onSelectMedia}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchPersonSpy).toHaveBeenCalledWith(137427);
+    });
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Denis Villeneuve" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Directing/i)).toBeInTheDocument();
+
+    const movieBtn = await screen.findByRole("button", {
+      name: /Dune: Part Two/i,
+    });
+    fireEvent.click(movieBtn);
+    expect(onSelectMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 693134 }),
+    );
+  });
+
+  it("configures DoH live, probes latency, rejects invalid http:// custom URL, updates language, clears token, and shows credits in SettingsPage", async () => {
+    const setDohSpy = vi.spyOn(api, "setDohSettings");
+    const probeSpy = vi.spyOn(api, "testDohConnection");
+    const setLangSpy = vi.spyOn(api, "setTmdbLanguage");
+    const clearTokenSpy = vi.spyOn(api, "clearTmdbToken");
+
+    const initialBootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: {
+        enabled: false,
+        provider: "cloudflare",
+        custom_url: "",
+      },
+      app_version: "0.1.0-test",
+    };
+
+    const onBootstrapUpdated = vi.fn();
+    const onDohUpdated = vi.fn();
+    const onOpenTokenModal = vi.fn();
+
+    render(
+      <SettingsPage
+        bootstrap={initialBootstrap}
+        onBootstrapUpdated={onBootstrapUpdated}
+        onDohUpdated={onDohUpdated}
+        onOpenTokenModal={onOpenTokenModal}
+      />,
+    );
+
+    // Enable DoH toggle
+    const dohToggle = screen.getByLabelText(
+      "Enable Anti-ISP Encrypted DNS (DoH)",
+    );
+    fireEvent.click(dohToggle);
+
+    await waitFor(() => {
+      expect(setDohSpy).toHaveBeenCalledWith({
+        enabled: true,
+        provider: "cloudflare",
+        custom_url: "",
+      });
+      expect(onDohUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true, provider: "cloudflare" }),
+      );
+    });
+
+    // Switch provider to quad9
+    const providerSelect = screen.getByLabelText("DoH Provider");
+    fireEvent.change(providerSelect, { target: { value: "quad9" } });
+
+    await waitFor(() => {
+      expect(setDohSpy).toHaveBeenCalledWith({
+        enabled: true,
+        provider: "quad9",
+        custom_url: "",
+      });
+      expect(onDohUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true, provider: "quad9" }),
+      );
+    });
+
+    // Test Latency probe
+    const testBtn = screen.getByRole("button", { name: /Test Latency/i });
+    fireEvent.click(testBtn);
+
+    await waitFor(() => {
+      expect(probeSpy).toHaveBeenCalled();
+    });
+    expect(await screen.findByText(/Connected · \d+ ms/i)).toBeInTheDocument();
+
+    // Reject invalid http:// custom URL without clobbering saved state
+    const callCountBeforeInvalid = onDohUpdated.mock.calls.length;
+    fireEvent.change(providerSelect, { target: { value: "custom" } });
+    const customInput = screen.getByPlaceholderText(
+      "https://dns.example/dns-query",
+    );
+    fireEvent.change(customInput, {
+      target: { value: "http://insecure.example/dns-query" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Custom URL/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/https:\/\//i);
+    });
+    expect(onDohUpdated.mock.calls.length).toBe(callCountBeforeInvalid);
+
+    // Change TMDB language to id-ID
+    const langSelect = screen.getByLabelText("TMDB Metadata Language");
+    fireEvent.change(langSelect, { target: { value: "id-ID" } });
+
+    await waitFor(() => {
+      expect(setLangSpy).toHaveBeenCalledWith("id-ID");
+      expect(onBootstrapUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ tmdb_language: "id-ID" }),
+      );
+    });
+
+    // Clear TMDB token
+    fireEvent.click(screen.getByRole("button", { name: /Clear Token/i }));
+    await waitFor(() => {
+      expect(clearTokenSpy).toHaveBeenCalled();
+      expect(onBootstrapUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ has_tmdb_token: false }),
+      );
+    });
+
+    // Credits links
+    const truelockLink = screen.getByRole("link", {
+      name: /truelockmc\/streambert/i,
+    });
+    expect(truelockLink).toHaveAttribute(
+      "href",
+      "https://github.com/truelockmc/streambert",
+    );
+    const vhierlyLink = screen.getByRole("link", {
+      name: /Vhierly\/streambert/i,
+    });
+    expect(vhierlyLink).toHaveAttribute(
+      "href",
+      "https://github.com/Vhierly/streambert",
+    );
+  });
+
+  it("returns to Explore when DetailPage is opened from Explore, and updates topbar DoH badge from Settings", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+
+    render(<App />);
+    await screen.findByText("Trending Today");
+
+    // Navigate to Explore via sidebar nav
+    const nav = screen.getByRole("navigation", { name: "Main navigation" });
+    fireEvent.click(within(nav).getByRole("button", { name: /Explore/i }));
+    const duneCard = await screen.findByRole("button", {
+      name: /Dune: Part Two/i,
+    });
+    fireEvent.click(duneCard);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Back/i }));
+
+    // Should return to Explore page, not Home
+    expect(
+      await screen.findByRole("tablist", { name: "Catalog mode" }),
+    ).toBeInTheDocument();
+
+    // Navigate to Settings and enable DoH
+    fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
+    expect(screen.getByText("DoH Off")).toBeInTheDocument();
+
+    const dohToggle = await screen.findByLabelText(
+      "Enable Anti-ISP Encrypted DNS (DoH)",
+    );
+    fireEvent.click(dohToggle);
+
+    expect(await screen.findByText("DoH Active")).toBeInTheDocument();
+  });
+
+  it("handles bootstrap failure without hanging homeLoading, and clears TokenSetupModal input on Escape", async () => {
+    vi.spyOn(api, "bootstrap").mockRejectedValueOnce(
+      new Error("Keychain locked"),
+    );
+
+    render(<App />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Keychain locked");
+    expect(
+      screen.queryByText(/Loading curated catalog/i),
+    ).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Verify TokenSetupModal clears partial token + error when closed via Escape
+    const { rerender } = render(
+      <TokenSetupModal
+        open={true}
+        onSaveToken={vi.fn()}
+        onEnableDemoPreview={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText("TMDB Read Access Token");
+    fireEvent.change(input, { target: { value: "partial_secret" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Token/i }));
+
+    // Re-render closed (as Escape handler in App sets open=false) and then re-open
+    rerender(
+      <TokenSetupModal
+        open={false}
+        onSaveToken={vi.fn()}
+        onEnableDemoPreview={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    rerender(
+      <TokenSetupModal
+        open={true}
+        onSaveToken={vi.fn()}
+        onEnableDemoPreview={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("TMDB Read Access Token")).toHaveValue("");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    cleanup();
+
+    // Verify handleSaveToken separates setTmdbToken from loadHome rejection after modal closes
+    vi.restoreAllMocks();
+    window.history.replaceState({}, "", "/");
+    resetDemoState();
+    vi.spyOn(api, "fetchHomeTrending")
+      .mockResolvedValueOnce({
+        hero: null,
+        trending_all: [],
+        trending_movies: [],
+        trending_tv: [],
+      })
+      .mockRejectedValueOnce(new Error("Trending feed unavailable"));
+
+    render(<App />);
+    const modal = await screen.findByRole("dialog");
+    fireEvent.change(within(modal).getByLabelText("TMDB Read Access Token"), {
+      target: { value: "valid_token_abc" },
+    });
+    fireEvent.click(within(modal).getByRole("button", { name: /Save Token/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Trending feed unavailable",
+    );
+  });
+});
