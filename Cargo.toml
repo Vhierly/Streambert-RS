@@ -3,6 +3,7 @@ members = [
     "crates/streambert-core",
     "crates/streambert-media",
     "crates/streambert-downloads",
+    "crates/streambert-library",
     "apps/desktop/src-tauri",
 ]
 resolver = "2"

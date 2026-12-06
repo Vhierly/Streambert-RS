@@ -1,0 +1,263 @@
+use serde::{Deserialize, Serialize};
+use streambert_core::discover::MediaKind;
+
+/// Five-state Library 2.0 watch status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryStatus {
+    Watching,
+    PlanToWatch,
+    Completed,
+    OnHold,
+    Dropped,
+}
+
+impl LibraryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Watching => "watching",
+            Self::PlanToWatch => "plan_to_watch",
+            Self::Completed => "completed",
+            Self::OnHold => "on_hold",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "watching" | "current" => Self::Watching,
+            "completed" => Self::Completed,
+            "on_hold" | "on-hold" | "paused" => Self::OnHold,
+            "dropped" => Self::Dropped,
+            _ => Self::PlanToWatch,
+        }
+    }
+}
+
+/// Persistent movie, series, or anime entry in Library 2.0.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LibraryEntry {
+    pub id: String,
+    pub media_kind: MediaKind,
+    pub tmdb_id: Option<u64>,
+    pub external_id: Option<String>,
+    pub title: String,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub status: LibraryStatus,
+    pub rating: Option<u8>,
+    pub episodes_watched: u32,
+    pub total_episodes: Option<u32>,
+    pub runtime_mins: Option<u32>,
+    pub genres: Vec<String>,
+    pub next_air_date: Option<String>,
+    pub notes: Option<String>,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request payload to create or update a [`LibraryEntry`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpsertLibraryEntryRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub media_kind: MediaKind,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
+    pub status: LibraryStatus,
+    #[serde(default)]
+    pub rating: Option<u8>,
+    #[serde(default)]
+    pub episodes_watched: u32,
+    #[serde(default)]
+    pub total_episodes: Option<u32>,
+    #[serde(default)]
+    pub runtime_mins: Option<u32>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub next_air_date: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl UpsertLibraryEntryRequest {
+    /// Converts an existing [`LibraryEntry`] into an update request.
+    pub fn from_entry(entry: &LibraryEntry) -> Self {
+        Self {
+            id: Some(entry.id.clone()),
+            media_kind: entry.media_kind,
+            tmdb_id: entry.tmdb_id,
+            external_id: entry.external_id.clone(),
+            title: entry.title.clone(),
+            poster_path: entry.poster_path.clone(),
+            backdrop_path: entry.backdrop_path.clone(),
+            status: entry.status,
+            rating: entry.rating,
+            episodes_watched: entry.episodes_watched,
+            total_episodes: entry.total_episodes,
+            runtime_mins: entry.runtime_mins,
+            genres: entry.genres.clone(),
+            next_air_date: entry.next_air_date.clone(),
+            notes: entry.notes.clone(),
+            source: Some(entry.source.clone()),
+        }
+    }
+
+    /// Derives a canonical deduplicating ID for TMDB, external IDs, or manual titles.
+    pub fn canonical_id(&self) -> String {
+        if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_owned();
+        }
+        if let Some(tmdb) = self.tmdb_id {
+            let kind = match self.media_kind {
+                MediaKind::Movie => "movie",
+                MediaKind::Tv => "tv",
+            };
+            return format!("tmdb:{kind}:{tmdb}");
+        }
+        if let Some(ext) = self
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("ext:{}", ext.to_ascii_lowercase());
+        }
+        let slug: String = self
+            .title
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("custom:{}", slug.trim_matches('-'))
+    }
+}
+
+/// User-defined collection grouping library entry IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomCollection {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub entry_ids: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Upcoming episode or release entry displayed in the airing calendar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiringCalendarItem {
+    pub entry_id: String,
+    pub title: String,
+    pub media_kind: MediaKind,
+    pub status: LibraryStatus,
+    pub air_date: String,
+    pub poster_path: Option<String>,
+    pub episodes_watched: u32,
+    pub total_episodes: Option<u32>,
+}
+
+/// Aggregated genre count for library stats.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenreStat {
+    pub genre: String,
+    pub count: usize,
+}
+
+/// Per-status count summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StatusCounts {
+    pub watching: usize,
+    pub plan_to_watch: usize,
+    pub completed: usize,
+    pub on_hold: usize,
+    pub dropped: usize,
+}
+
+/// Computed watch history and library statistics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LibraryStats {
+    pub total_entries: usize,
+    pub movies_count: usize,
+    pub tv_count: usize,
+    pub status_counts: StatusCounts,
+    pub total_episodes_watched: u64,
+    pub estimated_watch_hours: f64,
+    pub average_rating: Option<f64>,
+    pub top_genres: Vec<GenreStat>,
+}
+
+/// Supported external library export formats.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportFormat {
+    ImdbCsv,
+    LetterboxdCsv,
+    MalXml,
+}
+
+/// Result counts produced by an import pass.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub format: ImportFormat,
+    pub imported: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Cloud sync providers supported via OAuth 2.0 PKCE.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncProvider {
+    AniList,
+    Trakt,
+}
+
+impl SyncProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AniList => "anilist",
+            Self::Trakt => "trakt",
+        }
+    }
+}
+
+/// Connection and sync metadata for one cloud provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncProviderStatus {
+    pub provider: SyncProvider,
+    pub connected: bool,
+    pub last_synced_at: Option<i64>,
+    pub last_summary: Option<String>,
+}
+
+/// Authorize URL & loopback callback info returned to start OAuth 2.0 PKCE.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthStartResult {
+    pub provider: SyncProvider,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+}
+
+/// Summary returned after syncing lists from a cloud provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncRunResult {
+    pub provider: SyncProvider,
+    pub imported: usize,
+    pub updated: usize,
+    pub synced_at: i64,
+}
