@@ -23,6 +23,7 @@ export interface ResolvedStream {
   external_url: string | null;
   info_hash: string | null;
   magnet_uri: string | null;
+  file_idx?: number | null;
   headers: Record<string, string>;
   is_hls: boolean;
   seeds: number;
@@ -97,4 +98,29 @@ export interface PlaybackSession {
   malId?: number | null;
   durationHintSecs?: number | null;
   referer?: string | null;
+  magnetToken?: string | null;
+}
+
+export interface MagnetStreamInfo {
+  token: string;
+  torrent_id: number;
+  stream_url: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  peers: number;
+  download_speed_bps: number;
+  downloaded_bytes: number;
+  progress_pct: number;
+}
+
+export interface MagnetStreamStatus {
+  token: string;
+  file_name: string;
+  peers: number;
+  download_speed_bps: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress_pct: number;
+  state: string;
 }

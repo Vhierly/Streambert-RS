@@ -37,6 +37,7 @@ use streambert_media::stremio::{
     StremioAddon, StremioClient,
 };
 use streambert_media::subtitles::srt_to_vtt;
+use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus, MagnetStreamer};
 use tokio::sync::OnceCell;
 
 const TMDB_LANGUAGE_KEY: &str = "tmdb_language";
@@ -116,6 +117,7 @@ pub struct AppState {
     stremio: RwLock<StremioClient>,
     skip: RwLock<SkipClient>,
     media_server: OnceCell<Arc<LocalMediaServer>>,
+    magnet_streamer: Arc<MagnetStreamer>,
     tmdb_base_url: String,
     anilist_url: String,
     probe_url: String,
@@ -173,6 +175,7 @@ impl AppState {
             stremio: RwLock::new(stremio_client),
             skip: RwLock::new(skip_client),
             media_server: OnceCell::new(),
+            magnet_streamer: Arc::new(MagnetStreamer::new()),
             tmdb_base_url,
             anilist_url,
             probe_url,
@@ -581,6 +584,32 @@ impl AppState {
     ) -> std::result::Result<RegisteredMedia, MediaError> {
         let server = self.ensure_media_server().await?;
         server.register_media_file(&PathBuf::from(file_path))
+    }
+
+    /// Starts sequential P2P streaming for a magnet URI and returns its loopback HTTP URL.
+    pub async fn start_magnet_stream(
+        &self,
+        magnet_uri: &str,
+        file_idx: Option<usize>,
+    ) -> std::result::Result<MagnetStreamInfo, MediaError> {
+        let server = self.ensure_media_server().await?;
+        self.magnet_streamer
+            .start_stream(magnet_uri, file_idx, server)
+            .await
+    }
+
+    /// Reads live peer count and download speed for an active magnet stream.
+    pub fn get_magnet_stream_status(
+        &self,
+        token: &str,
+    ) -> std::result::Result<MagnetStreamStatus, MediaError> {
+        self.magnet_streamer.get_status(token)
+    }
+
+    /// Stops an active magnet stream and releases its HTTP token and temporary P2P files.
+    pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
+        let server = self.media_server.get().map(|arc| arc.as_ref());
+        self.magnet_streamer.stop_stream(token, server).await
     }
 
     /// Converts SRT/ASS/VTT subtitle text into WebVTT.

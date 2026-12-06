@@ -7,6 +7,7 @@ use streambert_media::progress::WatchProgress;
 use streambert_media::server::RegisteredMedia;
 use streambert_media::skip::SkipSegment;
 use streambert_media::stremio::{AddonHealthResult, ResolvedStream, StremioAddon};
+use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
 use tauri::State;
 
 use crate::state::{
@@ -302,5 +303,38 @@ pub fn save_watch_progress(
             position_secs,
             duration_secs,
         )
+        .map_err(|e| e.to_string())
+}
+
+/// Resolves a magnet URI sequentially via librqbit and returns a loopback HTTP 206 URL.
+#[tauri::command]
+pub async fn start_magnet_stream(
+    state: State<'_, AppState>,
+    magnet_uri: String,
+    file_idx: Option<usize>,
+) -> Result<MagnetStreamInfo, String> {
+    state
+        .start_magnet_stream(&magnet_uri, file_idx)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Returns live swarm stats for an active magnet playback session.
+#[tauri::command]
+pub fn get_magnet_stream_status(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<MagnetStreamStatus, String> {
+    state
+        .get_magnet_stream_status(&token)
+        .map_err(|e| e.to_string())
+}
+
+/// Stops an active magnet playback session and removes temporary P2P files.
+#[tauri::command]
+pub async fn stop_magnet_stream(state: State<'_, AppState>, token: String) -> Result<(), String> {
+    state
+        .stop_magnet_stream(&token)
+        .await
         .map_err(|e| e.to_string())
 }

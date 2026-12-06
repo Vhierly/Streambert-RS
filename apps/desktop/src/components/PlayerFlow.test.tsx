@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DEMO_ANIME, DEMO_MOVIES } from "../lib/demoData";
-import { resetDemoState } from "../lib/ipc";
+import { api, resetDemoState } from "../lib/ipc";
 import { DetailPage } from "../pages/DetailPage";
 import { SettingsPage } from "../pages/SettingsPage";
 import type { BootstrapStatus } from "../types/catalog";
@@ -128,6 +128,78 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
 
     await waitFor(() => {
       expect(screen.queryByText(/addon\.example\.invalid \(Addon\)/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it("plays a Stremio magnet P2P stream via Play P2P, shows peer telemetry, and stops stream on exit", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.p2p.test",
+        name: "P2P Torrent Addon",
+        version: "1.0.0",
+        description: "Test magnet addon",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["movie"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue([
+      {
+        id: "org.p2p.test:0",
+        addon_id: "org.p2p.test",
+        addon_name: "P2P Torrent Addon",
+        title: "Dune Part Two 1080p BluRay",
+        description: "1080p",
+        quality: "1080p",
+        url: null,
+        external_url: null,
+        info_hash: "0123456789abcdef0123456789abcdef01234567",
+        magnet_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        file_idx: 0,
+        headers: {},
+        is_hls: false,
+        seeds: 120,
+        score: 220,
+      },
+    ]);
+    const startSpy = vi.spyOn(api, "startMagnetStream");
+    const stopSpy = vi.spyOn(api, "stopMagnetStream");
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue({
+      ...DEMO_MOVIES[0],
+      external_ids: { imdb_id: "tt15239678" },
+    });
+
+    render(
+      <DetailPage
+        item={{
+          ...DEMO_MOVIES[0],
+          external_ids: { imdb_id: "tt15239678" },
+        }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Watch Movie/i }));
+    const playP2pBtn = await screen.findByRole("button", { name: /Play P2P/i });
+    fireEvent.click(playP2pBtn);
+
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledWith(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        0,
+      );
+    });
+
+    const playerDialog = await screen.findByRole("dialog", { name: /Playing Dune: Part Two/i });
+    const peerBadges = await within(playerDialog).findAllByText(/14 peers/i);
+    expect(peerBadges.length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith("demo-magnet-token");
     });
   });
 });

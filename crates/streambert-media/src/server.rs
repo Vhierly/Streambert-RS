@@ -4,9 +4,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use librqbit::ManagedTorrent;
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -36,10 +37,19 @@ pub struct RegisteredSubtitle {
     pub url: String,
 }
 
+#[derive(Clone)]
+struct RegisteredTorrentStream {
+    handle: Arc<ManagedTorrent>,
+    file_id: usize,
+    mime_type: String,
+    size_bytes: u64,
+}
+
 #[derive(Default)]
 struct ServerRegistry {
     media_files: RwLock<HashMap<String, PathBuf>>,
     subtitles: RwLock<HashMap<String, String>>,
+    torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
 }
 
 /// Ephemeral loopback HTTP/1.1 Range (`206 Partial Content`) server for local media and WebVTT.
@@ -134,6 +144,48 @@ impl LocalMediaServer {
             token,
         }
     }
+
+    /// Registers a sequential P2P torrent file stream and returns a token URL (`/torrent/{token}`).
+    pub fn register_torrent_stream(
+        &self,
+        handle: Arc<ManagedTorrent>,
+        file_id: usize,
+        file_name: String,
+        mime_type: String,
+        size_bytes: u64,
+    ) -> RegisteredMedia {
+        let token = Uuid::new_v4().simple().to_string();
+        self.registry
+            .torrent_streams
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                token.clone(),
+                RegisteredTorrentStream {
+                    handle,
+                    file_id,
+                    mime_type: mime_type.clone(),
+                    size_bytes,
+                },
+            );
+
+        RegisteredMedia {
+            url: format!("{}/torrent/{token}", self.base_url()),
+            token,
+            file_name,
+            mime_type,
+            size_bytes,
+        }
+    }
+
+    /// Unregisters a sequential P2P torrent file stream token.
+    pub fn unregister_torrent_stream(&self, token: &str) {
+        self.registry
+            .torrent_streams
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+    }
 }
 
 /// Validates allowed media extensions and resolves MIME content-type.
@@ -227,6 +279,18 @@ async fn handle_connection(mut stream: TcpStream, registry: Arc<ServerRegistry>)
         return Ok(());
     }
 
+    if let Some(token) = path.strip_prefix("/torrent/") {
+        serve_torrent(
+            &mut stream,
+            &registry,
+            token,
+            method == "HEAD",
+            range_header.as_deref(),
+        )
+        .await?;
+        return Ok(());
+    }
+
     if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
         if let Some(token) = sub_rest.strip_suffix(".vtt") {
             serve_subtitle(&mut stream, &registry, token, method == "HEAD").await?;
@@ -271,6 +335,72 @@ async fn serve_media(
     };
     let size = file.metadata().await?.len();
 
+    serve_seekable_response(stream, &mut file, size, mime, head_only, range_header).await
+}
+
+async fn serve_torrent(
+    stream: &mut TcpStream,
+    registry: &ServerRegistry,
+    token: &str,
+    head_only: bool,
+    range_header: Option<&str>,
+) -> Result<()> {
+    let entry_opt = registry
+        .torrent_streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(token)
+        .cloned();
+
+    let Some(entry) = entry_opt else {
+        write_simple_response(stream, 404, "Not Found", b"Not Found").await?;
+        return Ok(());
+    };
+
+    if head_only {
+        let mut empty = std::io::Cursor::new(&[][..]);
+        return serve_seekable_response(
+            stream,
+            &mut empty,
+            entry.size_bytes,
+            &entry.mime_type,
+            true,
+            range_header,
+        )
+        .await;
+    }
+
+    let mut file_stream = match entry.handle.stream(entry.file_id).await {
+        Ok(s) => s,
+        Err(_) => {
+            write_simple_response(stream, 503, "Service Unavailable", b"Stream unavailable")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    serve_seekable_response(
+        stream,
+        &mut file_stream,
+        entry.size_bytes,
+        &entry.mime_type,
+        false,
+        range_header,
+    )
+    .await
+}
+
+async fn serve_seekable_response<R>(
+    stream: &mut TcpStream,
+    reader: &mut R,
+    size: u64,
+    mime: &str,
+    head_only: bool,
+    range_header: Option<&str>,
+) -> Result<()>
+where
+    R: AsyncRead + AsyncSeek + Unpin,
+{
     if size == 0 {
         let headers = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -293,8 +423,8 @@ async fn serve_media(
         );
         stream.write_all(headers.as_bytes()).await?;
         if !head_only {
-            file.seek(SeekFrom::Start(start)).await?;
-            stream_file_range(stream, &mut file, chunk_len).await?;
+            reader.seek(SeekFrom::Start(start)).await?;
+            stream_file_range(stream, reader, chunk_len).await?;
         }
         return Ok(());
     }
@@ -304,7 +434,7 @@ async fn serve_media(
     );
     stream.write_all(headers.as_bytes()).await?;
     if !head_only {
-        stream_file_range(stream, &mut file, size).await?;
+        stream_file_range(stream, reader, size).await?;
     }
     Ok(())
 }
@@ -337,15 +467,18 @@ async fn serve_subtitle(
     Ok(())
 }
 
-async fn stream_file_range(
+async fn stream_file_range<R>(
     stream: &mut TcpStream,
-    file: &mut File,
+    reader: &mut R,
     mut remaining: u64,
-) -> Result<()> {
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     while remaining > 0 {
         let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        let read = file.read(&mut buf[..to_read]).await?;
+        let read = reader.read(&mut buf[..to_read]).await?;
         if read == 0 {
             break;
         }

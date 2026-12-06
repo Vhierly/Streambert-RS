@@ -40,6 +40,9 @@ pub fn run() {
             commands::launch_external_player,
             commands::get_watch_progress,
             commands::save_watch_progress,
+            commands::start_magnet_stream,
+            commands::get_magnet_stream_status,
+            commands::stop_magnet_stream,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

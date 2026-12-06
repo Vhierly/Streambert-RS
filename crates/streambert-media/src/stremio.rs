@@ -43,6 +43,7 @@ pub struct ResolvedStream {
     pub external_url: Option<String>,
     pub info_hash: Option<String>,
     pub magnet_uri: Option<String>,
+    pub file_idx: Option<usize>,
     pub headers: HashMap<String, String>,
     pub is_hls: bool,
     pub seeds: u32,
@@ -582,6 +583,11 @@ fn parse_stremio_stream(addon: &StremioAddon, idx: usize, item: &Value) -> Optio
         .as_deref()
         .is_some_and(|u| u.to_ascii_lowercase().contains(".m3u8"));
 
+    let file_idx = item
+        .get("fileIdx")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+
     let quality_bonus = match quality.as_str() {
         "4K" => 40,
         "1080p" => 30,
@@ -608,6 +614,7 @@ fn parse_stremio_stream(addon: &StremioAddon, idx: usize, item: &Value) -> Optio
         external_url,
         info_hash,
         magnet_uri,
+        file_idx,
         headers,
         is_hls,
         seeds,

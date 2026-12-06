@@ -14,6 +14,7 @@ use streambert_media::stremio::{
     remove_addon, toggle_addon, upsert_addon, StremioClient,
 };
 use streambert_media::subtitles::{parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt};
+use streambert_media::torrent::{enrich_magnet_uri, select_video_file};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -344,4 +345,37 @@ fn test_external_player_args_sanitization_and_watch_progress() {
     let loaded = get_watch_progress(&storage, &key).unwrap().unwrap();
     assert!((loaded.position_secs - 420.5).abs() < 0.01);
     assert_eq!(list_watch_progress(&storage).unwrap().len(), 1);
+}
+
+#[test]
+fn test_magnet_enrichment_and_video_file_selection() {
+    assert!(enrich_magnet_uri("https://example.com/file.torrent").is_err());
+    assert!(enrich_magnet_uri("magnet:?dn=NoHash").is_err());
+
+    let enriched = enrich_magnet_uri(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce",
+    )
+    .unwrap();
+    assert_eq!(
+        enriched
+            .matches("udp%3A%2F%2Ftracker.opentrackr.org%3A1337")
+            .count(),
+        1
+    );
+    assert!(enriched.contains("open.stealth.si"));
+
+    let files = vec![
+        (0, "README.nfo".to_owned(), 1024),
+        (1, "Sample/sample.mkv".to_owned(), 50_000_000),
+        (2, "Season 01/S01E01.mkv".to_owned(), 800_000_000),
+        (3, "Season 01/S01E02.mp4".to_owned(), 950_000_000),
+    ];
+
+    // Respects explicit Stremio fileIdx
+    let picked_ep1 = select_video_file(&files, Some(2)).unwrap();
+    assert_eq!(picked_ep1.0, 2);
+
+    // Ignores sample.mkv and picks largest non-sample video when fileIdx is absent
+    let picked_largest = select_video_file(&files, None).unwrap();
+    assert_eq!(picked_largest.0, 3);
 }

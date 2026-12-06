@@ -19,6 +19,8 @@ import type {
   AddonHealthResult,
   ExternalPlayerInfo,
   ExternalPlayerKind,
+  MagnetStreamInfo,
+  MagnetStreamStatus,
   RegisteredMedia,
   ResolvedStream,
   SkipSegment,
@@ -989,6 +991,52 @@ export const api = {
         ? `movie:${tmdbId}`
         : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
     return demoState.watchProgress[key] ?? null;
+  },
+
+  async startMagnetStream(
+    magnetUri: string,
+    fileIdx?: number | null,
+  ): Promise<MagnetStreamInfo> {
+    if (!isDemoMode()) {
+      return invoke<MagnetStreamInfo>("start_magnet_stream", {
+        magnetUri,
+        fileIdx: fileIdx ?? null,
+      });
+    }
+    return {
+      token: "demo-magnet-token",
+      torrent_id: 1,
+      stream_url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      file_name: "Demo.P2P.1080p.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 158_000_000,
+      peers: 12,
+      download_speed_bps: 2_600_000,
+      downloaded_bytes: 8_400_000,
+      progress_pct: 5.3,
+    };
+  },
+
+  async getMagnetStreamStatus(token: string): Promise<MagnetStreamStatus> {
+    if (!isDemoMode()) {
+      return invoke<MagnetStreamStatus>("get_magnet_stream_status", { token });
+    }
+    return {
+      token,
+      file_name: "Demo.P2P.1080p.mp4",
+      peers: 14,
+      download_speed_bps: 3_100_000,
+      downloaded_bytes: 16_000_000,
+      total_bytes: 158_000_000,
+      progress_pct: 10.1,
+      state: "live",
+    };
+  },
+
+  async stopMagnetStream(token: string): Promise<void> {
+    if (!isDemoMode()) {
+      await invoke<void>("stop_magnet_stream", { token });
+    }
   },
 
   async saveWatchProgress(

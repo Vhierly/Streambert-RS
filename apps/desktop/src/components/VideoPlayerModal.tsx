@@ -22,6 +22,7 @@ import { parseVttCues, shiftVttClient } from "@/lib/subtitles";
 import type {
   ExternalPlayerInfo,
   LoadedSubtitleTrack,
+  MagnetStreamStatus,
   PlaybackSession,
   SkipSegment,
 } from "@/types/player";
@@ -79,6 +80,7 @@ export function VideoPlayerModal({
   const hudTimerRef = useRef<number | null>(null);
   const lastSavedAtRef = useRef<number>(0);
   const resumeTargetRef = useRef<number | null>(null);
+  const keepMagnetAliveRef = useRef<boolean>(false);
 
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
@@ -101,6 +103,7 @@ export function VideoPlayerModal({
   const [currentAudio, setCurrentAudio] = useState(-1);
 
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
+  const [magnetStatus, setMagnetStatus] = useState<MagnetStreamStatus | null>(null);
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
@@ -200,6 +203,37 @@ export function VideoPlayerModal({
     session.malId,
     session.durationHintSecs,
   ]);
+
+  useEffect(() => {
+    const token = session.magnetToken;
+    if (!token) {
+      setMagnetStatus(null);
+      return;
+    }
+    let active = true;
+    keepMagnetAliveRef.current = false;
+
+    const poll = () => {
+      api
+        .getMagnetStreamStatus(token)
+        .then((status) => {
+          if (active) {
+            setMagnetStatus(status);
+          }
+        })
+        .catch(() => {});
+    };
+
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      if (!keepMagnetAliveRef.current) {
+        void api.stopMagnetStream(token).catch(() => {});
+      }
+    };
+  }, [session.magnetToken]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -619,20 +653,26 @@ export function VideoPlayerModal({
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">
+          {magnetStatus ? (
+            <span className="rounded-[4px] border border-white/10 bg-black/60 px-2.5 py-1 text-[12px] text-ink-muted tabular-nums">
+              {magnetStatus.peers} peers • {(magnetStatus.download_speed_bps / (1024 * 1024)).toFixed(1)} MB/s
+            </span>
+          ) : null}
           {externalPlayers.map((player) => (
             <Button
               key={player.kind}
               variant="ghost"
               size="sm"
-              onClick={() =>
+              onClick={() => {
+                keepMagnetAliveRef.current = true;
                 void api.launchExternalPlayer(
                   player.kind,
                   session.streamUrl,
                   currentTime,
                   session.title,
                   session.referer ?? null,
-                )
-              }
+                );
+              }}
             >
               <ExternalLink size={14} aria-hidden="true" />
               <span>Open in {player.name}</span>
@@ -676,8 +716,13 @@ export function VideoPlayerModal({
         </div>
       ) : buffering ? (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-          <div className="rounded-full border border-white/15 bg-black/70 px-4 py-2 text-[13px] text-ink-muted">
-            Buffering stream...
+          <div className="rounded-full border border-white/15 bg-black/70 px-4 py-2 text-[13px] text-ink-muted tabular-nums">
+            {magnetStatus
+              ? `Buffering P2P stream • ${magnetStatus.peers} peers • ${(
+                  magnetStatus.download_speed_bps /
+                  (1024 * 1024)
+                ).toFixed(1)} MB/s`
+              : "Buffering stream..."}
           </div>
         </div>
       ) : null}

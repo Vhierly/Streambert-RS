@@ -1,0 +1,400 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use librqbit::api::TorrentIdOrHash;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
+use url::{form_urlencoded, Url};
+
+use crate::error::{MediaError, Result};
+use crate::server::{mime_for_media_path, LocalMediaServer};
+
+const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts"];
+
+/// Reliable public fallback trackers appended when a magnet URI lacks trackers.
+pub const DEFAULT_PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
+];
+
+/// Returned metadata when a magnet stream has resolved and is ready to play over loopback HTTP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MagnetStreamInfo {
+    pub token: String,
+    pub torrent_id: usize,
+    pub stream_url: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub peers: u32,
+    pub download_speed_bps: u64,
+    pub downloaded_bytes: u64,
+    pub progress_pct: f64,
+}
+
+/// Live swarm progress snapshot for an active magnet playback session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MagnetStreamStatus {
+    pub token: String,
+    pub file_name: String,
+    pub peers: u32,
+    pub download_speed_bps: u64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub progress_pct: f64,
+    pub state: String,
+}
+
+#[derive(Clone)]
+struct ActiveMagnetEntry {
+    torrent_id: usize,
+    file_id: usize,
+    file_name: String,
+    size_bytes: u64,
+    handle: Arc<ManagedTorrent>,
+}
+
+/// Manages a lazy `librqbit` BitTorrent session and exposes video files over [`LocalMediaServer`].
+pub struct MagnetStreamer {
+    session: OnceCell<Arc<Session>>,
+    active: Mutex<HashMap<String, ActiveMagnetEntry>>,
+}
+
+impl Default for MagnetStreamer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MagnetStreamer {
+    /// Creates an idle [`MagnetStreamer`] whose `librqbit` session initializes on first P2P play.
+    pub fn new() -> Self {
+        Self {
+            session: OnceCell::new(),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn ensure_session(&self) -> Result<&Arc<Session>> {
+        self.session
+            .get_or_try_init(|| async {
+                let cache_dir = std::env::temp_dir().join("streambert-rs-p2p");
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let opts = SessionOptions {
+                    dht: Some(DhtSessionConfig {
+                        persistence: None,
+                        ..Default::default()
+                    }),
+                    persistence: None,
+                    fastresume: false,
+                    listen: None,
+                    ..Default::default()
+                };
+                Session::new_with_opts(cache_dir, opts)
+                    .await
+                    .map_err(|err| MediaError::Network(err.to_string()))
+            })
+            .await
+    }
+
+    /// Resolves a magnet URI, selects its main video file, and registers `/torrent/{token}`.
+    pub async fn start_stream(
+        &self,
+        magnet_uri: &str,
+        preferred_file_idx: Option<usize>,
+        server: &LocalMediaServer,
+    ) -> Result<MagnetStreamInfo> {
+        let enriched = enrich_magnet_uri(magnet_uri)?;
+        self.stop_all(Some(server)).await;
+
+        let session = Arc::clone(self.ensure_session().await?);
+        let add_resp = session
+            .add_torrent(
+                AddTorrent::from_url(enriched),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|err| MediaError::Network(err.to_string()))?;
+
+        let handle = add_resp.into_handle().ok_or_else(|| {
+            MediaError::InvalidAddon("magnet returned no torrent handle".to_owned())
+        })?;
+        let torrent_id = handle.id();
+
+        let init_res =
+            tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await;
+        match init_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+                return Err(MediaError::Network(err.to_string()));
+            }
+            Err(_) => {
+                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+                return Err(MediaError::Network(
+                    "Timed out waiting for P2P peers and magnet metadata (45s).".to_owned(),
+                ));
+            }
+        }
+
+        let files = handle
+            .with_metadata(|meta| {
+                meta.file_infos
+                    .iter()
+                    .enumerate()
+                    .map(|(id, fi)| {
+                        (
+                            id,
+                            fi.relative_filename.to_string_lossy().into_owned(),
+                            fi.len,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|err| MediaError::Parse(err.to_string()))?;
+
+        let Some((file_id, file_name, size_bytes)) = select_video_file(&files, preferred_file_idx)
+        else {
+            let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+            return Err(MediaError::UnsupportedFormat(
+                "Torrent contains no supported playable video file".to_owned(),
+            ));
+        };
+
+        let mut only = HashSet::new();
+        only.insert(file_id);
+        let _ = session.update_only_files(&handle, &only).await;
+
+        let mime_type = mime_for_media_path(Path::new(&file_name))
+            .unwrap_or("video/x-matroska")
+            .to_owned();
+        let reg = server.register_torrent_stream(
+            Arc::clone(&handle),
+            file_id,
+            file_name.clone(),
+            mime_type.clone(),
+            size_bytes,
+        );
+
+        let stats_snap = read_stats_snapshot(&handle, file_id, size_bytes);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                reg.token.clone(),
+                ActiveMagnetEntry {
+                    torrent_id,
+                    file_id,
+                    file_name: file_name.clone(),
+                    size_bytes,
+                    handle,
+                },
+            );
+
+        Ok(MagnetStreamInfo {
+            token: reg.token,
+            torrent_id,
+            stream_url: reg.url,
+            file_name,
+            mime_type,
+            size_bytes,
+            peers: stats_snap.0,
+            download_speed_bps: stats_snap.1,
+            downloaded_bytes: stats_snap.2,
+            progress_pct: stats_snap.3,
+        })
+    }
+
+    /// Reads live peer count, download speed, and progress for an active magnet stream.
+    pub fn get_status(&self, token: &str) -> Result<MagnetStreamStatus> {
+        let entry = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .cloned()
+            .ok_or_else(|| MediaError::NotFound(format!("magnet stream not found: {token}")))?;
+
+        let (peers, download_speed_bps, downloaded_bytes, progress_pct, state) =
+            read_stats_snapshot(&entry.handle, entry.file_id, entry.size_bytes);
+
+        Ok(MagnetStreamStatus {
+            token: token.to_owned(),
+            file_name: entry.file_name,
+            peers,
+            download_speed_bps,
+            downloaded_bytes,
+            total_bytes: entry.size_bytes,
+            progress_pct,
+            state,
+        })
+    }
+
+    /// Stops an active magnet stream, unregisters its HTTP token, and removes temporary P2P data.
+    pub async fn stop_stream(&self, token: &str, server: Option<&LocalMediaServer>) -> Result<()> {
+        if let Some(srv) = server {
+            srv.unregister_torrent_stream(token);
+        }
+        let removed = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+
+        if let Some(entry) = removed {
+            if let Some(session) = self.session.get() {
+                let _ = session
+                    .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops all currently tracked magnet streams to reclaim disk space and bandwidth.
+    pub async fn stop_all(&self, server: Option<&LocalMediaServer>) {
+        let entries: Vec<(String, ActiveMagnetEntry)> = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        for (token, entry) in entries {
+            if let Some(srv) = server {
+                srv.unregister_torrent_stream(&token);
+            }
+            if let Some(session) = self.session.get() {
+                let _ = session
+                    .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
+                    .await;
+            }
+        }
+    }
+}
+
+fn read_stats_snapshot(
+    handle: &ManagedTorrent,
+    file_id: usize,
+    file_len: u64,
+) -> (u32, u64, u64, f64, String) {
+    let stats = handle.stats();
+    let peers = stats
+        .live
+        .as_ref()
+        .map(|l| l.snapshot.peer_stats.live)
+        .unwrap_or(0);
+    let speed = stats
+        .live
+        .as_ref()
+        .map(|l| l.download_speed.as_bytes())
+        .unwrap_or(0);
+    let downloaded = stats
+        .file_progress
+        .get(file_id)
+        .copied()
+        .unwrap_or(stats.progress_bytes);
+    let pct = if file_len > 0 {
+        ((downloaded as f64 / file_len as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    (peers, speed, downloaded, pct, stats.state.to_string())
+}
+
+/// Validates a magnet URI and appends [`DEFAULT_PUBLIC_TRACKERS`] without duplicating trackers.
+pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        return Err(MediaError::InvalidUrl(
+            "URI must start with magnet:?".to_owned(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
+    let mut has_xt = false;
+    let mut existing_trackers = HashSet::new();
+
+    for (k, v) in parsed.query_pairs() {
+        if k == "xt" && v.to_ascii_lowercase().starts_with("urn:btih:") {
+            has_xt = true;
+        } else if k == "tr" {
+            existing_trackers.insert(v.trim().to_owned());
+        }
+    }
+
+    if !has_xt {
+        return Err(MediaError::InvalidUrl(
+            "magnet URI is missing xt=urn:btih info hash".to_owned(),
+        ));
+    }
+
+    let mut out = trimmed.to_owned();
+    for tracker in DEFAULT_PUBLIC_TRACKERS {
+        if existing_trackers.contains(*tracker) {
+            continue;
+        }
+        let encoded: String = form_urlencoded::byte_serialize(tracker.as_bytes()).collect();
+        out.push_str("&tr=");
+        out.push_str(&encoded);
+    }
+
+    Ok(out)
+}
+
+/// Selects the best playable video file index `(file_id, file_name, len)` inside a torrent.
+pub fn select_video_file(
+    files: &[(usize, String, u64)],
+    preferred_idx: Option<usize>,
+) -> Option<(usize, String, u64)> {
+    if let Some(pref) = preferred_idx {
+        if let Some(found) = files
+            .iter()
+            .find(|(idx, name, _)| *idx == pref && is_video_name(name))
+        {
+            return Some(found.clone());
+        }
+    }
+
+    let non_sample = files
+        .iter()
+        .filter(|(_, name, _)| is_video_name(name) && !is_sample_name(name))
+        .max_by_key(|(_, _, len)| *len)
+        .cloned();
+    if non_sample.is_some() {
+        return non_sample;
+    }
+
+    files
+        .iter()
+        .filter(|(_, name, _)| is_video_name(name))
+        .max_by_key(|(_, _, len)| *len)
+        .cloned()
+}
+
+fn is_video_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
+}
+
+fn is_sample_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("sample") || lower.contains("trailer")
+}

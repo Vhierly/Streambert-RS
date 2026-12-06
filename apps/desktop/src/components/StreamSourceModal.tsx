@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ExternalLink, FileVideo, Link2, Play, Plus, Puzzle, X } from "lucide-react";
+import { Check, Copy, ExternalLink, FileVideo, Link2, Play, Plus, Puzzle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -56,6 +56,8 @@ export function StreamSourceModal({
   const [localFilePath, setLocalFilePath] = useState("");
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [busyLocal, setBusyLocal] = useState(false);
+  const [resolvingMagnetId, setResolvingMagnetId] = useState<string | null>(null);
+  const [copiedMagnetId, setCopiedMagnetId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -141,6 +143,65 @@ export function StreamSourceModal({
       durationHintSecs,
       referer: stream.headers?.Referer ?? stream.headers?.referer ?? null,
     });
+  }
+
+  async function handlePlayMagnet(stream: ResolvedStream) {
+    if (!stream.magnet_uri) {
+      return;
+    }
+    setAddonError(null);
+    setResolvingMagnetId(stream.id);
+    try {
+      const info = await api.startMagnetStream(stream.magnet_uri, stream.file_idx ?? null);
+      onOpenChange(false);
+      onPlayStream({
+        title,
+        subtitleLabel: `${stream.addon_name} • ${stream.quality} • ${info.file_name}`,
+        streamUrl: info.stream_url,
+        isHls: false,
+        mediaKind,
+        tmdbId,
+        season,
+        episode,
+        isAnime,
+        imdbId,
+        durationHintSecs,
+        magnetToken: info.token,
+      });
+    } catch (err) {
+      setAddonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResolvingMagnetId(null);
+    }
+  }
+
+  async function handleExternalMagnet(stream: ResolvedStream, player: ExternalPlayerInfo) {
+    if (!stream.magnet_uri) {
+      return;
+    }
+    setAddonError(null);
+    setResolvingMagnetId(stream.id);
+    try {
+      const info = await api.startMagnetStream(stream.magnet_uri, stream.file_idx ?? null);
+      await api.launchExternalPlayer(player.kind, info.stream_url, 0, title, null);
+    } catch (err) {
+      setAddonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResolvingMagnetId(null);
+    }
+  }
+
+  async function handleCopyMagnet(stream: ResolvedStream) {
+    if (!stream.magnet_uri) {
+      return;
+    }
+    try {
+      await navigator.clipboard?.writeText?.(stream.magnet_uri);
+      setCopiedMagnetId(stream.id);
+      window.setTimeout(() => setCopiedMagnetId(null), 2000);
+    } catch {
+      // Ignore clipboard unavailability in headless tests.
+    }
   }
 
   function handlePlayDirectUrl(event: React.FormEvent) {
@@ -292,6 +353,12 @@ export function StreamSourceModal({
               </div>
             ) : null}
 
+            {resolvingMagnetId ? (
+              <div className="rounded-[4px] border border-brass/35 bg-brass/10 px-3.5 py-2.5 text-[13px] text-brass">
+                Connecting to P2P swarm and resolving magnet metadata...
+              </div>
+            ) : null}
+
             {!imdbId ? (
               <p className="text-[14px] text-ink-muted">
                 This title has no TMDB IMDb ID attached yet. Use Direct URL or Local File.
@@ -349,7 +416,43 @@ export function StreamSourceModal({
                           <span>Open link</span>
                         </Button>
                       ) : stream.magnet_uri ? (
-                        <span className="text-[12px] text-ink-dim">P2P magnet ready</span>
+                        <>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={resolvingMagnetId !== null}
+                            onClick={() => void handlePlayMagnet(stream)}
+                          >
+                            <Play size={14} aria-hidden="true" />
+                            <span>
+                              {resolvingMagnetId === stream.id ? "Connecting..." : "Play P2P"}
+                            </span>
+                          </Button>
+                          {externalPlayers.map((player) => (
+                            <Button
+                              key={player.kind}
+                              variant="secondary"
+                              size="sm"
+                              disabled={resolvingMagnetId !== null}
+                              onClick={() => void handleExternalMagnet(stream, player)}
+                            >
+                              <ExternalLink size={13} aria-hidden="true" />
+                              <span>{player.name}</span>
+                            </Button>
+                          ))}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Copy magnet for ${stream.title}`}
+                            onClick={() => void handleCopyMagnet(stream)}
+                          >
+                            {copiedMagnetId === stream.id ? (
+                              <Check size={14} aria-hidden="true" />
+                            ) : (
+                              <Copy size={14} aria-hidden="true" />
+                            )}
+                          </Button>
+                        </>
                       ) : null}
 
                       {stream.url &&
