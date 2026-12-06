@@ -53,16 +53,31 @@ fn test_activity_payload_timestamps_and_clear() {
         details: "Frieren: Beyond Journey's End".to_owned(),
         state: Some("S1 E1 - The Journey's End".to_owned()),
         large_text: Some("Streambert-RS".to_owned()),
+        large_image: Some("https://image.tmdb.org/t/p/w500/frieren.jpg".to_owned()),
+        small_image: Some("https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png".to_owned()),
+        small_text: Some("Streambert-RS".to_owned()),
         start_timestamp: Some(1_700_000_000),
         end_timestamp: None,
     };
 
     let with_ts = build_set_activity_payload(42, Some(&activity), true, "nonce-1");
     assert_eq!(with_ts["cmd"], "SET_ACTIVITY");
+    assert_eq!(with_ts["args"]["activity"]["type"], 3);
+    assert_eq!(
+        with_ts["args"]["activity"]["assets"]["large_image"],
+        "https://image.tmdb.org/t/p/w500/frieren.jpg"
+    );
     assert_eq!(
         with_ts["args"]["activity"]["timestamps"]["start"],
         1_700_000_000
     );
+
+    let legacy = DiscordRpcSettings {
+        enabled: true,
+        client_id: "1342529880694722641".to_owned(),
+        show_timestamps: true,
+    };
+    assert_eq!(legacy.normalize().client_id, "1522558650076627076");
 
     let without_ts = build_set_activity_payload(42, Some(&activity), false, "nonce-2");
     assert!(without_ts["args"]["activity"].get("timestamps").is_none());
@@ -91,6 +106,9 @@ fn test_discord_rpc_manager_lifecycle_and_unavailable_fallback() {
             details: "Disabled Check".to_owned(),
             state: None,
             large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
             start_timestamp: None,
             end_timestamp: None,
         },
@@ -111,6 +129,9 @@ fn test_discord_rpc_manager_lifecycle_and_unavailable_fallback() {
             details: "Dune: Part Two".to_owned(),
             state: Some("Watching Movie".to_owned()),
             large_text: Some("Streambert-RS".to_owned()),
+            large_image: None,
+            small_image: None,
+            small_text: None,
             start_timestamp: Some(1_700_000_123),
             end_timestamp: None,
         },
@@ -144,6 +165,9 @@ fn test_discord_rpc_manager_lifecycle_and_unavailable_fallback() {
             details: "Offline Check".to_owned(),
             state: None,
             large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
             start_timestamp: None,
             end_timestamp: None,
         },
@@ -181,6 +205,9 @@ fn test_discord_rpc_surfaces_invalid_client_id_error() {
             details: "Test Show".to_owned(),
             state: None,
             large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
             start_timestamp: None,
             end_timestamp: None,
         },

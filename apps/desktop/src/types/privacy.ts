@@ -27,6 +27,9 @@ export interface DiscordActivity {
   details: string;
   state: string | null;
   large_text: string | null;
+  large_image?: string | null;
+  small_image?: string | null;
+  small_text?: string | null;
   start_timestamp: number | null;
   end_timestamp: number | null;
 }

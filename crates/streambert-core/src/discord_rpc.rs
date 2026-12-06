@@ -8,7 +8,10 @@ use crate::error::{CoreError, Result};
 use crate::storage::Storage;
 
 pub const DISCORD_RPC_SETTINGS_KEY: &str = "discord_rpc_settings";
-pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1342529880694722641";
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1522558650076627076";
+const LEGACY_PLACEHOLDER_CLIENT_ID: &str = "1342529880694722641";
+pub const DEFAULT_DISCORD_APP_ICON_URL: &str =
+    "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png";
 pub const OP_HANDSHAKE: u32 = 0;
 pub const OP_FRAME: u32 = 1;
 pub const OP_CLOSE: u32 = 2;
@@ -50,7 +53,7 @@ impl DiscordRpcSettings {
         let trimmed = self.client_id.trim();
         Self {
             enabled: self.enabled,
-            client_id: if trimmed.is_empty() {
+            client_id: if trimmed.is_empty() || trimmed == LEGACY_PLACEHOLDER_CLIENT_ID {
                 default_client_id()
             } else {
                 trimmed.to_owned()
@@ -81,6 +84,12 @@ pub struct DiscordActivity {
     pub details: String,
     pub state: Option<String>,
     pub large_text: Option<String>,
+    #[serde(default)]
+    pub large_image: Option<String>,
+    #[serde(default)]
+    pub small_image: Option<String>,
+    #[serde(default)]
+    pub small_text: Option<String>,
     pub start_timestamp: Option<i64>,
     pub end_timestamp: Option<i64>,
 }
@@ -141,12 +150,26 @@ pub fn build_set_activity_payload(
         None => serde_json::Value::Null,
         Some(act) => {
             let mut obj = serde_json::Map::new();
+            obj.insert("type".to_owned(), json!(3));
             obj.insert("details".to_owned(), json!(act.details));
             if let Some(ref st) = act.state {
                 obj.insert("state".to_owned(), json!(st));
             }
+            let mut assets = serde_json::Map::new();
+            if let Some(ref large_image) = act.large_image {
+                assets.insert("large_image".to_owned(), json!(large_image));
+            }
             if let Some(ref large_text) = act.large_text {
-                obj.insert("assets".to_owned(), json!({ "large_text": large_text }));
+                assets.insert("large_text".to_owned(), json!(large_text));
+            }
+            if let Some(ref small_image) = act.small_image {
+                assets.insert("small_image".to_owned(), json!(small_image));
+            }
+            if let Some(ref small_text) = act.small_text {
+                assets.insert("small_text".to_owned(), json!(small_text));
+            }
+            if !assets.is_empty() {
+                obj.insert("assets".to_owned(), serde_json::Value::Object(assets));
             }
             if show_timestamps && (act.start_timestamp.is_some() || act.end_timestamp.is_some()) {
                 let mut ts = serde_json::Map::new();
@@ -233,12 +256,20 @@ pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
         ];
         let mut last_err = None;
         for base in bases.into_iter().flatten() {
-            let dir = std::path::PathBuf::from(base);
-            for slot in 0..10 {
-                let candidate = dir.join(format!("discord-ipc-{slot}"));
-                match std::os::unix::net::UnixStream::connect(&candidate) {
-                    Ok(sock) => return Ok(Box::new(StreamTransport { stream: sock })),
-                    Err(err) => last_err = Some(err),
+            let root = std::path::PathBuf::from(base);
+            let dirs = [
+                root.clone(),
+                root.join(".flatpak/dev.vencord.Vesktop/xdg-run"),
+                root.join("app/com.discordapp.Discord"),
+                root.join("snap.discord"),
+            ];
+            for dir in dirs {
+                for slot in 0..10 {
+                    let candidate = dir.join(format!("discord-ipc-{slot}"));
+                    match std::os::unix::net::UnixStream::connect(&candidate) {
+                        Ok(sock) => return Ok(Box::new(StreamTransport { stream: sock })),
+                        Err(err) => last_err = Some(err),
+                    }
                 }
             }
         }

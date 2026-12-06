@@ -243,7 +243,7 @@ function createInitialDemoState(): DemoRuntimeState {
     discordStatus: {
       enabled: false,
       connected: false,
-      client_id: "1342529880694722641",
+      client_id: "1522558650076627076",
       show_timestamps: true,
       current_activity: null,
       last_error: null,
@@ -1928,7 +1928,7 @@ export const api = {
     demoState.discordStatus = {
       ...demoState.discordStatus,
       enabled: settings.enabled,
-      client_id: settings.client_id.trim() || "1342529880694722641",
+      client_id: settings.client_id.trim() || "1522558650076627076",
       show_timestamps: settings.show_timestamps,
       current_activity: settings.enabled ? demoState.discordStatus.current_activity : null,
       last_error: null,

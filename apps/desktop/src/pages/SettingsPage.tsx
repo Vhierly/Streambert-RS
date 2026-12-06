@@ -112,12 +112,12 @@ export function SettingsPage({
   const [discordStatus, setDiscordStatus] = useState<DiscordRpcStatus>({
     enabled: false,
     connected: false,
-    client_id: "1342529880694722641",
+    client_id: "1522558650076627076",
     show_timestamps: true,
     current_activity: null,
     last_error: null,
   });
-  const [discordClientIdInput, setDiscordClientIdInput] = useState("1342529880694722641");
+  const [discordClientIdInput, setDiscordClientIdInput] = useState("1522558650076627076");
   const [discordBusy, setDiscordBusy] = useState(false);
 
   const [gamepadEnabled, setGamepadEnabledState] = useState<boolean>(() => isGamepadEnabled());
@@ -405,9 +405,12 @@ export function SettingsPage({
         show_timestamps: discordStatus.show_timestamps,
       });
       const tested = await api.updateDiscordActivity({
-        details: "Browsing Streambert-RS",
-        state: "Connected via Discord Rich Presence",
+        details: "Idling",
+        state: "Browsing Streambert-RS",
         large_text: "Streambert-RS",
+        large_image: "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png",
+        small_image: null,
+        small_text: null,
         start_timestamp: Math.floor(Date.now() / 1000),
         end_timestamp: null,
       });
@@ -961,7 +964,8 @@ export function SettingsPage({
               </Button>
             </div>
             <p className="text-[12px] text-ink-muted">
-              Create a free Discord Application at{" "}
+              Works out of the box with the built-in Streambert Discord App ID while Discord Desktop
+              is running. Optional: override with your own ID from{" "}
               <a
                 href="https://discord.com/developers/applications"
                 target="_blank"
@@ -969,8 +973,8 @@ export function SettingsPage({
                 className="text-brass underline-offset-2 hover:underline"
               >
                 discord.com/developers/applications
-              </a>{" "}
-              and paste its Application ID above while Discord Desktop is running.
+              </a>
+              .
             </p>
           </div>
 

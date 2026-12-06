@@ -17,6 +17,7 @@ use streambert_core::discover::{
 };
 use streambert_core::discord_rpc::{
     DiscordActivity, DiscordRpcManager, DiscordRpcSettings, DiscordRpcStatus,
+    DEFAULT_DISCORD_APP_ICON_URL,
 };
 use streambert_core::doh::resolver::{
     build_http_client, probe_doh_connection, DohProbeResult, DEFAULT_PROBE_URL,
@@ -1151,13 +1152,27 @@ impl AppState {
         self.discord_rpc.status()
     }
 
-    /// Persists and applies Discord Rich Presence settings.
+    /// Persists, applies, and immediately connects Discord Rich Presence when enabled.
     pub fn set_discord_rpc_settings(
         &self,
         settings: DiscordRpcSettings,
     ) -> Result<DiscordRpcStatus> {
         let saved = settings.save(&self.storage)?;
-        Ok(self.discord_rpc.apply_settings(saved))
+        let enabled = saved.enabled;
+        let status = self.discord_rpc.apply_settings(saved);
+        if enabled {
+            return Ok(self.discord_rpc.update_activity(DiscordActivity {
+                details: "Idling".to_owned(),
+                state: Some("Browsing Streambert-RS".to_owned()),
+                large_text: Some("Streambert-RS".to_owned()),
+                large_image: Some(DEFAULT_DISCORD_APP_ICON_URL.to_owned()),
+                small_image: None,
+                small_text: None,
+                start_timestamp: Some(Utc::now().timestamp()),
+                end_timestamp: None,
+            }));
+        }
+        Ok(status)
     }
 
     /// Publishes an active playback status to Discord Rich Presence if enabled.

@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, isTauriRuntime } from "@/lib/ipc";
 import { parseVttCues, shiftVttClient } from "@/lib/subtitles";
+import { resolveMediaImageUrl } from "@/types/catalog";
 import type {
   ExternalPlayerInfo,
   LoadedSubtitleTrack,
@@ -728,11 +729,21 @@ export function VideoPlayerModal({
     const baseState =
       session.subtitleLabel ??
       (session.mediaKind === "Movie" ? "Watching Movie" : "Watching Series");
+    const appIconUrl =
+      "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png";
+    const posterUrl = session.posterPath
+      ? resolveMediaImageUrl(session.posterPath, "w500")
+      : null;
+    const hasHttpsPoster = Boolean(posterUrl && posterUrl.startsWith("https://"));
+
     void api
       .updateDiscordActivity({
         details: session.title,
         state: baseState,
-        large_text: "Streambert-RS",
+        large_text: session.title || "Streambert-RS",
+        large_image: hasHttpsPoster ? posterUrl : appIconUrl,
+        small_image: hasHttpsPoster ? appIconUrl : null,
+        small_text: hasHttpsPoster ? "Streambert-RS" : null,
         start_timestamp: Math.floor(Date.now() / 1000),
         end_timestamp: null,
       })
@@ -741,7 +752,7 @@ export function VideoPlayerModal({
     return () => {
       void api.clearDiscordActivity().catch(() => {});
     };
-  }, [session.title, session.subtitleLabel, session.mediaKind]);
+  }, [session.title, session.subtitleLabel, session.mediaKind, session.posterPath]);
 
   useEffect(() => {
     const vid = videoRef.current;

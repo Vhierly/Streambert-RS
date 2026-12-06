@@ -697,6 +697,9 @@ fn test_privacy_filter_and_discord_rpc_state() {
         details: "Frieren".to_owned(),
         state: Some("Watching Series".to_owned()),
         large_text: Some("Streambert-RS".to_owned()),
+        large_image: None,
+        small_image: None,
+        small_text: None,
         start_timestamp: Some(1_700_000_000),
         end_timestamp: None,
     });
