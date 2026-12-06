@@ -318,7 +318,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
 
   return (
     <div className="flex flex-col pb-20">
-      <section className="relative flex min-h-[440px] h-[56vh] max-h-[560px] w-full items-end overflow-hidden bg-void">
+      <section className="relative flex min-h-[480px] w-full flex-col justify-between overflow-hidden bg-void pt-24 pb-10">
         {backdropUrl ? (
           <img
             src={backdropUrl}
@@ -335,19 +335,19 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
           className="absolute inset-0 bg-gradient-to-r from-void/90 via-void/35 to-transparent"
         />
 
-        <div className="relative z-10 mx-auto w-full max-w-7xl px-6 pb-10 pt-24 sm:px-10">
-          <div className="mb-6">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onBack}
-              className="-ml-3 text-ink/85 hover:text-ink"
-            >
-              <ArrowLeft size={16} aria-hidden="true" />
-              <span>Back</span>
-            </Button>
-          </div>
+        <div className="relative z-10 mx-auto w-full max-w-7xl px-6 sm:px-10">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onBack}
+            className="-ml-3 text-ink/85 hover:text-ink"
+          >
+            <ArrowLeft size={16} aria-hidden="true" />
+            <span>Back</span>
+          </Button>
+        </div>
 
+        <div className="relative z-10 mx-auto w-full max-w-7xl px-6 pt-12 sm:px-10">
           <div className="max-w-2xl space-y-4">
             <h1
               className="font-display font-bold leading-[0.98] tracking-[-0.03em] text-ink"

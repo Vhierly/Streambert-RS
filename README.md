@@ -30,7 +30,7 @@ Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rus
 
 ## Screenshots Gallery
 
-All screenshots below are generated automatically from the built desktop UI running 100% offline in Demo Mode (`?demo=1`) with zero external network or image requests.
+All screenshots below are captured automatically by `scripts/capture-screenshots.mjs` from the built desktop UI (supporting both live TMDB metadata via `TMDB_READ_TOKEN` and 100% offline Demo Mode `?demo=1`).
 
 ### Home & Daily Trending
 ![Home & Daily Trending](docs/screenshots/home.png)
@@ -103,13 +103,16 @@ npm --prefix apps/desktop run typecheck
 
 ## Automated Screenshot Generator (`scripts/capture-screenshots.mjs`)
 
-`scripts/capture-screenshots.mjs` uses `playwright-core` with your locally installed Chrome, Chromium, or Edge binary (no Playwright browser downloads required) to launch an in-process static server against `apps/desktop/dist`, navigate through `/?demo=1`, verify zero `pageerror` exceptions, and write all 5 PNGs to `docs/screenshots/`.
+`scripts/capture-screenshots.mjs` uses `playwright-core` with your locally installed Chrome, Chromium, or Edge binary (no Playwright browser downloads required) to launch an in-process static server against `apps/desktop/dist`, capture live TMDB screenshots when `TMDB_READ_TOKEN` is set (or fall back to offline Demo Mode `/?demo=1`), verify zero `pageerror` exceptions, and write all 5 PNGs to `docs/screenshots/`.
 
 Run from the repository root or via the desktop workspace script:
 
 ```bash
-# From repository root
+# Offline Demo Mode (no TMDB key required)
 node scripts/capture-screenshots.mjs
+
+# Live TMDB posters, backdrops, and episode stills via server-side proxy
+TMDB_READ_TOKEN="your_tmdb_read_token" node scripts/capture-screenshots.mjs
 
 # Or via npm script
 npm --prefix apps/desktop run screenshots
@@ -124,8 +127,10 @@ npm --prefix apps/desktop run screenshots
 | `--height <px>` | `800` | Browser viewport height in pixels |
 | `--scale <n>` | `2` | Device scale factor (`2` produces crisp `2560x1600` retina PNGs) |
 | `--build` | `false` | Force `npm run build` in `apps/desktop` even if `dist/index.html` already exists |
+| `--demo` | `false` | Force offline Demo Mode even when `TMDB_READ_TOKEN` is set |
 | `--help` | — | Print CLI usage and exit |
 | `CHROME_PATH` | Auto-detected | Explicit path to a local Chrome, Chromium, or Edge binary |
+| `TMDB_READ_TOKEN` | Unset | Optional TMDB Read Access Token kept strictly server-side inside the local proxy |
 
 If `apps/desktop/dist/index.html` is missing (such as on a fresh clone) or `--build` is passed, the script builds `apps/desktop` automatically before starting capture.
 
@@ -160,13 +165,13 @@ streambert-rs/
 │   └── desktop/
 │       ├── package.json
 │       ├── src/
-│       │   ├── App.tsx                # Sidebar shell, Ctrl+F / Ctrl+E shortcuts, routing
+│       │   ├── App.tsx                # Floating header shell, Ctrl+F / Ctrl+E shortcuts, routing
 │       │   ├── main.tsx
-│       │   ├── components/            # MediaCard, SearchModal, TokenSetupModal
+│       │   ├── components/            # MediaCard, SearchModal, TokenSetupModal, Radix UI primitives
 │       │   ├── pages/                 # HomePage, ExplorePage, DetailPage, SettingsPage
-│       │   ├── lib/                   # Tauri IPC bridge & offline Demo Mode dataset
+│       │   ├── lib/                   # Tauri IPC bridge, live proxy mode & offline Demo Mode dataset
 │       │   ├── types/                 # Catalog TypeScript DTOs
-│       │   └── styles/                # Cinema dark theme stylesheet
+│       │   └── styles/                # Tailwind CSS & cinema theme tokens
 │       └── src-tauri/
 │           ├── Cargo.toml
 │           ├── tauri.conf.json

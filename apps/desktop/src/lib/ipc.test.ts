@@ -213,4 +213,114 @@ describe("IPC layer and Demo Mode bridge", () => {
 
     vi.doUnmock("@tauri-apps/api/core");
   });
+
+  it("routes catalog queries through /__tmdb_proxy when ?liveProxy=1 without exposing tokens", async () => {
+    window.history.replaceState({}, "", "/?liveProxy=1");
+    resetDemoState();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/__tmdb_proxy/trending/")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 693134,
+                media_type: "movie",
+                title: "Dune: Part Two",
+                backdrop_path: "/xOMo8BRK7PfcJv9JCnx7s5hj0PX.jpg",
+                poster_path: "/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg",
+                genre_ids: [878, 12],
+                original_language: "en",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/__tmdb_proxy/discover/tv")) {
+        return new Response(
+          JSON.stringify({
+            page: 1,
+            total_pages: 1,
+            results: [
+              {
+                id: 209867,
+                name: "Frieren: Beyond Journey's End",
+                poster_path: "/dqZENchTd7lp5zht7BdlqM7RBhD.jpg",
+                genre_ids: [16, 18],
+                original_language: "ja",
+                origin_country: ["JP"],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("/__tmdb_proxy/search/multi")) {
+        return new Response(
+          JSON.stringify({
+            page: 1,
+            total_pages: 1,
+            results: [
+              {
+                id: 209867,
+                media_type: "tv",
+                name: "Frieren: Beyond Journey's End",
+                genre_ids: [16],
+                original_language: "ja",
+                origin_country: ["JP"],
+              },
+              {
+                id: 999,
+                media_type: "movie",
+                title: "Non Anime Movie",
+                genre_ids: [18],
+                original_language: "en",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const boot = await api.bootstrap();
+      expect(boot.has_tmdb_token).toBe(true);
+
+      const home = await api.fetchHomeTrending();
+      expect(home.hero?.title).toBe("Dune: Part Two");
+
+      const animeDiscover = await api.discoverCatalog(
+        {
+          mode: "AnimeTv",
+          genres: [],
+          year_preset: "",
+          min_rating: 0,
+          provider_id: null,
+          orig_lang: "en",
+          sort_by: "PopularityDesc",
+        },
+        1,
+        "US",
+        "2026-12-06",
+      );
+      expect(animeDiscover.results[0]?.is_anime).toBe(true);
+      expect(animeDiscover.results[0]?.media_type).toBe("tv");
+
+      const searchAnime = await api.smartSearch("Frieren", 1, "Anime");
+      expect(searchAnime.results).toHaveLength(1);
+      expect(searchAnime.results[0]?.name).toContain("Frieren");
+
+      for (const [callUrl] of fetchMock.mock.calls) {
+        expect(String(callUrl)).toMatch(/^\/__tmdb_proxy\//);
+        expect(String(callUrl)).not.toContain("Bearer");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

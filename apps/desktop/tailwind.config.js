@@ -17,8 +17,8 @@ export default {
         },
       },
       fontFamily: {
-        display: ['"Bricolage Grotesque"', "sans-serif"],
-        sans: ['"Plus Jakarta Sans"', "sans-serif"],
+        display: ['"Bricolage Grotesque"', '"Segoe UI"', "system-ui", "sans-serif"],
+        sans: ['"Plus Jakarta Sans"', '"Segoe UI"', "system-ui", "sans-serif"],
       },
     },
   },

@@ -43,11 +43,13 @@ Options:
   --height <px>    Viewport height in pixels (default: 800)
   --scale <n>      Device scale factor (default: 2)
   --build          Force running "npm run build" in apps/desktop before capture
+  --demo           Force offline Demo Mode even when TMDB_READ_TOKEN is set
   --qa             Also capture desktop scrolled & 390x844 mobile QA views into .superpowers/qa-shots
   --help           Show this help message and exit
 
 Environment:
   CHROME_PATH      Explicit path to a Chrome, Chromium, or Edge executable
+  TMDB_READ_TOKEN  Optional TMDB API Read Access Token for server-side proxy screenshots
 `);
 }
 
@@ -67,6 +69,7 @@ function parseCliOptions() {
       height: { type: "string" },
       scale: { type: "string" },
       build: { type: "boolean", default: false },
+      demo: { type: "boolean", default: false },
       qa: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
@@ -87,6 +90,7 @@ function parseCliOptions() {
     height: values.height ? parsePositiveInt(values.height, "--height") : 800,
     scale: values.scale ? parsePositiveInt(values.scale, "--scale") : 2,
     forceBuild: Boolean(values.build),
+    forceDemo: Boolean(values.demo),
     qa: Boolean(values.qa),
   };
 }
@@ -197,9 +201,103 @@ function resolveSafeDistPath(requestUrl) {
   return { candidate, distRoot, hasExtension: path.extname(candidate) !== "" };
 }
 
-async function startStaticServer() {
+const ALLOWED_TMDB_PREFIXES = [
+  "/trending/",
+  "/discover/",
+  "/search/",
+  "/movie/",
+  "/tv/",
+  "/person/",
+];
+
+async function readRequestBody(req, maxBytes = 32768) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function handleTmdbProxy(reqUrl, tmdbToken, res) {
+  const parsed = new URL(reqUrl, "http://127.0.0.1");
+  const upstreamPath = parsed.pathname.slice("/__tmdb_proxy".length) + parsed.search;
+  if (
+    !ALLOWED_TMDB_PREFIXES.some((prefix) => upstreamPath.startsWith(prefix)) ||
+    upstreamPath.includes("..")
+  ) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "Disallowed TMDB proxy path" }));
+    return;
+  }
+
+  const upstreamRes = await fetch(`https://api.themoviedb.org/3${upstreamPath}`, {
+    headers: {
+      Authorization: `Bearer ${tmdbToken}`,
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  const body = await upstreamRes.text();
+  res.writeHead(upstreamRes.status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+async function handleAnilistProxy(req, res) {
+  try {
+    const bodyText = await readRequestBody(req);
+    const upstreamRes = await fetch("https://graphql.anilist.co", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: bodyText,
+      signal: AbortSignal.timeout(10000),
+    });
+    const text = await upstreamRes.text();
+    res.writeHead(upstreamRes.status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(text);
+  } catch {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ data: { Media: null } }));
+  }
+}
+
+async function startStaticServer(tmdbToken) {
   const server = http.createServer(async (req, res) => {
-    if (!req.url || (req.method !== "GET" && req.method !== "HEAD")) {
+    if (!req.url) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Request");
+      return;
+    }
+
+    if (tmdbToken && req.url.startsWith("/__tmdb_proxy/") && req.method === "GET") {
+      try {
+        await handleTmdbProxy(req.url, tmdbToken, res);
+      } catch (err) {
+        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "TMDB proxy failed" }));
+      }
+      return;
+    }
+
+    if (tmdbToken && req.url === "/__anilist_proxy" && req.method === "POST") {
+      await handleAnilistProxy(req, res);
+      return;
+    }
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
       res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Method Not Allowed");
       return;
@@ -267,38 +365,41 @@ async function startStaticServer() {
 }
 
 async function waitForVisibleImages(page) {
+  await page.waitForLoadState("networkidle").catch(() => {});
   await page.evaluate(async () => {
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
     const imgs = Array.from(document.querySelectorAll("img"));
     await Promise.all(
-      imgs.map((img) => {
+      imgs.map(async (img) => {
         if (img.loading === "lazy") {
           img.loading = "eager";
         }
-        if (img.complete) {
-          return Promise.resolve();
+        if (!img.complete) {
+          await new Promise((resolve) => {
+            const timer = window.setTimeout(resolve, 10000);
+            img.addEventListener(
+              "load",
+              () => {
+                window.clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+            img.addEventListener(
+              "error",
+              () => {
+                window.clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
         }
-        return new Promise((resolve) => {
-          const timer = window.setTimeout(resolve, 5000);
-          img.addEventListener(
-            "load",
-            () => {
-              window.clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-          img.addEventListener(
-            "error",
-            () => {
-              window.clearTimeout(timer);
-              resolve();
-            },
-            { once: true },
-          );
-        });
+        if (typeof img.decode === "function") {
+          await img.decode().catch(() => {});
+        }
       }),
     );
     for (const img of imgs) {
@@ -330,13 +431,22 @@ async function main() {
 
   await fsp.mkdir(options.outDir, { recursive: true });
 
-  const { server, port } = await startStaticServer();
+  const envToken = options.forceDemo ? "" : (process.env.TMDB_READ_TOKEN ?? "").trim();
+  const useLiveProxy = envToken.length > 0;
+  const queryMode = useLiveProxy ? "liveProxy=1" : "demo=1";
+
+  const { server, port } = await startStaticServer(envToken);
   let browser;
   const pageErrors = [];
 
   try {
     console.log(`Using browser: ${executablePath}`);
-    console.log(`Serving ${DIST_DIR} on http://127.0.0.1:${port}/?demo=1`);
+    console.log(
+      useLiveProxy
+        ? "Mode: Live TMDB metadata (via TMDB_READ_TOKEN)"
+        : "Mode: Offline Demo catalog",
+    );
+    console.log(`Serving ${DIST_DIR} on http://127.0.0.1:${port}/?${queryMode}`);
 
     browser = await chromium.launch({
       executablePath,
@@ -354,13 +464,14 @@ async function main() {
       pageErrors.push(err);
     });
 
-    await page.goto(`http://127.0.0.1:${port}/?demo=1`, {
+    await page.goto(`http://127.0.0.1:${port}/?${queryMode}`, {
       waitUntil: "networkidle",
     });
 
     // 1. Home & Daily Trending
-    await page.getByRole("heading", { level: 1, name: "Dune: Part Two" }).waitFor({ state: "visible" });
-    await page.getByRole("button", { name: "Oppenheimer" }).first().waitFor({ state: "visible" });
+    await page.locator("main section h1").first().waitFor({ state: "visible" });
+    await page.locator("main img").nth(4).waitFor({ state: "visible" });
+    await page.waitForTimeout(300);
     await saveScreenshot(page, options.outDir, "home.png");
 
     let qaDir = null;
@@ -368,7 +479,7 @@ async function main() {
       qaDir = path.join(REPO_ROOT, ".superpowers", "qa-shots");
       await fsp.mkdir(qaDir, { recursive: true });
       await page.evaluate(() => window.scrollTo(0, 760));
-      await page.waitForTimeout(250);
+      await page.waitForTimeout(300);
       await saveScreenshot(page, qaDir, "home-scrolled.png");
       await page.evaluate(() => window.scrollTo(0, 0));
     }
@@ -378,14 +489,12 @@ async function main() {
       .getByRole("navigation", { name: "Main navigation" })
       .getByRole("button", { name: "Explore" })
       .click();
+    await page.locator("main .grid button").first().waitFor({ state: "visible" });
     const animeTab = page.getByRole("tab", { name: "Anime series" });
     await animeTab.waitFor({ state: "visible" });
     await animeTab.click();
-    await page
-      .getByRole("button", { name: "Frieren: Beyond Journey's End" })
-      .first()
-      .waitFor({ state: "visible" });
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(350);
+    await page.locator("main .grid button").nth(4).waitFor({ state: "visible" });
     await saveScreenshot(page, options.outDir, "explore.png");
 
     // 3. Smart Search (Ctrl+F)
@@ -397,24 +506,34 @@ async function main() {
     await searchInput.fill("Frieren");
     const frierenResult = page
       .locator('[role="dialog"]')
-      .getByRole("button", { name: /Frieren: Beyond Journey's End/i })
+      .getByRole("button", { name: /Frieren/i })
       .first();
     await frierenResult.waitFor({ state: "visible" });
+    await page.waitForTimeout(250);
     await saveScreenshot(page, options.outDir, "search.png");
 
     // 4. Media Detail, AniList Seasons & Episodes
     await frierenResult.click();
     await page
-      .getByRole("heading", { level: 1, name: "Frieren: Beyond Journey's End" })
+      .locator("main h1")
+      .filter({ hasText: /Frieren/i })
       .waitFor({ state: "visible" });
-    await page.getByText("The Journey's End").first().waitFor({ state: "visible" });
+    await page
+      .locator('section[aria-label="Episodes"] article')
+      .first()
+      .waitFor({ state: "visible" });
     await page.evaluate(() => window.scrollTo(0, 0));
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(300);
     await saveScreenshot(page, options.outDir, "detail.png");
 
     if (qaDir) {
-      await page.evaluate(() => window.scrollTo(0, 560));
-      await page.waitForTimeout(250);
+      const castSection = page.locator('section[aria-label="Cast"]');
+      if ((await castSection.count()) > 0) {
+        await castSection.scrollIntoViewIfNeeded();
+      } else {
+        await page.evaluate(() => window.scrollTo(0, 720));
+      }
+      await page.waitForTimeout(300);
       await saveScreenshot(page, qaDir, "detail-scrolled.png");
       await page.evaluate(() => window.scrollTo(0, 0));
     }
@@ -451,12 +570,11 @@ async function main() {
         mobilePage.on("pageerror", (err) => {
           pageErrors.push(err);
         });
-        await mobilePage.goto(`http://127.0.0.1:${port}/?demo=1`, {
+        await mobilePage.goto(`http://127.0.0.1:${port}/?${queryMode}`, {
           waitUntil: "networkidle",
         });
-        await mobilePage
-          .getByRole("heading", { level: 1, name: "Dune: Part Two" })
-          .waitFor({ state: "visible" });
+        await mobilePage.locator("main section h1").first().waitFor({ state: "visible" });
+        await mobilePage.waitForTimeout(300);
         await saveScreenshot(mobilePage, qaDir, "home-mobile-390x844.png");
 
         await mobilePage
@@ -466,11 +584,8 @@ async function main() {
         await mobilePage
           .getByRole("tab", { name: "Anime series" })
           .click();
-        await mobilePage
-          .getByRole("button", { name: "Frieren: Beyond Journey's End" })
-          .first()
-          .waitFor({ state: "visible" });
-        await mobilePage.waitForTimeout(200);
+        await mobilePage.locator("main .grid button").nth(2).waitFor({ state: "visible" });
+        await mobilePage.waitForTimeout(300);
         await saveScreenshot(mobilePage, qaDir, "explore-mobile-390x844.png");
       } finally {
         await mobileContext.close();

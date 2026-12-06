@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AniListSeason,
   BootstrapStatus,
   DiscoverResponse,
   DohApplyResult,
@@ -48,9 +49,17 @@ function hasDemoQueryFlag(): boolean {
   return params.get("demo") === "1";
 }
 
+function hasLiveProxyQueryFlag(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get("liveProxy") === "1";
+}
+
 function createInitialDemoState(): DemoRuntimeState {
   return {
-    hasTmdbToken: hasDemoQueryFlag(),
+    hasTmdbToken: hasDemoQueryFlag() || hasLiveProxyQueryFlag(),
     tmdbLanguage: "en-US",
     doh: {
       enabled: false,
@@ -70,8 +79,12 @@ export function isTauriRuntime(): boolean {
   return "__TAURI_INTERNALS__" in win || "__TAURI__" in win;
 }
 
+export function isLiveProxyMode(): boolean {
+  return !isTauriRuntime() && hasLiveProxyQueryFlag();
+}
+
 export function isDemoMode(): boolean {
-  return hasDemoQueryFlag() || !isTauriRuntime();
+  return hasDemoQueryFlag() || isLiveProxyMode() || !isTauriRuntime();
 }
 
 export function resetDemoState(): void {
@@ -243,6 +256,225 @@ function filterDemoSearch(query: string, tab: SearchTab): MediaItem[] {
   });
 }
 
+function annotateMediaItem(item: MediaItem, fallbackMediaType?: string): MediaItem {
+  const media_type = item.media_type ?? fallbackMediaType;
+  const enriched: MediaItem = media_type ? { ...item, media_type } : { ...item };
+  if (media_type === "movie" || media_type === "tv") {
+    enriched.is_anime = isAnimeItem(enriched);
+  }
+  return enriched;
+}
+
+function resolveLiveYearBounds(preset: string): { gte: string | null; lte: string | null } {
+  const trimmed = preset.trim();
+  if (!trimmed) {
+    return { gte: null, lte: null };
+  }
+  if (/^\d{4}$/.test(trimmed)) {
+    return { gte: `${trimmed}-01-01`, lte: `${trimmed}-12-31` };
+  }
+  if (/^\d{4}s$/.test(trimmed)) {
+    const start = Number.parseInt(trimmed.slice(0, 4), 10);
+    return { gte: `${start}-01-01`, lte: `${start + 9}-12-31` };
+  }
+  if (trimmed === "classic") {
+    return { gte: null, lte: "1989-12-31" };
+  }
+  return { gte: null, lte: null };
+}
+
+function buildLiveDiscoverPath(
+  filters: ExploreFilters,
+  page: number,
+  watchRegion: string,
+  todayYmd: string,
+): { path: string; mediaKind: MediaKind } {
+  const mediaKind: MediaKind =
+    filters.mode === "Movie" || filters.mode === "AnimeMovie" ? "Movie" : "Tv";
+  const kind = mediaKind === "Movie" ? "movie" : "tv";
+  const isAnime = filters.mode === "AnimeTv" || filters.mode === "AnimeMovie";
+
+  const params = new URLSearchParams();
+  params.set("include_adult", "false");
+  params.set("page", String(Math.max(1, page)));
+
+  let sortKey: string;
+  switch (filters.sort_by) {
+    case "VoteAverageDesc":
+      sortKey = "vote_average.desc";
+      break;
+    case "VoteCountDesc":
+      sortKey = "vote_count.desc";
+      break;
+    case "ReleaseDateDesc":
+      sortKey = mediaKind === "Movie" ? "primary_release_date.desc" : "first_air_date.desc";
+      break;
+    case "PopularityDesc":
+    default:
+      sortKey = "popularity.desc";
+      break;
+  }
+  params.set("sort_by", sortKey);
+
+  const genreIds = Array.from(
+    new Set([
+      ...filters.genres.filter((g) => Number.isInteger(g) && g > 0),
+      ...(isAnime ? [ANIMATION_GENRE_ID] : []),
+    ]),
+  );
+  if (genreIds.length > 0) {
+    params.set("with_genres", genreIds.join(","));
+  }
+  if (isAnime) {
+    params.set("with_origin_country", "JP");
+  } else if (filters.orig_lang.trim()) {
+    params.set("with_original_language", filters.orig_lang.trim());
+  }
+
+  if (Number.isFinite(filters.min_rating) && filters.min_rating > 0) {
+    params.set("vote_average.gte", String(filters.min_rating));
+  }
+  if (filters.sort_by === "VoteAverageDesc") {
+    params.set("vote_count.gte", isAnime ? "80" : "150");
+  } else if (Number.isFinite(filters.min_rating) && filters.min_rating > 0) {
+    params.set("vote_count.gte", "30");
+  }
+
+  const { gte, lte } = resolveLiveYearBounds(filters.year_preset);
+  const dateField = mediaKind === "Movie" ? "primary_release_date" : "first_air_date";
+  if (gte) {
+    params.set(`${dateField}.gte`, gte);
+  }
+  if (lte) {
+    params.set(`${dateField}.lte`, lte);
+  } else if (filters.sort_by === "ReleaseDateDesc" && todayYmd.trim()) {
+    params.set(`${dateField}.lte`, todayYmd.trim());
+  }
+
+  if (filters.provider_id !== null) {
+    params.set("with_watch_providers", String(filters.provider_id));
+    params.set("watch_region", watchRegion.trim() || "US");
+  }
+
+  return {
+    path: `/discover/${kind}?${params.toString()}`,
+    mediaKind,
+  };
+}
+
+async function proxyTmdbGet<T>(pathWithQuery: string): Promise<T> {
+  const sep = pathWithQuery.includes("?") ? "&" : "?";
+  const url = `/__tmdb_proxy${pathWithQuery}${sep}language=${encodeURIComponent(demoState.tmdbLanguage)}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`TMDB proxy HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+const ANILIST_SEASONS_QUERY = `
+query ($search: String, $type: MediaType) {
+  Media(search: $search, type: $type, format_in: [TV, TV_SHORT]) {
+    id
+    episodes
+    seasonYear
+    startDate { year month }
+    title { romaji english native }
+    relations {
+      edges {
+        relationType
+        node {
+          id
+          type
+          format
+          episodes
+          seasonYear
+          startDate { year month }
+          title { romaji english native }
+        }
+      }
+    }
+  }
+}`;
+
+interface AniListProxyMedia {
+  id: number;
+  episodes?: number | null;
+  seasonYear?: number | null;
+  startDate?: { year?: number | null; month?: number | null } | null;
+  title?: { romaji?: string | null; english?: string | null; native?: string | null } | null;
+  relations?: {
+    edges?: Array<{
+      relationType: string;
+      node: {
+        id: number;
+        type: string;
+        format?: string | null;
+        episodes?: number | null;
+        seasonYear?: number | null;
+        startDate?: { year?: number | null; month?: number | null } | null;
+        title?: { romaji?: string | null; english?: string | null; native?: string | null } | null;
+      };
+    }>;
+  } | null;
+}
+
+async function fetchProxyAnilistSeasons(title: string): Promise<AniListSeason[]> {
+  if (!title.trim()) {
+    return [];
+  }
+  try {
+    const res = await fetch("/__anilist_proxy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        query: ANILIST_SEASONS_QUERY,
+        variables: { search: title, type: "ANIME" },
+      }),
+    });
+    if (!res.ok) {
+      return [];
+    }
+    const json = (await res.json()) as { data?: { Media?: AniListProxyMedia | null } };
+    const media = json?.data?.Media;
+    if (!media) {
+      return [];
+    }
+
+    const pickTitle = (t?: { romaji?: string | null; english?: string | null; native?: string | null } | null) =>
+      t?.english || t?.romaji || t?.native || "";
+
+    const raw = [
+      {
+        id: media.id,
+        title: pickTitle(media.title) || title,
+        episodes: media.episodes ?? null,
+        year: media.startDate?.year ?? media.seasonYear ?? 9999,
+        month: media.startDate?.month ?? 0,
+      },
+      ...(media.relations?.edges ?? [])
+        .filter(
+          (edge) =>
+            edge.relationType === "SEQUEL" &&
+            edge.node.type === "ANIME" &&
+            (edge.node.format === "TV" || edge.node.format === "TV_SHORT"),
+        )
+        .map((edge) => ({
+          id: edge.node.id,
+          title: pickTitle(edge.node.title),
+          episodes: edge.node.episodes ?? null,
+          year: edge.node.startDate?.year ?? edge.node.seasonYear ?? 9999,
+          month: edge.node.startDate?.month ?? 0,
+        })),
+    ];
+
+    raw.sort((a, b) => (a.year !== b.year ? a.year - b.year : a.month - b.month));
+    return raw.map((entry, idx) => ({ season_num: idx + 1, ...entry }));
+  } catch {
+    return [];
+  }
+}
+
 export const api = {
   async bootstrap(): Promise<BootstrapStatus> {
     if (!isDemoMode()) {
@@ -324,6 +556,29 @@ export const api = {
     if (!isDemoMode()) {
       return invoke<HomeTrendingResponse>("fetch_home_trending", {});
     }
+    if (isLiveProxyMode()) {
+      const [allRes, movieRes, tvRes] = await Promise.all([
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/all/day"),
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/movie/day"),
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/tv/day"),
+      ]);
+      const trendingAll = (allRes.results ?? []).map((item) => annotateMediaItem(item));
+      const trendingMovies = (movieRes.results ?? []).map((item) =>
+        annotateMediaItem(item, "movie"),
+      );
+      const trendingTv = (tvRes.results ?? []).map((item) => annotateMediaItem(item, "tv"));
+      const hero =
+        trendingAll.find((item) => !!item.backdrop_path) ??
+        trendingAll[0] ??
+        trendingMovies[0] ??
+        null;
+      return {
+        hero,
+        trending_all: trendingAll,
+        trending_movies: trendingMovies,
+        trending_tv: trendingTv,
+      };
+    }
     const trendingAll = [DEMO_MOVIES[0], DEMO_ANIME[0], DEMO_TV_SERIES[0], DEMO_TV_SERIES[1], DEMO_MOVIES[1], DEMO_ANIME[2]];
     return {
       hero: DEMO_MOVIES[0],
@@ -347,6 +602,22 @@ export const api = {
         todayYmd,
       });
     }
+    if (isLiveProxyMode()) {
+      const today = todayYmd ?? new Date().toISOString().slice(0, 10);
+      const { path, mediaKind } = buildLiveDiscoverPath(filters, page, watchRegion, today);
+      const fallbackType = mediaKind === "Movie" ? "movie" : "tv";
+      const data = await proxyTmdbGet<{
+        page?: number;
+        total_pages?: number;
+        results?: MediaItem[];
+      }>(path);
+      return {
+        media_kind: mediaKind,
+        page: data.page ?? Math.max(1, page),
+        total_pages: data.total_pages ?? 1,
+        results: (data.results ?? []).map((item) => annotateMediaItem(item, fallbackType)),
+      };
+    }
     const media_kind: MediaKind =
       filters.mode === "Movie" || filters.mode === "AnimeMovie" ? "Movie" : "Tv";
     return {
@@ -369,6 +640,43 @@ export const api = {
         tab,
       });
     }
+    if (isLiveProxyMode()) {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        return { page: Math.max(1, page), total_pages: 0, results: [] };
+      }
+      const qs = new URLSearchParams({
+        query: trimmed,
+        page: String(Math.max(1, page)),
+        include_adult: "false",
+      });
+      const data = await proxyTmdbGet<{
+        page?: number;
+        total_pages?: number;
+        results?: MediaItem[];
+      }>(`/search/multi?${qs.toString()}`);
+      const valid = (data.results ?? [])
+        .filter(
+          (item) =>
+            item.media_type === "movie" ||
+            item.media_type === "tv" ||
+            item.media_type === "person",
+        )
+        .map((item) => annotateMediaItem(item));
+      const filtered = valid.filter((item) => {
+        if (tab === "All") return true;
+        if (tab === "Movie") return item.media_type === "movie";
+        if (tab === "Tv") return item.media_type === "tv";
+        if (tab === "Person") return item.media_type === "person";
+        if (tab === "Anime") return (item.media_type === "movie" || item.media_type === "tv") && !!item.is_anime;
+        return false;
+      });
+      return {
+        page: data.page ?? Math.max(1, page),
+        total_pages: data.total_pages ?? 1,
+        results: filtered,
+      };
+    }
     const results = filterDemoSearch(query, tab);
     return {
       page: Math.max(1, page),
@@ -383,6 +691,25 @@ export const api = {
         mediaKind,
         id,
       });
+    }
+    if (isLiveProxyMode()) {
+      const kindPath = mediaKind === "Movie" ? "movie" : "tv";
+      const append =
+        mediaKind === "Movie"
+          ? "credits,recommendations,videos"
+          : "credits,recommendations,videos,episode_groups";
+      const raw = await proxyTmdbGet<MediaItem>(
+        `/${kindPath}/${id}?append_to_response=${append}`,
+      );
+      const enriched = annotateMediaItem(raw, kindPath);
+      if (enriched.is_anime) {
+        const title = enriched.title ?? enriched.name ?? "";
+        const anilistSeasons = await fetchProxyAnilistSeasons(title);
+        if (anilistSeasons.length > 0) {
+          enriched.anilist_seasons = anilistSeasons;
+        }
+      }
+      return enriched;
     }
     const targetType = mediaKind === "Movie" ? "movie" : "tv";
     const found =
@@ -412,6 +739,9 @@ export const api = {
         tvId,
         seasonNumber,
       });
+    }
+    if (isLiveProxyMode()) {
+      return proxyTmdbGet<TvSeasonDetail>(`/tv/${tvId}/season/${seasonNumber}`);
     }
     const key = `${tvId}:${seasonNumber}`;
     if (DEMO_TV_SEASONS[key]) {
@@ -445,6 +775,12 @@ export const api = {
       return invoke<MediaItem>("fetch_person_credits", {
         personId,
       });
+    }
+    if (isLiveProxyMode()) {
+      const raw = await proxyTmdbGet<MediaItem>(
+        `/person/${personId}?append_to_response=combined_credits`,
+      );
+      return { ...raw, media_type: "person" };
     }
     const person = DEMO_PEOPLE.find((p) => p.id === personId);
     if (!person) {

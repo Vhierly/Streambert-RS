@@ -224,7 +224,11 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
                           alt={title}
                           className="h-full w-full object-cover"
                         />
-                      ) : null}
+                      ) : (
+                        <div className="grid h-full w-full place-items-center font-display text-[13px] font-semibold text-ink-muted">
+                          {title.slice(0, 2)}
+                        </div>
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[15px] font-medium text-ink">
