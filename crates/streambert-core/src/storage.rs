@@ -106,6 +106,19 @@ impl Storage {
         Ok(())
     }
 
+    /// Reads a raw cached `(value, expires_at)` entry without deleting expired rows.
+    pub fn get_cache_entry(&self, key: &str) -> Result<Option<(String, i64)>> {
+        let conn = self.lock_conn()?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT value, expires_at FROM cache_entries WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Reads a cached value if present and not expired (`expires_at > now_unix_secs`).
     /// Expired entries are deleted before returning `Ok(None)`.
     pub fn get_cache(&self, key: &str, now_unix_secs: i64) -> Result<Option<String>> {

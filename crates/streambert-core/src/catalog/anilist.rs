@@ -169,10 +169,15 @@ fn has_title_mismatch(media_title: &AniListTitle, query: &str) -> bool {
     .filter(|t| !t.is_empty())
     .collect();
 
-    !candidates.is_empty()
-        && !candidates.iter().any(|t_lower| {
-            t_lower.contains(&search_title) || search_title.contains(t_lower.as_str())
-        })
+    if candidates.is_empty() {
+        return false;
+    }
+    if search_title.is_empty() {
+        return true;
+    }
+    !candidates
+        .iter()
+        .any(|t_lower| t_lower.contains(&search_title) || search_title.contains(t_lower.as_str()))
 }
 
 /// Builds chronologically sorted 1-based [`AniListSeason`] items from `media` and its TV/TV_SHORT anime sequels.
@@ -241,13 +246,19 @@ impl AniListClient {
             .map(|id| format!("anilist:{media_type}:tmdb_{id}"))
             .unwrap_or_else(|| format!("anilist:{media_type}:{}", title.trim().to_lowercase()));
 
-        if let Some(raw) = storage.get_cache(&cache_key, now_unix_secs)? {
-            if let Ok(cached) = serde_json::from_str::<AniListMedia>(&raw) {
-                if !has_title_mismatch(&cached.title, title) {
-                    return Ok(Some(cached));
+        let mut stale_fallback: Option<AniListMedia> = None;
+        if let Some((raw, expires_at)) = storage.get_cache_entry(&cache_key)? {
+            match serde_json::from_str::<AniListMedia>(&raw) {
+                Ok(cached) if !has_title_mismatch(&cached.title, title) => {
+                    if expires_at > now_unix_secs {
+                        return Ok(Some(cached));
+                    }
+                    stale_fallback = Some(cached);
+                }
+                _ => {
+                    storage.delete_cache(&cache_key)?;
                 }
             }
-            storage.delete_cache(&cache_key)?;
         }
 
         let payload = json!({
@@ -258,14 +269,22 @@ impl AniListClient {
             }
         });
 
-        let response = self
+        let response = match self
             .http
             .post(&self.endpoint)
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&payload)
             .send()
             .await
-            .map_err(|err| CoreError::Network(err.to_string()))?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(stale) = stale_fallback {
+                    return Ok(Some(stale));
+                }
+                return Err(CoreError::Network(err.to_string()));
+            }
+        };
 
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
@@ -293,7 +312,7 @@ impl AniListClient {
         storage.set_cache(
             &cache_key,
             &serialized,
-            now_unix_secs + ANILIST_CACHE_TTL_SECS,
+            now_unix_secs.saturating_add(ANILIST_CACHE_TTL_SECS),
         )?;
         Ok(Some(media))
     }

@@ -455,3 +455,102 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
         None
     );
 }
+
+#[tokio::test]
+async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_error() {
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    // Bind and immediately drop a loopback TCP listener so connection deterministically fails.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let client = AniListClient::new(
+        reqwest::Client::new(),
+        format!("http://127.0.0.1:{closed_port}"),
+    );
+
+    // 1. Seed a valid stale entry (expires_at <= now) for "Frieren".
+    let frieren_media = AniListMedia {
+        id: 154587,
+        title: AniListTitle {
+            romaji: Some("Sousou no Frieren".to_owned()),
+            english: Some("Frieren: Beyond Journey's End".to_owned()),
+            native: Some("葬送のフリーレン".to_owned()),
+        },
+        episodes: Some(28),
+        start_date: Some(AniListDate {
+            year: Some(2023),
+            month: Some(9),
+        }),
+        season_year: Some(2023),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist:ANIME:frieren",
+            &serde_json::to_string(&frieren_media).unwrap(),
+            now - 60,
+        )
+        .unwrap();
+
+    let fallback = client
+        .fetch_media("Frieren", "ANIME", None, &storage, now)
+        .await
+        .expect("network failure should fall back to valid stale cache")
+        .expect("stale media should be returned");
+    assert_eq!(fallback, frieren_media);
+
+    // Empty/whitespace search_title must not spuriously match cached title.
+    storage
+        .set_cache(
+            "anilist:ANIME:tmdb_505",
+            &serde_json::to_string(&frieren_media).unwrap(),
+            now + 600,
+        )
+        .unwrap();
+    let empty_err = client
+        .fetch_media("   ", "ANIME", Some(505), &storage, now)
+        .await
+        .expect_err("whitespace query must reject cached mismatch and hit failing network");
+    assert!(matches!(empty_err, CoreError::Network(_)));
+    assert_eq!(
+        storage.get_cache_entry("anilist:ANIME:tmdb_505").unwrap(),
+        None
+    );
+
+    // 2. Seed a mismatched stale entry ("Wrong Show" with expires_at <= now) for "Frieren".
+    let wrong_media = AniListMedia {
+        id: 999,
+        title: AniListTitle {
+            romaji: Some("Wrong Show".to_owned()),
+            english: Some("Wrong Show".to_owned()),
+            native: None,
+        },
+        episodes: Some(12),
+        start_date: Some(AniListDate {
+            year: Some(2020),
+            month: Some(1),
+        }),
+        season_year: Some(2020),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist:ANIME:frieren",
+            &serde_json::to_string(&wrong_media).unwrap(),
+            now - 10,
+        )
+        .unwrap();
+
+    let err = client
+        .fetch_media("Frieren", "ANIME", None, &storage, now)
+        .await
+        .expect_err("mismatched stale entry must be deleted and network error returned");
+    assert!(matches!(err, CoreError::Network(_)));
+    assert_eq!(
+        storage.get_cache_entry("anilist:ANIME:frieren").unwrap(),
+        None
+    );
+}
