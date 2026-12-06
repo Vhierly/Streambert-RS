@@ -53,6 +53,7 @@ impl OAuthEndpoints {
 /// Active loopback OAuth start payload plus completion task handle.
 pub struct StartedLoopbackOAuth {
     pub result: OAuthStartResult,
+    pub session: PendingOAuthSession,
     pub completion: JoinHandle<Result<()>>,
 }
 
@@ -155,6 +156,15 @@ pub async fn start_loopback_oauth(
         state: state.clone(),
     };
 
+    let session = PendingOAuthSession {
+        provider,
+        client_id: clean_client_id.to_owned(),
+        verifier: verifier.clone(),
+        redirect_uri: redirect_uri.clone(),
+        state: state.clone(),
+        token_url: endpoints.token_url.clone(),
+    };
+
     let client_id_owned = clean_client_id.to_owned();
     let token_url = endpoints.token_url;
     let completion = tokio::spawn(async move {
@@ -172,7 +182,11 @@ pub async fn start_loopback_oauth(
         .await
     });
 
-    Ok(StartedLoopbackOAuth { result, completion })
+    Ok(StartedLoopbackOAuth {
+        result,
+        session,
+        completion,
+    })
 }
 
 async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) -> Result<String> {

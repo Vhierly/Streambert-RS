@@ -60,6 +60,23 @@ pub fn run() {
             commands::remove_download,
             commands::clear_completed_downloads,
             commands::update_download_settings,
+            commands::list_library_entries,
+            commands::get_library_entry,
+            commands::upsert_library_entry,
+            commands::delete_library_entry,
+            commands::list_custom_collections,
+            commands::create_custom_collection,
+            commands::delete_custom_collection,
+            commands::add_entry_to_collection,
+            commands::remove_entry_from_collection,
+            commands::get_library_stats,
+            commands::get_airing_calendar,
+            commands::import_library_file,
+            commands::get_sync_statuses,
+            commands::start_oauth_pkce,
+            commands::complete_oauth_code,
+            commands::sync_cloud_provider,
+            commands::disconnect_cloud_provider,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

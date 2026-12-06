@@ -20,6 +20,7 @@ import type {
   PlaybackSession,
   WatchProgress,
 } from "@/types/player";
+import type { LibraryStatus } from "@/types/library";
 
 interface DetailPageProps {
   item: MediaItem;
@@ -102,6 +103,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const [playbackSession, setPlaybackSession] = useState<PlaybackSession | null>(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
   const [batchDownloadOpen, setBatchDownloadOpen] = useState(false);
+  const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | "">("");
 
   const detailReqRef = useRef(0);
   const seasonReqRef = useRef(0);
@@ -172,6 +174,15 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
 
     if (!isPerson) {
       refreshWatchProgress();
+      const canonicalId = `tmdb:${mediaKind === "Tv" ? "tv" : "movie"}:${item.id}`;
+      api
+        .getLibraryEntry(canonicalId)
+        .then((saved) => {
+          if (active) {
+            setLibraryStatus(saved?.status ?? "");
+          }
+        })
+        .catch(() => {});
     }
 
     async function load() {
@@ -580,6 +591,41 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                   <span>Trailer</span>
                 </Button>
               ) : null}
+
+              <select
+                aria-label="Library status"
+                value={libraryStatus}
+                onChange={(e) => {
+                  const next = e.target.value as LibraryStatus | "";
+                  setLibraryStatus(next);
+                  const canonicalId = `tmdb:${mediaKind === "Tv" ? "tv" : "movie"}:${active.id}`;
+                  if (!next) {
+                    void api.deleteLibraryEntry(canonicalId).catch(() => {});
+                    return;
+                  }
+                  void api
+                    .upsertLibraryEntry({
+                      id: canonicalId,
+                      media_kind: mediaKind,
+                      tmdb_id: active.id,
+                      title,
+                      poster_path: active.poster_path ?? null,
+                      backdrop_path: active.backdrop_path ?? null,
+                      status: next,
+                      runtime_mins: typeof active.runtime === "number" ? active.runtime : null,
+                      genres: Array.isArray(active.genres) ? active.genres.map((g) => g.name) : [],
+                    })
+                    .catch(() => {});
+                }}
+                className="h-9 rounded-[4px] border border-white/20 bg-surface/90 px-3 text-[13px] font-medium text-ink focus:border-brass focus:outline-none"
+              >
+                <option value="">+ Add to Library</option>
+                <option value="watching">Watching</option>
+                <option value="plan_to_watch">Plan to Watch</option>
+                <option value="completed">Completed</option>
+                <option value="on_hold">On Hold</option>
+                <option value="dropped">Dropped</option>
+              </select>
             </div>
           </div>
         </div>

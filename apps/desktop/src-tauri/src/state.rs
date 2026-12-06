@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -24,6 +25,14 @@ use streambert_core::storage::Storage;
 use streambert_downloads::{
     DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot, DownloadSettings,
     DownloadStore, EnqueueDownloadRequest,
+};
+use streambert_library::{
+    build_airing_calendar, compute_library_stats, disconnect_provider,
+    exchange_authorization_code, get_sync_statuses as read_sync_statuses, import_into_store,
+    start_loopback_oauth, sync_provider as run_cloud_sync, AiringCalendarItem, CustomCollection,
+    ImportFormat, ImportSummary, LibraryEntry, LibraryError, LibraryStats, LibraryStatus,
+    LibraryStore, OAuthEndpoints, OAuthStartResult, PendingOAuthSession, SyncProvider,
+    SyncProviderStatus, SyncRunResult, UpsertLibraryEntryRequest,
 };
 use streambert_media::error::MediaError;
 use streambert_media::external::{
@@ -129,6 +138,8 @@ pub struct AppState {
     media_server: OnceCell<Arc<LocalMediaServer>>,
     magnet_streamer: Arc<MagnetStreamer>,
     downloads: Arc<DownloadManager>,
+    library: Arc<LibraryStore>,
+    oauth_sessions: Arc<Mutex<HashMap<SyncProvider, PendingOAuthSession>>>,
     data_dir: PathBuf,
     tmdb_base_url: String,
     anilist_url: String,
@@ -162,6 +173,8 @@ impl AppState {
     ) -> Result<Self> {
         let download_store =
             DownloadStore::open_in_memory().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let library_store =
+            LibraryStore::open_in_memory().map_err(|e| CoreError::Storage(e.to_string()))?;
         Self::init_with_data_dir(
             storage,
             secrets,
@@ -169,10 +182,12 @@ impl AppState {
             anilist_url,
             probe_url,
             download_store,
+            library_store,
             std::env::temp_dir().join("streambert-rs-app"),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_with_data_dir(
         storage: Storage,
         secrets: Arc<dyn SecretStore>,
@@ -180,6 +195,7 @@ impl AppState {
         anilist_url: impl Into<String>,
         probe_url: impl Into<String>,
         download_store: DownloadStore,
+        library_store: LibraryStore,
         data_dir: PathBuf,
     ) -> Result<Self> {
         let tmdb_base_url = tmdb_base_url.into();
@@ -215,6 +231,8 @@ impl AppState {
             media_server: OnceCell::new(),
             magnet_streamer: Arc::new(MagnetStreamer::new()),
             downloads,
+            library: Arc::new(library_store),
+            oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             data_dir,
             tmdb_base_url,
             anilist_url,
@@ -227,6 +245,8 @@ impl AppState {
         let storage = Storage::open(dir.join("streambert.db"))?;
         let download_store = DownloadStore::open(dir.join("downloads.db"))
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let library_store = LibraryStore::open(dir.join("library.db"))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
         Self::init_with_data_dir(
             storage,
@@ -235,6 +255,7 @@ impl AppState {
             DEFAULT_ANILIST_URL,
             DEFAULT_PROBE_URL,
             download_store,
+            library_store,
             dir.to_path_buf(),
         )
     }
@@ -896,6 +917,183 @@ impl AppState {
         settings: DownloadSettings,
     ) -> std::result::Result<DownloadSettings, DownloadError> {
         self.downloads.update_settings(settings)
+    }
+
+    /// Lists Library 2.0 entries optionally filtered by watch status.
+    pub fn list_library_entries(
+        &self,
+        status: Option<LibraryStatus>,
+    ) -> std::result::Result<Vec<LibraryEntry>, LibraryError> {
+        self.library.list_entries(status)
+    }
+
+    /// Retrieves a single Library 2.0 entry by canonical ID.
+    pub fn get_library_entry(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<LibraryEntry>, LibraryError> {
+        self.library.get_entry(id)
+    }
+
+    /// Creates or updates a Library 2.0 entry.
+    pub fn upsert_library_entry(
+        &self,
+        req: UpsertLibraryEntryRequest,
+    ) -> std::result::Result<LibraryEntry, LibraryError> {
+        self.library.upsert_entry(req)
+    }
+
+    /// Deletes a Library 2.0 entry and cascades out of custom collections.
+    pub fn delete_library_entry(&self, id: &str) -> std::result::Result<(), LibraryError> {
+        self.library.delete_entry(id)
+    }
+
+    /// Lists all user-created custom collections.
+    pub fn list_custom_collections(
+        &self,
+    ) -> std::result::Result<Vec<CustomCollection>, LibraryError> {
+        self.library.list_collections()
+    }
+
+    /// Creates a new custom collection.
+    pub fn create_custom_collection(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> std::result::Result<CustomCollection, LibraryError> {
+        self.library.create_collection(name, description)
+    }
+
+    /// Deletes a custom collection without deleting library entries.
+    pub fn delete_custom_collection(
+        &self,
+        collection_id: &str,
+    ) -> std::result::Result<(), LibraryError> {
+        self.library.delete_collection(collection_id)
+    }
+
+    /// Links a library entry into a custom collection.
+    pub fn add_entry_to_collection(
+        &self,
+        collection_id: &str,
+        entry_id: &str,
+    ) -> std::result::Result<(), LibraryError> {
+        self.library.add_to_collection(collection_id, entry_id)
+    }
+
+    /// Unlinks a library entry from a custom collection.
+    pub fn remove_entry_from_collection(
+        &self,
+        collection_id: &str,
+        entry_id: &str,
+    ) -> std::result::Result<(), LibraryError> {
+        self.library.remove_from_collection(collection_id, entry_id)
+    }
+
+    /// Computes watch time, status distribution, average rating, and top genres.
+    pub fn get_library_stats(&self) -> std::result::Result<LibraryStats, LibraryError> {
+        let entries = self.library.list_entries(None)?;
+        Ok(compute_library_stats(&entries))
+    }
+
+    /// Builds an ordered airing calendar across library entries.
+    pub fn get_airing_calendar(
+        &self,
+        from_ymd: Option<&str>,
+        to_ymd: Option<&str>,
+    ) -> std::result::Result<Vec<AiringCalendarItem>, LibraryError> {
+        let entries = self.library.list_entries(None)?;
+        Ok(build_airing_calendar(&entries, from_ymd, to_ymd))
+    }
+
+    /// Imports IMDb CSV, Letterboxd CSV, or MyAnimeList XML content into Library 2.0.
+    pub fn import_library_file(
+        &self,
+        format: ImportFormat,
+        content: &str,
+    ) -> std::result::Result<ImportSummary, LibraryError> {
+        import_into_store(&self.library, format, content)
+    }
+
+    /// Returns cloud sync connection status without exposing tokens.
+    pub fn get_sync_statuses(&self) -> std::result::Result<Vec<SyncProviderStatus>, LibraryError> {
+        read_sync_statuses(&self.library, self.secrets.as_ref())
+    }
+
+    /// Starts a local loopback OAuth 2.0 PKCE session and returns the browser authorize URL.
+    pub async fn start_oauth_pkce(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+    ) -> std::result::Result<OAuthStartResult, LibraryError> {
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let started = start_loopback_oauth(
+            provider,
+            client_id,
+            OAuthEndpoints::production(provider),
+            http,
+            Arc::clone(&self.secrets),
+        )
+        .await?;
+        if let Ok(mut guard) = self.oauth_sessions.lock() {
+            guard.insert(provider, started.session);
+        }
+        Ok(started.result)
+    }
+
+    /// Completes a pending OAuth PKCE session manually from an authorization code.
+    pub async fn complete_oauth_code(
+        &self,
+        provider: SyncProvider,
+        code: &str,
+    ) -> std::result::Result<(), LibraryError> {
+        let session = {
+            let guard = self
+                .oauth_sessions
+                .lock()
+                .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
+            guard
+                .get(&provider)
+                .cloned()
+                .ok_or_else(|| LibraryError::OAuth("no active OAuth PKCE session".to_owned()))?
+        };
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        exchange_authorization_code(
+            provider,
+            &session.client_id,
+            code.trim(),
+            &session.verifier,
+            &session.redirect_uri,
+            &session.token_url,
+            &http,
+            self.secrets.as_ref(),
+        )
+        .await
+    }
+
+    /// Pulls list updates from AniList or Trakt using the stored OAuth token.
+    pub async fn sync_cloud_provider(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+    ) -> std::result::Result<SyncRunResult, LibraryError> {
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        run_cloud_sync(
+            provider,
+            client_id,
+            &self.library,
+            self.secrets.as_ref(),
+            &http,
+        )
+        .await
+    }
+
+    /// Removes stored OAuth credentials and sync metadata for a cloud provider.
+    pub fn disconnect_cloud_provider(
+        &self,
+        provider: SyncProvider,
+    ) -> std::result::Result<(), LibraryError> {
+        disconnect_provider(provider, &self.library, self.secrets.as_ref())
     }
 
     async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {

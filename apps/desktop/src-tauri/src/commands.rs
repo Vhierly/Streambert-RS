@@ -5,6 +5,11 @@ use streambert_core::doh::DohSettings;
 use streambert_downloads::{
     DownloadJob, DownloadQueueSnapshot, DownloadSettings, EnqueueDownloadRequest,
 };
+use streambert_library::{
+    AiringCalendarItem, CustomCollection, ImportFormat, ImportSummary, LibraryEntry, LibraryStats,
+    LibraryStatus, OAuthStartResult, SyncProvider, SyncProviderStatus, SyncRunResult,
+    UpsertLibraryEntryRequest,
+};
 use streambert_media::external::{ExternalPlayerInfo, ExternalPlayerKind};
 use streambert_media::ffmpeg::FfmpegStatus;
 use streambert_media::progress::WatchProgress;
@@ -496,5 +501,181 @@ pub fn update_download_settings(
 ) -> Result<DownloadSettings, String> {
     state
         .update_download_settings(settings)
+        .map_err(|e| e.to_string())
+}
+
+/// Lists Library 2.0 entries optionally filtered by status.
+#[tauri::command]
+pub fn list_library_entries(
+    state: State<'_, AppState>,
+    status: Option<LibraryStatus>,
+) -> Result<Vec<LibraryEntry>, String> {
+    state
+        .list_library_entries(status)
+        .map_err(|e| e.to_string())
+}
+
+/// Retrieves a single Library 2.0 entry by ID.
+#[tauri::command]
+pub fn get_library_entry(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<LibraryEntry>, String> {
+    state.get_library_entry(&id).map_err(|e| e.to_string())
+}
+
+/// Creates or updates a Library 2.0 entry.
+#[tauri::command]
+pub fn upsert_library_entry(
+    state: State<'_, AppState>,
+    req: UpsertLibraryEntryRequest,
+) -> Result<LibraryEntry, String> {
+    state.upsert_library_entry(req).map_err(|e| e.to_string())
+}
+
+/// Deletes a Library 2.0 entry and removes collection links.
+#[tauri::command]
+pub fn delete_library_entry(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.delete_library_entry(&id).map_err(|e| e.to_string())
+}
+
+/// Lists all custom collections.
+#[tauri::command]
+pub fn list_custom_collections(
+    state: State<'_, AppState>,
+) -> Result<Vec<CustomCollection>, String> {
+    state.list_custom_collections().map_err(|e| e.to_string())
+}
+
+/// Creates a new custom collection.
+#[tauri::command]
+pub fn create_custom_collection(
+    state: State<'_, AppState>,
+    name: String,
+    description: Option<String>,
+) -> Result<CustomCollection, String> {
+    state
+        .create_custom_collection(&name, description.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes a custom collection.
+#[tauri::command]
+pub fn delete_custom_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+) -> Result<(), String> {
+    state
+        .delete_custom_collection(&collection_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Adds a library entry to a custom collection.
+#[tauri::command]
+pub fn add_entry_to_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    entry_id: String,
+) -> Result<(), String> {
+    state
+        .add_entry_to_collection(&collection_id, &entry_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Removes a library entry from a custom collection.
+#[tauri::command]
+pub fn remove_entry_from_collection(
+    state: State<'_, AppState>,
+    collection_id: String,
+    entry_id: String,
+) -> Result<(), String> {
+    state
+        .remove_entry_from_collection(&collection_id, &entry_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Computes Library 2.0 statistics.
+#[tauri::command]
+pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    state.get_library_stats().map_err(|e| e.to_string())
+}
+
+/// Returns upcoming airings sorted chronologically.
+#[tauri::command]
+pub fn get_airing_calendar(
+    state: State<'_, AppState>,
+    from_ymd: Option<String>,
+    to_ymd: Option<String>,
+) -> Result<Vec<AiringCalendarItem>, String> {
+    state
+        .get_airing_calendar(from_ymd.as_deref(), to_ymd.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Imports IMDb CSV, Letterboxd CSV, or MyAnimeList XML content into Library 2.0.
+#[tauri::command]
+pub fn import_library_file(
+    state: State<'_, AppState>,
+    format: ImportFormat,
+    content: String,
+) -> Result<ImportSummary, String> {
+    state
+        .import_library_file(format, &content)
+        .map_err(|e| e.to_string())
+}
+
+/// Returns connection status and last sync timestamps for cloud sync providers.
+#[tauri::command]
+pub fn get_sync_statuses(state: State<'_, AppState>) -> Result<Vec<SyncProviderStatus>, String> {
+    state.get_sync_statuses().map_err(|e| e.to_string())
+}
+
+/// Starts a loopback OAuth 2.0 PKCE session and returns the browser authorize URL.
+#[tauri::command]
+pub async fn start_oauth_pkce(
+    state: State<'_, AppState>,
+    provider: SyncProvider,
+    client_id: String,
+) -> Result<OAuthStartResult, String> {
+    state
+        .start_oauth_pkce(provider, &client_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Exchanges a manual OAuth authorization code using the pending PKCE verifier.
+#[tauri::command]
+pub async fn complete_oauth_code(
+    state: State<'_, AppState>,
+    provider: SyncProvider,
+    code: String,
+) -> Result<(), String> {
+    state
+        .complete_oauth_code(provider, &code)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Synchronizes AniList or Trakt list entries into Library 2.0.
+#[tauri::command]
+pub async fn sync_cloud_provider(
+    state: State<'_, AppState>,
+    provider: SyncProvider,
+    client_id: String,
+) -> Result<SyncRunResult, String> {
+    state
+        .sync_cloud_provider(provider, &client_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Disconnects a cloud sync provider and deletes its stored OAuth token.
+#[tauri::command]
+pub fn disconnect_cloud_provider(
+    state: State<'_, AppState>,
+    provider: SyncProvider,
+) -> Result<(), String> {
+    state
+        .disconnect_cloud_provider(provider)
         .map_err(|e| e.to_string())
 }

@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import App from "../App";
+import { DEMO_MOVIES } from "../lib/demoData";
+import { api, resetDemoState } from "../lib/ipc";
+import { DetailPage } from "./DetailPage";
+import { LibraryPage } from "./LibraryPage";
+
+describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/?demo=1");
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    delete (window as unknown as Record<string, unknown>).__TAURI__;
+    resetDemoState();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("navigates to Library from App, filters statuses, increments episodes, and switches tabs", async () => {
+    const upsertSpy = vi.spyOn(api, "upsertLibraryEntry");
+
+    render(<App />);
+
+    const navLibrary = await screen.findByRole("button", { name: /^Library$/i });
+    fireEvent.click(navLibrary);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Library 2.0" }),
+    ).toBeInTheDocument();
+
+    // Seeded demo shelf shows Frieren (Watching) and Dune: Part Two (Completed).
+    expect(await screen.findByText(/Frieren: Beyond Journey's End/i)).toBeInTheDocument();
+    expect(screen.getByText(/Dune: Part Two/i)).toBeInTheDocument();
+
+    // Filter to Completed hides Frieren.
+    fireEvent.click(screen.getByRole("button", { name: /^Completed/i }));
+    expect(screen.getByText(/Dune: Part Two/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Frieren: Beyond Journey's End/i)).not.toBeInTheDocument();
+
+    // Back to All, increment episode on Frieren.
+    fireEvent.click(screen.getByRole("button", { name: /^All/i }));
+    const frierenRow = (await screen.findByText(/Frieren: Beyond Journey's End/i)).closest(
+      "[data-library-row]",
+    ) as HTMLElement;
+    fireEvent.click(within(frierenRow).getByRole("button", { name: "+1 Ep" }));
+
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tmdb_id: 209867,
+          episodes_watched: 13,
+        }),
+      );
+    });
+
+    // Check Calendar & Stats sub-tabs.
+    fireEvent.click(screen.getByRole("button", { name: "Calendar" }));
+    expect(await screen.findByText(/Upcoming Airings/i)).toBeInTheDocument();
+    expect(screen.getByText(/2026-12-10/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stats" }));
+    expect(await screen.findByText(/Estimated Watch Hours/i)).toBeInTheDocument();
+  });
+
+  it("creates custom collections, adds entries, and deletes collections", async () => {
+    const createColSpy = vi.spyOn(api, "createCustomCollection");
+    const addColSpy = vi.spyOn(api, "addEntryToCollection");
+
+    render(<LibraryPage />);
+
+    expect(await screen.findByText(/Dune: Part Two/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Collections" }));
+    fireEvent.change(screen.getByLabelText("Collection name"), {
+      target: { value: "Sci-Fi Greats" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Collection" }));
+
+    await waitFor(() => {
+      expect(createColSpy).toHaveBeenCalledWith("Sci-Fi Greats", null);
+    });
+    expect(await screen.findByText("Sci-Fi Greats")).toBeInTheDocument();
+
+    const card = screen.getByText("Sci-Fi Greats").closest("[data-collection-card]") as HTMLElement;
+    const addSelect = within(card).getByLabelText("Add entry to collection");
+    fireEvent.change(addSelect, { target: { value: "tmdb:movie:693134" } });
+
+    await waitFor(() => {
+      expect(addColSpy).toHaveBeenCalledWith(expect.any(String), "tmdb:movie:693134");
+    });
+
+    fireEvent.click(within(card).getByRole("button", { name: "Delete Collection" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Sci-Fi Greats")).not.toBeInTheDocument();
+    });
+  });
+
+  it("imports IMDb CSV, Letterboxd CSV, MAL XML and triggers PKCE cloud sync", async () => {
+    const importSpy = vi.spyOn(api, "importLibraryFile");
+    const oauthSpy = vi.spyOn(api, "startOAuthPkce");
+    const syncSpy = vi.spyOn(api, "syncCloudProvider");
+
+    render(<LibraryPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+
+    fireEvent.change(screen.getByLabelText("Import format"), {
+      target: { value: "imdb_csv" },
+    });
+    fireEvent.change(screen.getByLabelText("Import payload"), {
+      target: {
+        value:
+          "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n" +
+          "tt0816692,10,Interstellar,movie,169,\"Adventure, Drama, Sci-Fi\"\n",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Import Library" }));
+
+    await waitFor(() => {
+      expect(importSpy).toHaveBeenCalledWith("imdb_csv", expect.stringContaining("Interstellar"));
+    });
+    expect(await screen.findByText(/Imported 1/i)).toBeInTheDocument();
+
+    // Cloud Sync card: enter Client ID, connect PKCE, then Sync Now.
+    const anilistCard = screen.getByTestId("sync-card-anilist");
+    fireEvent.change(within(anilistCard).getByLabelText("Client ID"), {
+      target: { value: "demo-anilist-client" },
+    });
+    fireEvent.click(within(anilistCard).getByRole("button", { name: "Connect PKCE" }));
+
+    await waitFor(() => {
+      expect(oauthSpy).toHaveBeenCalledWith("anilist", "demo-anilist-client");
+    });
+
+    const syncBtn = await within(anilistCard).findByRole("button", { name: "Sync Now" });
+    fireEvent.click(syncBtn);
+    await waitFor(() => {
+      expect(syncSpy).toHaveBeenCalledWith("anilist", "demo-anilist-client");
+    });
+  });
+
+  it("lets the user set and update Library status from DetailPage", async () => {
+    const upsertSpy = vi.spyOn(api, "upsertLibraryEntry");
+
+    render(
+      <DetailPage
+        item={DEMO_MOVIES[0]}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    const statusSelect = await screen.findByLabelText("Library status");
+    fireEvent.change(statusSelect, { target: { value: "plan_to_watch" } });
+
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tmdb_id: DEMO_MOVIES[0].id,
+          status: "plan_to_watch",
+        }),
+      );
+    });
+  });
+});

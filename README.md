@@ -23,7 +23,7 @@ Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rus
 | **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend + React TypeScript UI for Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH toggle + latency probe, and automated README screenshot tool |
 | **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Loopback HTTP 206 Range media server, `librqbit` P2P magnet streaming, automatic FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client & settings manager, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitles, AniSkip & TheIntroDB intro skip, external MPV/VLC launcher, Continue Watching home, Netflix-inspired Season/Episode UI, YouTube trailer modal, and cinema `hls.js` desktop video player |
 | **Plan 4** | Offline Download Manager (`crates/streambert-downloads`) | Implemented | Concurrent `1x`–`4x` Tokio download queue, SQLite job persistence, HTTP Range resume, HLS `.m3u8` downloader, disk quota guard, `ffmpeg`/`yt-dlp` detection, Downloads page, and batch season queue UI |
-| **Plan 5** | Library 2.0 & Cloud Sync | Planned | Watchlists, history tracking, and OAuth PKCE sync integrations |
+| **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and local loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv |
 | **Plan 6** | Polish & Packaging | Planned | Privacy filter, Picture-in-Picture (PiP), Discord Rich Presence, and cross-platform release packaging |
 
 ---
@@ -182,20 +182,32 @@ streambert-rs/
 │   │   │   └── torrent.rs             # librqbit P2P magnet streaming manager
 │   │   └── tests/
 │   │       └── media_tests.rs
-│   └── streambert-downloads/          # Concurrent offline HTTP & HLS download manager
+│   ├── streambert-downloads/          # Concurrent offline HTTP & HLS download manager
+│   │   ├── Cargo.toml
+│   │   ├── src/
+│   │   │   ├── lib.rs
+│   │   │   ├── error.rs
+│   │   │   ├── hls.rs                 # HLS master/media .m3u8 segment downloader
+│   │   │   ├── http_dl.rs             # Resumable HTTP Range downloader
+│   │   │   ├── manager.rs             # 1x-4x Tokio concurrent queue coordinator
+│   │   │   ├── quota.rs               # Disk usage & quota guard
+│   │   │   ├── store.rs               # SQLite WAL job & settings persistence
+│   │   │   ├── tools.rs               # ffmpeg & yt-dlp binary detector
+│   │   │   └── types.rs
+│   │   └── tests/
+│   │       └── downloads_tests.rs
+│   └── streambert-library/            # Library 2.0, importers & OAuth 2.0 PKCE sync
 │       ├── Cargo.toml
 │       ├── src/
 │       │   ├── lib.rs
 │       │   ├── error.rs
-│       │   ├── hls.rs                 # HLS master/media .m3u8 segment downloader
-│       │   ├── http_dl.rs             # Resumable HTTP Range downloader
-│       │   ├── manager.rs             # 1x-4x Tokio concurrent queue coordinator
-│       │   ├── quota.rs               # Disk usage & quota guard
-│       │   ├── store.rs               # SQLite WAL job & settings persistence
-│       │   ├── tools.rs               # ffmpeg & yt-dlp binary detector
+│       │   ├── importers.rs           # IMDb CSV, Letterboxd CSV & MAL XML parsers
+│       │   ├── oauth.rs               # Loopback OAuth 2.0 PKCE + AniList & Trakt sync
+│       │   ├── stats.rs               # Watch stats & chronological airing calendar
+│       │   ├── store.rs               # SQLite WAL entries, collections & sync state
 │       │   └── types.rs
 │       └── tests/
-│           └── downloads_tests.rs
+│           └── library_tests.rs
 ├── apps/
 │   └── desktop/
 │       ├── package.json
@@ -203,7 +215,7 @@ streambert-rs/
 │       │   ├── App.tsx                # Floating header shell, Ctrl+F / Ctrl+E shortcuts, routing
 │       │   ├── main.tsx
 │       │   ├── components/            # MediaCard, SearchModal, TokenSetupModal, Radix UI primitives
-│       │   ├── pages/                 # HomePage, ExplorePage, DetailPage, SettingsPage
+│       │   ├── pages/                 # HomePage, ExplorePage, LibraryPage, DownloadsPage, DetailPage, SettingsPage
 │       │   ├── lib/                   # Tauri IPC bridge, live proxy mode & offline Demo Mode dataset
 │       │   ├── types/                 # Catalog TypeScript DTOs
 │       │   └── styles/                # Tailwind CSS & cinema theme tokens

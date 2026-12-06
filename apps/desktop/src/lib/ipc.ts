@@ -35,6 +35,20 @@ import type {
   DownloadSettings,
   EnqueueDownloadRequest,
 } from "../types/downloads";
+import type {
+  AiringCalendarItem,
+  CustomCollection,
+  ImportFormat,
+  ImportSummary,
+  LibraryEntry,
+  LibraryStats,
+  LibraryStatus,
+  OAuthStartResult,
+  SyncProvider,
+  SyncProviderStatus,
+  SyncRunResult,
+  UpsertLibraryEntryRequest,
+} from "../types/library";
 import { srtToVttClient } from "./subtitles";
 import {
   DEMO_ALL_MEDIA,
@@ -64,6 +78,9 @@ interface DemoRuntimeState {
   watchProgress: Record<string, WatchProgress>;
   downloadJobs: DownloadJob[];
   downloadSettings: DownloadSettings;
+  libraryEntries: LibraryEntry[];
+  collections: CustomCollection[];
+  syncStatuses: SyncProviderStatus[];
 }
 
 function hasDemoQueryFlag(): boolean {
@@ -155,6 +172,55 @@ function createInitialDemoState(): DemoRuntimeState {
       max_concurrent: 2,
       disk_quota_mb: 0,
     },
+    libraryEntries: hasDemoQueryFlag()
+      ? [
+          {
+            id: "tmdb:movie:693134",
+            media_kind: "Movie",
+            tmdb_id: 693134,
+            external_id: null,
+            title: "Dune: Part Two",
+            poster_path: "/demo-art/poster-dune.jpg",
+            backdrop_path: "/demo-art/backdrop-dune.jpg",
+            status: "completed",
+            rating: 9,
+            episodes_watched: 1,
+            total_episodes: 1,
+            runtime_mins: 166,
+            genres: ["Science Fiction", "Adventure"],
+            next_air_date: null,
+            notes: null,
+            source: "manual",
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_300,
+          },
+          {
+            id: "tmdb:tv:209867",
+            media_kind: "Tv",
+            tmdb_id: 209867,
+            external_id: null,
+            title: "Frieren: Beyond Journey's End",
+            poster_path: "/demo-art/poster-frieren.jpg",
+            backdrop_path: "/demo-art/backdrop-frieren.jpg",
+            status: "watching",
+            rating: 10,
+            episodes_watched: 12,
+            total_episodes: 28,
+            runtime_mins: 24,
+            genres: ["Animation", "Adventure"],
+            next_air_date: "2026-12-10",
+            notes: null,
+            source: "manual",
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_400,
+          },
+        ]
+      : [],
+    collections: [],
+    syncStatuses: [
+      { provider: "anilist", connected: false, last_synced_at: null, last_summary: null },
+      { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
+    ],
   };
 }
 
@@ -1402,5 +1468,335 @@ export const api = {
     };
     demoState.downloadSettings = normalized;
     return { ...normalized };
+  },
+
+  async listLibraryEntries(status: LibraryStatus | null = null): Promise<LibraryEntry[]> {
+    if (!isDemoMode()) {
+      return invoke<LibraryEntry[]>("list_library_entries", { status });
+    }
+    const list = status
+      ? demoState.libraryEntries.filter((e) => e.status === status)
+      : demoState.libraryEntries;
+    return [...list].sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async getLibraryEntry(id: string): Promise<LibraryEntry | null> {
+    if (!isDemoMode()) {
+      return invoke<LibraryEntry | null>("get_library_entry", { id });
+    }
+    return demoState.libraryEntries.find((e) => e.id === id) ?? null;
+  },
+
+  async upsertLibraryEntry(req: UpsertLibraryEntryRequest): Promise<LibraryEntry> {
+    if (!isDemoMode()) {
+      return invoke<LibraryEntry>("upsert_library_entry", { req });
+    }
+    const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
+    const id =
+      req.id?.trim() ||
+      (req.tmdb_id
+        ? `tmdb:${kindStr}:${req.tmdb_id}`
+        : req.external_id
+          ? `ext:${req.external_id.toLowerCase()}`
+          : `custom:${req.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+    const now = Math.floor(Date.now() / 1000);
+    const existingIdx = demoState.libraryEntries.findIndex((e) => e.id === id);
+    const existing = existingIdx >= 0 ? demoState.libraryEntries[existingIdx] : null;
+    const saved: LibraryEntry = {
+      id,
+      media_kind: req.media_kind,
+      tmdb_id: req.tmdb_id ?? existing?.tmdb_id ?? null,
+      external_id: req.external_id ?? existing?.external_id ?? null,
+      title: req.title.trim(),
+      poster_path: req.poster_path ?? existing?.poster_path ?? null,
+      backdrop_path: req.backdrop_path ?? existing?.backdrop_path ?? null,
+      status: req.status,
+      rating: req.rating !== undefined ? req.rating : existing?.rating ?? null,
+      episodes_watched: req.episodes_watched ?? existing?.episodes_watched ?? 0,
+      total_episodes: req.total_episodes ?? existing?.total_episodes ?? null,
+      runtime_mins: req.runtime_mins ?? existing?.runtime_mins ?? null,
+      genres: req.genres && req.genres.length > 0 ? req.genres : existing?.genres ?? [],
+      next_air_date: req.next_air_date ?? existing?.next_air_date ?? null,
+      notes: req.notes ?? existing?.notes ?? null,
+      source: req.source ?? existing?.source ?? "manual",
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    if (existingIdx >= 0) {
+      demoState.libraryEntries[existingIdx] = saved;
+    } else {
+      demoState.libraryEntries.unshift(saved);
+    }
+    return saved;
+  },
+
+  async deleteLibraryEntry(id: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("delete_library_entry", { id });
+    }
+    demoState.libraryEntries = demoState.libraryEntries.filter((e) => e.id !== id);
+    demoState.collections = demoState.collections.map((c) => ({
+      ...c,
+      entry_ids: c.entry_ids.filter((eid) => eid !== id),
+    }));
+  },
+
+  async listCustomCollections(): Promise<CustomCollection[]> {
+    if (!isDemoMode()) {
+      return invoke<CustomCollection[]>("list_custom_collections", {});
+    }
+    return [...demoState.collections];
+  },
+
+  async createCustomCollection(
+    name: string,
+    description: string | null = null,
+  ): Promise<CustomCollection> {
+    if (!isDemoMode()) {
+      return invoke<CustomCollection>("create_custom_collection", { name, description });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const col: CustomCollection = {
+      id: `demo-col-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim(),
+      description,
+      entry_ids: [],
+      created_at: now,
+      updated_at: now,
+    };
+    demoState.collections.unshift(col);
+    return col;
+  },
+
+  async deleteCustomCollection(collectionId: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("delete_custom_collection", { collectionId });
+    }
+    demoState.collections = demoState.collections.filter((c) => c.id !== collectionId);
+  },
+
+  async addEntryToCollection(collectionId: string, entryId: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("add_entry_to_collection", { collectionId, entryId });
+    }
+    const col = demoState.collections.find((c) => c.id === collectionId);
+    if (col && !col.entry_ids.includes(entryId)) {
+      col.entry_ids = [...col.entry_ids, entryId];
+    }
+  },
+
+  async removeEntryFromCollection(collectionId: string, entryId: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("remove_entry_from_collection", { collectionId, entryId });
+    }
+    const col = demoState.collections.find((c) => c.id === collectionId);
+    if (col) {
+      col.entry_ids = col.entry_ids.filter((id) => id !== entryId);
+    }
+  },
+
+  async getLibraryStats(): Promise<LibraryStats> {
+    if (!isDemoMode()) {
+      return invoke<LibraryStats>("get_library_stats", {});
+    }
+    const entries = demoState.libraryEntries;
+    const statusCounts = {
+      watching: 0,
+      plan_to_watch: 0,
+      completed: 0,
+      on_hold: 0,
+      dropped: 0,
+    };
+    let moviesCount = 0;
+    let tvCount = 0;
+    let totalEpisodes = 0;
+    let totalMins = 0;
+    let ratingSum = 0;
+    let ratingCount = 0;
+    const genreMap = new Map<string, number>();
+
+    for (const e of entries) {
+      statusCounts[e.status] += 1;
+      totalEpisodes += e.episodes_watched;
+      if (e.media_kind === "Movie") {
+        moviesCount += 1;
+        if (e.status === "completed" || e.episodes_watched > 0) {
+          totalMins += e.runtime_mins ?? 110;
+        }
+      } else {
+        tvCount += 1;
+        totalMins += e.episodes_watched * (e.runtime_mins ?? 24);
+      }
+      if (e.rating) {
+        ratingSum += e.rating;
+        ratingCount += 1;
+      }
+      for (const g of e.genres) {
+        genreMap.set(g, (genreMap.get(g) ?? 0) + 1);
+      }
+    }
+
+    const topGenres = Array.from(genreMap.entries())
+      .map(([genre, count]) => ({ genre, count }))
+      .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre))
+      .slice(0, 12);
+
+    return {
+      total_entries: entries.length,
+      movies_count: moviesCount,
+      tv_count: tvCount,
+      status_counts: statusCounts,
+      total_episodes_watched: totalEpisodes,
+      estimated_watch_hours: Math.round((totalMins / 60) * 10) / 10,
+      average_rating: ratingCount > 0 ? Math.round((ratingSum / ratingCount) * 10) / 10 : null,
+      top_genres: topGenres,
+    };
+  },
+
+  async getAiringCalendar(
+    fromYmd: string | null = null,
+    toYmd: string | null = null,
+  ): Promise<AiringCalendarItem[]> {
+    if (!isDemoMode()) {
+      return invoke<AiringCalendarItem[]>("get_airing_calendar", { fromYmd, toYmd });
+    }
+    return demoState.libraryEntries
+      .filter((e) => {
+        if (!e.next_air_date) {
+          return false;
+        }
+        if (fromYmd && e.next_air_date < fromYmd) {
+          return false;
+        }
+        if (toYmd && e.next_air_date > toYmd) {
+          return false;
+        }
+        return true;
+      })
+      .map((e) => ({
+        entry_id: e.id,
+        title: e.title,
+        media_kind: e.media_kind,
+        status: e.status,
+        air_date: e.next_air_date!,
+        poster_path: e.poster_path,
+        episodes_watched: e.episodes_watched,
+        total_episodes: e.total_episodes,
+      }))
+      .sort((a, b) => a.air_date.localeCompare(b.air_date));
+  },
+
+  async importLibraryFile(format: ImportFormat, content: string): Promise<ImportSummary> {
+    if (!isDemoMode()) {
+      return invoke<ImportSummary>("import_library_file", { format, content });
+    }
+    let imported = 0;
+    let updated = 0;
+    const lines = content
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    if (format === "mal_xml") {
+      const blocks = content.match(/<anime>[\s\S]*?<\/anime>/g) ?? [];
+      for (const blk of blocks) {
+        const title = (blk.match(/<series_title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/series_title>/)?.[1] ?? "").trim();
+        if (!title) {
+          continue;
+        }
+        const malId = (blk.match(/<series_animedb_id>(.*?)<\/series_animedb_id>/)?.[1] ?? "").trim();
+        const ext = malId ? `mal:${malId}` : undefined;
+        const existed = ext && demoState.libraryEntries.some((e) => e.external_id === ext);
+        await api.upsertLibraryEntry({
+          media_kind: "Tv",
+          external_id: ext,
+          title,
+          status: "watching",
+          source: "mal",
+        });
+        if (existed) updated += 1;
+        else imported += 1;
+      }
+    } else if (lines.length > 1) {
+      for (const row of lines.slice(1)) {
+        const cols = row.split(",");
+        const title = (format === "imdb_csv" ? cols[2] ?? cols[3] : cols[1] ?? cols[0] ?? "")
+          .replace(/^"|"$/g, "")
+          .trim();
+        if (!title) {
+          continue;
+        }
+        const ext = (cols[0] ?? "").trim() || undefined;
+        const existed = demoState.libraryEntries.some((e) => e.title === title);
+        await api.upsertLibraryEntry({
+          media_kind: "Movie",
+          external_id: ext,
+          title,
+          status: "completed",
+          source: format === "imdb_csv" ? "imdb" : "letterboxd",
+        });
+        if (existed) updated += 1;
+        else imported += 1;
+      }
+    }
+    return { format, imported, updated, skipped: 0, errors: [] };
+  },
+
+  async getSyncStatuses(): Promise<SyncProviderStatus[]> {
+    if (!isDemoMode()) {
+      return invoke<SyncProviderStatus[]>("get_sync_statuses", {});
+    }
+    return demoState.syncStatuses.map((s) => ({ ...s }));
+  },
+
+  async startOAuthPkce(provider: SyncProvider, clientId: string): Promise<OAuthStartResult> {
+    if (!isDemoMode()) {
+      return invoke<OAuthStartResult>("start_oauth_pkce", { provider, clientId });
+    }
+    const found = demoState.syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = true;
+    }
+    return {
+      provider,
+      authorize_url: `https://oauth.example.invalid/${provider}?client_id=${encodeURIComponent(clientId)}&code_challenge_method=S256`,
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "demo-pkce-state",
+    };
+  },
+
+  async completeOAuthCode(provider: SyncProvider, code: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("complete_oauth_code", { provider, code });
+    }
+    const found = demoState.syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = true;
+    }
+  },
+
+  async syncCloudProvider(provider: SyncProvider, clientId: string): Promise<SyncRunResult> {
+    if (!isDemoMode()) {
+      return invoke<SyncRunResult>("sync_cloud_provider", { provider, clientId });
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const found = demoState.syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = true;
+      found.last_synced_at = now;
+      found.last_summary = "1 imported, 0 updated";
+    }
+    return { provider, imported: 1, updated: 0, synced_at: now };
+  },
+
+  async disconnectCloudProvider(provider: SyncProvider): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("disconnect_cloud_provider", { provider });
+    }
+    const found = demoState.syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = false;
+      found.last_synced_at = null;
+      found.last_summary = null;
+    }
   },
 };

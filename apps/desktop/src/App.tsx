@@ -7,6 +7,7 @@ import { DetailPage } from "@/pages/DetailPage";
 import { DownloadsPage } from "@/pages/DownloadsPage";
 import { ExplorePage } from "@/pages/ExplorePage";
 import { HomePage } from "@/pages/HomePage";
+import { LibraryPage } from "@/pages/LibraryPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import type {
   BootstrapStatus,
@@ -16,7 +17,7 @@ import type {
 } from "@/types/catalog";
 import type { WatchProgress } from "@/types/player";
 
-type BasePage = "home" | "explore" | "downloads" | "settings";
+type BasePage = "home" | "explore" | "library" | "downloads" | "settings";
 
 type AppRoute =
   | { page: BasePage }
@@ -219,6 +220,16 @@ export function App() {
               </button>
               <button
                 type="button"
+                aria-current={route.page === "library" ? "page" : undefined}
+                onClick={() => setRoute({ page: "library" })}
+                className={`text-[13px] font-medium transition-colors duration-150 ${
+                  route.page === "library" ? "text-ink" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                Library
+              </button>
+              <button
+                type="button"
                 aria-current={route.page === "downloads" ? "page" : undefined}
                 onClick={() => setRoute({ page: "downloads" })}
                 className={`inline-flex items-center gap-1.5 text-[13px] font-medium transition-colors duration-150 ${
@@ -296,6 +307,8 @@ export function App() {
         ) : null}
 
         {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
+
+        {route.page === "library" ? <LibraryPage /> : null}
 
         {route.page === "downloads" ? (
           <DownloadsPage onQueueChanged={setActiveDownloadCount} />

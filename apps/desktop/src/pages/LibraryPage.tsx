@@ -1,0 +1,864 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BarChart3,
+  Calendar,
+  Cloud,
+  FolderPlus,
+  Library,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { api } from "@/lib/ipc";
+import type {
+  AiringCalendarItem,
+  CustomCollection,
+  ImportFormat,
+  ImportSummary,
+  LibraryEntry,
+  LibraryStats,
+  LibraryStatus,
+  SyncProvider,
+  SyncProviderStatus,
+} from "@/types/library";
+
+type LibraryTab = "shelf" | "collections" | "calendar" | "stats" | "sync";
+
+const STATUS_OPTIONS: Array<{ value: LibraryStatus; label: string }> = [
+  { value: "watching", label: "Watching" },
+  { value: "plan_to_watch", label: "Plan to Watch" },
+  { value: "completed", label: "Completed" },
+  { value: "on_hold", label: "On Hold" },
+  { value: "dropped", label: "Dropped" },
+];
+
+export function LibraryPage() {
+  const [tab, setTab] = useState<LibraryTab>("shelf");
+  const [statusFilter, setStatusFilter] = useState<LibraryStatus | "all">("all");
+  const [entries, setEntries] = useState<LibraryEntry[]>([]);
+  const [collections, setCollections] = useState<CustomCollection[]>([]);
+  const [calendar, setCalendar] = useState<AiringCalendarItem[]>([]);
+  const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [syncStatuses, setSyncStatuses] = useState<SyncProviderStatus[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [newColName, setNewColName] = useState("");
+  const [newColDesc, setNewColDesc] = useState("");
+
+  const [importFormat, setImportFormat] = useState<ImportFormat>("imdb_csv");
+  const [importPayload, setImportPayload] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+
+  const [clientIds, setClientIds] = useState<Record<SyncProvider, string>>({
+    anilist: "",
+    trakt: "",
+  });
+  const [authUrlNotice, setAuthUrlNotice] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [busyProvider, setBusyProvider] = useState<SyncProvider | null>(null);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [allEntries, allCols, calItems, libStats, statuses] = await Promise.all([
+        api.listLibraryEntries(null),
+        api.listCustomCollections(),
+        api.getAiringCalendar(),
+        api.getLibraryStats(),
+        api.getSyncStatuses(),
+      ]);
+      setEntries(allEntries);
+      setCollections(allCols);
+      setCalendar(calItems);
+      setStats(libStats);
+      setSyncStatuses(statuses);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const filteredEntries = useMemo(() => {
+    if (statusFilter === "all") {
+      return entries;
+    }
+    return entries.filter((e) => e.status === statusFilter);
+  }, [entries, statusFilter]);
+
+  async function handleUpdateEntry(
+    entry: LibraryEntry,
+    patch: { status?: LibraryStatus; episodes_watched?: number; rating?: number | null },
+  ) {
+    setError(null);
+    try {
+      await api.upsertLibraryEntry({
+        id: entry.id,
+        media_kind: entry.media_kind,
+        tmdb_id: entry.tmdb_id,
+        external_id: entry.external_id,
+        title: entry.title,
+        poster_path: entry.poster_path,
+        backdrop_path: entry.backdrop_path,
+        status: patch.status ?? entry.status,
+        rating: patch.rating !== undefined ? patch.rating : entry.rating,
+        episodes_watched: patch.episodes_watched ?? entry.episodes_watched,
+        total_episodes: entry.total_episodes,
+        runtime_mins: entry.runtime_mins,
+        genres: entry.genres,
+        next_air_date: entry.next_air_date,
+        notes: entry.notes,
+        source: entry.source,
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleDeleteEntry(id: string) {
+    setError(null);
+    try {
+      await api.deleteLibraryEntry(id);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleCreateCollection(event: React.FormEvent) {
+    event.preventDefault();
+    const name = newColName.trim();
+    if (!name) {
+      setError("Collection name cannot be empty.");
+      return;
+    }
+    setError(null);
+    try {
+      await api.createCustomCollection(name, newColDesc.trim() || null);
+      setNewColName("");
+      setNewColDesc("");
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleImport(event: React.FormEvent) {
+    event.preventDefault();
+    if (!importPayload.trim()) {
+      setError("Upload or paste CSV/XML export content first.");
+      return;
+    }
+    setImporting(true);
+    setError(null);
+    try {
+      const summary = await api.importLibraryFile(importFormat, importPayload);
+      setImportSummary(summary);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function handleImportFilePick(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    const text = await file.text();
+    setImportPayload(text);
+    if (file.name.toLowerCase().endsWith(".xml")) {
+      setImportFormat("mal_xml");
+    }
+  }
+
+  async function handleStartOAuth(provider: SyncProvider) {
+    const clientId = clientIds[provider].trim();
+    if (!clientId) {
+      setError(`Enter your ${provider === "anilist" ? "AniList" : "Trakt"} OAuth Client ID first.`);
+      return;
+    }
+    setBusyProvider(provider);
+    setError(null);
+    setAuthUrlNotice(null);
+    try {
+      const res = await api.startOAuthPkce(provider, clientId);
+      setAuthUrlNotice(
+        `OAuth PKCE ready for ${provider}. Authorize URL: ${res.authorize_url}`,
+      );
+      if (typeof window !== "undefined" && res.authorize_url.startsWith("https://")) {
+        window.open?.(res.authorize_url, "_blank", "noopener");
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleSyncProvider(provider: SyncProvider) {
+    const clientId = clientIds[provider].trim() || "streambert-client";
+    setBusyProvider(provider);
+    setError(null);
+    setSyncNotice(null);
+    try {
+      const res = await api.syncCloudProvider(provider, clientId);
+      setSyncNotice(
+        `Synced ${provider}: ${res.imported} imported, ${res.updated} updated.`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleDisconnect(provider: SyncProvider) {
+    setBusyProvider(provider);
+    setError(null);
+    try {
+      await api.disconnectCloudProvider(provider);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  const inputClass =
+    "h-9 w-full rounded-[4px] border border-white/15 bg-void px-3 text-[13px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none";
+
+  return (
+    <div className="mx-auto max-w-6xl px-6 pt-24 pb-20 sm:px-10">
+      <div className="flex flex-wrap items-end justify-between gap-6 border-b border-white/[0.08] pb-6">
+        <div>
+          <h1 className="font-display text-[32px] font-bold tracking-tight text-ink">
+            Library 2.0
+          </h1>
+          <p className="mt-1 text-[14px] text-ink-muted tabular-nums">
+            {entries.length} titles • {collections.length} collections
+            {stats ? ` • ${stats.estimated_watch_hours.toFixed(1)}h watched` : ""}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              { id: "shelf", label: "Shelf", icon: Library },
+              { id: "collections", label: "Collections", icon: FolderPlus },
+              { id: "calendar", label: "Calendar", icon: Calendar },
+              { id: "stats", label: "Stats", icon: BarChart3 },
+              { id: "sync", label: "Import & Sync", icon: Cloud },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors ${
+                  active
+                    ? "bg-brass text-void"
+                    : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                }`}
+              >
+                <Icon size={14} aria-hidden="true" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="mt-4 rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-2.5 text-[13px] text-red-300"
+        >
+          {error}
+        </div>
+      ) : null}
+
+      {loading ? (
+        <p className="mt-8 text-[14px] text-ink-muted">Loading library...</p>
+      ) : null}
+
+      {!loading && tab === "shelf" ? (
+        <section aria-label="Library shelf" className="mt-6 space-y-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setStatusFilter("all")}
+              className={`rounded-[4px] px-3 py-1 text-[12px] font-medium ${
+                statusFilter === "all"
+                  ? "bg-brass text-void"
+                  : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+              }`}
+            >
+              All ({entries.length})
+            </button>
+            {STATUS_OPTIONS.map((opt) => {
+              const count = entries.filter((e) => e.status === opt.value).length;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setStatusFilter(opt.value)}
+                  className={`rounded-[4px] px-3 py-1 text-[12px] font-medium tabular-nums ${
+                    statusFilter === opt.value
+                      ? "bg-brass text-void"
+                      : "border border-white/10 bg-surface text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {opt.label} ({count})
+                </button>
+              );
+            })}
+          </div>
+
+          {filteredEntries.length === 0 ? (
+            <div className="rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center">
+              <p className="font-display text-[16px] font-semibold text-ink">
+                No titles in this status yet
+              </p>
+              <p className="mt-1 text-[13px] text-ink-muted">
+                Add movies or series from any Detail page or import an export file.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
+              {filteredEntries.map((entry) => (
+                <div
+                  key={entry.id}
+                  data-library-row={entry.id}
+                  className="flex flex-col gap-3 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate font-display text-[15px] font-semibold text-ink">
+                        {entry.title}
+                      </span>
+                      <span className="rounded-[4px] border border-white/10 bg-surface px-1.5 py-0.5 text-[11px] uppercase text-ink-muted">
+                        {entry.media_kind}
+                      </span>
+                      {entry.source !== "manual" ? (
+                        <span className="rounded-[4px] border border-brass/30 bg-brass/10 px-1.5 py-0.5 text-[11px] text-brass">
+                          {entry.source}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[12px] text-ink-muted tabular-nums">
+                      <span>
+                        {entry.media_kind === "Tv"
+                          ? `Episodes: ${entry.episodes_watched}${
+                              entry.total_episodes ? ` / ${entry.total_episodes}` : ""
+                            }`
+                          : entry.runtime_mins
+                            ? `${entry.runtime_mins}m`
+                            : "Movie"}
+                      </span>
+                      {entry.rating ? <span className="text-brass">Score: {entry.rating}/10</span> : null}
+                      {entry.genres.length > 0 ? (
+                        <span>{entry.genres.slice(0, 3).join(", ")}</span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <select
+                      aria-label={`Status for ${entry.title}`}
+                      value={entry.status}
+                      onChange={(e) =>
+                        void handleUpdateEntry(entry, {
+                          status: e.target.value as LibraryStatus,
+                        })
+                      }
+                      className="h-8 rounded-[4px] border border-white/15 bg-surface px-2.5 text-[12px] text-ink focus:border-brass focus:outline-none"
+                    >
+                      {STATUS_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label={`Rating for ${entry.title}`}
+                      value={entry.rating ?? ""}
+                      onChange={(e) =>
+                        void handleUpdateEntry(entry, {
+                          rating: e.target.value ? Number(e.target.value) : null,
+                        })
+                      }
+                      className="h-8 rounded-[4px] border border-white/15 bg-surface px-2 text-[12px] text-ink tabular-nums focus:border-brass focus:outline-none"
+                    >
+                      <option value="">No rating</option>
+                      {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
+                        <option key={n} value={n}>
+                          {n}/10
+                        </option>
+                      ))}
+                    </select>
+
+                    {entry.media_kind === "Tv" ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          void handleUpdateEntry(entry, {
+                            episodes_watched: entry.episodes_watched + 1,
+                          })
+                        }
+                      >
+                        <Plus size={12} aria-hidden="true" />
+                        <span>+1 Ep</span>
+                      </Button>
+                    ) : null}
+
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove ${entry.title}`}
+                      onClick={() => void handleDeleteEntry(entry.id)}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {!loading && tab === "collections" ? (
+        <section aria-label="Custom collections" className="mt-6 space-y-6">
+          <form
+            onSubmit={(e) => void handleCreateCollection(e)}
+            className="grid gap-3 rounded-[4px] border border-white/10 bg-surface/60 p-4 sm:grid-cols-[220px_1fr_auto]"
+          >
+            <input
+              type="text"
+              aria-label="Collection name"
+              placeholder="Collection name"
+              value={newColName}
+              onChange={(e) => setNewColName(e.target.value)}
+              className={inputClass}
+            />
+            <input
+              type="text"
+              aria-label="Collection description"
+              placeholder="Optional note or theme"
+              value={newColDesc}
+              onChange={(e) => setNewColDesc(e.target.value)}
+              className={inputClass}
+            />
+            <Button type="submit" variant="primary" size="sm">
+              <FolderPlus size={14} aria-hidden="true" />
+              <span>Create Collection</span>
+            </Button>
+          </form>
+
+          {collections.length === 0 ? (
+            <p className="text-[14px] text-ink-muted">No custom collections created yet.</p>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2">
+              {collections.map((col) => (
+                <div
+                  key={col.id}
+                  data-collection-card={col.id}
+                  className="flex flex-col justify-between gap-4 rounded-[4px] border border-white/10 bg-surface p-4"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-[17px] font-semibold text-ink">
+                          {col.name}
+                        </h2>
+                        {col.description ? (
+                          <p className="text-[12px] text-ink-muted">{col.description}</p>
+                        ) : null}
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        aria-label="Delete Collection"
+                        onClick={() =>
+                          void api
+                            .deleteCustomCollection(col.id)
+                            .then(loadAll)
+                            .catch((err) =>
+                              setError(err instanceof Error ? err.message : String(err)),
+                            )
+                        }
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                      </Button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {col.entry_ids.length === 0 ? (
+                        <span className="text-[12px] text-ink-muted">Empty collection</span>
+                      ) : (
+                        col.entry_ids.map((eid) => {
+                          const found = entries.find((e) => e.id === eid);
+                          return (
+                            <span
+                              key={eid}
+                              className="inline-flex items-center gap-1.5 rounded-[4px] border border-white/15 bg-elevated px-2 py-0.5 text-[12px] text-ink"
+                            >
+                              <span>{found?.title ?? eid}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${found?.title ?? eid} from ${col.name}`}
+                                onClick={() =>
+                                  void api
+                                    .removeEntryFromCollection(col.id, eid)
+                                    .then(loadAll)
+                                    .catch((err) =>
+                                      setError(err instanceof Error ? err.message : String(err)),
+                                    )
+                                }
+                                className="text-ink-muted hover:text-ink"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  <select
+                    aria-label="Add entry to collection"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const entryId = e.target.value;
+                      if (!entryId) {
+                        return;
+                      }
+                      void api
+                        .addEntryToCollection(col.id, entryId)
+                        .then(loadAll)
+                        .catch((err) =>
+                          setError(err instanceof Error ? err.message : String(err)),
+                        );
+                      e.target.value = "";
+                    }}
+                    className="h-8 w-full rounded-[4px] border border-white/15 bg-void px-2.5 text-[12px] text-ink focus:border-brass focus:outline-none"
+                  >
+                    <option value="">+ Add library title...</option>
+                    {entries
+                      .filter((e) => !col.entry_ids.includes(e.id))
+                      .map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {!loading && tab === "calendar" ? (
+        <section aria-label="Airing calendar" className="mt-6 space-y-4">
+          <h2 className="font-display text-[20px] font-semibold text-ink">Upcoming Airings</h2>
+          {calendar.length === 0 ? (
+            <p className="text-[14px] text-ink-muted">
+              No scheduled air dates found in your library entries.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
+              {calendar.map((item) => (
+                <div
+                  key={`${item.entry_id}-${item.air_date}`}
+                  className="flex flex-wrap items-center justify-between gap-4 py-3.5"
+                >
+                  <div className="flex items-center gap-4">
+                    <span className="rounded-[4px] border border-brass/40 bg-brass/10 px-2.5 py-1 text-[12px] font-semibold text-brass tabular-nums">
+                      {item.air_date}
+                    </span>
+                    <div>
+                      <p className="font-display text-[15px] font-semibold text-ink">
+                        {item.title}
+                      </p>
+                      <p className="text-[12px] text-ink-muted tabular-nums">
+                        Episodes {item.episodes_watched}
+                        {item.total_episodes ? ` / ${item.total_episodes}` : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="rounded-[4px] border border-white/15 bg-surface px-2 py-0.5 text-[11px] capitalize text-ink-muted">
+                    {item.status.replace(/_/g, " ")}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
+
+      {!loading && tab === "stats" && stats ? (
+        <section aria-label="Watch statistics" className="mt-6 space-y-6">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-[4px] border border-white/10 bg-surface p-4">
+              <p className="text-[12px] text-ink-muted">Estimated Watch Hours</p>
+              <p className="mt-1 font-display text-[28px] font-bold text-brass tabular-nums">
+                {stats.estimated_watch_hours.toFixed(1)}h
+              </p>
+            </div>
+            <div className="rounded-[4px] border border-white/10 bg-surface p-4">
+              <p className="text-[12px] text-ink-muted">Episodes Watched</p>
+              <p className="mt-1 font-display text-[28px] font-bold text-ink tabular-nums">
+                {stats.total_episodes_watched}
+              </p>
+            </div>
+            <div className="rounded-[4px] border border-white/10 bg-surface p-4">
+              <p className="text-[12px] text-ink-muted">Movies / Series</p>
+              <p className="mt-1 font-display text-[28px] font-bold text-ink tabular-nums">
+                {stats.movies_count} / {stats.tv_count}
+              </p>
+            </div>
+            <div className="rounded-[4px] border border-white/10 bg-surface p-4">
+              <p className="text-[12px] text-ink-muted">Average Score</p>
+              <p className="mt-1 font-display text-[28px] font-bold text-ink tabular-nums">
+                {stats.average_rating !== null ? `${stats.average_rating}/10` : "N/A"}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-6 md:grid-cols-2">
+            <div className="rounded-[4px] border border-white/10 bg-surface p-5 space-y-3">
+              <h2 className="font-display text-[16px] font-semibold text-ink">
+                Status Breakdown
+              </h2>
+              {STATUS_OPTIONS.map((opt) => {
+                const count = stats.status_counts[opt.value];
+                const pct =
+                  stats.total_entries > 0
+                    ? Math.round((count / stats.total_entries) * 100)
+                    : 0;
+                return (
+                  <div key={opt.value} className="space-y-1">
+                    <div className="flex justify-between text-[12px] tabular-nums">
+                      <span className="text-ink">{opt.label}</span>
+                      <span className="text-ink-muted">
+                        {count} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-white/10">
+                      <div className="h-full rounded-full bg-brass" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="rounded-[4px] border border-white/10 bg-surface p-5 space-y-3">
+              <h2 className="font-display text-[16px] font-semibold text-ink">Top Genres</h2>
+              {stats.top_genres.length === 0 ? (
+                <p className="text-[13px] text-ink-muted">No genres tagged yet.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {stats.top_genres.map((g) => (
+                    <span
+                      key={g.genre}
+                      className="rounded-[4px] border border-white/15 bg-elevated px-2.5 py-1 text-[12px] text-ink tabular-nums"
+                    >
+                      {g.genre} • {g.count}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {!loading && tab === "sync" ? (
+        <section aria-label="Import and Cloud Sync" className="mt-6 space-y-8">
+          <form
+            onSubmit={(e) => void handleImport(e)}
+            className="rounded-[4px] border border-white/10 bg-surface p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-[18px] font-semibold text-ink">
+                  Import External Library
+                </h2>
+                <p className="text-[13px] text-ink-muted">
+                  Import IMDb CSV, Letterboxd CSV, or MyAnimeList XML exports cleanly without duplicates.
+                </p>
+              </div>
+              <select
+                aria-label="Import format"
+                value={importFormat}
+                onChange={(e) => setImportFormat(e.target.value as ImportFormat)}
+                className="h-9 rounded-[4px] border border-white/15 bg-void px-3 text-[13px] text-ink focus:border-brass focus:outline-none"
+              >
+                <option value="imdb_csv">IMDb CSV</option>
+                <option value="letterboxd_csv">Letterboxd CSV</option>
+                <option value="mal_xml">MyAnimeList XML</option>
+              </select>
+            </div>
+
+            <input
+              type="file"
+              aria-label="Pick export file"
+              accept=".csv,.xml,.txt"
+              onChange={(e) => void handleImportFilePick(e)}
+              className="text-[12px] text-ink-muted file:mr-3 file:rounded-[4px] file:border file:border-white/15 file:bg-void file:px-3 file:py-1.5 file:text-[12px] file:text-ink"
+            />
+
+            <textarea
+              aria-label="Import payload"
+              rows={5}
+              placeholder="Paste CSV or XML export contents here..."
+              value={importPayload}
+              onChange={(e) => setImportPayload(e.target.value)}
+              className="w-full rounded-[4px] border border-white/15 bg-void p-3 font-mono text-[12px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Button type="submit" variant="primary" size="sm" disabled={importing}>
+                <Upload size={14} aria-hidden="true" />
+                <span>{importing ? "Importing..." : "Import Library"}</span>
+              </Button>
+              {importSummary ? (
+                <p className="text-[13px] text-emerald-300 tabular-nums">
+                  Imported {importSummary.imported}, updated {importSummary.updated}, skipped{" "}
+                  {importSummary.skipped}
+                </p>
+              ) : null}
+            </div>
+          </form>
+
+          <div className="space-y-4">
+            <h2 className="font-display text-[18px] font-semibold text-ink">
+              OAuth 2.0 PKCE Cloud Sync
+            </h2>
+            {authUrlNotice ? (
+              <p className="rounded-[4px] border border-brass/35 bg-brass/10 px-3.5 py-2 text-[12px] text-brass break-all">
+                {authUrlNotice}
+              </p>
+            ) : null}
+            {syncNotice ? (
+              <p className="rounded-[4px] border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2 text-[12px] text-emerald-300">
+                {syncNotice}
+              </p>
+            ) : null}
+
+            <div className="grid gap-4 md:grid-cols-2">
+              {(["anilist", "trakt"] as const).map((provider) => {
+                const st = syncStatuses.find((s) => s.provider === provider) ?? {
+                  provider,
+                  connected: false,
+                  last_synced_at: null,
+                  last_summary: null,
+                };
+                const label = provider === "anilist" ? "AniList" : "Trakt.tv";
+                return (
+                  <div
+                    key={provider}
+                    data-testid={`sync-card-${provider}`}
+                    className="rounded-[4px] border border-white/10 bg-surface p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h3 className="font-display text-[16px] font-semibold text-ink">
+                        {label}
+                      </h3>
+                      <span
+                        className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                          st.connected
+                            ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
+                            : "border-white/15 bg-elevated text-ink-muted"
+                        }`}
+                      >
+                        {st.connected ? "Connected" : "Disconnected"}
+                      </span>
+                    </div>
+
+                    <input
+                      type="text"
+                      aria-label="Client ID"
+                      placeholder={`${label} OAuth Client ID`}
+                      value={clientIds[provider]}
+                      onChange={(e) =>
+                        setClientIds((prev) => ({ ...prev, [provider]: e.target.value }))
+                      }
+                      className={inputClass}
+                    />
+
+                    {st.last_summary ? (
+                      <p className="text-[12px] text-ink-muted">Last sync: {st.last_summary}</p>
+                    ) : null}
+
+                    <div className="flex flex-wrap gap-2">
+                      {!st.connected ? (
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          disabled={busyProvider !== null}
+                          onClick={() => void handleStartOAuth(provider)}
+                        >
+                          <Cloud size={14} aria-hidden="true" />
+                          <span>Connect PKCE</span>
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            disabled={busyProvider !== null}
+                            onClick={() => void handleSyncProvider(provider)}
+                          >
+                            <RefreshCw size={14} aria-hidden="true" />
+                            <span>Sync Now</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={busyProvider !== null}
+                            onClick={() => void handleDisconnect(provider)}
+                          >
+                            <span>Disconnect</span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      ) : null}
+    </div>
+  );
+}

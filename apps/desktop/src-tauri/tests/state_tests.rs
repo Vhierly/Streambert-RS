@@ -583,3 +583,68 @@ async fn app_state_manages_offline_downloads_and_settings() {
     assert_eq!(final_status, streambert_downloads::DownloadStatus::Completed);
     assert_eq!(std::fs::read(&final_path).unwrap(), b"OFFLINE_VIDEO_BYTES");
 }
+
+#[tokio::test]
+async fn app_state_manages_library_collections_import_and_sync() {
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::default()),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+
+    let entry = state
+        .upsert_library_entry(streambert_library::UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(209867),
+            external_id: None,
+            title: "Frieren: Beyond Journey's End".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: streambert_library::LibraryStatus::Watching,
+            rating: Some(10),
+            episodes_watched: 8,
+            total_episodes: Some(28),
+            runtime_mins: Some(24),
+            genres: vec!["Animation".to_owned(), "Adventure".to_owned()],
+            next_air_date: Some("2026-12-10".to_owned()),
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    assert_eq!(state.list_library_entries(None).unwrap().len(), 1);
+
+    let col = state
+        .create_custom_collection("Must Watch", Some("Top picks"))
+        .unwrap();
+    state
+        .add_entry_to_collection(&col.id, &entry.id)
+        .unwrap();
+    assert_eq!(state.list_custom_collections().unwrap()[0].entry_ids.len(), 1);
+
+    let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
+        tt15239678,9,\"Dune: Part Two\",movie,166,\"Action, Adventure, Sci-Fi\"\n";
+    let import_res = state
+        .import_library_file(streambert_library::ImportFormat::ImdbCsv, imdb_csv)
+        .unwrap();
+    assert_eq!(import_res.imported, 1);
+
+    let stats = state.get_library_stats().unwrap();
+    assert_eq!(stats.total_entries, 2);
+    assert_eq!(stats.movies_count, 1);
+    assert_eq!(stats.tv_count, 1);
+
+    let calendar = state
+        .get_airing_calendar(Some("2026-12-09"), Some("2026-12-12"))
+        .unwrap();
+    assert_eq!(calendar.len(), 1);
+    assert_eq!(calendar[0].entry_id, entry.id);
+
+    let statuses = state.get_sync_statuses().unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses.iter().all(|s| !s.connected));
+}
