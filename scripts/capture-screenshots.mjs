@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+const DESKTOP_DIR = path.join(REPO_ROOT, "apps", "desktop");
+const DIST_DIR = path.join(DESKTOP_DIR, "dist");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+};
+
+function printHelp() {
+  console.log(`Streambert-RS Automated Screenshot Generator
+
+Usage:
+  node scripts/capture-screenshots.mjs [options]
+  npm --prefix apps/desktop run screenshots -- [options]
+
+Options:
+  --out <dir>      Output directory (default: docs/screenshots)
+  --width <px>     Viewport width in pixels (default: 1280)
+  --height <px>    Viewport height in pixels (default: 800)
+  --scale <n>      Device scale factor (default: 2)
+  --build          Force running "npm run build" in apps/desktop before capture
+  --help           Show this help message and exit
+
+Environment:
+  CHROME_PATH      Explicit path to a Chrome, Chromium, or Edge executable
+`);
+}
+
+function parsePositiveInt(value, flagName) {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid ${flagName} value "${value}": expected a positive integer.`);
+  }
+  return num;
+}
+
+function parseCliOptions() {
+  const { values } = parseArgs({
+    options: {
+      out: { type: "string" },
+      width: { type: "string" },
+      height: { type: "string" },
+      scale: { type: "string" },
+      build: { type: "boolean", default: false },
+      help: { type: "boolean", default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+
+  if (values.help) {
+    printHelp();
+    process.exit(0);
+  }
+
+  return {
+    outDir: values.out
+      ? path.resolve(process.cwd(), values.out)
+      : path.join(REPO_ROOT, "docs", "screenshots"),
+    width: values.width ? parsePositiveInt(values.width, "--width") : 1280,
+    height: values.height ? parsePositiveInt(values.height, "--height") : 800,
+    scale: values.scale ? parsePositiveInt(values.scale, "--scale") : 2,
+    forceBuild: Boolean(values.build),
+  };
+}
+
+function detectBrowserExecutable() {
+  const envChrome = process.env.CHROME_PATH?.trim();
+  if (envChrome) {
+    if (fs.existsSync(envChrome)) {
+      return envChrome;
+    }
+    throw new Error(
+      `CHROME_PATH is set to "${envChrome}", but that executable does not exist.`,
+    );
+  }
+
+  const candidates = [];
+
+  if (process.platform === "win32") {
+    candidates.push(
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    );
+  } else {
+    const names = [
+      "google-chrome",
+      "chromium",
+      "chromium-browser",
+      "microsoft-edge",
+    ];
+    const pathEntries = (process.env.PATH ?? "")
+      .split(path.delimiter)
+      .filter(Boolean);
+    const searchDirs = [
+      ...new Set([...pathEntries, "/usr/bin", "/usr/local/bin", "/snap/bin"]),
+    ];
+    for (const dir of searchDirs) {
+      for (const name of names) {
+        candidates.push(path.join(dir, name));
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    "Could not find a local Chrome, Chromium, or Edge executable. Install Google Chrome or Microsoft Edge, or set CHROME_PATH to the browser binary.",
+  );
+}
+
+function ensureDesktopBuild(forceBuild) {
+  const indexHtmlPath = path.join(DIST_DIR, "index.html");
+  if (!forceBuild && fs.existsSync(indexHtmlPath)) {
+    return;
+  }
+
+  console.log("Building apps/desktop frontend...");
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  const result = spawnSync(npmCmd, ["run", "build"], {
+    cwd: DESKTOP_DIR,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    throw new Error(`npm run build exited with status ${result.status ?? "unknown"}`);
+  }
+  if (!fs.existsSync(indexHtmlPath)) {
+    throw new Error(`Build finished, but ${indexHtmlPath} was not created.`);
+  }
+}
+
+function resolveSafeDistPath(requestUrl) {
+  const parsedUrl = new URL(requestUrl, "http://127.0.0.1");
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(parsedUrl.pathname);
+  } catch {
+    return null;
+  }
+
+  const rawSegments = decodedPath.split("/");
+  if (rawSegments.some((segment) => segment === "..")) {
+    return null;
+  }
+
+  const relativePath = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+  const distRoot = path.resolve(DIST_DIR);
+  const candidate = path.resolve(distRoot, relativePath);
+
+  if (candidate !== distRoot && !candidate.startsWith(distRoot + path.sep)) {
+    return null;
+  }
+
+  return { candidate, distRoot, hasExtension: path.extname(candidate) !== "" };
+}
+
+async function startStaticServer() {
+  const server = http.createServer(async (req, res) => {
+    if (!req.url || (req.method !== "GET" && req.method !== "HEAD")) {
+      res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Method Not Allowed");
+      return;
+    }
+
+    const resolved = resolveSafeDistPath(req.url);
+    if (!resolved) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+
+    let targetPath = resolved.candidate;
+    try {
+      const stat = await fsp.stat(targetPath);
+      if (stat.isDirectory()) {
+        targetPath = path.join(targetPath, "index.html");
+      }
+    } catch {
+      if (resolved.hasExtension) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not Found");
+        return;
+      }
+      targetPath = path.join(resolved.distRoot, "index.html");
+    }
+
+    try {
+      const data = await fsp.readFile(targetPath);
+      const ext = path.extname(targetPath).toLowerCase();
+      const mimeType = MIME_TYPES[ext] ?? "application/octet-stream";
+      res.writeHead(200, {
+        "Content-Type": mimeType,
+        "Content-Length": data.byteLength,
+        "Cache-Control": "no-store",
+      });
+      if (req.method === "HEAD") {
+        res.end();
+      } else {
+        res.end(data);
+      }
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Failed to bind local static server.");
+  }
+
+  return {
+    server,
+    port: address.port,
+  };
+}
+
+async function waitForVisibleImages(page) {
+  await page.evaluate(async () => {
+    const imgs = Array.from(document.querySelectorAll("img"));
+    await Promise.all(
+      imgs.map((img) => {
+        if (img.complete) {
+          return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+          img.addEventListener("load", resolve, { once: true });
+          img.addEventListener("error", resolve, { once: true });
+        });
+      }),
+    );
+  });
+}
+
+async function saveScreenshot(page, outDir, filename) {
+  await waitForVisibleImages(page);
+  const filePath = path.join(outDir, filename);
+  await page.screenshot({ path: filePath, fullPage: false });
+  const stat = await fsp.stat(filePath);
+  const kb = (stat.size / 1024).toFixed(1);
+  console.log(`Captured ${filePath} (${kb} KB / ${stat.size} bytes)`);
+}
+
+async function main() {
+  const options = parseCliOptions();
+  const executablePath = detectBrowserExecutable();
+  ensureDesktopBuild(options.forceBuild);
+
+  const requireFromDesktop = createRequire(
+    path.join(DESKTOP_DIR, "package.json"),
+  );
+  const { chromium } = requireFromDesktop("playwright-core");
+
+  await fsp.mkdir(options.outDir, { recursive: true });
+
+  const { server, port } = await startStaticServer();
+  let browser;
+  const pageErrors = [];
+
+  try {
+    console.log(`Using browser: ${executablePath}`);
+    console.log(`Serving ${DIST_DIR} on http://127.0.0.1:${port}/?demo=1`);
+
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+    });
+
+    const context = await browser.newContext({
+      viewport: { width: options.width, height: options.height },
+      deviceScaleFactor: options.scale,
+      colorScheme: "dark",
+    });
+
+    const page = await context.newPage();
+    page.on("pageerror", (err) => {
+      pageErrors.push(err);
+    });
+
+    await page.goto(`http://127.0.0.1:${port}/?demo=1`, {
+      waitUntil: "networkidle",
+    });
+
+    // 1. Home & Daily Trending
+    await page.locator(".hero-banner").waitFor({ state: "visible" });
+    await page.locator(".media-card").first().waitFor({ state: "visible" });
+    await saveScreenshot(page, options.outDir, "home.png");
+
+    // 2. Explore & Anime Discovery
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: /Explore/i })
+      .click();
+    const animeTab = page.getByRole("tab", { name: "Anime Series" });
+    await animeTab.waitFor({ state: "visible" });
+    await animeTab.click();
+    await page
+      .locator(".media-card", { hasText: "Frieren: Beyond Journey's End" })
+      .first()
+      .waitFor({ state: "visible" });
+    await saveScreenshot(page, options.outDir, "explore.png");
+
+    // 3. Smart Search (Ctrl+F)
+    await page.keyboard.press("Control+f");
+    const searchInput = page.getByPlaceholder(
+      "Search movies, series, anime, people...",
+    );
+    await searchInput.waitFor({ state: "visible" });
+    await searchInput.fill("Frieren");
+    const frierenOption = page
+      .locator('[role="dialog"]')
+      .getByRole("option", { name: /Frieren: Beyond Journey's End/i })
+      .first();
+    await frierenOption.waitFor({ state: "visible" });
+    await saveScreenshot(page, options.outDir, "search.png");
+
+    // 4. Media Detail, AniList Seasons & Episodes
+    await frierenOption.click();
+    await page.locator(".detail-hero").waitFor({ state: "visible" });
+    await page.locator(".episode-card").first().waitFor({ state: "visible" });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await saveScreenshot(page, options.outDir, "detail.png");
+
+    // 5. Settings & Live Anti-ISP DoH Probe
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: "Settings" })
+      .click();
+    const dohToggle = page.getByLabel("Enable Anti-ISP Encrypted DNS (DoH)");
+    await dohToggle.waitFor({ state: "visible" });
+    if (!(await dohToggle.isChecked())) {
+      await dohToggle.check();
+    }
+    await page.getByText("DoH Active", { exact: true }).waitFor({
+      state: "visible",
+    });
+    await page.getByRole("button", { name: /Test Latency/i }).click();
+    const latencyBadge = page.getByText(/Connected · \d+ ms/);
+    await latencyBadge.waitFor({ state: "visible" });
+    await latencyBadge.scrollIntoViewIfNeeded();
+    await saveScreenshot(page, options.outDir, "settings-doh.png");
+
+    if (pageErrors.length > 0) {
+      const messages = pageErrors.map((err) => err.message || String(err));
+      throw new Error(`Unexpected pageerror(s) during capture:\n${messages.join("\n")}`);
+    }
+  } finally {
+    if (browser) {
+      await browser.close();
+    }
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
