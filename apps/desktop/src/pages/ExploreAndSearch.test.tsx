@@ -1,0 +1,233 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import App from "../App";
+import { api, resetDemoState } from "../lib/ipc";
+import type { MediaItem, SmartSearchResponse } from "../types/catalog";
+import { HomePage } from "./HomePage";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    delete (window as unknown as Record<string, unknown>).__TAURI__;
+    resetDemoState();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders TokenSetupModal when bootstrap reports has_tmdb_token: false and supports Demo Preview and token save", async () => {
+    const setTokenSpy = vi.spyOn(api, "setTmdbToken");
+
+    render(<App />);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toBeInTheDocument();
+
+    const tokenInput = within(dialog).getByLabelText("TMDB Read Access Token");
+    expect(tokenInput).toHaveAttribute("type", "password");
+
+    const previewButton = within(dialog).getByRole("button", { name: /Preview Demo Catalog/i });
+    fireEvent.click(previewButton);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // Also verify saving a token calls api.setTmdbToken and closes the modal without leaking the token
+    cleanup();
+    resetDemoState();
+    render(<App />);
+
+    const dialog2 = await screen.findByRole("dialog");
+    const secret = "tmdb_secret_token_98765";
+    fireEvent.change(within(dialog2).getByLabelText("TMDB Read Access Token"), {
+      target: { value: secret },
+    });
+    fireEvent.click(within(dialog2).getByRole("button", { name: /Save Token/i }));
+
+    await waitFor(() => {
+      expect(setTokenSpy).toHaveBeenCalledWith(secret);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it("opens SearchModal on Ctrl+F, searches Frieren on Anime tab, and prevents stale response overwrites", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+
+    const staleSearch = deferred<SmartSearchResponse>();
+    const freshAnimeSearch = deferred<SmartSearchResponse>();
+
+    const smartSearchSpy = vi
+      .spyOn(api, "smartSearch")
+      .mockImplementation((query, _page, tab) => {
+        if (tab === "All" && query === "Frieren") {
+          return staleSearch.promise;
+        }
+        return freshAnimeSearch.promise;
+      });
+
+    render(<App />);
+
+    await screen.findByText("Trending Today");
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+
+    const searchDialog = await screen.findByRole("dialog", { name: "Smart Search" });
+    const searchInput = within(searchDialog).getByPlaceholderText(
+      "Search movies, series, anime, people...",
+    );
+    expect(searchInput).toHaveFocus();
+
+    fireEvent.change(searchInput, { target: { value: "Frieren" } });
+
+    await waitFor(() => {
+      expect(smartSearchSpy).toHaveBeenCalledWith("Frieren", 1, "All");
+    });
+
+    const animeTab = within(searchDialog).getByRole("tab", { name: "Anime" });
+    fireEvent.click(animeTab);
+
+    await waitFor(() => {
+      expect(smartSearchSpy).toHaveBeenCalledWith("Frieren", 1, "Anime");
+    });
+
+    const freshItem: MediaItem = {
+      id: 209867,
+      media_type: "tv",
+      name: "Frieren: Beyond Journey's End",
+      first_air_date: "2023-09-29",
+      vote_average: 8.9,
+      is_anime: true,
+    };
+
+    freshAnimeSearch.resolve({
+      page: 1,
+      total_pages: 1,
+      results: [freshItem],
+    });
+
+    expect(
+      await within(searchDialog).findByText("Frieren: Beyond Journey's End"),
+    ).toBeInTheDocument();
+
+    // Now resolve the older "All" request with a stale item that must be ignored
+    staleSearch.resolve({
+      page: 1,
+      total_pages: 1,
+      results: [
+        {
+          id: 999999,
+          media_type: "movie",
+          title: "Stale Result Should Not Render",
+          release_date: "2020-01-01",
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(
+        within(searchDialog).queryByText("Stale Result Should Not Render"),
+      ).not.toBeInTheDocument();
+      expect(
+        within(searchDialog).getByText("Frieren: Beyond Journey's End"),
+      ).toBeInTheDocument();
+    });
+
+    // ArrowDown + Enter opens the selected result in Detail view and closes modal
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Smart Search" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Back/i })).toBeInTheDocument();
+    });
+
+    // Re-open with Ctrl+F and verify Escape closes the SearchModal
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect(
+      await screen.findByRole("dialog", { name: "Smart Search" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Smart Search" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("navigates to Explore via Ctrl+E, filters by Anime Series, and selects an item with Surprise Me", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+
+    const discoverSpy = vi.spyOn(api, "discoverCatalog");
+
+    render(<App />);
+    await screen.findByText("Trending Today");
+
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+
+    const animeSeriesTab = await screen.findByRole("tab", { name: "Anime Series" });
+    fireEvent.click(animeSeriesTab);
+
+    await waitFor(() => {
+      expect(discoverSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "AnimeTv" }),
+        1,
+        "US",
+        null,
+      );
+    });
+
+    expect(await screen.findByText("Frieren: Beyond Journey's End")).toBeInTheDocument();
+
+    const surpriseBtn = screen.getByRole("button", { name: /Surprise Me/i });
+    fireEvent.click(surpriseBtn);
+
+    // Detail placeholder view opens for the selected anime item
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Back/i })).toBeInTheDocument();
+    });
+  });
+
+  it("renders hero title and trending shelves in HomePage from fetchHomeTrending", async () => {
+    const data = await api.fetchHomeTrending();
+    const onOpenDetail = vi.fn();
+    const onOpenExplore = vi.fn();
+
+    render(
+      <HomePage
+        data={data}
+        loading={false}
+        onOpenDetail={onOpenDetail}
+        onOpenExplore={onOpenExplore}
+      />,
+    );
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Dune: Part Two" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Trending Today")).toBeInTheDocument();
+    expect(screen.getByText("Popular Movies")).toBeInTheDocument();
+    expect(screen.getByText("Popular TV & Anime")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /View Details/i }));
+    expect(onOpenDetail).toHaveBeenCalledWith(data.hero);
+  });
+});
