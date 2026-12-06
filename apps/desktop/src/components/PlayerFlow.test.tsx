@@ -594,4 +594,54 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
       Boolean(onlineHeading.compareDocumentPosition(embeddedHeading) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
   });
+
+  it("supports Picture-in-Picture pop-out and syncs Discord Rich Presence on playback and close", async () => {
+    const updateDiscordSpy = vi.spyOn(api, "updateDiscordActivity");
+    const clearDiscordSpy = vi.spyOn(api, "clearDiscordActivity");
+    const onClose = vi.fn();
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Frieren: Beyond Journey's End",
+          subtitleLabel: "S1 E1 - The Journey's End",
+          streamUrl: "https://cdn.example.invalid/frieren.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 1,
+        }}
+        externalPlayers={[]}
+        onClose={onClose}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", {
+      name: /Playing Frieren: Beyond Journey's End/i,
+    });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement & {
+      requestPictureInPicture?: () => Promise<unknown>;
+    };
+    const pipMock = vi.fn().mockResolvedValue({});
+    videoEl.requestPictureInPicture = pipMock;
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Picture-in-Picture/i }));
+    await waitFor(() => {
+      expect(pipMock).toHaveBeenCalledTimes(1);
+    });
+
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Frieren: Beyond Journey's End",
+          state: "S1 E1 - The Journey's End",
+        }),
+      );
+    });
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(clearDiscordSpy).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+  });
 });

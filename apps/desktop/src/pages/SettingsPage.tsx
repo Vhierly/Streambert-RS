@@ -10,6 +10,13 @@ import type {
   DohSettings,
 } from "@/types/catalog";
 import type { ExternalPlayerInfo, FfmpegStatus, StremioAddon } from "@/types/player";
+import type { DiscordRpcStatus, PrivacyBlockStats } from "@/types/privacy";
+import {
+  GAMEPAD_EVENT_NAME,
+  getConnectedGamepadNames,
+  isGamepadEnabled,
+  setGamepadEnabled as persistGamepadEnabled,
+} from "@/lib/gamepad";
 
 interface SettingsPageProps {
   bootstrap: BootstrapStatus | null;
@@ -79,6 +86,7 @@ export function SettingsPage({
   const generalRef = useRef<HTMLElement | null>(null);
   const networkRef = useRef<HTMLElement | null>(null);
   const playerRef = useRef<HTMLElement | null>(null);
+  const privacyRef = useRef<HTMLElement | null>(null);
   const aboutRef = useRef<HTMLElement | null>(null);
 
   const [addons, setAddons] = useState<StremioAddon[]>([]);
@@ -90,22 +98,65 @@ export function SettingsPage({
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
   const [ffmpegBusy, setFfmpegBusy] = useState(false);
 
+  const [privacyStats, setPrivacyStats] = useState<PrivacyBlockStats>({
+    enabled: true,
+    blocked_total: 0,
+    builtin_rule_count: 45,
+    custom_domains: [],
+    recent_blocked: [],
+  });
+  const [customDomainInput, setCustomDomainInput] = useState("");
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [privacyError, setPrivacyError] = useState<string | null>(null);
+
+  const [discordStatus, setDiscordStatus] = useState<DiscordRpcStatus>({
+    enabled: false,
+    connected: false,
+    client_id: "1342529880694722641",
+    show_timestamps: true,
+    current_activity: null,
+    last_error: null,
+  });
+  const [discordClientIdInput, setDiscordClientIdInput] = useState("1342529880694722641");
+  const [discordBusy, setDiscordBusy] = useState(false);
+
+  const [gamepadEnabled, setGamepadEnabledState] = useState<boolean>(() => isGamepadEnabled());
+  const [connectedGamepads, setConnectedGamepads] = useState<string[]>(() =>
+    getConnectedGamepadNames(),
+  );
+
   useEffect(() => {
     let active = true;
     Promise.all([
       api.listStremioAddons().catch(() => []),
       api.detectExternalPlayers().catch(() => []),
       api.getFfmpegStatus().catch(() => ({ available: false, executable_path: null })),
-    ]).then(([loadedAddons, players, ff]) => {
+      api.getPrivacyStats().catch(() => null),
+      api.getDiscordRpcStatus().catch(() => null),
+    ]).then(([loadedAddons, players, ff, pStats, dStatus]) => {
       if (!active) {
         return;
       }
       setAddons((prev) => (prev.length > 0 ? prev : loadedAddons));
       setExternalPlayers(players);
       setFfmpegStatus(ff);
+      if (pStats) {
+        setPrivacyStats(pStats);
+      }
+      if (dStatus) {
+        setDiscordStatus(dStatus);
+        setDiscordClientIdInput(dStatus.client_id);
+      }
     });
+    function syncPads() {
+      setConnectedGamepads(getConnectedGamepadNames());
+    }
+    window.addEventListener("gamepadconnected", syncPads);
+    window.addEventListener("gamepaddisconnected", syncPads);
     return () => {
       active = false;
+      window.removeEventListener("gamepadconnected", syncPads);
+      window.removeEventListener("gamepaddisconnected", syncPads);
     };
   }, []);
 
@@ -259,6 +310,99 @@ export function SettingsPage({
     target?.scrollIntoView?.({ behavior: "smooth" });
   }
 
+  async function handleTogglePrivacy(enabled: boolean) {
+    setPrivacyBusy(true);
+    setPrivacyError(null);
+    try {
+      const next = await api.setPrivacySettings({
+        enabled,
+        custom_blocked_domains: privacyStats.custom_domains,
+      });
+      setPrivacyStats(next);
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
+  async function handleAddCustomDomain(event: React.FormEvent) {
+    event.preventDefault();
+    const candidate = customDomainInput.trim();
+    if (!candidate) {
+      return;
+    }
+    setPrivacyBusy(true);
+    setPrivacyError(null);
+    try {
+      const next = await api.setPrivacySettings({
+        enabled: privacyStats.enabled,
+        custom_blocked_domains: [...privacyStats.custom_domains, candidate],
+      });
+      setPrivacyStats(next);
+      setCustomDomainInput("");
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
+  async function handleRemoveCustomDomain(domain: string) {
+    setPrivacyBusy(true);
+    setPrivacyError(null);
+    try {
+      const next = await api.setPrivacySettings({
+        enabled: privacyStats.enabled,
+        custom_blocked_domains: privacyStats.custom_domains.filter((d) => d !== domain),
+      });
+      setPrivacyStats(next);
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
+  async function handleResetPrivacyStats() {
+    setPrivacyBusy(true);
+    setPrivacyError(null);
+    try {
+      const next = await api.resetPrivacyStats();
+      setPrivacyStats(next);
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
+  async function handleApplyDiscord(nextSettings: {
+    enabled: boolean;
+    client_id: string;
+    show_timestamps: boolean;
+  }) {
+    setDiscordBusy(true);
+    setPrivacyError(null);
+    try {
+      const next = await api.setDiscordRpcSettings(nextSettings);
+      setDiscordStatus(next);
+      setDiscordClientIdInput(next.client_id);
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscordBusy(false);
+    }
+  }
+
+  function handleToggleGamepad(next: boolean) {
+    setGamepadEnabledState(next);
+    persistGamepadEnabled(next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(GAMEPAD_EVENT_NAME, { detail: next }));
+    }
+  }
+
   return (
     <div className="mx-auto grid w-full max-w-5xl gap-10 px-6 pt-24 pb-24 md:grid-cols-[180px_1fr] sm:px-10">
       <aside className="flex flex-col gap-6 md:sticky md:top-24 md:self-start">
@@ -286,6 +430,13 @@ export function SettingsPage({
             className="text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
           >
             Player & Addons
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpTo(privacyRef.current)}
+            className="text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
+          >
+            Privacy & Experience
           </button>
           <button
             type="button"
@@ -614,6 +765,183 @@ export function SettingsPage({
               <RefreshCw size={14} aria-hidden="true" />
               <span>Rescan players</span>
             </Button>
+          </div>
+        </section>
+
+        <section
+          ref={privacyRef}
+          aria-label="Privacy and Experience"
+          className="flex flex-col gap-6 py-10"
+        >
+          <div className="flex items-baseline justify-between gap-4">
+            <div>
+              <h2 className="font-display text-[20px] font-semibold text-ink">
+                Privacy & Experience
+              </h2>
+              <p className="mt-1 text-[15px] text-ink-muted">
+                Block ad and tracker stream domains, share playback status on Discord, or navigate
+                with a gamepad.
+              </p>
+            </div>
+            <span className="text-[13px] text-brass tabular-nums">
+              {privacyStats.blocked_total} blocked
+            </span>
+          </div>
+
+          {privacyError ? (
+            <div
+              role="alert"
+              className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+            >
+              {privacyError}
+            </div>
+          ) : null}
+
+          <div className="flex flex-col gap-4 border-b border-white/[0.06] pb-6">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[15px] font-medium text-ink">Ad & Tracker Filter</div>
+                <div className="text-[13px] text-ink-muted">
+                  Evaluates stream URLs against {privacyStats.builtin_rule_count} built-in tracker
+                  rules plus custom domains.
+                </div>
+              </div>
+              <Switch
+                aria-label="Enable Ad & Tracker Filter"
+                checked={privacyStats.enabled}
+                disabled={privacyBusy}
+                onCheckedChange={(checked) => void handleTogglePrivacy(checked)}
+              />
+            </div>
+
+            <form onSubmit={handleAddCustomDomain} className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                aria-label="Custom blocked domain"
+                value={customDomainInput}
+                onChange={(e) => setCustomDomainInput(e.target.value)}
+                placeholder="tracker.example.org"
+                className={controlClass}
+              />
+              <Button type="submit" variant="secondary" size="sm" disabled={privacyBusy}>
+                Add domain
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={privacyBusy || privacyStats.blocked_total === 0}
+                onClick={() => void handleResetPrivacyStats()}
+              >
+                Reset counter
+              </Button>
+            </form>
+
+            {privacyStats.custom_domains.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {privacyStats.custom_domains.map((domain) => (
+                  <span
+                    key={domain}
+                    className="inline-flex items-center gap-1.5 rounded-[4px] border border-white/10 bg-surface px-2.5 py-1 text-[12px] text-ink"
+                  >
+                    <span>{domain}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove domain ${domain}`}
+                      onClick={() => void handleRemoveCustomDomain(domain)}
+                      className="text-ink-muted hover:text-ink"
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="flex flex-col gap-4 border-b border-white/[0.06] pb-6">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[15px] font-medium text-ink">Discord Rich Presence</div>
+                <div className="text-[13px] text-ink-muted">
+                  {discordStatus.enabled
+                    ? discordStatus.connected
+                      ? "Connected to local Discord desktop IPC."
+                      : discordStatus.last_error ?? "Standby until playback starts."
+                    : "Disabled. Displays active movie or episode on your Discord profile."}
+                </div>
+              </div>
+              <Switch
+                aria-label="Enable Discord Rich Presence"
+                checked={discordStatus.enabled}
+                disabled={discordBusy}
+                onCheckedChange={(checked) =>
+                  void handleApplyDiscord({
+                    enabled: checked,
+                    client_id: discordClientIdInput,
+                    show_timestamps: discordStatus.show_timestamps,
+                  })
+                }
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div className="text-[14px] text-ink-muted">Show elapsed timestamps</div>
+              <Switch
+                aria-label="Show Discord elapsed timestamps"
+                checked={discordStatus.show_timestamps}
+                disabled={discordBusy}
+                onCheckedChange={(checked) =>
+                  void handleApplyDiscord({
+                    enabled: discordStatus.enabled,
+                    client_id: discordClientIdInput,
+                    show_timestamps: checked,
+                  })
+                }
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                aria-label="Discord Application ID"
+                value={discordClientIdInput}
+                onChange={(e) => setDiscordClientIdInput(e.target.value)}
+                placeholder="Discord Application Client ID"
+                className={controlClass}
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={discordBusy}
+                onClick={() =>
+                  void handleApplyDiscord({
+                    enabled: discordStatus.enabled,
+                    client_id: discordClientIdInput,
+                    show_timestamps: discordStatus.show_timestamps,
+                  })
+                }
+              >
+                Save Client ID
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-[15px] font-medium text-ink">Gamepad Navigation</div>
+              <div className="text-[13px] text-ink-muted">
+                {connectedGamepads.length > 0
+                  ? `Connected: ${connectedGamepads.join(", ")}`
+                  : "Use D-pad or analog stick to move focus, A to select, B to go back, and LB/RB to switch tabs."}
+              </div>
+            </div>
+            <Switch
+              aria-label="Enable Gamepad Navigation"
+              checked={gamepadEnabled}
+              onCheckedChange={handleToggleGamepad}
+            />
           </div>
         </section>
 

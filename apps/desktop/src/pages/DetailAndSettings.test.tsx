@@ -12,6 +12,7 @@ import App from "../App";
 import { TokenSetupModal } from "../components/TokenSetupModal";
 import { DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
+import { isGamepadEnabled, setGamepadEnabled } from "../lib/gamepad";
 import type { BootstrapStatus } from "../types/catalog";
 import { DetailPage } from "./DetailPage";
 import { SettingsPage } from "./SettingsPage";
@@ -21,6 +22,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     window.history.replaceState({}, "", "/");
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     delete (window as unknown as Record<string, unknown>).__TAURI__;
+    setGamepadEnabled(true);
     resetDemoState();
   });
 
@@ -455,5 +457,58 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       target: { value: "1" },
     });
     expect(await screen.findByText(/Showing first 50 of/i)).toBeInTheDocument();
+  });
+
+  it("configures Ad & Tracker Filter, Discord Rich Presence, and Gamepad Navigation in SettingsPage", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.1.0-test",
+    };
+    const setPrivacySpy = vi.spyOn(api, "setPrivacySettings");
+    const setDiscordSpy = vi.spyOn(api, "setDiscordRpcSettings");
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("heading", { level: 2, name: /Privacy & Experience/i }),
+    ).toBeInTheDocument();
+
+    const domainInput = screen.getByLabelText(/Custom blocked domain/i);
+    fireEvent.change(domainInput, { target: { value: "tracker.example.org" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add domain/i }));
+
+    await waitFor(() => {
+      expect(setPrivacySpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          enabled: true,
+          custom_blocked_domains: ["tracker.example.org"],
+        }),
+      );
+    });
+    expect(await screen.findByText("tracker.example.org")).toBeInTheDocument();
+
+    const discordToggle = screen.getByLabelText(/Enable Discord Rich Presence/i);
+    fireEvent.click(discordToggle);
+
+    await waitFor(() => {
+      expect(setDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true }),
+      );
+    });
+
+    const gamepadToggle = screen.getByLabelText(/Enable Gamepad Navigation/i);
+    expect(gamepadToggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(gamepadToggle);
+    expect(gamepadToggle).toHaveAttribute("aria-checked", "false");
+    expect(isGamepadEnabled()).toBe(false);
   });
 });

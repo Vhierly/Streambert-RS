@@ -3,6 +3,11 @@ import { Search, X } from "lucide-react";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
 import { api } from "@/lib/ipc";
+import {
+  GAMEPAD_EVENT_NAME,
+  isGamepadEnabled,
+  useGamepadNavigation,
+} from "@/lib/gamepad";
 import { DetailPage } from "@/pages/DetailPage";
 import { DownloadsPage } from "@/pages/DownloadsPage";
 import { ExplorePage } from "@/pages/ExplorePage";
@@ -34,6 +39,7 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [activeDownloadCount, setActiveDownloadCount] = useState(0);
+  const [gamepadEnabled, setGamepadEnabled] = useState<boolean>(() => isGamepadEnabled());
 
   const loadHome = useCallback(async () => {
     setHomeLoading(true);
@@ -173,6 +179,54 @@ export function App() {
   function handleDohUpdated(nextDoh: DohSettings) {
     setBootstrap((prev) => (prev ? { ...prev, doh: nextDoh } : prev));
   }
+
+  useEffect(() => {
+    function onGamepadSettingChanged() {
+      setGamepadEnabled(isGamepadEnabled());
+    }
+    window.addEventListener(GAMEPAD_EVENT_NAME, onGamepadSettingChanged);
+    window.addEventListener("storage", onGamepadSettingChanged);
+    return () => {
+      window.removeEventListener(GAMEPAD_EVENT_NAME, onGamepadSettingChanged);
+      window.removeEventListener("storage", onGamepadSettingChanged);
+    };
+  }, []);
+
+  const handleCycleTab = useCallback((delta: -1 | 1) => {
+    const order: BasePage[] = ["home", "explore", "library", "downloads", "settings"];
+    setSearchOpen(false);
+    setRoute((prev) => {
+      const current = prev.page === "detail" ? prev.returnPage : prev.page;
+      const idx = order.indexOf(current);
+      const nextIdx = (idx + delta + order.length) % order.length;
+      return { page: order[nextIdx] };
+    });
+  }, []);
+
+  const handleGamepadBack = useCallback(() => {
+    if (searchOpen) {
+      setSearchOpen(false);
+      return;
+    }
+    if (showTokenModal) {
+      setShowTokenModal(false);
+      return;
+    }
+    setRoute((prev) =>
+      prev.page === "detail" ? { page: prev.returnPage } : prev,
+    );
+  }, [searchOpen, showTokenModal]);
+
+  const handleGamepadSearch = useCallback(() => {
+    setSearchOpen(true);
+  }, []);
+
+  useGamepadNavigation({
+    enabled: gamepadEnabled,
+    onCycleTab: handleCycleTab,
+    onBack: handleGamepadBack,
+    onOpenSearch: handleGamepadSearch,
+  });
 
   const dohEnabled = bootstrap?.doh.enabled ?? false;
   const isHeroRoute = route.page === "home" || (route.page === "detail" && route.item.media_type !== "person");

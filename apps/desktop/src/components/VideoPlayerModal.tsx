@@ -8,6 +8,7 @@ import {
   Maximize,
   Minimize,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   RotateCw,
@@ -115,6 +116,7 @@ export function VideoPlayerModal({
   const [muted, setMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPip, setIsPip] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState(0);
@@ -674,6 +676,34 @@ export function VideoPlayerModal({
     }
   }, [scheduleHideHud]);
 
+  const togglePip = useCallback(async () => {
+    const video = videoRef.current as
+      | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
+      | null;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture?.();
+        setIsPip(false);
+        scheduleHideHud();
+        return;
+      }
+      if (video && typeof video.requestPictureInPicture === "function") {
+        await video.requestPictureInPicture();
+        setIsPip(true);
+        scheduleHideHud();
+        return;
+      }
+      if (isTauriRuntime()) {
+        const nextPin = !isPip;
+        await getCurrentWindow().setAlwaysOnTop(nextPin);
+        setIsPip(nextPin);
+        scheduleHideHud();
+      }
+    } catch {
+      // Ignore PiP denial when WebView2 or browser disallows pop-out.
+    }
+  }, [isPip, scheduleHideHud]);
+
   const handleClose = useCallback(() => {
     if (videoRef.current) {
       const pos = useRemux
@@ -681,13 +711,56 @@ export function VideoPlayerModal({
         : videoRef.current.currentTime || 0;
       persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
     }
+    if (document.pictureInPictureElement) {
+      void document.exitPictureInPicture?.()?.catch?.(() => {});
+    }
     if (isTauriRuntime()) {
+      void getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
       void getCurrentWindow().setFullscreen(false).catch(() => {});
     } else if (document.fullscreenElement) {
       void document.exitFullscreen?.()?.catch?.(() => {});
     }
+    void api.clearDiscordActivity().catch(() => {});
     onClose();
   }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, onClose]);
+
+  useEffect(() => {
+    const baseState =
+      session.subtitleLabel ??
+      (session.mediaKind === "Movie" ? "Watching Movie" : "Watching Series");
+    void api
+      .updateDiscordActivity({
+        details: session.title,
+        state: baseState,
+        large_text: "Streambert-RS",
+        start_timestamp: Math.floor(Date.now() / 1000),
+        end_timestamp: null,
+      })
+      .catch(() => {});
+
+    return () => {
+      void api.clearDiscordActivity().catch(() => {});
+    };
+  }, [session.title, session.subtitleLabel, session.mediaKind]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) {
+      return;
+    }
+    function onEnterPip() {
+      setIsPip(true);
+    }
+    function onLeavePip() {
+      setIsPip(false);
+    }
+    vid.addEventListener("enterpictureinpicture", onEnterPip);
+    vid.addEventListener("leavepictureinpicture", onLeavePip);
+    return () => {
+      vid.removeEventListener("enterpictureinpicture", onEnterPip);
+      vid.removeEventListener("leavepictureinpicture", onLeavePip);
+    };
+  }, []);
 
   useEffect(() => {
     if (isTauriRuntime()) {
@@ -776,6 +849,11 @@ export function VideoPlayerModal({
         void toggleFullscreen();
         return;
       }
+      if (event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        void togglePip();
+        return;
+      }
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
         if (selectedSubId !== "off") {
@@ -799,6 +877,7 @@ export function VideoPlayerModal({
     volume,
     toggleMute,
     toggleFullscreen,
+    togglePip,
     selectedSubId,
     subTracks,
   ]);
@@ -998,7 +1077,6 @@ export function VideoPlayerModal({
       <video
         ref={videoRef}
         playsInline
-        disablePictureInPicture
         controlsList="nofullscreen noplaybackrate"
         className="pointer-events-none absolute inset-0 z-0 h-full w-full max-h-screen max-w-screen object-contain"
         onLoadedMetadata={(e) => {
@@ -1387,6 +1465,15 @@ export function VideoPlayerModal({
               onClick={() => setOpenMenu((prev) => (prev === "settings" ? null : "settings"))}
             >
               <Settings size={16} />
+            </Button>
+
+            <Button
+              variant={isPip ? "secondary" : "ghost"}
+              size="sm"
+              aria-label={isPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+              onClick={() => void togglePip()}
+            >
+              <PictureInPicture2 size={16} />
             </Button>
 
             <Button

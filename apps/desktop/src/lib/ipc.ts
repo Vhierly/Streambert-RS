@@ -49,6 +49,13 @@ import type {
   SyncRunResult,
   UpsertLibraryEntryRequest,
 } from "../types/library";
+import type {
+  DiscordActivity,
+  DiscordRpcSettings,
+  DiscordRpcStatus,
+  PrivacyBlockStats,
+  PrivacyFilterSettings,
+} from "../types/privacy";
 import { srtToVttClient } from "./subtitles";
 import {
   DEMO_ALL_MEDIA,
@@ -81,6 +88,8 @@ interface DemoRuntimeState {
   libraryEntries: LibraryEntry[];
   collections: CustomCollection[];
   syncStatuses: SyncProviderStatus[];
+  privacyStats: PrivacyBlockStats;
+  discordStatus: DiscordRpcStatus;
 }
 
 function hasDemoQueryFlag(): boolean {
@@ -224,6 +233,21 @@ function createInitialDemoState(): DemoRuntimeState {
       { provider: "anilist", connected: false, last_synced_at: null, last_summary: null },
       { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
     ],
+    privacyStats: {
+      enabled: true,
+      blocked_total: hasDemoQueryFlag() ? 12 : 0,
+      builtin_rule_count: 45,
+      custom_domains: [],
+      recent_blocked: [],
+    },
+    discordStatus: {
+      enabled: false,
+      connected: false,
+      client_id: "1342529880694722641",
+      show_timestamps: true,
+      current_activity: null,
+      last_error: null,
+    },
   };
 }
 
@@ -1809,5 +1833,124 @@ export const api = {
       found.last_synced_at = null;
       found.last_summary = null;
     }
+  },
+
+  async getPrivacyStats(): Promise<PrivacyBlockStats> {
+    if (!isDemoMode()) {
+      return invoke<PrivacyBlockStats>("get_privacy_stats", {});
+    }
+    return {
+      ...demoState.privacyStats,
+      custom_domains: [...demoState.privacyStats.custom_domains],
+      recent_blocked: demoState.privacyStats.recent_blocked.map((e) => ({ ...e })),
+    };
+  },
+
+  async setPrivacySettings(settings: PrivacyFilterSettings): Promise<PrivacyBlockStats> {
+    if (!isDemoMode()) {
+      return invoke<PrivacyBlockStats>("set_privacy_settings", { settings });
+    }
+    const cleaned = Array.from(
+      new Set(
+        settings.custom_blocked_domains
+          .map((d) =>
+            d
+              .trim()
+              .toLowerCase()
+              .replace(/^https?:\/\//, "")
+              .split("/")[0]
+              .split(":")[0]
+              .replace(/^\*\./, "")
+              .replace(/^\.+|\.+$/g, ""),
+          )
+          .filter((d) => d.includes(".") && !/\s/.test(d)),
+      ),
+    );
+    demoState.privacyStats = {
+      ...demoState.privacyStats,
+      enabled: settings.enabled,
+      custom_domains: cleaned,
+    };
+    return api.getPrivacyStats();
+  },
+
+  async resetPrivacyStats(): Promise<PrivacyBlockStats> {
+    if (!isDemoMode()) {
+      return invoke<PrivacyBlockStats>("reset_privacy_stats", {});
+    }
+    demoState.privacyStats = {
+      ...demoState.privacyStats,
+      blocked_total: 0,
+      recent_blocked: [],
+    };
+    return api.getPrivacyStats();
+  },
+
+  async checkPrivacyUrl(url: string): Promise<boolean> {
+    if (!isDemoMode()) {
+      return invoke<boolean>("check_privacy_url", { url });
+    }
+    if (!demoState.privacyStats.enabled) {
+      return false;
+    }
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      const matched = demoState.privacyStats.custom_domains.some(
+        (d) => host === d || host.endsWith(`.${d}`),
+      );
+      if (matched || host.includes("doubleclick") || host.includes("googlesyndication")) {
+        demoState.privacyStats.blocked_total += 1;
+        demoState.privacyStats.recent_blocked.unshift({
+          domain: host,
+          reason: matched ? "Custom blocklist" : "Built-in ad/tracker filter",
+          blocked_at: Math.floor(Date.now() / 1000),
+        });
+        demoState.privacyStats.recent_blocked = demoState.privacyStats.recent_blocked.slice(0, 25);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  },
+
+  async getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
+    if (!isDemoMode()) {
+      return invoke<DiscordRpcStatus>("get_discord_rpc_status", {});
+    }
+    return { ...demoState.discordStatus };
+  },
+
+  async setDiscordRpcSettings(settings: DiscordRpcSettings): Promise<DiscordRpcStatus> {
+    if (!isDemoMode()) {
+      return invoke<DiscordRpcStatus>("set_discord_rpc_settings", { settings });
+    }
+    demoState.discordStatus = {
+      ...demoState.discordStatus,
+      enabled: settings.enabled,
+      client_id: settings.client_id.trim() || "1342529880694722641",
+      show_timestamps: settings.show_timestamps,
+      current_activity: settings.enabled ? demoState.discordStatus.current_activity : null,
+      last_error: null,
+    };
+    return api.getDiscordRpcStatus();
+  },
+
+  async updateDiscordActivity(activity: DiscordActivity): Promise<DiscordRpcStatus> {
+    if (!isDemoMode()) {
+      return invoke<DiscordRpcStatus>("update_discord_activity", { activity });
+    }
+    if (demoState.discordStatus.enabled) {
+      demoState.discordStatus.current_activity = { ...activity };
+    }
+    return api.getDiscordRpcStatus();
+  },
+
+  async clearDiscordActivity(): Promise<DiscordRpcStatus> {
+    if (!isDemoMode()) {
+      return invoke<DiscordRpcStatus>("clear_discord_activity", {});
+    }
+    demoState.discordStatus.current_activity = null;
+    return api.getDiscordRpcStatus();
   },
 };
