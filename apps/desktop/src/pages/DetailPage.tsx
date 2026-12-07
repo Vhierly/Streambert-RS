@@ -22,7 +22,10 @@ const VideoPlayerModal = lazy(() =>
 );
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/ipc";
-import { getReleaseCountdown } from "@/lib/releaseCountdown";
+import {
+  getEpisodeReleaseCountdown,
+  getReleaseCountdown,
+} from "@/lib/releaseCountdown";
 import {
   resolveMediaImageUrl,
   type MediaItem,
@@ -429,7 +432,17 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     [isPerson, dateStr, nowDate, mediaKind, active.status],
   );
   const seasons = extractSeasons(detail);
-  const anilistSeasons = Array.isArray(active.anilist_seasons) ? active.anilist_seasons : [];
+  const anilistSeasons = useMemo(
+    () => (Array.isArray(active.anilist_seasons) ? active.anilist_seasons : []),
+    [active.anilist_seasons],
+  );
+  const activeAniListSeason = useMemo(
+    () =>
+      anilistSeasons.find((s) => s.season_num === selectedSeason) ??
+      (selectedSeason === 1 ? anilistSeasons[0] ?? null : null),
+    [anilistSeasons, selectedSeason],
+  );
+  const lastEpisodeToAir = active.last_episode_to_air ?? null;
 
   const creditsObj = (active.credits ?? {}) as { cast?: CastMember[] };
   const cast = Array.isArray(creditsObj.cast) ? creditsObj.cast.slice(0, 10) : [];
@@ -485,10 +498,22 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const hasAnyUnreleased = useMemo(
     () =>
       Boolean(titleCountdown?.isUnreleased) ||
-      allSeasonEpisodes.some((ep) =>
-        Boolean(getReleaseCountdown(ep.air_date, { now: nowDate, kind: "episode" })?.isUnreleased),
-      ),
-    [titleCountdown, allSeasonEpisodes, nowDate],
+      allSeasonEpisodes.some((ep) => {
+        const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
+        const hasProgress = Boolean(epProgress && epProgress.duration_secs > 0);
+        return Boolean(
+          getEpisodeReleaseCountdown({
+            episodeNumber: ep.episode_number,
+            seasonNumber: ep.season_number,
+            airDate: ep.air_date,
+            hasProgress,
+            now: nowDate,
+            anilistSeason: activeAniListSeason,
+            lastEpisodeToAir,
+          })?.isUnreleased,
+        );
+      }),
+    [titleCountdown, allSeasonEpisodes, tvProgressMap, nowDate, activeAniListSeason, lastEpisodeToAir],
   );
 
   useEffect(() => {
@@ -1046,9 +1071,14 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                         )
                       : 0;
                   const epCode = String(ep.episode_number).padStart(2, "0");
-                  const epCountdown = getReleaseCountdown(ep.air_date, {
+                  const epCountdown = getEpisodeReleaseCountdown({
+                    episodeNumber: ep.episode_number,
+                    seasonNumber: ep.season_number,
+                    airDate: ep.air_date,
+                    hasProgress: pct > 0,
                     now: nowDate,
-                    kind: "episode",
+                    anilistSeason: activeAniListSeason,
+                    lastEpisodeToAir,
                   });
 
                   return (
@@ -1098,7 +1128,14 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                           </h3>
                           <div className="flex shrink-0 items-center gap-3 text-[13px] text-ink-muted tabular-nums">
                             {epCountdown?.isUnreleased ? (
-                              <span className="inline-flex items-center gap-1 rounded-[4px] border border-brass/40 bg-brass/10 px-2 py-0.5 text-[11px] font-semibold text-brass">
+                              <span
+                                title={
+                                  epCountdown.formattedDate
+                                    ? `${epCountdown.countdownText} (${epCountdown.formattedDate})`
+                                    : epCountdown.countdownText
+                                }
+                                className="inline-flex items-center gap-1 rounded-[4px] border border-brass/40 bg-brass/10 px-2 py-0.5 text-[11px] font-semibold text-brass"
+                              >
                                 <Clock size={11} aria-hidden="true" />
                                 <span>Unreleased • {epCountdown.shortBadge}</span>
                               </span>
@@ -1108,7 +1145,12 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                                 {epProgress.position_secs > 10 ? `Resume • ${pct}%` : `${pct}%`}
                               </span>
                             ) : null}
-                            {ep.runtime ? <span>{ep.runtime}m</span> : ep.air_date ? <span>{ep.air_date}</span> : null}
+                            {ep.runtime ? <span>{ep.runtime}m</span> : null}
+                            {epCountdown?.isUnreleased && epCountdown.formattedDate ? (
+                              <span>{epCountdown.formattedDate}</span>
+                            ) : !ep.runtime && ep.air_date ? (
+                              <span>{ep.air_date}</span>
+                            ) : null}
                           </div>
                         </div>
                         {ep.overview ? (

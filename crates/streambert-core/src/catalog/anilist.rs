@@ -12,8 +12,11 @@ use crate::url_guard::read_bounded_bytes;
 /// Default AniList GraphQL endpoint URL.
 pub const DEFAULT_ANILIST_URL: &str = "https://graphql.anilist.co";
 
-/// Persistent SQLite TTL in seconds for AniList media entries (24 hours).
+/// Persistent SQLite TTL in seconds for finished AniList media entries (24 hours).
 pub const ANILIST_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// Persistent SQLite TTL in seconds for currently airing AniList entries (1 hour).
+pub const ANILIST_RELEASING_CACHE_TTL_SECS: i64 = 60 * 60;
 
 const ANILIST_MAX_INFLIGHT: usize = 4;
 const MAX_ANILIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -25,6 +28,11 @@ query ($search: String, $type: MediaType) {
   Media(search: $search, type: $type) {
     id
     idMal
+    status
+    nextAiringEpisode {
+      episode
+      airingAt
+    }
     title {
       romaji
       english
@@ -44,6 +52,11 @@ query ($search: String, $type: MediaType) {
           idMal
           type
           format
+          status
+          nextAiringEpisode {
+            episode
+            airingAt
+          }
           title {
             romaji
             english
@@ -61,6 +74,14 @@ query ($search: String, $type: MediaType) {
   }
 }
 "#;
+
+/// Next scheduled episode returned by AniList for currently airing anime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AniListNextAiringEpisode {
+    pub episode: u32,
+    #[serde(rename = "airingAt")]
+    pub airing_at: i64,
+}
 
 /// Localized title variants returned by AniList.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +107,10 @@ pub struct AniListRelationNode {
     #[serde(rename = "type")]
     pub media_type: String,
     pub format: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, rename = "nextAiringEpisode")]
+    pub next_airing_episode: Option<AniListNextAiringEpisode>,
     pub title: AniListTitle,
     pub episodes: Option<u32>,
     #[serde(rename = "startDate")]
@@ -108,6 +133,10 @@ pub struct AniListMedia {
     pub id: u64,
     #[serde(default, rename = "idMal")]
     pub id_mal: Option<u64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, rename = "nextAiringEpisode")]
+    pub next_airing_episode: Option<AniListNextAiringEpisode>,
     pub title: AniListTitle,
     pub episodes: Option<u32>,
     #[serde(rename = "startDate")]
@@ -124,6 +153,9 @@ pub struct AniListSeason {
     pub season_num: usize,
     pub id: u64,
     pub mal_id: Option<u64>,
+    pub status: Option<String>,
+    pub next_airing_episode: Option<u32>,
+    pub next_airing_at: Option<i64>,
     pub title: String,
     pub episodes: Option<u32>,
     pub year: i32,
@@ -204,6 +236,9 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
         season_num: 0,
         id: media.id,
         mal_id: media.id_mal,
+        status: media.status.clone(),
+        next_airing_episode: media.next_airing_episode.as_ref().map(|n| n.episode),
+        next_airing_at: media.next_airing_episode.as_ref().map(|n| n.airing_at),
         title: preferred_title(&media.title),
         episodes: media.episodes,
         year: main_year,
@@ -221,6 +256,9 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
                 season_num: 0,
                 id: edge.node.id,
                 mal_id: edge.node.id_mal,
+                status: edge.node.status.clone(),
+                next_airing_episode: edge.node.next_airing_episode.as_ref().map(|n| n.episode),
+                next_airing_at: edge.node.next_airing_episode.as_ref().map(|n| n.airing_at),
                 title: preferred_title(&edge.node.title),
                 episodes: edge.node.episodes,
                 year,
@@ -234,6 +272,50 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
         season.season_num = idx + 1;
     }
     seasons
+}
+
+fn compute_anilist_cache_expires_at(media: &AniListMedia, now_unix_secs: i64) -> i64 {
+    let is_releasing_or_airing = media.status.as_deref() == Some("RELEASING")
+        || media.next_airing_episode.is_some()
+        || media.relations.iter().any(|edge| {
+            edge.relation_type == "SEQUEL"
+                && edge.node.media_type == "ANIME"
+                && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
+                && (edge.node.status.as_deref() == Some("RELEASING")
+                    || edge.node.next_airing_episode.is_some())
+        });
+
+    if !is_releasing_or_airing {
+        return now_unix_secs.saturating_add(ANILIST_CACHE_TTL_SECS);
+    }
+
+    let mut ttl_cap = now_unix_secs.saturating_add(ANILIST_RELEASING_CACHE_TTL_SECS);
+    let airing_timestamps = media
+        .next_airing_episode
+        .iter()
+        .map(|ep| ep.airing_at)
+        .chain(
+            media
+                .relations
+                .iter()
+                .filter(|edge| {
+                    edge.relation_type == "SEQUEL"
+                        && edge.node.media_type == "ANIME"
+                        && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
+                })
+                .filter_map(|edge| {
+                    edge.node
+                        .next_airing_episode
+                        .as_ref()
+                        .map(|ep| ep.airing_at)
+                }),
+        );
+
+    for airing_at in airing_timestamps {
+        ttl_cap = ttl_cap.min(airing_at.saturating_add(60));
+    }
+
+    ttl_cap.max(now_unix_secs.saturating_add(60))
 }
 
 /// Async AniList GraphQL client backed by persistent SQLite TTL caching.
@@ -280,7 +362,7 @@ impl AniListClient {
             if let Some((raw, expires_at)) = storage_read.get_cache_entry(&key_read)? {
                 match serde_json::from_str::<AniListMedia>(&raw) {
                     Ok(cached) if !has_title_mismatch(&cached.title, &title_owned) => {
-                        if expires_at > now_unix_secs {
+                        if cached.status.is_some() && expires_at > now_unix_secs {
                             return Ok(CacheLookup::Fresh(cached));
                         }
                         return Ok(CacheLookup::Stale(cached));
@@ -403,7 +485,7 @@ impl AniListClient {
         let media: AniListMedia = serde_json::from_value(media_val.clone())?;
         let serialized = serde_json::to_string(&media)?;
         let storage_write = storage.clone();
-        let expires_at = now_unix_secs.saturating_add(ANILIST_CACHE_TTL_SECS);
+        let expires_at = compute_anilist_cache_expires_at(&media, now_unix_secs);
         tokio::task::spawn_blocking(move || {
             storage_write.set_cache(&cache_key, &serialized, expires_at)
         })

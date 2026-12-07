@@ -52,6 +52,9 @@ export interface AniListSeason {
   season_num: number;
   id: number;
   mal_id?: number | null;
+  status?: string | null;
+  next_airing_episode?: number | null;
+  next_airing_at?: number | null;
   title: string;
   episodes: number | null;
   year: number;
@@ -90,6 +93,12 @@ export interface TvSeasonDetail {
   episodes: TvEpisode[];
 }
 
+export interface TvEpisodeSummary {
+  season_number?: number | null;
+  episode_number?: number | null;
+  air_date?: string | null;
+}
+
 export interface MediaItem {
   id: number;
   media_type?: string;
@@ -111,6 +120,8 @@ export interface MediaItem {
   is_anime?: boolean;
   anilist_seasons?: AniListSeason[];
   seasons?: TvSeasonSummary[];
+  last_episode_to_air?: TvEpisodeSummary | null;
+  next_episode_to_air?: TvEpisodeSummary | null;
   [key: string]: unknown;
 }
 

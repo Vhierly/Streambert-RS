@@ -1,3 +1,5 @@
+import type { AniListSeason, TvEpisodeSummary } from "@/types/catalog";
+
 export interface ReleaseCountdownInfo {
   isUnreleased: boolean;
   daysUntil: number | null;
@@ -11,6 +13,16 @@ export interface ReleaseCountdownOptions {
   now?: Date;
   kind?: "movie" | "tv" | "episode";
   status?: string | null;
+}
+
+export interface EpisodeCountdownInput {
+  episodeNumber: number;
+  seasonNumber: number;
+  airDate?: string | null;
+  hasProgress?: boolean;
+  now?: Date;
+  anilistSeason?: AniListSeason | null;
+  lastEpisodeToAir?: TvEpisodeSummary | null;
 }
 
 const UNRELEASED_STATUS_PATTERN = /^(in production|planned|post production|rumored)$/i;
@@ -117,4 +129,136 @@ export function getReleaseCountdown(
     countdownText,
     formattedDate: trimmed,
   };
+}
+
+function formatLocalYmd(date: Date): string {
+  const year = String(date.getFullYear());
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getTimestampCountdown(
+  targetUnixSecs: number,
+  now: Date,
+): ReleaseCountdownInfo | null {
+  const targetMs = targetUnixSecs * 1000;
+  const diffMs = targetMs - now.getTime();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) {
+    return null;
+  }
+
+  const targetDate = new Date(targetMs);
+  const todayMidnight = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    0,
+    0,
+    0,
+    0,
+  );
+  const targetMidnight = new Date(
+    targetDate.getFullYear(),
+    targetDate.getMonth(),
+    targetDate.getDate(),
+    0,
+    0,
+    0,
+    0,
+  );
+  const calendarDays = Math.max(
+    0,
+    Math.round((targetMidnight.getTime() - todayMidnight.getTime()) / MS_PER_DAY),
+  );
+  const wholeDays = Math.floor(diffMs / MS_PER_DAY);
+  const hoursRemaining = Math.floor((diffMs % MS_PER_DAY) / MS_PER_HOUR);
+
+  let shortBadge: string;
+  if (diffMs < MS_PER_DAY) {
+    shortBadge = hoursRemaining > 0 ? `In ${hoursRemaining}h` : "< 1h";
+  } else if (calendarDays === 1) {
+    shortBadge = "Tomorrow";
+  } else if (calendarDays <= 90) {
+    shortBadge = `In ${calendarDays}d`;
+  } else {
+    shortBadge = "Unreleased";
+  }
+
+  let countdownText: string;
+  if (diffMs < MS_PER_DAY) {
+    countdownText = hoursRemaining > 0 ? `Airs in ${hoursRemaining}h` : "Airs in < 1h";
+  } else if (calendarDays <= 30) {
+    countdownText =
+      hoursRemaining > 0
+        ? `Airs in ${wholeDays}d ${hoursRemaining}h`
+        : wholeDays === 1
+          ? "Airs tomorrow"
+          : `Airs in ${wholeDays}d`;
+  } else {
+    countdownText = `Airs in ${calendarDays} days`;
+  }
+
+  return {
+    isUnreleased: true,
+    daysUntil: calendarDays,
+    hoursRemaining,
+    shortBadge,
+    countdownText,
+    formattedDate: formatLocalYmd(targetDate),
+  };
+}
+
+export function getEpisodeReleaseCountdown(
+  input: EpisodeCountdownInput,
+): ReleaseCountdownInfo | null {
+  const now = input.now ?? new Date();
+
+  if (input.hasProgress) {
+    return null;
+  }
+
+  const last = input.lastEpisodeToAir;
+  if (
+    last &&
+    typeof last.season_number === "number" &&
+    typeof last.episode_number === "number" &&
+    (input.seasonNumber < last.season_number ||
+      (input.seasonNumber === last.season_number && input.episodeNumber <= last.episode_number))
+  ) {
+    return null;
+  }
+
+  const anilist = input.anilistSeason;
+  if (anilist) {
+    const withinSeasonRange =
+      anilist.episodes == null || input.episodeNumber <= anilist.episodes;
+
+    if (
+      typeof anilist.next_airing_episode === "number" &&
+      anilist.next_airing_episode > 0 &&
+      withinSeasonRange
+    ) {
+      if (input.episodeNumber < anilist.next_airing_episode) {
+        return null;
+      }
+      if (
+        input.episodeNumber === anilist.next_airing_episode &&
+        typeof anilist.next_airing_at === "number"
+      ) {
+        return getTimestampCountdown(anilist.next_airing_at, now);
+      }
+    } else if (
+      anilist.status === "FINISHED" &&
+      typeof anilist.episodes === "number" &&
+      input.episodeNumber <= anilist.episodes
+    ) {
+      return null;
+    }
+  }
+
+  return getReleaseCountdown(input.airDate, {
+    now,
+    kind: "episode",
+  });
 }

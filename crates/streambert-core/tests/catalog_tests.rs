@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use streambert_core::catalog::anilist::{
     build_anilist_seasons, AniListClient, AniListDate, AniListMedia, AniListTitle,
-    ANILIST_CACHE_TTL_SECS,
+    ANILIST_CACHE_TTL_SECS, ANILIST_RELEASING_CACHE_TTL_SECS,
 };
 use streambert_core::catalog::tmdb::{
     img_url, TmdbClient, EPISODE_GROUP_TTL_SECS, TMDB_IMG_BASE, TMDB_MAX_INFLIGHT,
@@ -260,6 +260,8 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
     let wrong_media = AniListMedia {
         id: 999,
         id_mal: None,
+        status: Some("FINISHED".to_owned()),
+        next_airing_episode: None,
         title: AniListTitle {
             romaji: Some("Totally Wrong Anime".to_owned()),
             english: Some("Wrong Show".to_owned()),
@@ -287,6 +289,8 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
             "Media": {
                 "id": 16498,
                 "idMal": 16498,
+                "status": "FINISHED",
+                "nextAiringEpisode": null,
                 "title": {
                     "romaji": "Shingeki no Kyojin",
                     "english": "Attack on Titan",
@@ -481,6 +485,8 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     let frieren_media = AniListMedia {
         id: 154587,
         id_mal: Some(52991),
+        status: Some("FINISHED".to_owned()),
+        next_airing_episode: None,
         title: AniListTitle {
             romaji: Some("Sousou no Frieren".to_owned()),
             english: Some("Frieren: Beyond Journey's End".to_owned()),
@@ -533,6 +539,8 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     let wrong_media = AniListMedia {
         id: 999,
         id_mal: None,
+        status: Some("FINISHED".to_owned()),
+        next_airing_episode: None,
         title: AniListTitle {
             romaji: Some("Wrong Show".to_owned()),
             english: Some("Wrong Show".to_owned()),
@@ -563,6 +571,91 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
         storage.get_cache_entry("anilist_v2:ANIME:frieren").unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn test_anilist_releasing_schedule_ttl_and_legacy_cache_refresh() {
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_796_620_000_i64;
+
+    // 1. Seed a legacy cached entry (status: None) with a far-future expiry; it should refresh live.
+    let legacy_media = AniListMedia {
+        id: 212888,
+        id_mal: Some(64340),
+        status: None,
+        next_airing_episode: None,
+        title: AniListTitle {
+            romaji: Some("Tempal: Item no Chikara".to_owned()),
+            english: Some("Overgeared".to_owned()),
+            native: None,
+        },
+        episodes: Some(12),
+        start_date: Some(AniListDate {
+            year: Some(2026),
+            month: Some(10),
+        }),
+        season_year: Some(2026),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist_v2:ANIME:tmdb_9001",
+            &serde_json::to_string(&legacy_media).unwrap(),
+            now + ANILIST_CACHE_TTL_SECS,
+        )
+        .unwrap();
+
+    let server = MockServer::start().await;
+    let soon_airing_at = now + 900;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 212888,
+                    "idMal": 64340,
+                    "status": "RELEASING",
+                    "nextAiringEpisode": {
+                        "episode": 12,
+                        "airingAt": soon_airing_at
+                    },
+                    "title": {
+                        "romaji": "Tempal: Item no Chikara",
+                        "english": "Overgeared",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2026, "month": 10 },
+                    "seasonYear": 2026,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let refreshed = client
+        .fetch_media("Overgeared", "ANIME", Some(9001), &storage, now)
+        .await
+        .unwrap()
+        .expect("refreshed media should be returned");
+    assert_eq!(refreshed.status.as_deref(), Some("RELEASING"));
+
+    let seasons = build_anilist_seasons(&refreshed);
+    assert_eq!(seasons.len(), 1);
+    assert_eq!(seasons[0].status.as_deref(), Some("RELEASING"));
+    assert_eq!(seasons[0].next_airing_episode, Some(12));
+    assert_eq!(seasons[0].next_airing_at, Some(soon_airing_at));
+
+    // Cache expiry is capped to airingAt + 60 (< now + ANILIST_RELEASING_CACHE_TTL_SECS).
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_9001")
+        .unwrap()
+        .expect("cache entry should exist");
+    assert_eq!(expires_at, soon_airing_at + 60);
+    assert!(expires_at <= now + ANILIST_RELEASING_CACHE_TTL_SECS);
 }
 
 #[tokio::test]
