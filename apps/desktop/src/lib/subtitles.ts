@@ -78,7 +78,11 @@ export function parseVttCues(vtt: string): SubtitleCue[] {
   const cues: SubtitleCue[] = [];
 
   for (const block of cleaned.split(/\n{2,}/)) {
-    const lines = block.split("\n");
+    const trimmedBlock = block.trim();
+    if (!trimmedBlock) {
+      continue;
+    }
+    const lines = trimmedBlock.split("\n");
     const first = lines[0]?.trim() ?? "";
     if (!first || first.startsWith("WEBVTT") || first.startsWith("NOTE") || first.startsWith("STYLE")) {
       continue;

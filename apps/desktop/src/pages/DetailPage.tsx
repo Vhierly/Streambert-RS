@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -15,8 +15,11 @@ import { BatchDownloadModal } from "@/components/BatchDownloadModal";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
-import { VideoPlayerModal } from "@/components/VideoPlayerModal";
 import { Button } from "@/components/ui/button";
+
+const VideoPlayerModal = lazy(() =>
+  import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
+);
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/ipc";
 import { getReleaseCountdown } from "@/lib/releaseCountdown";
@@ -32,12 +35,13 @@ import type {
   PlaybackSession,
   WatchProgress,
 } from "@/types/player";
-import type { LibraryStatus } from "@/types/library";
+import type { LibraryEntry, LibraryStatus } from "@/types/library";
 
 interface DetailPageProps {
   item: MediaItem;
   onBack: () => void;
   onSelectMedia: (next: MediaItem) => void;
+  onDownloadQueued?: () => void;
 }
 
 interface CastMember {
@@ -92,7 +96,7 @@ function getEpisodePageSize(totalEpisodes: number): number {
   return 12;
 }
 
-export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
+export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: DetailPageProps) {
   const isPerson = item.media_type === "person";
   const mediaKind = getMediaKind(item);
 
@@ -128,6 +132,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const [playbackSession, setPlaybackSession] = useState<PlaybackSession | null>(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
   const [batchDownloadOpen, setBatchDownloadOpen] = useState(false);
+  const [libraryEntry, setLibraryEntry] = useState<LibraryEntry | null>(null);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | "">("");
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
@@ -140,16 +145,24 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     if (isPerson) {
       return;
     }
+    const reqId = detailReqRef.current;
     if (mediaKind === "Movie") {
       api
         .getWatchProgress("Movie", item.id)
-        .then((saved) => setMovieProgress(saved))
+        .then((saved) => {
+          if (reqId === detailReqRef.current) {
+            setMovieProgress(saved);
+          }
+        })
         .catch(() => {});
       return;
     }
     api
       .listWatchProgress()
       .then((all) => {
+        if (reqId !== detailReqRef.current) {
+          return;
+        }
         const matching = all.filter(
           (entry) => entry.media_kind === "Tv" && entry.tmdb_id === item.id,
         );
@@ -184,6 +197,9 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     setSourcePickerTarget(null);
     setPlaybackSession(null);
     setTrailerOpen(false);
+    setBatchDownloadOpen(false);
+    setLibraryEntry(null);
+    setLibraryStatus("");
     setMovieProgress(null);
     setTvProgressMap({});
     setLatestTvProgress(null);
@@ -194,7 +210,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     api
       .detectExternalPlayers()
       .then((players) => {
-        if (active) {
+        if (active && reqId === detailReqRef.current) {
           setExternalPlayers(players);
         }
       })
@@ -206,7 +222,8 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
       api
         .getLibraryEntry(canonicalId)
         .then((saved) => {
-          if (active) {
+          if (active && reqId === detailReqRef.current) {
+            setLibraryEntry(saved);
             setLibraryStatus(saved?.status ?? "");
           }
         })
@@ -331,7 +348,10 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
     const creditsObj = (p.combined_credits ?? {}) as { cast?: MediaItem[]; crew?: MediaItem[] };
     const credits = [...(creditsObj.cast ?? []), ...(creditsObj.crew ?? [])];
     const uniqueCredits = credits.filter(
-      (entry, index, arr) => arr.findIndex((other) => other.id === entry.id) === index,
+      (entry, index, arr) =>
+        arr.findIndex(
+          (other) => other.id === entry.id && other.media_type === entry.media_type,
+        ) === index,
     );
     const bio = (p.biography as string | undefined) || p.overview;
 
@@ -424,7 +444,10 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
   const modalCredits = [
     ...(modalCreditsObj.cast ?? []),
     ...(modalCreditsObj.crew ?? []),
-  ].filter((entry, idx, arr) => arr.findIndex((o) => o.id === entry.id) === idx);
+  ].filter(
+    (entry, idx, arr) =>
+      arr.findIndex((o) => o.id === entry.id && o.media_type === entry.media_type) === idx,
+  );
   const modalBio =
     (modalPersonDetail?.biography as string | undefined) || modalPersonDetail?.overview;
 
@@ -714,26 +737,62 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
                 aria-label="Library status"
                 value={libraryStatus}
                 onChange={(e) => {
+                  const prevEntry = libraryEntry;
+                  const prevStatus = libraryStatus;
                   const next = e.target.value as LibraryStatus | "";
                   setLibraryStatus(next);
                   const canonicalId = `tmdb:${mediaKind === "Tv" ? "tv" : "movie"}:${active.id}`;
                   if (!next) {
-                    void api.deleteLibraryEntry(canonicalId).catch(() => {});
+                    void api
+                      .deleteLibraryEntry(canonicalId)
+                      .then(() => setLibraryEntry(null))
+                      .catch((err) => {
+                        setLibraryEntry(prevEntry);
+                        setLibraryStatus(prevStatus);
+                        setError(err instanceof Error ? err.message : String(err));
+                      });
                     return;
                   }
+                  const totalEpisodes =
+                    typeof active.number_of_episodes === "number" && active.number_of_episodes > 0
+                      ? active.number_of_episodes
+                      : prevEntry?.total_episodes ?? null;
+                  const nextEpisodeObj = active.next_episode_to_air as
+                    | { air_date?: string | null }
+                    | null
+                    | undefined;
+                  const nextAirDate = nextEpisodeObj?.air_date ?? prevEntry?.next_air_date ?? null;
+                  const activeGenres = Array.isArray(active.genres)
+                    ? active.genres.map((g) => g.name)
+                    : [];
                   void api
                     .upsertLibraryEntry({
                       id: canonicalId,
                       media_kind: mediaKind,
                       tmdb_id: active.id,
+                      external_id: prevEntry?.external_id ?? null,
                       title,
-                      poster_path: active.poster_path ?? null,
-                      backdrop_path: active.backdrop_path ?? null,
+                      poster_path: active.poster_path ?? prevEntry?.poster_path ?? null,
+                      backdrop_path: active.backdrop_path ?? prevEntry?.backdrop_path ?? null,
                       status: next,
-                      runtime_mins: typeof active.runtime === "number" ? active.runtime : null,
-                      genres: Array.isArray(active.genres) ? active.genres.map((g) => g.name) : [],
+                      rating: prevEntry?.rating ?? null,
+                      episodes_watched: prevEntry?.episodes_watched ?? 0,
+                      total_episodes: totalEpisodes,
+                      runtime_mins:
+                        typeof active.runtime === "number"
+                          ? active.runtime
+                          : prevEntry?.runtime_mins ?? null,
+                      genres: activeGenres.length > 0 ? activeGenres : prevEntry?.genres ?? [],
+                      next_air_date: nextAirDate,
+                      notes: prevEntry?.notes ?? null,
+                      source: prevEntry?.source ?? "manual",
                     })
-                    .catch(() => {});
+                    .then((saved) => setLibraryEntry(saved))
+                    .catch((err) => {
+                      setLibraryEntry(prevEntry);
+                      setLibraryStatus(prevStatus);
+                      setError(err instanceof Error ? err.message : String(err));
+                    });
                 }}
                 className="h-9 rounded-[4px] border border-white/20 bg-surface/90 px-3 text-[13px] font-medium text-ink focus:border-brass focus:outline-none"
               >
@@ -1303,6 +1362,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
         posterPath={active.poster_path ?? null}
         seasonNumber={selectedSeason}
         episodes={allSeasonEpisodes}
+        onQueued={() => onDownloadQueued?.()}
       />
 
       <StreamSourceModal
@@ -1327,6 +1387,7 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
         durationHintSecs={sourcePickerTarget?.durationHintSecs}
         externalPlayers={externalPlayers}
         onPlayStream={(session) => setPlaybackSession(session)}
+        onDownloadQueued={onDownloadQueued}
       />
 
       <TrailerModal
@@ -1337,25 +1398,33 @@ export function DetailPage({ item, onBack, onSelectMedia }: DetailPageProps) {
       />
 
       {playbackSession ? (
-        <VideoPlayerModal
-          key={playbackSession.streamUrl}
-          session={playbackSession}
-          externalPlayers={externalPlayers}
-          hasNextEpisode={Boolean(nextEpisodeAfterActive)}
-          onNextEpisode={
-            nextEpisodeAfterActive
-              ? () => {
-                  setPlaybackSession(null);
-                  refreshWatchProgress();
-                  openWatchPicker(nextEpisodeAfterActive);
-                }
-              : undefined
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
+              Loading cinema player...
+            </div>
           }
-          onClose={() => {
-            setPlaybackSession(null);
-            refreshWatchProgress();
-          }}
-        />
+        >
+          <VideoPlayerModal
+            key={playbackSession.streamUrl}
+            session={playbackSession}
+            externalPlayers={externalPlayers}
+            hasNextEpisode={Boolean(nextEpisodeAfterActive)}
+            onNextEpisode={
+              nextEpisodeAfterActive
+                ? () => {
+                    setPlaybackSession(null);
+                    refreshWatchProgress();
+                    openWatchPicker(nextEpisodeAfterActive);
+                  }
+                : undefined
+            }
+            onClose={() => {
+              setPlaybackSession(null);
+              refreshWatchProgress();
+            }}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

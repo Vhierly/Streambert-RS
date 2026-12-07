@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streambert_core::discover::MediaKind;
+use streambert_core::url_guard::{read_bounded_bytes, validate_http_url, UrlPolicy};
 use tokio::task::JoinSet;
 use url::form_urlencoded;
 
@@ -14,6 +15,7 @@ use crate::error::{MediaError, Result};
 pub const DEFAULT_OPENSUBTITLES_STREMIO_BASE: &str = "https://opensubtitles-v3.strem.io";
 
 const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Online subtitle candidate returned from Stremio subtitle endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,12 +32,22 @@ pub struct OnlineSubtitleItem {
 pub struct SubtitleSearchClient {
     http: Client,
     default_base: String,
+    url_policy: UrlPolicy,
 }
 
 impl SubtitleSearchClient {
     /// Creates a [`SubtitleSearchClient`] backed by the shared DoH-aware HTTP client.
     pub fn new(http: Client) -> Self {
-        Self::with_base(http, DEFAULT_OPENSUBTITLES_STREMIO_BASE)
+        Self::with_url_policy(http, UrlPolicy::PublicOnly)
+    }
+
+    /// Creates a [`SubtitleSearchClient`] with an explicit SSRF [`UrlPolicy`].
+    pub fn with_url_policy(http: Client, url_policy: UrlPolicy) -> Self {
+        Self {
+            http,
+            default_base: DEFAULT_OPENSUBTITLES_STREMIO_BASE.to_owned(),
+            url_policy,
+        }
     }
 
     /// Creates a [`SubtitleSearchClient`] with an explicit base URL (for offline `wiremock` tests).
@@ -43,6 +55,7 @@ impl SubtitleSearchClient {
         Self {
             http,
             default_base: default_base.into().trim_end_matches('/').to_owned(),
+            url_policy: UrlPolicy::AllowLoopbackForTests,
         }
     }
 
@@ -69,18 +82,20 @@ impl SubtitleSearchClient {
                 "series",
                 format!(
                     "{trimmed_imdb}:{}:{}",
-                    season.unwrap_or(1).max(1),
-                    episode.unwrap_or(1).max(1)
+                    season.unwrap_or(1),
+                    episode.unwrap_or(1)
                 ),
             ),
         };
         let encoded_id: String = form_urlencoded::byte_serialize(video_id.as_bytes()).collect();
 
-        let mut bases = vec![self.default_base.clone()];
+        let mut bases = Vec::new();
+        if validate_http_url(&self.default_base, false, self.url_policy).is_ok() {
+            bases.push(self.default_base.clone());
+        }
         for extra in extra_addon_bases {
             let clean = extra.trim().trim_end_matches('/').to_owned();
-            if (clean.starts_with("https://") || clean.starts_with("http://"))
-                && !bases.contains(&clean)
+            if validate_http_url(&clean, false, self.url_policy).is_ok() && !bases.contains(&clean)
             {
                 bases.push(clean);
             }
@@ -95,8 +110,9 @@ impl SubtitleSearchClient {
             } else {
                 base.clone()
             };
+            let policy = self.url_policy;
             join_set.spawn(async move {
-                fetch_subtitles_endpoint(&client, &req_url, &source_label).await
+                fetch_subtitles_endpoint(&client, &req_url, &source_label, policy).await
             });
         }
 
@@ -118,16 +134,16 @@ impl SubtitleSearchClient {
 
     /// Downloads an SRT/ASS/VTT subtitle URL and normalizes it to WebVTT.
     pub async fn fetch_vtt(&self, url: &str) -> Result<String> {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err(MediaError::InvalidUrl(
-                "subtitle URL must use http:// or https://".to_owned(),
-            ));
-        }
+        let parsed = validate_http_url(url, false, self.url_policy)
+            .map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
+
         let resp = self
             .http
-            .get(trimmed)
-            .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+            .get(parsed)
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+            )
             .timeout(SUBTITLE_REQUEST_TIMEOUT)
             .send()
             .await
@@ -139,10 +155,8 @@ impl SubtitleSearchClient {
             return Err(MediaError::HttpStatus { status, body });
         }
 
-        let raw = resp
-            .text()
-            .await
-            .map_err(|err| MediaError::Parse(err.to_string()))?;
+        let bytes = read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await?;
+        let raw = String::from_utf8_lossy(&bytes);
         Ok(srt_to_vtt(&raw))
     }
 }
@@ -151,10 +165,17 @@ async fn fetch_subtitles_endpoint(
     http: &Client,
     url: &str,
     source_label: &str,
+    url_policy: UrlPolicy,
 ) -> Vec<OnlineSubtitleItem> {
+    let Ok(validated_url) = validate_http_url(url, false, url_policy) else {
+        return Vec::new();
+    };
     let Ok(resp) = http
-        .get(url)
-        .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
+        .get(validated_url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+        )
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(SUBTITLE_REQUEST_TIMEOUT)
         .send()
@@ -165,7 +186,10 @@ async fn fetch_subtitles_endpoint(
     if !resp.status().is_success() {
         return Vec::new();
     }
-    let Ok(json) = resp.json::<Value>().await else {
+    let Ok(bytes) = read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
         return Vec::new();
     };
     let Some(arr) = json.get("subtitles").and_then(Value::as_array) else {
@@ -178,9 +202,8 @@ async fn fetch_subtitles_endpoint(
             let sub_url = entry
                 .get("url")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?
-                .to_owned();
+                .and_then(|u| validate_http_url(u, false, url_policy).ok())?
+                .to_string();
             let raw_lang = entry
                 .get("lang")
                 .and_then(Value::as_str)
@@ -267,12 +290,23 @@ pub fn srt_to_vtt(raw: &str) -> String {
     }
 
     let mut out = String::from("WEBVTT\n\n");
-    for block in trimmed.split("\n\n") {
-        let lines: Vec<&str> = block.lines().map(str::trim_end).collect();
-        if lines.is_empty() {
-            continue;
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        let clean = line.trim_end();
+        if clean.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(clean);
         }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
 
+    for lines in blocks {
         let timing_idx = if lines[0].contains("-->") {
             0
         } else if lines.len() > 1 && lines[1].contains("-->") {
@@ -303,7 +337,7 @@ pub fn srt_to_vtt(raw: &str) -> String {
 
 /// Shifts every WebVTT cue timestamp by `offset_secs`, clamping at `0.0`.
 pub fn shift_vtt_timestamps(vtt: &str, offset_secs: f64) -> String {
-    if offset_secs.abs() < f64::EPSILON {
+    if !offset_secs.is_finite() || offset_secs.abs() < f64::EPSILON {
         return vtt.to_owned();
     }
 
@@ -392,8 +426,12 @@ fn normalize_srt_timing_line(line: &str) -> String {
     let mut rest_tokens = rest.split_whitespace();
     let end = rest_tokens.next().unwrap_or("00:00:00.000");
     let trailing: Vec<&str> = rest_tokens.collect();
-    let start_norm = start.replace(',', ".");
-    let end_norm = end.replace(',', ".");
+    let start_norm = parse_timestamp(start)
+        .map(format_vtt_timestamp)
+        .unwrap_or_else(|| start.replace(',', "."));
+    let end_norm = parse_timestamp(end)
+        .map(format_vtt_timestamp)
+        .unwrap_or_else(|| end.replace(',', "."));
     if trailing.is_empty() {
         format!("{start_norm} --> {end_norm}")
     } else {
@@ -430,7 +468,12 @@ fn ass_to_vtt(raw: &str) -> String {
         let end_idx = format_fields.iter().position(|f| f == "end").unwrap_or(2);
         let text_idx = format_fields.iter().position(|f| f == "text").unwrap_or(9);
 
-        let parts: Vec<&str> = rest.splitn(text_idx + 1, ',').collect();
+        let text_is_last = format_fields.is_empty() || text_idx + 1 == format_fields.len();
+        let parts: Vec<&str> = if text_is_last {
+            rest.splitn(text_idx + 1, ',').collect()
+        } else {
+            rest.split(',').collect()
+        };
         if parts.len() <= start_idx.max(end_idx).max(text_idx) {
             continue;
         }
@@ -464,29 +507,92 @@ fn ass_to_vtt(raw: &str) -> String {
 fn strip_ass_overrides(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut depth = 0usize;
+    let mut drawing_mode = false;
+    let mut current_override = String::new();
+
     for ch in text.chars() {
         match ch {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => result.push(ch),
+            '{' => {
+                if depth == 0 {
+                    current_override.clear();
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if current_override.contains("\\p0") {
+                            drawing_mode = false;
+                        } else if has_ass_drawing_start(&current_override) {
+                            drawing_mode = true;
+                        }
+                        current_override.clear();
+                    }
+                }
+            }
+            _ if depth > 0 => current_override.push(ch),
+            _ if !drawing_mode => result.push(ch),
             _ => {}
         }
     }
     result
 }
 
+fn has_ass_drawing_start(tag_block: &str) -> bool {
+    let mut rest = tag_block;
+    while let Some(idx) = rest.find("\\p") {
+        let after = &rest[idx + 2..];
+        if let Some(ch) = after.chars().next() {
+            if ('1'..='9').contains(&ch) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
 fn strip_basic_html_font_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => result.push(ch),
-            _ => {}
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        if let Some(lt_rel) = rest.find('<') {
+            result.push_str(&rest[..lt_rel]);
+            let after_lt = &rest[lt_rel + 1..];
+            if let Some(gt_rel) = after_lt.find('>') {
+                let inner = &after_lt[..gt_rel];
+                if is_subtitle_markup_tag(inner) {
+                    idx += lt_rel + 1 + gt_rel + 1;
+                    continue;
+                }
+            }
+            result.push('<');
+            idx += lt_rel + 1;
+        } else {
+            result.push_str(rest);
+            break;
         }
     }
     result
+}
+
+fn is_subtitle_markup_tag(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name_part = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+    let tag_name = name_part
+        .split(|c: char| c.is_whitespace() || c == '.' || c == '/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        tag_name.as_str(),
+        "i" | "b" | "u" | "s" | "font" | "c" | "v" | "lang" | "ruby" | "rt" | "br"
+    )
 }
 
 fn split_vtt_timing_line(line: &str) -> Option<(f64, f64, String)> {
@@ -499,18 +605,36 @@ fn split_vtt_timing_line(line: &str) -> Option<(f64, f64, String)> {
 }
 
 fn parse_timestamp(raw: &str) -> Option<f64> {
-    let normalized = raw.trim().replace(',', ".");
+    let clean = raw.trim();
+    if clean.is_empty() || clean.starts_with('-') || clean.contains('-') {
+        return None;
+    }
+    let normalized = clean.replace(',', ".");
     let parts: Vec<&str> = normalized.split(':').collect();
     match parts.as_slice() {
         [mm, ss] => {
             let m: f64 = mm.parse().ok()?;
             let s: f64 = ss.parse().ok()?;
+            if !m.is_finite() || !s.is_finite() || m < 0.0 || s < 0.0 || s >= 60.0 {
+                return None;
+            }
             Some(m * 60.0 + s)
         }
         [hh, mm, ss] => {
             let h: f64 = hh.parse().ok()?;
             let m: f64 = mm.parse().ok()?;
             let s: f64 = ss.parse().ok()?;
+            if !h.is_finite()
+                || !m.is_finite()
+                || !s.is_finite()
+                || h < 0.0
+                || m < 0.0
+                || m >= 60.0
+                || s < 0.0
+                || s >= 60.0
+            {
+                return None;
+            }
             Some(h * 3600.0 + m * 60.0 + s)
         }
         _ => None,

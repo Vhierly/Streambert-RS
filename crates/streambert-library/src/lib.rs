@@ -8,14 +8,18 @@ pub mod types;
 pub use error::{LibraryError, Result};
 pub use importers::import_into_store;
 pub use oauth::{
-    disconnect_provider, exchange_authorization_code, generate_pkce_pair, get_sync_statuses,
-    start_loopback_oauth, sync_provider, sync_provider_from_endpoints, OAuthEndpoints,
+    disconnect_provider, exchange_authorization_code, exchange_authorization_code_with_arc,
+    exchange_authorization_code_with_policy, generate_pkce_pair, get_sync_statuses,
+    refresh_access_token, start_loopback_oauth, start_loopback_oauth_with_policy, sync_provider,
+    sync_provider_from_endpoints, sync_provider_from_endpoints_with_arc,
+    sync_provider_from_endpoints_with_policy, sync_provider_with_arc, OAuthEndpoints,
     PendingOAuthSession, StartedLoopbackOAuth,
 };
 pub use stats::{build_airing_calendar, compute_library_stats};
-pub use store::LibraryStore;
+pub use store::{BatchImportOutcome, ImportMergePolicy, LibraryStore};
 pub use types::{
-    AiringCalendarItem, CustomCollection, GenreStat, ImportFormat, ImportSummary, LibraryEntry,
-    LibraryStats, LibraryStatus, OAuthStartResult, StatusCounts, SyncProvider, SyncProviderStatus,
+    AiringCalendarItem, CustomCollection, GenreStat, ImportFormat, ImportSummary,
+    LibraryBackupSnapshot, LibraryEntry, LibraryRestoreStats, LibraryStats, LibraryStatus,
+    OAuthStartResult, StatusCounts, SyncMetadataRecord, SyncProvider, SyncProviderStatus,
     SyncRunResult, UpsertLibraryEntryRequest,
 };

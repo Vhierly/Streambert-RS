@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
+use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use url::Url;
 
 use crate::error::{MediaError, Result};
@@ -51,14 +52,26 @@ pub fn build_launch_args(
     title: Option<&str>,
     referer: Option<&str>,
 ) -> Result<Vec<String>> {
-    let validated_target = validate_playback_target(target)?;
+    build_launch_args_with_allowed_origin(kind, target, start_secs, title, referer, None)
+}
+
+/// Validates playback target (optionally allowing one local loopback server origin) and builds CLI args.
+pub fn build_launch_args_with_allowed_origin(
+    kind: ExternalPlayerKind,
+    target: &str,
+    start_secs: Option<f64>,
+    title: Option<&str>,
+    referer: Option<&str>,
+    allowed_local_origin: Option<&str>,
+) -> Result<Vec<String>> {
+    let validated_target = validate_playback_target(target, allowed_local_origin)?;
     let start = start_secs
         .filter(|s| s.is_finite() && *s > 1.0)
         .map(|s| s.floor() as u64);
     let clean_title = title.map(strip_control_chars).filter(|t| !t.is_empty());
     let clean_referer = referer
         .map(strip_control_chars)
-        .filter(|r| r.starts_with("https://") || r.starts_with("http://"));
+        .filter(|r| validate_http_url(r, false, UrlPolicy::PublicOnly).is_ok());
 
     let mut args = Vec::new();
     match kind {
@@ -72,6 +85,7 @@ pub fn build_launch_args(
             if let Some(r) = clean_referer {
                 args.push(format!("--referrer={r}"));
             }
+            args.push("--".to_owned());
             args.push(validated_target);
         }
         ExternalPlayerKind::Vlc => {
@@ -84,6 +98,7 @@ pub fn build_launch_args(
             if let Some(r) = clean_referer {
                 args.push(format!("--http-referrer={r}"));
             }
+            args.push("--".to_owned());
             args.push(validated_target);
         }
     }
@@ -99,6 +114,18 @@ pub fn launch_external_player(
     title: Option<&str>,
     referer: Option<&str>,
 ) -> Result<()> {
+    launch_external_player_with_allowed_origin(kind, target, start_secs, title, referer, None)
+}
+
+/// Spawns MPV or VLC cleanly in the background, optionally permitting one loopback server origin.
+pub fn launch_external_player_with_allowed_origin(
+    kind: ExternalPlayerKind,
+    target: &str,
+    start_secs: Option<f64>,
+    title: Option<&str>,
+    referer: Option<&str>,
+    allowed_local_origin: Option<&str>,
+) -> Result<()> {
     let executable = find_executable(kind).ok_or_else(|| {
         let label = match kind {
             ExternalPlayerKind::Mpv => "mpv",
@@ -107,16 +134,51 @@ pub fn launch_external_player(
         MediaError::Process(format!("{label} executable was not found on this system"))
     })?;
 
-    let args = build_launch_args(kind, target, start_secs, title, referer)?;
+    let args = build_launch_args_with_allowed_origin(
+        kind,
+        target,
+        start_secs,
+        title,
+        referer,
+        allowed_local_origin,
+    )?;
     Command::new(executable)
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|err| MediaError::Process(err.to_string()))?;
 
     Ok(())
 }
 
-fn validate_playback_target(raw: &str) -> Result<String> {
+fn matches_allowed_local_origin(parsed: &Url, allowed_local_origin: &str) -> bool {
+    let Ok(origin_url) = Url::parse(allowed_local_origin.trim()) else {
+        return false;
+    };
+    if origin_url.scheme() != "http"
+        || origin_url.host_str() != Some("127.0.0.1")
+        || origin_url.port().is_none()
+    {
+        return false;
+    }
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != origin_url.port()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let path = parsed.path();
+    path.starts_with("/stream/")
+        || path.starts_with("/remux/")
+        || path.starts_with("/torrent/")
+        || path.starts_with("/media/")
+}
+
+fn validate_playback_target(raw: &str, allowed_local_origin: Option<&str>) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MediaError::InvalidUrl(
@@ -131,7 +193,14 @@ fn validate_playback_target(raw: &str) -> Result<String> {
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let parsed = Url::parse(trimmed).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
-        return Ok(parsed.to_string());
+        if let Some(origin) = allowed_local_origin {
+            if matches_allowed_local_origin(&parsed, origin) {
+                return Ok(parsed.to_string());
+            }
+        }
+        let public = validate_http_url(trimmed, false, UrlPolicy::PublicOnly)
+            .map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
+        return Ok(public.to_string());
     }
 
     let path = Path::new(trimmed);
@@ -140,8 +209,14 @@ fn validate_playback_target(raw: &str) -> Result<String> {
             "media file does not exist: {trimmed}"
         )));
     }
-    let _ = mime_for_media_path(path)?;
-    Ok(trimmed.to_owned())
+    let canonical = std::fs::canonicalize(path)?;
+    if !canonical.is_file() {
+        return Err(MediaError::NotFound(format!(
+            "media file does not exist: {trimmed}"
+        )));
+    }
+    let _ = mime_for_media_path(&canonical)?;
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 fn strip_control_chars(raw: &str) -> String {

@@ -1,53 +1,138 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use librqbit::Session;
+use streambert_core::url_guard::UrlPolicy;
 use tokio::sync::{watch, OnceCell};
+use tokio::task::{AbortHandle, JoinHandle};
 use url::Url;
 use uuid::Uuid;
 
 use crate::error::{DownloadError, Result};
-use crate::hls::download_hls_job;
-use crate::http_dl::{download_http_job, part_path_for, ControlSignal};
+use crate::hls::download_hls_job_with_policy;
+use crate::http_dl::{download_http_job_with_policy, part_path_for, ControlSignal};
 use crate::magnet_dl::{download_magnet_job, magnet_work_dir};
 use crate::quota::{calculate_dir_usage, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
 use crate::types::{
-    sanitize_filename, validate_download_source, DownloadJob, DownloadKind, DownloadQueueSnapshot,
-    DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
+    sanitize_filename, validate_download_source_with_policy, DownloadJob, DownloadKind,
+    DownloadQueueSnapshot, DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
 };
 
 const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerIntent {
+    Run,
+    Pause,
+    Requeue,
+    Cancel,
+    Remove { delete_file: bool },
+}
+
+struct ActiveWorker {
+    generation: u64,
+    signal_tx: watch::Sender<ControlSignal>,
+    abort_handle: AbortHandle,
+    join_handle: Option<JoinHandle<()>>,
+    intent: WorkerIntent,
+    output_path: PathBuf,
+    p2p_dir: Option<PathBuf>,
+}
+
+struct CoordinatorState {
+    active: HashMap<String, ActiveWorker>,
+    next_generation: u64,
+    shutting_down: bool,
+}
 
 /// Coordinates persistent offline downloads with bounded concurrency (`1x`–`4x`).
 pub struct DownloadManager {
     store: Arc<DownloadStore>,
     http: RwLock<reqwest::Client>,
     data_dir: PathBuf,
+    url_policy: UrlPolicy,
     p2p_session: Arc<OnceCell<Arc<Session>>>,
-    active: Mutex<HashMap<String, watch::Sender<ControlSignal>>>,
-    schedule_lock: Mutex<()>,
+    coordinator: Mutex<CoordinatorState>,
+    enqueue_lock: Mutex<()>,
 }
 
 impl DownloadManager {
-    /// Creates a [`DownloadManager`], recovering any interrupted jobs as `Paused`.
+    /// Creates a [`DownloadManager`] enforcing [`UrlPolicy::PublicOnly`], recovering interrupted jobs as `Paused`, and scheduling queued jobs.
     pub fn new(
         store: DownloadStore,
         http: reqwest::Client,
         data_dir: PathBuf,
     ) -> Result<Arc<Self>> {
+        Self::new_with_policy(store, http, data_dir, UrlPolicy::PublicOnly)
+    }
+
+    /// Creates a [`DownloadManager`] with an explicit [`UrlPolicy`].
+    pub fn new_with_policy(
+        store: DownloadStore,
+        http: reqwest::Client,
+        data_dir: PathBuf,
+        url_policy: UrlPolicy,
+    ) -> Result<Arc<Self>> {
         let _ = store.reset_in_flight_to_paused()?;
-        Ok(Arc::new(Self {
+        let manager = Arc::new(Self {
             store: Arc::new(store),
             http: RwLock::new(http),
             data_dir,
+            url_policy,
             p2p_session: Arc::new(OnceCell::new()),
-            active: Mutex::new(HashMap::new()),
-            schedule_lock: Mutex::new(()),
-        }))
+            coordinator: Mutex::new(CoordinatorState {
+                active: HashMap::new(),
+                next_generation: 1,
+                shutting_down: false,
+            }),
+            enqueue_lock: Mutex::new(()),
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            manager.schedule_next()?;
+        }
+        Ok(manager)
+    }
+
+    /// Gracefully pauses active workers, aborts any that stall past the grace window, and persists state.
+    pub async fn shutdown(&self) {
+        let mut handles: Vec<(String, AbortHandle, JoinHandle<()>)> = Vec::new();
+        if let Ok(mut coord) = self.coordinator.lock() {
+            coord.shutting_down = true;
+            for (job_id, worker) in coord.active.iter_mut() {
+                if !matches!(
+                    worker.intent,
+                    WorkerIntent::Cancel | WorkerIntent::Remove { .. }
+                ) {
+                    worker.intent = WorkerIntent::Pause;
+                    let _ = worker.signal_tx.send(ControlSignal::Pause);
+                } else {
+                    let _ = worker.signal_tx.send(ControlSignal::Cancel);
+                }
+                if let Some(jh) = worker.join_handle.take() {
+                    handles.push((job_id.clone(), worker.abort_handle.clone(), jh));
+                }
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_PERIOD;
+        for (_, abort_handle, mut jh) in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, &mut jh).await.is_err() {
+                abort_handle.abort();
+                let _ = jh.await;
+            }
+        }
+
+        if let Some(session) = self.p2p_session.get() {
+            session.cancellation_token().cancel();
+        }
+        let _ = self.store.reset_in_flight_to_paused_async().await;
     }
 
     /// Updates the shared HTTP client, e.g. when DNS-over-HTTPS settings change.
@@ -91,6 +176,12 @@ impl DownloadManager {
                 "at least one download item is required".to_owned(),
             ));
         }
+
+        let _enqueue_guard = self
+            .enqueue_lock
+            .lock()
+            .map_err(|_| DownloadError::InvalidInput("enqueue mutex poisoned".to_owned()))?;
+
         let settings = self.store.get_settings(&self.data_dir)?;
         let download_dir = PathBuf::from(&settings.download_dir);
         std::fs::create_dir_all(&download_dir)?;
@@ -98,14 +189,24 @@ impl DownloadManager {
         let disk_used = calculate_dir_usage(&download_dir);
         check_quota_allows(disk_used, 1, settings.quota_bytes())?;
 
-        let existing_paths: HashSet<String> = self
-            .store
-            .list_jobs()?
-            .into_iter()
-            .map(|j| j.output_path)
+        let existing_jobs = self.store.list_jobs()?;
+        let mut reserved: HashSet<String> = existing_jobs
+            .iter()
+            .map(|j| j.output_path.clone())
             .collect();
-        let mut reserved = existing_paths;
+        let mut active_keys: HashSet<(String, Option<usize>)> = existing_jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Paused
+                )
+            })
+            .map(|j| (j.url.clone(), j.file_idx))
+            .collect();
+
         let mut created = Vec::with_capacity(reqs.len());
+        let now = Utc::now().timestamp();
 
         for req in reqs {
             let title = req.title.trim();
@@ -114,7 +215,15 @@ impl DownloadManager {
                     "download title cannot be empty".to_owned(),
                 ));
             }
-            let (normalized_url, kind) = validate_download_source(&req.url)?;
+            let (normalized_url, kind) =
+                validate_download_source_with_policy(&req.url, self.url_policy)?;
+            let dedup_key = (normalized_url.clone(), req.file_idx);
+            if !active_keys.insert(dedup_key) {
+                return Err(DownloadError::InvalidInput(format!(
+                    "download already queued or active for {normalized_url}"
+                )));
+            }
+
             let default_ext = match kind {
                 DownloadKind::Hls => "ts",
                 DownloadKind::Magnet => "mkv",
@@ -133,8 +242,7 @@ impl DownloadManager {
             let sanitized = sanitize_filename(raw_name, "streambert_media", default_ext);
             let output_path = allocate_unique_output_path(&download_dir, &sanitized, &mut reserved);
 
-            let now = Utc::now().timestamp();
-            let job = DownloadJob {
+            created.push(DownloadJob {
                 id: Uuid::new_v4().to_string(),
                 title: title.to_owned(),
                 url: normalized_url,
@@ -159,12 +267,15 @@ impl DownloadManager {
                 speed_bps: 0,
                 retries: 0,
                 error_message: None,
+                etag: None,
+                last_modified: None,
                 created_at: now,
                 updated_at: now,
-            };
-            self.store.insert_job(&job)?;
-            created.push(job);
+            });
         }
+
+        self.store.insert_jobs_batch(&created)?;
+        drop(_enqueue_guard);
 
         self.schedule_next()?;
         Ok(created)
@@ -172,38 +283,79 @@ impl DownloadManager {
 
     /// Pauses an active or queued download job while keeping its `.part` file.
     pub fn pause(&self, id: &str) -> Result<DownloadJob> {
-        let mut job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
 
-        if let Ok(guard) = self.active.lock() {
-            if let Some(tx) = guard.get(id) {
-                let _ = tx.send(ControlSignal::Pause);
+            let job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+            match job.status {
+                DownloadStatus::Paused => return Ok(job),
+                DownloadStatus::Queued | DownloadStatus::Downloading => {}
+                other => {
+                    return Err(DownloadError::InvalidInput(format!(
+                        "cannot pause job in '{}' state",
+                        other.as_str()
+                    )));
+                }
             }
+
+            if let Some(worker) = coord.active.get_mut(id) {
+                worker.intent = WorkerIntent::Pause;
+                let _ = worker.signal_tx.send(ControlSignal::Pause);
+            }
+
+            self.store
+                .update_job_status(id, DownloadStatus::Paused, None)?;
         }
 
-        if job.status == DownloadStatus::Queued || job.status == DownloadStatus::Downloading {
-            job.status = DownloadStatus::Paused;
-            job.updated_at = Utc::now().timestamp();
-            self.store.update_job(&job)?;
-        }
-        Ok(job)
+        self.store
+            .get_job(id)?
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
     }
 
     /// Re-queues a paused or failed download job and triggers scheduling.
     pub fn resume(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let mut job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
-        if job.status == DownloadStatus::Paused || job.status == DownloadStatus::Failed {
-            job.status = DownloadStatus::Queued;
-            job.error_message = None;
-            job.updated_at = Utc::now().timestamp();
-            self.store.update_job(&job)?;
+        let should_schedule = {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+
+            let job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+            match job.status {
+                DownloadStatus::Paused | DownloadStatus::Failed => {
+                    self.store
+                        .update_job_status(id, DownloadStatus::Queued, None)?;
+                    if let Some(worker) = coord.active.get_mut(id) {
+                        // Old worker is still flushing/exiting from pause; let it requeue when it exits.
+                        worker.intent = WorkerIntent::Requeue;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DownloadStatus::Queued | DownloadStatus::Downloading => return Ok(job),
+                other => {
+                    return Err(DownloadError::InvalidInput(format!(
+                        "cannot resume job in '{}' state",
+                        other.as_str()
+                    )));
+                }
+            }
+        };
+
+        if should_schedule {
             self.schedule_next()?;
         }
+
         self.store
             .get_job(id)?
             .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
@@ -211,85 +363,130 @@ impl DownloadManager {
 
     /// Increments the retry counter and re-queues a failed or cancelled download job.
     pub fn retry(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let mut job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
-        job.retries = job.retries.saturating_add(1);
-        job.status = DownloadStatus::Queued;
-        job.error_message = None;
-        job.updated_at = Utc::now().timestamp();
-        self.store.update_job(&job)?;
+        {
+            let coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+
+            let mut job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+            if !matches!(
+                job.status,
+                DownloadStatus::Failed | DownloadStatus::Cancelled
+            ) || coord.active.contains_key(id)
+            {
+                return Err(DownloadError::InvalidInput(format!(
+                    "cannot retry job in '{}' state",
+                    job.status.as_str()
+                )));
+            }
+
+            job.retries = job.retries.saturating_add(1);
+            job.status = DownloadStatus::Queued;
+            job.error_message = None;
+            job.speed_bps = 0;
+            job.peers = 0;
+            job.updated_at = Utc::now().timestamp();
+            self.store.update_job(&job)?;
+        }
+
         self.schedule_next()?;
         self.store
             .get_job(id)?
             .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
     }
 
-    /// Cancels a download job and deletes any partial `.part` file.
+    /// Cancels a non-completed download job and deletes any partial `.part` or P2P staging files.
     pub fn cancel(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let mut job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>)> = None;
 
-        if let Ok(guard) = self.active.lock() {
-            if let Some(tx) = guard.get(id) {
-                let _ = tx.send(ControlSignal::Cancel);
+        {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+
+            let job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+            if job.status == DownloadStatus::Completed {
+                return Err(DownloadError::InvalidInput(
+                    "cannot cancel a completed download".to_owned(),
+                ));
+            }
+
+            self.store
+                .update_job_status(id, DownloadStatus::Cancelled, None)?;
+
+            if let Some(worker) = coord.active.get_mut(id) {
+                worker.intent = WorkerIntent::Cancel;
+                let _ = worker.signal_tx.send(ControlSignal::Cancel);
+            } else {
+                let p2p_dir = if job.kind == DownloadKind::Magnet {
+                    self.store
+                        .get_settings(&self.data_dir)
+                        .ok()
+                        .map(|s| magnet_work_dir(Path::new(&s.download_dir), id))
+                } else {
+                    None
+                };
+                need_sync_cleanup = Some((PathBuf::from(&job.output_path), p2p_dir));
             }
         }
 
-        let part_path = part_path_for(Path::new(&job.output_path));
-        if part_path.exists() {
-            let _ = std::fs::remove_file(&part_path);
-        }
-        if job.kind == DownloadKind::Magnet {
-            if let Ok(settings) = self.store.get_settings(&self.data_dir) {
-                let p2p_dir = magnet_work_dir(Path::new(&settings.download_dir), id);
-                if p2p_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&p2p_dir);
-                }
-            }
+        if let Some((output_path, p2p_dir)) = need_sync_cleanup {
+            cleanup_partial_files(&output_path, p2p_dir.as_deref());
         }
 
-        job.status = DownloadStatus::Cancelled;
-        job.updated_at = Utc::now().timestamp();
-        self.store.update_job(&job)?;
         self.schedule_next()?;
-        Ok(job)
+        self.store
+            .get_job(id)?
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
     }
 
     /// Removes a download job from SQLite and optionally deletes downloaded files.
     pub fn remove(self: &Arc<Self>, id: &str, delete_file: bool) -> Result<()> {
-        let job = self
-            .store
-            .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>)> = None;
 
-        if let Ok(guard) = self.active.lock() {
-            if let Some(tx) = guard.get(id) {
-                let _ = tx.send(ControlSignal::Cancel);
+        {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+
+            let job = self
+                .store
+                .get_job(id)?
+                .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+            self.store.delete_job(id)?;
+
+            if let Some(worker) = coord.active.get_mut(id) {
+                worker.intent = WorkerIntent::Remove { delete_file };
+                let _ = worker.signal_tx.send(ControlSignal::Cancel);
+            } else {
+                let p2p_dir = if job.kind == DownloadKind::Magnet {
+                    self.store
+                        .get_settings(&self.data_dir)
+                        .ok()
+                        .map(|s| magnet_work_dir(Path::new(&s.download_dir), id))
+                } else {
+                    None
+                };
+                need_sync_cleanup = Some((PathBuf::from(&job.output_path), p2p_dir));
             }
         }
 
-        let output_path = PathBuf::from(&job.output_path);
-        let part_path = part_path_for(&output_path);
-        if part_path.exists() {
-            let _ = std::fs::remove_file(&part_path);
-        }
-        if job.kind == DownloadKind::Magnet {
-            if let Ok(settings) = self.store.get_settings(&self.data_dir) {
-                let p2p_dir = magnet_work_dir(Path::new(&settings.download_dir), id);
-                if p2p_dir.exists() {
-                    let _ = std::fs::remove_dir_all(&p2p_dir);
-                }
+        if let Some((output_path, p2p_dir)) = need_sync_cleanup {
+            cleanup_partial_files(&output_path, p2p_dir.as_deref());
+            if delete_file && output_path.exists() {
+                let _ = std::fs::remove_file(&output_path);
             }
         }
-        if delete_file && output_path.exists() {
-            let _ = std::fs::remove_file(&output_path);
-        }
 
-        self.store.delete_job(id)?;
         self.schedule_next()?;
         Ok(())
     }
@@ -304,73 +501,119 @@ impl DownloadManager {
         self: &Arc<Self>,
         settings: DownloadSettings,
     ) -> Result<DownloadSettings> {
-        let normalized = settings.normalized(&self.data_dir);
-        std::fs::create_dir_all(Path::new(&normalized.download_dir))?;
+        let raw_trimmed = settings.download_dir.trim();
+        if raw_trimmed.contains('\0') {
+            return Err(DownloadError::InvalidInput(
+                "download directory contains invalid null byte".to_owned(),
+            ));
+        }
+        let mut normalized = settings.normalized(&self.data_dir);
+        let validated_dir = validate_and_prepare_download_dir(&normalized.download_dir)?;
+        normalized.download_dir = validated_dir.to_string_lossy().into_owned();
         self.store.save_settings(&normalized)?;
-        self.schedule_next()?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.schedule_next()?;
+        }
         Ok(normalized)
     }
 
     fn schedule_next(self: &Arc<Self>) -> Result<()> {
-        let _sched = self
-            .schedule_lock
-            .lock()
-            .map_err(|_| DownloadError::InvalidInput("scheduler mutex poisoned".to_owned()))?;
         let settings = self.store.get_settings(&self.data_dir)?;
         let max_workers = usize::from(settings.max_concurrent.clamp(1, 4));
-        let download_dir = PathBuf::from(&settings.download_dir);
+        let default_download_dir = PathBuf::from(&settings.download_dir);
         let quota_bytes = settings.quota_bytes();
 
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            DownloadError::InvalidInput("async download runtime is not active".to_owned())
+        })?;
+        let http = self
+            .http
+            .read()
+            .map_err(|_| DownloadError::InvalidInput("http lock poisoned".to_owned()))?
+            .clone();
+
+        let mut coord = self
+            .coordinator
+            .lock()
+            .map_err(|_| DownloadError::InvalidInput("coordinator mutex poisoned".to_owned()))?;
+
+        if coord.shutting_down {
+            return Ok(());
+        }
+
         loop {
-            let running_count = self
-                .active
-                .lock()
-                .map_err(|_| DownloadError::InvalidInput("active map mutex poisoned".to_owned()))?
-                .len();
-            if running_count >= max_workers {
+            if coord.active.len() >= max_workers {
                 break;
             }
-            let Some(mut job) = self.store.next_queued_job()? else {
+            let skip_ids: HashSet<String> = coord.active.keys().cloned().collect();
+            let Some(mut job) = self.store.next_queued_job_excluding(&skip_ids)? else {
                 break;
             };
-            let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-                DownloadError::InvalidInput("async download runtime is not active".to_owned())
-            })?;
+
+            let generation = coord.next_generation;
+            coord.next_generation = coord.next_generation.saturating_add(1);
 
             job.status = DownloadStatus::Downloading;
             job.error_message = None;
+            job.speed_bps = 0;
+            job.peers = 0;
             job.updated_at = Utc::now().timestamp();
             self.store.update_job(&job)?;
 
-            let (tx, rx) = watch::channel(ControlSignal::Run);
-            {
-                let mut guard = self.active.lock().map_err(|_| {
-                    DownloadError::InvalidInput("active map mutex poisoned".to_owned())
-                })?;
-                guard.insert(job.id.clone(), tx);
-            }
+            let job_output_path = PathBuf::from(&job.output_path);
+            let dir_for_job = job_output_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_download_dir.clone());
+            let p2p_dir = if job.kind == DownloadKind::Magnet {
+                Some(magnet_work_dir(&dir_for_job, &job.id))
+            } else {
+                None
+            };
 
+            let (tx, rx) = watch::channel(ControlSignal::Run);
             let manager = Arc::clone(self);
             let store = Arc::clone(&self.store);
-            let http = self
-                .http
-                .read()
-                .map_err(|_| DownloadError::InvalidInput("http lock poisoned".to_owned()))?
-                .clone();
-            let dir_for_job = download_dir.clone();
+            let http_for_job = http.clone();
             let p2p_session = Arc::clone(&self.p2p_session);
             let data_dir_for_job = self.data_dir.clone();
+            let job_id = job.id.clone();
+            let job_id_for_task = job_id.clone();
 
-            runtime.spawn(async move {
-                let job_id = job.id.clone();
+            let url_policy = self.url_policy;
+
+            let join_handle = runtime.spawn(async move {
+                let mut guard = WorkerCleanupGuard {
+                    manager: Arc::clone(&manager),
+                    job_id: job_id_for_task,
+                    generation,
+                    finished: false,
+                };
+
                 let outcome = match job.kind {
                     DownloadKind::Http => {
-                        download_http_job(&http, &store, job.clone(), &dir_for_job, quota_bytes, rx)
-                            .await
+                        download_http_job_with_policy(
+                            &http_for_job,
+                            &store,
+                            job.clone(),
+                            &dir_for_job,
+                            quota_bytes,
+                            rx,
+                            url_policy,
+                        )
+                        .await
                     }
                     DownloadKind::Hls => {
-                        download_hls_job(&http, &store, job.clone(), &dir_for_job, quota_bytes, rx)
-                            .await
+                        download_hls_job_with_policy(
+                            &http_for_job,
+                            &store,
+                            job.clone(),
+                            &dir_for_job,
+                            quota_bytes,
+                            rx,
+                            url_policy,
+                        )
+                        .await
                     }
                     DownloadKind::Magnet => {
                         download_magnet_job(
@@ -386,28 +629,352 @@ impl DownloadManager {
                     }
                 };
 
-                if let Err(err) = outcome {
-                    if let Ok(Some(mut current)) = store.get_job(&job_id) {
-                        if current.status == DownloadStatus::Downloading
-                            || current.status == DownloadStatus::Queued
-                        {
-                            current.status = DownloadStatus::Failed;
-                            current.error_message = Some(err.to_string());
-                            current.updated_at = Utc::now().timestamp();
-                            let _ = store.update_job(&current);
-                        }
-                    }
-                }
-
-                if let Ok(mut guard) = manager.active.lock() {
-                    guard.remove(&job_id);
-                }
-                let _ = manager.schedule_next();
+                guard.finish_async(Some(outcome)).await;
             });
+
+            let abort_handle = join_handle.abort_handle();
+            coord.active.insert(
+                job_id,
+                ActiveWorker {
+                    generation,
+                    signal_tx: tx,
+                    abort_handle,
+                    join_handle: Some(join_handle),
+                    intent: WorkerIntent::Run,
+                    output_path: job_output_path,
+                    p2p_dir,
+                },
+            );
         }
 
         Ok(())
     }
+
+    async fn complete_worker_async(
+        self: &Arc<Self>,
+        job_id: &str,
+        generation: u64,
+        outcome: Option<Result<DownloadStatus>>,
+    ) {
+        let completed_ok = matches!(outcome, Some(Ok(DownloadStatus::Completed)));
+        let mut err_msg = match outcome {
+            Some(Err(err)) => Some(err.to_string()),
+            None => Some("download worker terminated unexpectedly".to_owned()),
+            Some(Ok(_)) => None,
+        };
+
+        loop {
+            let snapshot = {
+                let Ok(coord) = self.coordinator.lock() else {
+                    return;
+                };
+                let Some(worker) = coord.active.get(job_id) else {
+                    return;
+                };
+                if worker.generation != generation {
+                    return;
+                }
+                (
+                    worker.intent,
+                    worker.output_path.clone(),
+                    worker.p2p_dir.clone(),
+                )
+            };
+
+            let (observed_intent, output_path, p2p_dir) = snapshot;
+
+            match observed_intent {
+                WorkerIntent::Run => {
+                    if let Some(msg) = err_msg.take() {
+                        if let Ok(Some(mut current)) =
+                            self.store.get_job_async(job_id.to_owned()).await
+                        {
+                            if matches!(
+                                current.status,
+                                DownloadStatus::Downloading | DownloadStatus::Queued
+                            ) {
+                                current.status = DownloadStatus::Failed;
+                                current.error_message = Some(msg);
+                                current.speed_bps = 0;
+                                current.peers = 0;
+                                current.updated_at = Utc::now().timestamp();
+                                let _ = self.store.update_job_async(current).await;
+                            }
+                        }
+                    }
+                }
+                WorkerIntent::Pause => {
+                    let target_status = if completed_ok {
+                        DownloadStatus::Completed
+                    } else {
+                        DownloadStatus::Paused
+                    };
+                    let _ = self
+                        .store
+                        .update_job_status_async(job_id.to_owned(), target_status, None)
+                        .await;
+                }
+                WorkerIntent::Requeue => {
+                    let _ = self
+                        .store
+                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Queued, None)
+                        .await;
+                }
+                WorkerIntent::Cancel => {
+                    let _ = self
+                        .store
+                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Cancelled, None)
+                        .await;
+                    cleanup_partial_files_async(&output_path, p2p_dir.as_deref()).await;
+                }
+                WorkerIntent::Remove { delete_file } => {
+                    cleanup_partial_files_async(&output_path, p2p_dir.as_deref()).await;
+                    if delete_file {
+                        let _ = tokio::fs::remove_file(&output_path).await;
+                    }
+                }
+            }
+
+            let finalized = {
+                let Ok(mut coord) = self.coordinator.lock() else {
+                    return;
+                };
+                let Some(worker) = coord.active.get(job_id) else {
+                    return;
+                };
+                if worker.generation != generation {
+                    return;
+                }
+                if worker.intent != observed_intent {
+                    // Intent changed (e.g., Pause -> Requeue) while awaiting DB/fs; loop once more.
+                    continue;
+                }
+                coord.active.remove(job_id);
+                !coord.shutting_down
+            };
+
+            if finalized {
+                let mgr = Arc::clone(self);
+                let _ = tokio::task::spawn_blocking(move || mgr.schedule_next()).await;
+            }
+            return;
+        }
+    }
+
+    fn complete_worker(
+        self: &Arc<Self>,
+        job_id: &str,
+        generation: u64,
+        outcome: Option<Result<DownloadStatus>>,
+    ) {
+        let mut cleanup_target: Option<(PathBuf, Option<PathBuf>, bool)> = None;
+        let mut should_reschedule = false;
+
+        if let Ok(mut coord) = self.coordinator.lock() {
+            let matches_gen = coord
+                .active
+                .get(job_id)
+                .map(|w| w.generation == generation)
+                .unwrap_or(false);
+            if !matches_gen {
+                return;
+            }
+            let Some(worker) = coord.active.remove(job_id) else {
+                return;
+            };
+            should_reschedule = !coord.shutting_down;
+
+            match worker.intent {
+                WorkerIntent::Run => {
+                    match outcome {
+                        Some(Err(err)) => {
+                            if let Ok(Some(mut current)) = self.store.get_job(job_id) {
+                                if matches!(
+                                    current.status,
+                                    DownloadStatus::Downloading | DownloadStatus::Queued
+                                ) {
+                                    current.status = DownloadStatus::Failed;
+                                    current.error_message = Some(err.to_string());
+                                    current.speed_bps = 0;
+                                    current.peers = 0;
+                                    current.updated_at = Utc::now().timestamp();
+                                    let _ = self.store.update_job(&current);
+                                }
+                            }
+                        }
+                        None => {
+                            // Task panicked or was aborted unexpectedly.
+                            let _ = self.store.update_job_status(
+                                job_id,
+                                DownloadStatus::Failed,
+                                Some("download worker terminated unexpectedly"),
+                            );
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+                WorkerIntent::Pause => {
+                    if matches!(outcome, Some(Ok(DownloadStatus::Completed))) {
+                        let _ =
+                            self.store
+                                .update_job_status(job_id, DownloadStatus::Completed, None);
+                    } else {
+                        let _ = self
+                            .store
+                            .update_job_status(job_id, DownloadStatus::Paused, None);
+                    }
+                }
+                WorkerIntent::Requeue => {
+                    let _ = self
+                        .store
+                        .update_job_status(job_id, DownloadStatus::Queued, None);
+                }
+                WorkerIntent::Cancel => {
+                    let _ = self
+                        .store
+                        .update_job_status(job_id, DownloadStatus::Cancelled, None);
+                    cleanup_target = Some((worker.output_path, worker.p2p_dir, false));
+                }
+                WorkerIntent::Remove { delete_file } => {
+                    cleanup_target = Some((worker.output_path, worker.p2p_dir, delete_file));
+                }
+            }
+        }
+
+        if let Some((output_path, p2p_dir, delete_output)) = cleanup_target {
+            cleanup_partial_files(&output_path, p2p_dir.as_deref());
+            if delete_output && output_path.exists() {
+                let _ = std::fs::remove_file(&output_path);
+            }
+        }
+
+        if should_reschedule {
+            let _ = self.schedule_next();
+        }
+    }
+}
+
+struct WorkerCleanupGuard {
+    manager: Arc<DownloadManager>,
+    job_id: String,
+    generation: u64,
+    finished: bool,
+}
+
+impl WorkerCleanupGuard {
+    async fn finish_async(&mut self, outcome: Option<Result<DownloadStatus>>) {
+        self.finished = true;
+        self.manager
+            .complete_worker_async(&self.job_id, self.generation, outcome)
+            .await;
+    }
+}
+
+impl Drop for WorkerCleanupGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.manager
+                .complete_worker(&self.job_id, self.generation, None);
+        }
+    }
+}
+
+async fn cleanup_partial_files_async(output_path: &Path, p2p_dir: Option<&Path>) {
+    let part_path = part_path_for(output_path);
+    if tokio::fs::try_exists(&part_path).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+    if let Some(dir) = p2p_dir {
+        for attempt in 0..8 {
+            if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
+                break;
+            }
+            match tokio::fs::remove_dir_all(dir).await {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 7 => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn cleanup_partial_files(output_path: &Path, p2p_dir: Option<&Path>) {
+    let part_path = part_path_for(output_path);
+    if part_path.exists() {
+        let _ = std::fs::remove_file(&part_path);
+    }
+    if let Some(dir) = p2p_dir {
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn validate_and_prepare_download_dir(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(DownloadError::InvalidInput(
+            "download directory must not be empty".to_owned(),
+        ));
+    }
+
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DownloadError::InvalidInput(
+            "download directory must not contain '..' path segments".to_owned(),
+        ));
+    }
+    if !candidate.is_absolute() {
+        return Err(DownloadError::InvalidInput(
+            "download directory must be an absolute path".to_owned(),
+        ));
+    }
+    if candidate.exists() && !candidate.is_dir() {
+        return Err(DownloadError::InvalidInput(
+            "download directory path points to an existing file".to_owned(),
+        ));
+    }
+
+    std::fs::create_dir_all(candidate)?;
+    let canonical = std::fs::canonicalize(candidate)?;
+    if !canonical.is_dir() {
+        return Err(DownloadError::InvalidInput(
+            "download directory is not a directory".to_owned(),
+        ));
+    }
+
+    // Verify the directory is writable using an exclusive temp probe file.
+    let probe_path = canonical.join(format!(".streambert_probe_{}", Uuid::new_v4()));
+    let _probe = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)?;
+    drop(_probe);
+    let _ = std::fs::remove_file(&probe_path);
+
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+#[cfg(target_os = "windows")]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        if !stripped.starts_with("UNC\\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+#[cfg(not(target_os = "windows"))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn ext_from_url_path(path: &str) -> Option<&'static str> {

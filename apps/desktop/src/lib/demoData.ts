@@ -227,6 +227,10 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 920.5,
     demo_provider_ids: [1899, 9],
+    external_ids: { imdb_id: "tt15239678" },
+    videos: {
+      results: [{ key: "Way9Dexny3w", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 872585,
@@ -254,6 +258,10 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 640.2,
     demo_provider_ids: [9, 350],
+    external_ids: { imdb_id: "tt15398776" },
+    videos: {
+      results: [{ key: "uYPbbksJxIg", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 335984,
@@ -281,6 +289,10 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 410.4,
     demo_provider_ids: [8, 9],
+    external_ids: { imdb_id: "tt1856101" },
+    videos: {
+      results: [{ key: "gCcx85zbxz4", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 414906,
@@ -309,6 +321,10 @@ export const DEMO_MOVIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 505.0,
     demo_provider_ids: [1899, 8],
+    external_ids: { imdb_id: "tt1877830" },
+    videos: {
+      results: [{ key: "mqqft2x_Aa4", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
 ];
 
@@ -356,6 +372,10 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 790.0,
     demo_provider_ids: [350],
+    external_ids: { imdb_id: "tt11280740" },
+    videos: {
+      results: [{ key: "xEQP4VVuyrY", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 126308,
@@ -392,6 +412,10 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     origin_country: ["US", "JP"],
     popularity: 680.1,
     demo_provider_ids: [337, 15],
+    external_ids: { imdb_id: "tt2788316" },
+    videos: {
+      results: [{ key: "yAN5B_iQ7jI", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 94605,
@@ -436,6 +460,10 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 730.8,
     demo_provider_ids: [8],
+    external_ids: { imdb_id: "tt11126994" },
+    videos: {
+      results: [{ key: "fXmAurh012s", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 100088,
@@ -477,6 +505,10 @@ export const DEMO_TV_SERIES: DemoCatalogItem[] = [
     origin_country: ["US"],
     popularity: 615.3,
     demo_provider_ids: [1899],
+    external_ids: { imdb_id: "tt3581920" },
+    videos: {
+      results: [{ key: "uLtkt8BonwM", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
 ];
 
@@ -521,6 +553,12 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     anilist_seasons: FRIEREN_ANILIST_SEASONS,
     popularity: 880.4,
     demo_provider_ids: [283, 8],
+    external_ids: { imdb_id: "tt22248376" },
+    videos: {
+      results: [{ key: "ZEkwCGJ3o7M", site: "YouTube", type: "Trailer", official: true }],
+    },
+    number_of_episodes: 28,
+    next_episode_to_air: { air_date: "2026-12-10" },
   },
   {
     id: 1429,
@@ -563,6 +601,10 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     is_anime: true,
     popularity: 775.2,
     demo_provider_ids: [283, 15],
+    external_ids: { imdb_id: "tt2560140" },
+    videos: {
+      results: [{ key: "MGRm4IzK1SQ", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 127532,
@@ -605,6 +647,10 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     is_anime: true,
     popularity: 740.9,
     demo_provider_ids: [283, 8],
+    external_ids: { imdb_id: "tt21209876" },
+    videos: {
+      results: [{ key: "bssSj4cKsrI", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 129,
@@ -633,6 +679,10 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     is_anime: true,
     popularity: 590.0,
     demo_provider_ids: [8, 1899],
+    external_ids: { imdb_id: "tt0245429" },
+    videos: {
+      results: [{ key: "ByXuk9QqQkk", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
   {
     id: 372058,
@@ -667,6 +717,10 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     is_anime: true,
     popularity: 470.5,
     demo_provider_ids: [283, 9],
+    external_ids: { imdb_id: "tt5311514" },
+    videos: {
+      results: [{ key: "xU47nhruN-Q", site: "YouTube", type: "Trailer", official: true }],
+    },
   },
 ];
 

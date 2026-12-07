@@ -106,3 +106,41 @@ fn test_privacy_filter_persists_block_counter_ring_buffer_and_resets() {
     assert_eq!(reset.blocked_total, 0);
     assert!(reset.recent_blocked.is_empty());
 }
+
+#[test]
+fn test_privacy_concurrent_stats_and_idn_punycode() {
+    use std::sync::Arc;
+
+    let idn_settings = PrivacyFilterSettings {
+        enabled: true,
+        custom_blocked_domains: vec!["bücher.example".to_owned()],
+    }
+    .normalize();
+    assert_eq!(
+        idn_settings.custom_blocked_domains,
+        vec!["xn--bcher-kva.example".to_owned()]
+    );
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&idn_settings, "https://sub.bücher.example/ad.js"),
+        FilterDecision::Blocked { .. }
+    ));
+
+    let storage = Arc::new(Storage::open_in_memory().expect("mem db"));
+    let settings = Arc::new(PrivacyFilterSettings::default());
+    let mut handles = Vec::new();
+    for t in 0..8 {
+        let s = Arc::clone(&storage);
+        let cfg = Arc::clone(&settings);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..10 {
+                let url = format!("https://t{t}-{i}.doubleclick.net/px");
+                check_and_record_url(&s, &cfg, &url, 1_700_000_000).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let stats = load_privacy_stats(&storage).unwrap();
+    assert_eq!(stats.blocked_total, 80);
+}

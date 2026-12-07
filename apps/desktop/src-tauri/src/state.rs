@@ -1,26 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use streambert_core::catalog::anilist::{
     build_anilist_seasons, AniListClient, DEFAULT_ANILIST_URL,
 };
 use streambert_core::catalog::tmdb::{TmdbClient, DEFAULT_TMDB_BASE};
-use streambert_core::discover::{
-    build_discover_path, filter_search_results, is_anime_content, ExploreFilters, MediaKind,
-    SearchResultItem, SearchTab,
-};
 use streambert_core::discord_rpc::{
     DiscordActivity, DiscordRpcManager, DiscordRpcSettings, DiscordRpcStatus,
     DEFAULT_DISCORD_APP_ICON_URL,
 };
+use streambert_core::discover::{
+    build_discover_path, filter_search_results, is_anime_content, ExploreFilters, MediaKind,
+    SearchResultItem, SearchTab,
+};
 use streambert_core::doh::resolver::{
-    build_http_client, probe_doh_connection, DohProbeResult, DEFAULT_PROBE_URL,
+    build_http_client_with_policy, probe_doh_connection, DohProbeResult, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
@@ -32,23 +34,25 @@ use streambert_core::secrets::{
     FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
     TMDB_TOKEN_KEY,
 };
-use streambert_core::storage::Storage;
+use streambert_core::storage::{sha256_hex, verify_sha256_hex, Storage};
+use streambert_core::url_guard::UrlPolicy;
 use streambert_downloads::{
     DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot, DownloadSettings,
     DownloadStore, EnqueueDownloadRequest,
 };
 use streambert_library::{
     build_airing_calendar, compute_library_stats, disconnect_provider,
-    exchange_authorization_code, get_sync_statuses as read_sync_statuses, import_into_store,
-    start_loopback_oauth, sync_provider as run_cloud_sync, AiringCalendarItem, CustomCollection,
-    ImportFormat, ImportSummary, LibraryEntry, LibraryError, LibraryStats, LibraryStatus,
-    LibraryStore, OAuthEndpoints, OAuthStartResult, PendingOAuthSession, SyncProvider,
-    SyncProviderStatus, SyncRunResult, UpsertLibraryEntryRequest,
+    exchange_authorization_code_with_arc, get_sync_statuses as read_sync_statuses,
+    import_into_store, start_loopback_oauth_with_policy, sync_provider_from_endpoints_with_arc,
+    AiringCalendarItem, CustomCollection, ImportFormat, ImportSummary, LibraryBackupSnapshot,
+    LibraryEntry, LibraryError, LibraryStats, LibraryStatus, LibraryStore, OAuthEndpoints,
+    OAuthStartResult, PendingOAuthSession, SyncProvider, SyncProviderStatus, SyncRunResult,
+    UpsertLibraryEntryRequest,
 };
 use streambert_media::error::MediaError;
 use streambert_media::external::{
-    detect_external_players as detect_host_players,
-    launch_external_player as spawn_external_player, ExternalPlayerInfo, ExternalPlayerKind,
+    detect_external_players as detect_host_players, launch_external_player_with_allowed_origin,
+    ExternalPlayerInfo, ExternalPlayerKind,
 };
 use streambert_media::ffmpeg::{
     ensure_ffmpeg as download_or_resolve_ffmpeg, extract_embedded_subtitle_vtt,
@@ -73,6 +77,60 @@ use tokio::sync::OnceCell;
 const TMDB_LANGUAGE_KEY: &str = "tmdb_language";
 const DEFAULT_TMDB_LANGUAGE: &str = "en-US";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+const OAUTH_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+const FULL_BACKUP_PREFIX: &str = "streambert-full-backup-";
+const SAFETY_BACKUP_PREFIX: &str = "streambert-pre-restore-";
+const BACKUP_EXT: &str = ".json";
+const MAX_FULL_BACKUPS: usize = 10;
+const MAX_APP_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+static BACKUP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TrackedOAuthSession {
+    session: PendingOAuthSession,
+    abort_handle: tokio::task::AbortHandle,
+    created_at: Instant,
+}
+
+/// Exported full application backup envelope and summary metadata (no tokens or secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupExport {
+    pub backup_json: String,
+    pub saved_path: String,
+    pub file_name: String,
+    pub settings_count: usize,
+    pub library_entries_count: usize,
+    pub collections_count: usize,
+    pub sha256: String,
+}
+
+/// Validation preview returned before restoring an application backup JSON payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupPreview {
+    pub version: u64,
+    pub exported_at: String,
+    pub sha256_verified: bool,
+    pub settings_count: usize,
+    pub library_entries_count: usize,
+    pub collections_count: usize,
+    pub has_download_settings: bool,
+}
+
+/// Summary returned after atomically restoring an application backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupRestoreResult {
+    pub settings_restored: usize,
+    pub library_entries_restored: usize,
+    pub collections_restored: usize,
+    pub safety_backup_path: String,
+}
+
+/// Metadata for a backup JSON file stored locally inside `data_dir/backups`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalBackupEntry {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
 
 /// Bootstrap configuration and capability flags returned to the frontend.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +202,8 @@ pub struct NewEpisodeAlert {
 }
 
 const NEW_EPISODES_CACHE_TTL_SECS: i64 = 900;
+
+type NewEpisodesCache = Arc<RwLock<Option<(i64, Vec<NewEpisodeAlert>)>>>;
 /// Filtered multi-search response returned by Smart Search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartSearchResponse {
@@ -153,22 +213,25 @@ pub struct SmartSearchResponse {
 }
 
 /// Window-independent application state backing Tauri IPC commands.
+#[derive(Clone)]
 pub struct AppState {
     storage: Storage,
     secrets: Arc<dyn SecretStore>,
-    http: RwLock<reqwest::Client>,
-    tmdb: RwLock<Option<Arc<TmdbClient>>>,
-    anilist: RwLock<AniListClient>,
-    stremio: RwLock<StremioClient>,
-    skip: RwLock<SkipClient>,
-    subtitles: RwLock<SubtitleSearchClient>,
-    media_server: OnceCell<Arc<LocalMediaServer>>,
+    http: Arc<RwLock<reqwest::Client>>,
+    tmdb: Arc<RwLock<Option<Arc<TmdbClient>>>>,
+    anilist: Arc<RwLock<AniListClient>>,
+    stremio: Arc<RwLock<StremioClient>>,
+    skip: Arc<RwLock<SkipClient>>,
+    subtitles: Arc<RwLock<SubtitleSearchClient>>,
+    media_server: Arc<OnceCell<Arc<LocalMediaServer>>>,
     magnet_streamer: Arc<MagnetStreamer>,
     downloads: Arc<DownloadManager>,
     library: Arc<LibraryStore>,
     discord_rpc: Arc<DiscordRpcManager>,
-    oauth_sessions: Arc<Mutex<HashMap<SyncProvider, PendingOAuthSession>>>,
-    new_episodes_cache: RwLock<Option<(i64, Vec<NewEpisodeAlert>)>>,
+    oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
+    new_episodes_cache: NewEpisodesCache,
+    client_rebuild_lock: Arc<Mutex<()>>,
+    url_policy: UrlPolicy,
     data_dir: PathBuf,
     tmdb_base_url: String,
     anilist_url: String,
@@ -213,6 +276,7 @@ impl AppState {
             download_store,
             library_store,
             std::env::temp_dir().join("streambert-rs-app"),
+            UrlPolicy::AllowLoopbackForTests,
         )
     }
 
@@ -226,6 +290,7 @@ impl AppState {
         download_store: DownloadStore,
         library_store: LibraryStore,
         data_dir: PathBuf,
+        url_policy: UrlPolicy,
     ) -> Result<Self> {
         let tmdb_base_url = tmdb_base_url.into();
         let anilist_url = anilist_url.into();
@@ -233,7 +298,7 @@ impl AppState {
 
         let doh = DohSettings::load(&storage)?;
         let language = read_tmdb_language(&storage)?;
-        let http = build_http_client(&doh, HTTP_TIMEOUT)?;
+        let http = build_http_client_with_policy(&doh, HTTP_TIMEOUT, url_policy)?;
         let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
             Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
                 TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
@@ -241,30 +306,37 @@ impl AppState {
             Ok(_) | Err(_) => None,
         };
         let anilist_client = AniListClient::new(http.clone(), anilist_url.clone());
-        let stremio_client = StremioClient::new(http.clone());
+        let stremio_client = StremioClient::with_url_policy(http.clone(), url_policy);
         let skip_client = SkipClient::new(http.clone());
-        let subtitle_client = SubtitleSearchClient::new(http.clone());
-        let downloads = DownloadManager::new(download_store, http.clone(), data_dir.clone())
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let subtitle_client = SubtitleSearchClient::with_url_policy(http.clone(), url_policy);
+        let downloads = DownloadManager::new_with_policy(
+            download_store,
+            http.clone(),
+            data_dir.clone(),
+            url_policy,
+        )
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
         let discord_settings = DiscordRpcSettings::load(&storage)?;
         let discord_rpc = Arc::new(DiscordRpcManager::new(discord_settings));
 
         Ok(Self {
             storage,
             secrets,
-            http: RwLock::new(http),
-            tmdb: RwLock::new(tmdb_client),
-            anilist: RwLock::new(anilist_client),
-            stremio: RwLock::new(stremio_client),
-            skip: RwLock::new(skip_client),
-            subtitles: RwLock::new(subtitle_client),
-            media_server: OnceCell::new(),
+            http: Arc::new(RwLock::new(http)),
+            tmdb: Arc::new(RwLock::new(tmdb_client)),
+            anilist: Arc::new(RwLock::new(anilist_client)),
+            stremio: Arc::new(RwLock::new(stremio_client)),
+            skip: Arc::new(RwLock::new(skip_client)),
+            subtitles: Arc::new(RwLock::new(subtitle_client)),
+            media_server: Arc::new(OnceCell::new()),
             magnet_streamer: Arc::new(MagnetStreamer::new()),
             downloads,
             library: Arc::new(library_store),
             discord_rpc,
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
-            new_episodes_cache: RwLock::new(None),
+            new_episodes_cache: Arc::new(RwLock::new(None)),
+            client_rebuild_lock: Arc::new(Mutex::new(())),
+            url_policy,
             data_dir,
             tmdb_base_url,
             anilist_url,
@@ -272,7 +344,8 @@ impl AppState {
         })
     }
 
-    /// Initializes [`AppState`] inside the OS app data directory using SQLite and keyring storage.
+    /// Initializes [`AppState`] inside the OS app data directory using SQLite, keyring storage,
+    /// and [`UrlPolicy::PublicOnly`].
     pub fn for_app_data_dir(dir: &Path) -> Result<Self> {
         let storage = Storage::open(dir.join("streambert.db"))?;
         let download_store = DownloadStore::open(dir.join("downloads.db"))
@@ -292,7 +365,35 @@ impl AppState {
             download_store,
             library_store,
             dir.to_path_buf(),
+            UrlPolicy::PublicOnly,
         )
+    }
+
+    /// Returns the active SSRF / loopback [`UrlPolicy`] for this state instance.
+    pub fn url_policy(&self) -> UrlPolicy {
+        self.url_policy
+    }
+
+    /// Returns the application data directory backing this state instance.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Gracefully shuts down Discord RPC, OAuth listeners, downloads, P2P streamer, and media server.
+    pub async fn shutdown(&self) {
+        let _ = self.discord_rpc.shutdown();
+        if let Ok(mut guard) = self.oauth_sessions.lock() {
+            for (_, tracked) in guard.drain() {
+                tracked.abort_handle.abort();
+            }
+        }
+        self.downloads.shutdown().await;
+        let server = self.media_server.get().map(|arc| arc.as_ref());
+        self.magnet_streamer.stop_all(server).await;
+        self.magnet_streamer.shutdown().await;
+        if let Some(srv) = server {
+            srv.shutdown().await;
+        }
     }
 
     /// Returns bootstrap metadata without exposing any stored credentials.
@@ -321,6 +422,10 @@ impl AppState {
             ));
         }
 
+        let _rebuild_guard = self
+            .client_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let language = read_tmdb_language(&self.storage)?;
@@ -337,6 +442,10 @@ impl AppState {
 
     /// Deletes the stored TMDB token and clears the cached [`TmdbClient`].
     pub fn clear_tmdb_token(&self) -> Result<BootstrapStatus> {
+        let _rebuild_guard = self
+            .client_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.secrets.delete(TMDB_TOKEN_KEY)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.bootstrap()
@@ -351,6 +460,10 @@ impl AppState {
             ));
         }
 
+        let _rebuild_guard = self
+            .client_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.storage
             .set_setting(TMDB_LANGUAGE_KEY, &trimmed.to_owned())?;
         if let Some(client) = self.tmdb.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -366,30 +479,38 @@ impl AppState {
 
     /// Validates, persists, and immediately applies new DNS-over-HTTPS settings to HTTP clients.
     pub fn set_doh_settings(&self, settings: DohSettings) -> Result<DohApplyResult> {
+        let _rebuild_guard = self
+            .client_rebuild_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let endpoint = settings.resolve_endpoint()?;
-        let new_http = build_http_client(&settings, HTTP_TIMEOUT)?;
+        let new_http = build_http_client_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
+        let language = read_tmdb_language(&self.storage)?;
+        let rebuilt_tmdb = match self.secrets.get(TMDB_TOKEN_KEY)? {
+            Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(TmdbClient::new(
+                new_http.clone(),
+                self.tmdb_base_url.clone(),
+                token,
+                language,
+            ))),
+            _ => None,
+        };
+        let new_anilist = AniListClient::new(new_http.clone(), self.anilist_url.clone());
+        let new_stremio = StremioClient::with_url_policy(new_http.clone(), self.url_policy);
+        let new_skip = SkipClient::new(new_http.clone());
+        let new_subtitles =
+            SubtitleSearchClient::with_url_policy(new_http.clone(), self.url_policy);
+
         settings.save(&self.storage)?;
         let normalized = DohSettings::load(&self.storage)?;
 
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http.clone();
-        *self.anilist.write().unwrap_or_else(|e| e.into_inner()) =
-            AniListClient::new(new_http.clone(), self.anilist_url.clone());
-        *self.stremio.write().unwrap_or_else(|e| e.into_inner()) =
-            StremioClient::new(new_http.clone());
-        *self.skip.write().unwrap_or_else(|e| e.into_inner()) = SkipClient::new(new_http.clone());
-        *self.subtitles.write().unwrap_or_else(|e| e.into_inner()) =
-            SubtitleSearchClient::new(new_http.clone());
-        self.downloads.update_http_client(new_http.clone());
-
-        let language = read_tmdb_language(&self.storage)?;
-        let rebuilt_tmdb =
-            match self.secrets.get(TMDB_TOKEN_KEY)? {
-                Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(
-                    TmdbClient::new(new_http, self.tmdb_base_url.clone(), token, language),
-                )),
-                _ => None,
-            };
+        *self.anilist.write().unwrap_or_else(|e| e.into_inner()) = new_anilist;
+        *self.stremio.write().unwrap_or_else(|e| e.into_inner()) = new_stremio;
+        *self.skip.write().unwrap_or_else(|e| e.into_inner()) = new_skip;
+        *self.subtitles.write().unwrap_or_else(|e| e.into_inner()) = new_subtitles;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = rebuilt_tmdb;
+        self.downloads.update_http_client(new_http);
 
         Ok(DohApplyResult {
             ok: true,
@@ -401,27 +522,59 @@ impl AppState {
     /// Probes connectivity using the active HTTP client and DoH configuration.
     pub async fn test_doh_connection(&self) -> DohProbeDto {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let active_server = DohSettings::load(&self.storage)
-            .ok()
-            .and_then(|s| s.resolve_endpoint().ok().flatten())
-            .map(|u| u.to_string());
+        let storage = self.storage.clone();
+        let active_server = tokio::task::spawn_blocking(move || {
+            DohSettings::load(&storage)
+                .ok()
+                .and_then(|s| s.resolve_endpoint().ok().flatten())
+                .map(|u| u.to_string())
+        })
+        .await
+        .ok()
+        .flatten();
         probe_doh_connection(&http, &self.probe_url, active_server, HTTP_TIMEOUT)
             .await
             .into()
     }
 
     /// Fetches daily trending feeds for all, movies, and TV and selects a hero item.
+    /// Preserves successful feeds if one non-auth upstream request fails.
     pub async fn fetch_home_trending(&self) -> Result<HomeTrendingResponse> {
         let tmdb = self.require_tmdb()?;
-        let (all_val, movies_val, tv_val) = tokio::try_join!(
+        let (all_res, movies_res, tv_res) = tokio::join!(
             tmdb.fetch_value("/trending/all/day"),
             tmdb.fetch_value("/trending/movie/day"),
             tmdb.fetch_value("/trending/tv/day"),
-        )?;
+        );
 
-        let trending_all = extract_results(&all_val);
-        let trending_movies = extract_results(&movies_val);
-        let trending_tv = extract_results(&tv_val);
+        let mut any_ok = false;
+        let mut first_err: Option<CoreError> = None;
+        let mut unwrap_feed = |name: &str, res: Result<Value>| -> Result<Vec<Value>> {
+            match res {
+                Ok(val) => {
+                    any_ok = true;
+                    Ok(extract_results(&val))
+                }
+                Err(CoreError::Unauthorized(code)) => Err(CoreError::Unauthorized(code)),
+                Err(err) => {
+                    eprintln!("[tmdb] trending feed '{name}' failed: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    Ok(Vec::new())
+                }
+            }
+        };
+
+        let trending_all = unwrap_feed("all", all_res)?;
+        let trending_movies = unwrap_feed("movie", movies_res)?;
+        let trending_tv = unwrap_feed("tv", tv_res)?;
+
+        if !any_ok {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
 
         let hero = trending_all
             .iter()
@@ -534,11 +687,18 @@ impl AppState {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let media_opt = anilist
+                let media_opt = match anilist
                     .fetch_media(title, "ANIME", Some(id), &self.storage, now_unix_secs)
                     .await
-                    .ok()
-                    .flatten();
+                {
+                    Ok(opt) => opt,
+                    Err(err) => {
+                        eprintln!(
+                            "[anilist] metadata enrichment failed for tmdb:{id} ({title}): {err}"
+                        );
+                        None
+                    }
+                };
 
                 media_opt.map(|media| {
                     build_anilist_seasons(&media)
@@ -599,13 +759,22 @@ impl AppState {
         &self,
         url: &str,
     ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        let state_check = self.clone();
+        let url_owned = url.to_owned();
+        tokio::task::spawn_blocking(move || state_check.enforce_privacy_url_media(&url_owned))
+            .await
+            .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
+
         let stremio = self
             .stremio
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let addon = stremio.fetch_manifest(url).await?;
-        upsert_addon(&self.storage, addon)
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || upsert_addon(&storage, addon))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon upsert task failed: {err}")))?
     }
 
     /// Removes an installed Stremio addon by ID.
@@ -630,7 +799,10 @@ impl AppState {
         &self,
         addon_id: &str,
     ) -> std::result::Result<AddonHealthResult, MediaError> {
-        let addons = load_addons(&self.storage)?;
+        let storage = self.storage.clone();
+        let addons = tokio::task::spawn_blocking(move || load_addons(&storage))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon load task failed: {err}")))??;
         let addon = addons
             .into_iter()
             .find(|a| a.id == addon_id)
@@ -651,28 +823,43 @@ impl AppState {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> std::result::Result<Vec<ResolvedStream>, MediaError> {
-        let addons = load_addons(&self.storage)?;
+        let storage = self.storage.clone();
+        let addons = tokio::task::spawn_blocking(move || load_addons(&storage))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon load task failed: {err}")))??;
         let stremio = self
             .stremio
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut streams = stremio
+        let streams = stremio
             .fetch_streams(&addons, media_kind, imdb_id, season, episode)
             .await?;
-        if let Ok(privacy) = PrivacyFilterSettings::load(&self.storage) {
+
+        let storage_privacy = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let privacy = PrivacyFilterSettings::load(&storage_privacy)?;
             let now = Utc::now().timestamp();
-            streams.retain(|stream| {
-                let Some(ref url) = stream.url else {
-                    return true;
-                };
-                !matches!(
-                    check_and_record_url(&self.storage, &privacy, url, now),
-                    Ok(FilterDecision::Blocked { .. })
-                )
-            });
-        }
-        Ok(streams)
+            let mut filtered = Vec::with_capacity(streams.len());
+            for stream in streams {
+                if let Some(ref url) = stream.url {
+                    let decision = check_and_record_url(&storage_privacy, &privacy, url, now)?;
+                    if matches!(decision, FilterDecision::Blocked { .. }) {
+                        continue;
+                    }
+                }
+                if let Some(ref ext_url) = stream.external_url {
+                    let decision = check_and_record_url(&storage_privacy, &privacy, ext_url, now)?;
+                    if matches!(decision, FilterDecision::Blocked { .. }) {
+                        continue;
+                    }
+                }
+                filtered.push(stream);
+            }
+            Ok(filtered)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("privacy filter task failed: {err}")))?
     }
 
     /// Fetches Intro/Outro/Recap/Preview skip segments via AniSkip, SkipDB, and TheIntroDB.
@@ -726,15 +913,31 @@ impl AppState {
         Vec::new()
     }
 
-    /// Lazily starts the loopback HTTP 206 media server and registers a local video file.
+    /// Lazily starts the loopback HTTP 206 media server and registers a validated local video file.
     pub async fn register_local_media(
         &self,
         file_path: &str,
     ) -> std::result::Result<RegisteredMedia, MediaError> {
+        let state_check = self.clone();
+        let path_owned = file_path.to_owned();
+        let validated_path =
+            tokio::task::spawn_blocking(move || state_check.validate_local_media_path(&path_owned))
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("local media validation task failed: {err}"))
+                })??;
         let server = self.ensure_media_server().await?;
-        let mut reg = server.register_media_file(&PathBuf::from(file_path))?;
+        let server_reg = Arc::clone(server);
+        let reg_path = validated_path.clone();
+        let mut reg =
+            tokio::task::spawn_blocking(move || server_reg.register_media_file(&reg_path))
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("media registration task failed: {err}"))
+                })??;
+        let probe_path = validated_path.to_string_lossy().into_owned();
         if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
-            let probe = probe_media(&ffmpeg_bin, file_path).await;
+            let probe = probe_media(&ffmpeg_bin, &probe_path).await;
             if !probe.video_codec.is_empty() {
                 server.set_token_video_codec(&reg.token, &probe.video_codec);
             }
@@ -810,12 +1013,17 @@ impl AppState {
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Vec<OnlineSubtitleItem> {
-        let extra_bases: Vec<String> = load_addons(&self.storage)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|a| a.enabled)
-            .map(|a| a.base_url)
-            .collect();
+        let storage = self.storage.clone();
+        let extra_bases: Vec<String> = tokio::task::spawn_blocking(move || {
+            load_addons(&storage)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.base_url)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
         let client = self
             .subtitles
             .read()
@@ -828,6 +1036,11 @@ impl AppState {
 
     /// Downloads an online subtitle URL and converts SRT/ASS to WebVTT.
     pub async fn fetch_subtitle_vtt(&self, url: &str) -> std::result::Result<String, MediaError> {
+        let state_check = self.clone();
+        let url_owned = url.to_owned();
+        tokio::task::spawn_blocking(move || state_check.enforce_privacy_url_media(&url_owned))
+            .await
+            .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
         let client = self
             .subtitles
             .read()
@@ -875,7 +1088,31 @@ impl AppState {
         title: Option<&str>,
         referer: Option<&str>,
     ) -> std::result::Result<(), MediaError> {
-        spawn_external_player(kind, target, start_secs, title, referer)
+        let allowed_origin = self.media_server.get().map(|s| s.base_url());
+        let trimmed_target = target.trim();
+        let lower_target = trimmed_target.to_ascii_lowercase();
+        if lower_target.starts_with("http://") || lower_target.starts_with("https://") {
+            let is_local_stream = allowed_origin
+                .as_deref()
+                .is_some_and(|origin| trimmed_target.starts_with(origin));
+            if !is_local_stream {
+                self.enforce_privacy_url_media(trimmed_target)?;
+            }
+        }
+        if let Some(ref_url) = referer {
+            let trimmed_ref = ref_url.trim();
+            if !trimmed_ref.is_empty() {
+                self.enforce_privacy_url_media(trimmed_ref)?;
+            }
+        }
+        launch_external_player_with_allowed_origin(
+            kind,
+            target,
+            start_secs,
+            title,
+            referer,
+            allowed_origin.as_deref(),
+        )
     }
 
     /// Lists all saved watch progress entries ordered most-recent first.
@@ -1195,6 +1432,7 @@ impl AppState {
         &self,
         req: EnqueueDownloadRequest,
     ) -> std::result::Result<DownloadJob, DownloadError> {
+        self.enforce_privacy_url_download(&req.url)?;
         self.downloads.enqueue(req)
     }
 
@@ -1203,6 +1441,9 @@ impl AppState {
         &self,
         reqs: Vec<EnqueueDownloadRequest>,
     ) -> std::result::Result<Vec<DownloadJob>, DownloadError> {
+        for req in &reqs {
+            self.enforce_privacy_url_download(&req.url)?;
+        }
         self.downloads.enqueue_batch(reqs)
     }
 
@@ -1356,18 +1597,62 @@ impl AppState {
         client_id: &str,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let started = start_loopback_oauth(
+        let started = start_loopback_oauth_with_policy(
             provider,
             client_id,
             OAuthEndpoints::production(provider),
             http,
             Arc::clone(&self.secrets),
+            self.url_policy,
         )
         .await?;
-        if let Ok(mut guard) = self.oauth_sessions.lock() {
-            guard.insert(provider, started.session);
+
+        let abort_handle = started.abort_handle();
+        let session = started.session;
+        let result = started.result;
+        let completion = started.completion;
+
+        let oauth_sessions = Arc::clone(&self.oauth_sessions);
+        let completed_state = session.state.clone();
+        tokio::spawn(async move {
+            let outcome = completion.await;
+            match outcome {
+                Ok(Ok(())) => {
+                    if let Ok(mut guard) = oauth_sessions.lock() {
+                        if guard
+                            .get(&provider)
+                            .is_some_and(|t| t.session.state == completed_state)
+                        {
+                            guard.remove(&provider);
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    eprintln!("[oauth] loopback completion failed for {provider:?}: {err}");
+                }
+                Err(join_err) if !join_err.is_cancelled() => {
+                    eprintln!("[oauth] loopback listener panicked for {provider:?}: {join_err}");
+                }
+                Err(_) => {}
+            }
+        });
+
+        let mut guard = self
+            .oauth_sessions
+            .lock()
+            .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
+        prune_expired_oauth_sessions(&mut guard);
+        if let Some(previous) = guard.insert(
+            provider,
+            TrackedOAuthSession {
+                session,
+                abort_handle,
+                created_at: Instant::now(),
+            },
+        ) {
+            previous.abort_handle.abort();
         }
-        Ok(started.result)
+        Ok(result)
     }
 
     /// Completes a pending OAuth PKCE session manually from an authorization code.
@@ -1377,17 +1662,17 @@ impl AppState {
         code: &str,
     ) -> std::result::Result<(), LibraryError> {
         let session = {
-            let guard = self
-                .oauth_sessions
-                .lock()
-                .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
+            let mut guard = self.oauth_sessions.lock().map_err(|_| {
+                LibraryError::InvalidInput("oauth session mutex poisoned".to_owned())
+            })?;
+            prune_expired_oauth_sessions(&mut guard);
             guard
                 .get(&provider)
-                .cloned()
+                .map(|tracked| tracked.session.clone())
                 .ok_or_else(|| LibraryError::OAuth("no active OAuth PKCE session".to_owned()))?
         };
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        exchange_authorization_code(
+        exchange_authorization_code_with_arc(
             provider,
             &session.client_id,
             code.trim(),
@@ -1395,9 +1680,22 @@ impl AppState {
             &session.redirect_uri,
             &session.token_url,
             &http,
-            self.secrets.as_ref(),
+            Arc::clone(&self.secrets),
+            self.url_policy,
         )
-        .await
+        .await?;
+
+        if let Ok(mut guard) = self.oauth_sessions.lock() {
+            if guard
+                .get(&provider)
+                .is_some_and(|tracked| tracked.session.state == session.state)
+            {
+                if let Some(removed) = guard.remove(&provider) {
+                    removed.abort_handle.abort();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Pulls list updates from AniList or Trakt using the stored OAuth token.
@@ -1407,12 +1705,15 @@ impl AppState {
         client_id: &str,
     ) -> std::result::Result<SyncRunResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        run_cloud_sync(
+        let endpoints = OAuthEndpoints::production(provider);
+        sync_provider_from_endpoints_with_arc(
             provider,
             client_id,
+            &endpoints.api_url,
             &self.library,
-            self.secrets.as_ref(),
+            Arc::clone(&self.secrets),
             &http,
+            self.url_policy,
         )
         .await
     }
@@ -1489,6 +1790,292 @@ impl AppState {
         self.discord_rpc.clear_activity()
     }
 
+    /// Exports all settings, Library 2.0 snapshot, and download settings (excluding secrets)
+    /// into a checksummed v2 JSON envelope and saves a local copy under `data_dir/backups`.
+    pub async fn export_app_backup(&self) -> Result<AppBackupExport> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.export_app_backup_blocking())
+            .await
+            .map_err(|err| CoreError::Storage(format!("backup export task failed: {err}")))?
+    }
+
+    /// Validates and summarizes a backup JSON payload without modifying any database.
+    pub async fn preview_app_backup(&self, backup_json: &str) -> Result<AppBackupPreview> {
+        let raw = backup_json.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let parsed = parse_and_validate_app_backup(&raw)?;
+            Ok(parsed.preview)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("backup preview task failed: {err}")))?
+    }
+
+    /// Validates a backup JSON payload, writes a pre-restore safety backup, atomically restores
+    /// settings, library, and download settings, and reloads live runtime clients.
+    pub async fn restore_app_backup(
+        &self,
+        backup_json: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let state = self.clone();
+        let raw = backup_json.to_owned();
+        tokio::task::spawn_blocking(move || {
+            state.restore_app_backup_blocking(&raw, replace_existing)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("backup restore task failed: {err}")))?
+    }
+
+    /// Lists local backup `.json` files stored in `data_dir/backups`, ordered newest-first.
+    pub async fn list_local_backups(&self) -> Result<Vec<LocalBackupEntry>> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.list_local_backups_blocking())
+            .await
+            .map_err(|err| CoreError::Storage(format!("backup list task failed: {err}")))?
+    }
+
+    /// Validates a single local backup filename under `data_dir/backups` and restores it.
+    pub async fn restore_local_backup(
+        &self,
+        file_name: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let state = self.clone();
+        let name = file_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let content = state.read_local_backup_file(&name)?;
+            state.restore_app_backup_blocking(&content, replace_existing)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("local backup restore task failed: {err}")))?
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    fn build_full_backup_payload(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String, usize, usize, usize)> {
+        let settings = self.storage.export_settings_snapshot()?;
+        let settings_count = settings.as_object().map_or(0, |m| m.len());
+        let library = self
+            .library
+            .export_snapshot()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let library_entries_count = library.entries.len();
+        let collections_count = library.collections.len();
+        let download_settings = self
+            .downloads
+            .snapshot()
+            .map(|s| s.settings)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let data = json!({
+            "settings": settings,
+            "library": library,
+            "download_settings": download_settings,
+        });
+        let canonical_data_bytes = serde_json::to_vec(&data)?;
+        let sha256 = sha256_hex(&canonical_data_bytes);
+
+        let envelope = json!({
+            "version": 2,
+            "exportedAt": now.to_rfc3339(),
+            "sha256": sha256,
+            "data": data,
+        });
+        let backup_json = serde_json::to_string_pretty(&envelope)?;
+        Ok((
+            backup_json,
+            sha256,
+            settings_count,
+            library_entries_count,
+            collections_count,
+        ))
+    }
+
+    fn export_app_backup_blocking(&self) -> Result<AppBackupExport> {
+        let now = Utc::now();
+        let (backup_json, sha256, settings_count, library_entries_count, collections_count) =
+            self.build_full_backup_payload(now)?;
+        let backups_dir = self.backups_dir();
+        let saved_path =
+            write_backup_file_atomic(&backups_dir, FULL_BACKUP_PREFIX, &backup_json, now)?;
+        prune_prefixed_backups(&backups_dir, FULL_BACKUP_PREFIX, MAX_FULL_BACKUPS);
+
+        let file_name = saved_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        Ok(AppBackupExport {
+            backup_json,
+            saved_path: saved_path.to_string_lossy().into_owned(),
+            file_name,
+            settings_count,
+            library_entries_count,
+            collections_count,
+            sha256,
+        })
+    }
+
+    fn restore_app_backup_blocking(
+        &self,
+        backup_json: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let parsed = parse_and_validate_app_backup(backup_json)?;
+
+        let backups_dir = self.backups_dir();
+        let now = Utc::now();
+        let pre_restore_settings = self.storage.export_settings_snapshot()?;
+        let (safety_json, _, _, _, _) = self.build_full_backup_payload(now)?;
+        let safety_path =
+            write_backup_file_atomic(&backups_dir, SAFETY_BACKUP_PREFIX, &safety_json, now)?;
+        prune_prefixed_backups(&backups_dir, SAFETY_BACKUP_PREFIX, MAX_FULL_BACKUPS);
+        self.storage
+            .backup_sqlite_to(backups_dir.join("streambert-pre-restore.sqlite.bak"))?;
+
+        let settings_restored = self
+            .storage
+            .restore_settings_snapshot_with_mode(&parsed.settings, replace_existing)?;
+
+        let (library_entries_restored, collections_restored) =
+            if let Some(ref library_snapshot) = parsed.library {
+                match self
+                    .library
+                    .restore_snapshot(library_snapshot, replace_existing)
+                {
+                    Ok(stats) => (stats.entries_restored, stats.collections_restored),
+                    Err(err) => {
+                        let _ = self
+                            .storage
+                            .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+                        return Err(CoreError::Storage(format!(
+                            "library restore failed (settings rolled back): {err}"
+                        )));
+                    }
+                }
+            } else {
+                (0, 0)
+            };
+
+        if let Some(dl_settings) = parsed.download_settings {
+            if self.downloads.update_settings(dl_settings.clone()).is_err() {
+                let current_dir = self
+                    .downloads
+                    .snapshot()
+                    .map(|s| s.settings.download_dir)
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let fallback_settings = DownloadSettings {
+                    download_dir: current_dir,
+                    max_concurrent: dl_settings.max_concurrent,
+                    disk_quota_mb: dl_settings.disk_quota_mb,
+                };
+                self.downloads
+                    .update_settings(fallback_settings)
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+
+        // Reload persisted runtime configurations into live clients.
+        let doh = DohSettings::load(&self.storage).unwrap_or_default();
+        if let Err(err) = self.set_doh_settings(doh) {
+            eprintln!("[backup] failed to reload DoH settings after restore: {err}");
+        }
+        let discord = DiscordRpcSettings::load(&self.storage).unwrap_or_default();
+        let _ = self.discord_rpc.apply_settings(discord);
+
+        Ok(AppBackupRestoreResult {
+            settings_restored,
+            library_entries_restored,
+            collections_restored,
+            safety_backup_path: safety_path.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn list_local_backups_blocking(&self) -> Result<Vec<LocalBackupEntry>> {
+        let dir = self.backups_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<(std::time::SystemTime, LocalBackupEntry)> = Vec::new();
+        for item in std::fs::read_dir(&dir)? {
+            let item = item?;
+            let file_type = item.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(BACKUP_EXT) {
+                continue;
+            }
+            let meta = item.metadata()?;
+            let modified_sys = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let modified_at = DateTime::<Utc>::from(modified_sys).to_rfc3339();
+            entries.push((
+                modified_sys,
+                LocalBackupEntry {
+                    file_name: name,
+                    size_bytes: meta.len(),
+                    modified_at,
+                },
+            ));
+        }
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.file_name.cmp(&a.1.file_name))
+        });
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    fn read_local_backup_file(&self, file_name: &str) -> Result<String> {
+        let trimmed = file_name.trim();
+        if trimmed.is_empty()
+            || file_name.contains('\0')
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.starts_with('.')
+            || !trimmed.to_ascii_lowercase().ends_with(BACKUP_EXT)
+        {
+            return Err(CoreError::InvalidConfig(
+                "invalid local backup filename".to_owned(),
+            ));
+        }
+        let mut components = Path::new(trimmed).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => {
+                return Err(CoreError::InvalidConfig(
+                    "local backup filename must be a single basename".to_owned(),
+                ));
+            }
+        }
+
+        let backups_dir = self.backups_dir();
+        let backups_canon = std::fs::canonicalize(&backups_dir)
+            .map_err(|_| CoreError::InvalidConfig("backups directory does not exist".to_owned()))?;
+        let candidate = backups_canon.join(trimmed);
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|_| CoreError::InvalidConfig(format!("backup file not found: {trimmed}")))?;
+        if !canonical.starts_with(&backups_canon) || !canonical.is_file() {
+            return Err(CoreError::InvalidConfig(
+                "invalid local backup file path".to_owned(),
+            ));
+        }
+        let meta = std::fs::metadata(&canonical)?;
+        if meta.len() > MAX_APP_BACKUP_BYTES as u64 {
+            return Err(CoreError::Parse(format!(
+                "backup file exceeds maximum size of {MAX_APP_BACKUP_BYTES} bytes"
+            )));
+        }
+        let bytes = std::fs::read(&canonical)?;
+        String::from_utf8(bytes)
+            .map_err(|err| CoreError::Parse(format!("backup file is not valid UTF-8: {err}")))
+    }
+
     async fn ensure_media_server(&self) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {
         self.media_server
             .get_or_try_init(|| async {
@@ -1507,6 +2094,139 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(CoreError::Unauthorized(401))
+    }
+
+    fn enforce_privacy_url_core(&self, url: &str) -> Result<()> {
+        let settings = PrivacyFilterSettings::load(&self.storage)?;
+        let decision = check_and_record_url(&self.storage, &settings, url, Utc::now().timestamp())?;
+        match decision {
+            FilterDecision::Allowed => Ok(()),
+            FilterDecision::Blocked { domain, reason } => Err(CoreError::InvalidConfig(format!(
+                "blocked by privacy filter ({reason}): {domain}"
+            ))),
+        }
+    }
+
+    fn enforce_privacy_url_media(&self, url: &str) -> std::result::Result<(), MediaError> {
+        self.enforce_privacy_url_core(url).map_err(MediaError::from)
+    }
+
+    fn enforce_privacy_url_download(&self, url: &str) -> std::result::Result<(), DownloadError> {
+        self.enforce_privacy_url_core(url)
+            .map_err(DownloadError::from)
+    }
+
+    fn validate_local_media_path(
+        &self,
+        file_path: &str,
+    ) -> std::result::Result<PathBuf, MediaError> {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() || file_path.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "media file path must not be empty or contain null bytes".to_owned(),
+            )
+            .into());
+        }
+        let raw = Path::new(trimmed);
+        if !raw.is_absolute() {
+            return Err(
+                CoreError::InvalidConfig("media file path must be absolute".to_owned()).into(),
+            );
+        }
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(CoreError::InvalidConfig(
+                "media file path must not contain '..' components".to_owned(),
+            )
+            .into());
+        }
+        let canonical = std::fs::canonicalize(raw)
+            .map_err(|err| CoreError::InvalidConfig(format!("cannot access media file: {err}")))?;
+        if !canonical.is_file() {
+            return Err(CoreError::InvalidConfig(
+                "media path must point to an existing file".to_owned(),
+            )
+            .into());
+        }
+        if is_forbidden_system_path(&canonical) {
+            return Err(CoreError::InvalidConfig(
+                "access to system directory files is not permitted".to_owned(),
+            )
+            .into());
+        }
+        let data_dir_canon =
+            std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        if canonical.starts_with(&data_dir_canon) {
+            let downloads_dir = data_dir_canon.join("downloads");
+            let p2p_staging = downloads_dir.join(".p2p");
+            if !canonical.starts_with(&downloads_dir) || canonical.starts_with(&p2p_staging) {
+                return Err(CoreError::InvalidConfig(
+                    "access to internal application data files is not permitted".to_owned(),
+                )
+                .into());
+            }
+        }
+        Ok(canonical)
+    }
+}
+
+fn prune_expired_oauth_sessions(sessions: &mut HashMap<SyncProvider, TrackedOAuthSession>) {
+    let expired: Vec<SyncProvider> = sessions
+        .iter()
+        .filter(|(_, tracked)| tracked.created_at.elapsed() > OAUTH_SESSION_TTL)
+        .map(|(provider, _)| *provider)
+        .collect();
+    for provider in expired {
+        if let Some(removed) = sessions.remove(&provider) {
+            removed.abort_handle.abort();
+        }
+    }
+}
+
+fn is_forbidden_system_path(canonical: &Path) -> bool {
+    let raw_str = canonical.to_string_lossy();
+    let normalized = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+
+    #[cfg(windows)]
+    {
+        let lower = normalized.replace('/', "\\").to_ascii_lowercase();
+        let mut forbidden: Vec<String> = vec![
+            r"c:\windows".to_owned(),
+            r"c:\program files".to_owned(),
+            r"c:\program files (x86)".to_owned(),
+            r"c:\programdata".to_owned(),
+            r"c:\$recycle.bin".to_owned(),
+            r"c:\system volume information".to_owned(),
+        ];
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let clean = sys_root.trim().replace('/', "\\").to_ascii_lowercase();
+            if !clean.is_empty() && !forbidden.contains(&clean) {
+                forbidden.push(clean);
+            }
+        }
+        forbidden
+            .iter()
+            .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}\\")))
+    }
+
+    #[cfg(not(windows))]
+    {
+        const UNIX_FORBIDDEN: &[&str] = &[
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/boot",
+            "/sbin",
+            "/usr/sbin",
+            "/bin",
+            "/usr/bin",
+            "/System",
+            "/Library",
+        ];
+        UNIX_FORBIDDEN
+            .iter()
+            .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
     }
 }
 
@@ -1623,6 +2343,232 @@ fn extract_detail_title(detail: &Value) -> Option<&str> {
         .filter_map(|key| detail.get(key).and_then(Value::as_str))
         .map(str::trim)
         .find(|s| !s.is_empty())
+}
+
+struct ParsedAppBackup {
+    preview: AppBackupPreview,
+    settings: Value,
+    library: Option<LibraryBackupSnapshot>,
+    download_settings: Option<DownloadSettings>,
+}
+
+fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
+    if raw_json.len() > MAX_APP_BACKUP_BYTES {
+        return Err(CoreError::Parse(format!(
+            "backup JSON exceeds maximum size of {MAX_APP_BACKUP_BYTES} bytes"
+        )));
+    }
+    let envelope: Value = serde_json::from_str(raw_json)?;
+    let version = envelope
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| CoreError::Parse("backup envelope missing integer version".to_owned()))?;
+    if !matches!(version, 1 | 2) {
+        return Err(CoreError::Parse(format!(
+            "unsupported backup version: {version}"
+        )));
+    }
+    let exported_at = envelope
+        .get("exportedAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let data = envelope
+        .get("data")
+        .ok_or_else(|| CoreError::Parse("backup envelope missing data payload".to_owned()))?;
+    if !data.is_object() {
+        return Err(CoreError::Parse(
+            "backup data payload must be a JSON object".to_owned(),
+        ));
+    }
+
+    let sha256_verified = match envelope.get("sha256").and_then(Value::as_str) {
+        Some(expected) => {
+            let canonical_bytes = serde_json::to_vec(data)?;
+            if !verify_sha256_hex(&canonical_bytes, expected) {
+                return Err(CoreError::Parse(
+                    "backup SHA-256 checksum mismatch".to_owned(),
+                ));
+            }
+            true
+        }
+        None => {
+            if version == 2 {
+                return Err(CoreError::Parse(
+                    "v2 backup envelope is missing required sha256 checksum".to_owned(),
+                ));
+            }
+            false
+        }
+    };
+
+    let has_structured_keys = data.get("settings").is_some()
+        || data.get("library").is_some()
+        || data.get("download_settings").is_some();
+
+    let settings = if let Some(s) = data.get("settings") {
+        s.clone()
+    } else if version == 1 && !has_structured_keys {
+        data.clone()
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+    let settings_obj = settings.as_object().ok_or_else(|| {
+        CoreError::Parse("backup settings payload must be a JSON object".to_owned())
+    })?;
+    if settings_obj.keys().any(|k| k.trim().is_empty()) {
+        return Err(CoreError::Parse(
+            "backup settings contains an empty key".to_owned(),
+        ));
+    }
+
+    let library: Option<LibraryBackupSnapshot> = match data.get("library") {
+        Some(v) if !v.is_null() => {
+            let snap: LibraryBackupSnapshot = serde_json::from_value(v.clone())?;
+            validate_library_snapshot_preview(&snap)?;
+            Some(snap)
+        }
+        _ => None,
+    };
+
+    let download_settings: Option<DownloadSettings> = match data.get("download_settings") {
+        Some(v) if !v.is_null() => {
+            let ds: DownloadSettings = serde_json::from_value(v.clone())?;
+            if ds.download_dir.contains('\0') {
+                return Err(CoreError::Parse(
+                    "backup download_dir contains invalid null byte".to_owned(),
+                ));
+            }
+            Some(ds)
+        }
+        _ => None,
+    };
+
+    let preview = AppBackupPreview {
+        version,
+        exported_at,
+        sha256_verified,
+        settings_count: settings_obj.len(),
+        library_entries_count: library.as_ref().map_or(0, |l| l.entries.len()),
+        collections_count: library.as_ref().map_or(0, |l| l.collections.len()),
+        has_download_settings: download_settings.is_some(),
+    };
+
+    Ok(ParsedAppBackup {
+        preview,
+        settings,
+        library,
+        download_settings,
+    })
+}
+
+fn validate_library_snapshot_preview(snapshot: &LibraryBackupSnapshot) -> Result<()> {
+    let mut entry_ids = HashSet::with_capacity(snapshot.entries.len());
+    for entry in &snapshot.entries {
+        let id = entry.id.trim();
+        if id.is_empty() || entry.title.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup library entry has empty id or title".to_owned(),
+            ));
+        }
+        if !entry_ids.insert(id) {
+            return Err(CoreError::Parse(format!(
+                "backup library contains duplicate entry id '{id}'"
+            )));
+        }
+        if let Some(rating) = entry.rating {
+            if !(1..=10).contains(&rating) {
+                return Err(CoreError::Parse(format!(
+                    "backup library entry '{id}' has out-of-range rating {rating}"
+                )));
+            }
+        }
+    }
+    let mut col_ids = HashSet::with_capacity(snapshot.collections.len());
+    for col in &snapshot.collections {
+        let id = col.id.trim();
+        if id.is_empty() || col.name.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup library collection has empty id or name".to_owned(),
+            ));
+        }
+        if !col_ids.insert(id) {
+            return Err(CoreError::Parse(format!(
+                "backup library contains duplicate collection id '{id}'"
+            )));
+        }
+        if col.entry_ids.iter().any(|eid| eid.trim().is_empty()) {
+            return Err(CoreError::Parse(format!(
+                "backup library collection '{id}' contains an empty entry_id"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_backup_file_atomic(
+    dir: &Path,
+    prefix: &str,
+    contents: &str,
+    now: DateTime<Utc>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let base = format!("{prefix}{}", now.format("%Y-%m-%dT%H-%M-%S"));
+    let millis = now.timestamp_subsec_millis();
+    let mut target = dir.join(format!("{base}_{millis:03}{BACKUP_EXT}"));
+    if target.exists() {
+        for attempt in 1_u32..1000 {
+            let candidate = dir.join(format!("{base}_{millis:03}_{attempt:03}{BACKUP_EXT}"));
+            if !candidate.exists() {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    let seq = BACKUP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".backup-tmp-{}-{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::from(err));
+    }
+    Ok(target)
+}
+
+fn prune_prefixed_backups(dir: &Path, prefix: &str, keep_count: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            if !e.file_type().ok()?.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(prefix) && name.ends_with(BACKUP_EXT) {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep_count.max(1)) {
+        let _ = std::fs::remove_file(old_path);
+    }
 }
 
 #[cfg(test)]

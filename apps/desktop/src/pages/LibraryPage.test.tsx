@@ -143,7 +143,16 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
   });
 
-  it("lets the user set and update Library status from DetailPage", async () => {
+  it("lets the user set and update Library status from DetailPage while preserving existing fields", async () => {
+    await api.upsertLibraryEntry({
+      id: `tmdb:movie:${DEMO_MOVIES[0].id}`,
+      media_kind: "Movie",
+      tmdb_id: DEMO_MOVIES[0].id,
+      title: DEMO_MOVIES[0].title!,
+      status: "watching",
+      rating: 9,
+      notes: "Rewatching in 4K",
+    });
     const upsertSpy = vi.spyOn(api, "upsertLibraryEntry");
 
     render(
@@ -155,6 +164,9 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     );
 
     const statusSelect = await screen.findByLabelText("Library status");
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("watching");
+    });
     fireEvent.change(statusSelect, { target: { value: "plan_to_watch" } });
 
     await waitFor(() => {
@@ -162,8 +174,53 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
         expect.objectContaining({
           tmdb_id: DEMO_MOVIES[0].id,
           status: "plan_to_watch",
+          rating: 9,
+          notes: "Rewatching in 4K",
         }),
       );
     });
+  });
+
+  it("caps +1 Ep at total_episodes and supports manual OAuth code completion fallback", async () => {
+    await api.upsertLibraryEntry({
+      id: "tmdb:tv:999",
+      media_kind: "Tv",
+      tmdb_id: 999,
+      title: "Short Miniseries",
+      status: "watching",
+      episodes_watched: 3,
+      total_episodes: 3,
+    });
+
+    vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
+      provider: "trakt",
+      authorize_url: "https://oauth.example.invalid/trakt",
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "st",
+    });
+    const completeSpy = vi.spyOn(api, "completeOAuthCode");
+
+    render(<LibraryPage />);
+
+    const miniRow = (await screen.findByText("Short Miniseries")).closest(
+      "[data-library-row]",
+    ) as HTMLElement;
+    expect(within(miniRow).getByRole("button", { name: "+1 Ep" })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Import & Sync" }));
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    fireEvent.change(within(traktCard).getByLabelText("Client ID"), {
+      target: { value: "trakt-client" },
+    });
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Connect PKCE" }));
+
+    const codeInput = await within(traktCard).findByLabelText(/manual OAuth code/i);
+    fireEvent.change(codeInput, { target: { value: "auth_code_123" } });
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Complete" }));
+
+    await waitFor(() => {
+      expect(completeSpy).toHaveBeenCalledWith("trakt", "auth_code_123");
+    });
+    expect(await within(traktCard).findByRole("button", { name: "Sync Now" })).toBeInTheDocument();
   });
 });

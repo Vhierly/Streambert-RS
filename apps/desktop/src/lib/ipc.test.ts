@@ -323,4 +323,84 @@ describe("IPC layer and Demo Mode bridge", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("supports in-app Demo Preview inside Tauri runtime and exits Demo Preview when saving a real token", async () => {
+    vi.resetModules();
+    const invokeMock = vi.fn().mockResolvedValue({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.2.0",
+    });
+    vi.doMock("@tauri-apps/api/core", () => ({
+      invoke: invokeMock,
+    }));
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const tauriIpc = await import("./ipc");
+    expect(tauriIpc.isTauriRuntime()).toBe(true);
+    expect(tauriIpc.isDemoMode()).toBe(false);
+
+    tauriIpc.setDemoPreview(true);
+    expect(tauriIpc.isDemoMode()).toBe(true);
+    const demoHome = await tauriIpc.api.fetchHomeTrending();
+    expect(demoHome.hero).not.toBeNull();
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    const bootAfterSave = await tauriIpc.api.setTmdbToken("real_tmdb_token_abc");
+    expect(bootAfterSave.has_tmdb_token).toBe(true);
+    expect(tauriIpc.isDemoMode()).toBe(false);
+    expect(invokeMock).toHaveBeenCalledWith("set_tmdb_token", { token: "real_tmdb_token_abc" });
+
+    vi.doUnmock("@tauri-apps/api/core");
+  });
+
+  it("plays seeded completed demo downloads in Demo Mode via registerLocalMedia", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+    const snap = await api.getDownloadsSnapshot();
+    const completed = snap.jobs.find((j) => j.status === "completed");
+    expect(completed).toBeDefined();
+
+    const registered = await api.registerLocalMedia(completed!.output_path);
+    expect(registered.url).toMatch(/^https:\/\//);
+
+    await expect(api.registerLocalMedia("D:\\unknown\\movie.mkv")).rejects.toThrow(/file picker/i);
+  });
+
+  it("invokes Backup & Restore Tauri commands with expected argument names when __TAURI_INTERNALS__ is present", async () => {
+    vi.resetModules();
+    const invokeMock = vi.fn().mockResolvedValue({});
+    vi.doMock("@tauri-apps/api/core", () => ({
+      invoke: invokeMock,
+    }));
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const tauriIpc = await import("./ipc");
+
+    await tauriIpc.api.exportAppBackup();
+    expect(invokeMock).toHaveBeenCalledWith("export_app_backup", {});
+
+    await tauriIpc.api.previewAppBackup('{"version":1}');
+    expect(invokeMock).toHaveBeenCalledWith("preview_app_backup", {
+      backupJson: '{"version":1}',
+    });
+
+    await tauriIpc.api.restoreAppBackup('{"version":1}', true);
+    expect(invokeMock).toHaveBeenCalledWith("restore_app_backup", {
+      backupJson: '{"version":1}',
+      replaceExisting: true,
+    });
+
+    await tauriIpc.api.listLocalBackups();
+    expect(invokeMock).toHaveBeenCalledWith("list_local_backups", {});
+
+    await tauriIpc.api.restoreLocalBackup("backup.json", false);
+    expect(invokeMock).toHaveBeenCalledWith("restore_local_backup", {
+      fileName: "backup.json",
+      replaceExisting: false,
+    });
+
+    vi.doUnmock("@tauri-apps/api/core");
+  });
 });

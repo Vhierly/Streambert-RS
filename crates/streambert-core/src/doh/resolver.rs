@@ -1,22 +1,31 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::broadcast;
 use url::Url;
 
-use crate::doh::wire::{decode_response, encode_query, DnsAnswer, RecordType};
+use crate::doh::wire::{decode_response_for_id, encode_query, DnsAnswer, RecordType};
 use crate::doh::DohSettings;
 use crate::error::{CoreError, Result};
+use crate::url_guard::{
+    is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, validate_http_url,
+    validate_resolved_ips, UrlPolicy,
+};
 
 /// Default endpoint used to verify connectivity through the configured HTTP client.
 pub const DEFAULT_PROBE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
 
 const MIN_CACHE_TTL_SECS: u64 = 30;
 const MAX_CACHE_TTL_SECS: u64 = 300;
+const MAX_DNS_CACHE_ENTRIES: usize = 512;
+const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
 const DNS_MESSAGE_MIME: &str = "application/dns-message";
+
+type InFlightMap = HashMap<String, broadcast::Sender<std::result::Result<Vec<IpAddr>, String>>>;
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
@@ -30,42 +39,50 @@ pub struct DohResolver {
     endpoint: Url,
     http: reqwest::Client,
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
     next_id: Arc<AtomicU16>,
+    policy: UrlPolicy,
 }
 
 impl DohResolver {
     /// Creates a new DoH resolver targeting `endpoint` with the given per-query `timeout`.
+    /// Permits loopback endpoints/answers for offline tests; production builders use [`Self::new_with_policy`].
     pub fn new(endpoint: Url, timeout: Duration) -> Result<Self> {
-        if endpoint.scheme() != "http" && endpoint.scheme() != "https" {
-            return Err(CoreError::InvalidConfig(
-                "DoH endpoint URL must use http:// or https://".to_owned(),
-            ));
-        }
-        if endpoint.host_str().is_none() {
-            return Err(CoreError::InvalidConfig(
-                "DoH endpoint URL must include a host".to_owned(),
-            ));
-        }
+        Self::new_with_policy(endpoint, timeout, UrlPolicy::AllowLoopbackForTests)
+    }
+
+    /// Creates a new DoH resolver enforcing the specified [`UrlPolicy`].
+    pub fn new_with_policy(endpoint: Url, timeout: Duration, policy: UrlPolicy) -> Result<Self> {
+        let validated =
+            validate_http_url(endpoint.as_str(), policy == UrlPolicy::PublicOnly, policy)?;
 
         // Internal client uses system/IP-literal transport without a recursive custom resolver.
         let http = reqwest::Client::builder()
             .use_rustls_tls()
+            .redirect(safe_redirect_policy(policy, 3))
             .timeout(timeout)
             .build()
             .map_err(|e| CoreError::Network(format!("failed to build DoH HTTP client: {e}")))?;
 
         Ok(Self {
-            endpoint,
+            endpoint: validated,
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU16::new(1)),
+            policy,
         })
     }
 
-    /// Resolves `host` to unique IPv4/IPv6 addresses, using an in-memory TTL cache.
+    /// Resolves `host` to unique IPv4/IPv6 addresses, using an in-memory TTL cache and singleflight dedup.
     pub async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>> {
         let trimmed = host.trim();
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if !self.policy.allows_loopback() && is_forbidden_ip(ip, false) {
+                return Err(CoreError::Dns(format!(
+                    "IP address '{ip}' is not permitted by URL policy"
+                )));
+            }
             return Ok(vec![ip]);
         }
 
@@ -74,9 +91,65 @@ impl DohResolver {
             return Ok(cached);
         }
 
+        enum Role {
+            Leader(broadcast::Sender<std::result::Result<Vec<IpAddr>, String>>),
+            Follower(broadcast::Receiver<std::result::Result<Vec<IpAddr>, String>>),
+        }
+
+        struct InFlightGuard {
+            in_flight: Arc<Mutex<InFlightMap>>,
+            key: String,
+        }
+
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.in_flight.lock() {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+
+        let role = {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.get(&key) {
+                Role::Follower(tx.subscribe())
+            } else {
+                let (tx, _rx) = broadcast::channel(1);
+                guard.insert(key.clone(), tx.clone());
+                Role::Leader(tx)
+            }
+        };
+
+        let tx = match role {
+            Role::Follower(mut rx) => match rx.recv().await {
+                Ok(Ok(ips)) => return Ok(ips),
+                Ok(Err(msg)) => return Err(CoreError::Dns(msg)),
+                Err(_) => {
+                    if let Some(cached) = self.get_cached(&key) {
+                        return Ok(cached);
+                    }
+                    return Err(CoreError::Dns(format!(
+                        "DoH resolution cancelled for {key}"
+                    )));
+                }
+            },
+            Role::Leader(tx) => tx,
+        };
+
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            key: key.clone(),
+        };
+        let res = self.resolve_uncached(&key).await;
+        drop(in_flight_guard);
+        let _ = tx.send(res.as_ref().cloned().map_err(|e| e.to_string()));
+        res
+    }
+
+    async fn resolve_uncached(&self, key: &str) -> Result<Vec<IpAddr>> {
         let (a_res, aaaa_res) = tokio::join!(
-            self.query_record(&key, RecordType::A),
-            self.query_record(&key, RecordType::Aaaa)
+            self.query_record(key, RecordType::A),
+            self.query_record(key, RecordType::Aaaa)
         );
 
         let mut ips = Vec::new();
@@ -99,9 +172,11 @@ impl DohResolver {
                 .unwrap_or_else(|| CoreError::Dns(format!("no DNS records found for {key}"))));
         }
 
+        validate_resolved_ips(&ips, self.policy)?;
+
         let ttl_secs = u64::from(min_ttl.unwrap_or(MIN_CACHE_TTL_SECS as u32))
             .clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
-        self.insert_cache(key, ips.clone(), Duration::from_secs(ttl_secs));
+        self.insert_cache(key.to_owned(), ips.clone(), Duration::from_secs(ttl_secs));
 
         Ok(ips)
     }
@@ -118,11 +193,24 @@ impl DohResolver {
 
     fn insert_cache(&self, key: String, ips: Vec<IpAddr>, ttl: Duration) {
         if let Ok(mut guard) = self.cache.write() {
+            let now = Instant::now();
+            guard.retain(|_, entry| entry.expires_at > now);
+            while guard.len() >= MAX_DNS_CACHE_ENTRIES && !guard.contains_key(&key) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
             guard.insert(
                 key,
                 CacheEntry {
                     ips,
-                    expires_at: Instant::now() + ttl,
+                    expires_at: now + ttl,
                 },
             );
         }
@@ -149,12 +237,11 @@ impl DohResolver {
             )));
         }
 
-        let body = response
-            .bytes()
+        let body = read_bounded_bytes(response, MAX_DNS_RESPONSE_BYTES)
             .await
             .map_err(|e| CoreError::Dns(format!("failed reading DoH response body: {e}")))?;
 
-        decode_response(&body)
+        decode_response_for_id(&body, id)
     }
 }
 
@@ -182,12 +269,25 @@ impl Resolve for DohResolver {
     }
 }
 
-/// Builds a `reqwest::Client` using `rustls-tls` and attaching [`DohResolver`] when enabled.
+/// Builds a `reqwest::Client` using `rustls-tls`, attaching [`DohResolver`] when enabled
+/// and enforcing [`UrlPolicy::PublicOnly`].
 pub fn build_http_client(settings: &DohSettings, timeout: Duration) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().use_rustls_tls().timeout(timeout);
+    build_http_client_with_policy(settings, timeout, UrlPolicy::PublicOnly)
+}
+
+/// Builds a `reqwest::Client` using `rustls-tls` with an explicit [`UrlPolicy`].
+pub fn build_http_client_with_policy(
+    settings: &DohSettings,
+    timeout: Duration,
+    policy: UrlPolicy,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(safe_redirect_policy(policy, 10))
+        .timeout(timeout);
 
     if let Some(endpoint) = settings.resolve_endpoint()? {
-        let resolver = Arc::new(DohResolver::new(endpoint, timeout)?);
+        let resolver = Arc::new(DohResolver::new_with_policy(endpoint, timeout, policy)?);
         builder = builder.dns_resolver(resolver);
     }
 

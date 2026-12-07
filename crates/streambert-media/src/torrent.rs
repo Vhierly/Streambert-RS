@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
@@ -10,6 +10,7 @@ use librqbit::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use url::{form_urlencoded, Url};
+use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
@@ -18,10 +19,14 @@ use crate::ffmpeg::{
 use crate::server::{mime_for_media_path, LocalMediaServer};
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+const STALE_SESSION_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts"];
 
 /// Reliable public fallback trackers appended when a magnet URI lacks trackers.
+/// Encrypted `https://` trackers are listed first, followed by `udp://` fallbacks.
 pub const DEFAULT_PUBLIC_TRACKERS: &[&str] = &[
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker.gbitt.info:443/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
@@ -29,10 +34,34 @@ pub const DEFAULT_PUBLIC_TRACKERS: &[&str] = &[
     "udp://open.demonii.com:1337/announce",
     "udp://open.tracker.cl:1337/announce",
     "udp://tracker.openbittorrent.com:6969/announce",
-    "http://tracker.opentrackr.org:1337/announce",
-    "https://tracker.tamersunion.org:443/announce",
-    "https://tracker.gbitt.info:443/announce",
 ];
+
+/// Transparent privacy notice explaining that BitTorrent traffic bypasses Rust HTTP DoH.
+pub const P2P_DOH_PRIVACY_NOTE: &str = "BitTorrent P2P peer connections, DHT lookups, and UDP/tracker announces cannot be routed through Rust HTTP DNS-over-HTTPS (DoH) and expose your public IP address to the swarm.";
+
+/// Returns the user-facing privacy notice describing P2P DoH scope limitations.
+pub fn p2p_privacy_notice() -> &'static str {
+    P2P_DOH_PRIVACY_NOTE
+}
+
+/// Builds privacy-hardened `librqbit` [`SessionOptions`] without sacrificing tracker/DHT connectivity.
+///
+/// Disables inbound listening/UPnP (`listen: None`), disables LAN multicast Local Service Discovery
+/// (`disable_local_service_discovery: true`), disables persistent session/DHT state, and caps peers.
+pub fn default_p2p_session_options() -> SessionOptions {
+    SessionOptions {
+        dht: Some(DhtSessionConfig {
+            persistence: None,
+            ..Default::default()
+        }),
+        persistence: None,
+        fastresume: false,
+        listen: None,
+        disable_local_service_discovery: true,
+        peer_limit: Some(64),
+        ..Default::default()
+    }
+}
 
 /// Returned metadata when a magnet stream has resolved and is ready to play over loopback HTTP.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -80,7 +109,15 @@ struct ActiveMagnetEntry {
 /// Manages a lazy `librqbit` BitTorrent session and exposes video files over [`LocalMediaServer`].
 pub struct MagnetStreamer {
     session: OnceCell<Arc<Session>>,
+    session_dir: PathBuf,
+    start_lock: tokio::sync::Mutex<()>,
     active: Mutex<HashMap<String, ActiveMagnetEntry>>,
+}
+
+impl Drop for MagnetStreamer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.session_dir);
+    }
 }
 
 impl Default for MagnetStreamer {
@@ -92,8 +129,12 @@ impl Default for MagnetStreamer {
 impl MagnetStreamer {
     /// Creates an idle [`MagnetStreamer`] whose `librqbit` session initializes on first P2P play.
     pub fn new() -> Self {
+        let root = std::env::temp_dir().join("streambert-rs-p2p");
+        let session_dir = root.join(format!("session-{}", Uuid::new_v4().simple()));
         Self {
             session: OnceCell::new(),
+            session_dir,
+            start_lock: tokio::sync::Mutex::new(()),
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -101,19 +142,12 @@ impl MagnetStreamer {
     async fn ensure_session(&self) -> Result<&Arc<Session>> {
         self.session
             .get_or_try_init(|| async {
-                let cache_dir = std::env::temp_dir().join("streambert-rs-p2p");
-                let _ = std::fs::create_dir_all(&cache_dir);
-                let opts = SessionOptions {
-                    dht: Some(DhtSessionConfig {
-                        persistence: None,
-                        ..Default::default()
-                    }),
-                    persistence: None,
-                    fastresume: false,
-                    listen: None,
-                    ..Default::default()
-                };
-                Session::new_with_opts(cache_dir, opts)
+                let root = std::env::temp_dir().join("streambert-rs-p2p");
+                let _ = std::fs::create_dir_all(&root);
+                cleanup_stale_p2p_dirs(&root, &self.session_dir);
+                std::fs::create_dir_all(&self.session_dir)?;
+                let opts = default_p2p_session_options();
+                Session::new_with_opts(self.session_dir.clone(), opts)
                     .await
                     .map_err(|err| MediaError::Network(err.to_string()))
             })
@@ -128,7 +162,8 @@ impl MagnetStreamer {
         server: &LocalMediaServer,
     ) -> Result<MagnetStreamInfo> {
         let enriched = enrich_magnet_uri(magnet_uri)?;
-        self.stop_all(Some(server)).await;
+        let _op_guard = self.start_lock.lock().await;
+        self.stop_all_locked(Some(server)).await;
 
         let session = Arc::clone(self.ensure_session().await?);
         let add_resp = session
@@ -189,7 +224,12 @@ impl MagnetStreamer {
 
         let mut only = HashSet::new();
         only.insert(file_id);
-        let _ = session.update_only_files(&handle, &only).await;
+        if let Err(err) = session.update_only_files(&handle, &only).await {
+            let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+            return Err(MediaError::Network(format!(
+                "Failed to isolate selected torrent video file: {err}"
+            )));
+        }
 
         let mime_type = mime_for_media_path(Path::new(&file_name))
             .unwrap_or("video/x-matroska")
@@ -277,6 +317,7 @@ impl MagnetStreamer {
 
     /// Stops an active magnet stream, unregisters its HTTP token, and removes temporary P2P data.
     pub async fn stop_stream(&self, token: &str, server: Option<&LocalMediaServer>) -> Result<()> {
+        let _op_guard = self.start_lock.lock().await;
         if let Some(srv) = server {
             srv.unregister_torrent_stream(token);
         }
@@ -298,6 +339,21 @@ impl MagnetStreamer {
 
     /// Stops all currently tracked magnet streams to reclaim disk space and bandwidth.
     pub async fn stop_all(&self, server: Option<&LocalMediaServer>) {
+        let _op_guard = self.start_lock.lock().await;
+        self.stop_all_locked(server).await;
+    }
+
+    /// Stops all active magnet streams, halts the `librqbit` session, and removes temp P2P storage.
+    pub async fn shutdown(&self) {
+        let _op_guard = self.start_lock.lock().await;
+        self.stop_all_locked(None).await;
+        if let Some(session) = self.session.get() {
+            session.stop().await;
+        }
+        let _ = std::fs::remove_dir_all(&self.session_dir);
+    }
+
+    async fn stop_all_locked(&self, server: Option<&LocalMediaServer>) {
         let entries: Vec<(String, ActiveMagnetEntry)> = {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             guard.drain().collect()
@@ -310,6 +366,38 @@ impl MagnetStreamer {
                 let _ = session
                     .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
                     .await;
+            }
+        }
+    }
+}
+
+fn cleanup_stale_p2p_dirs(root: &Path, current_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_dir {
+            continue;
+        }
+        let is_session_dir = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("session-"));
+        if !is_session_dir {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if now.duration_since(modified).unwrap_or_default() >= STALE_SESSION_AGE {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
             }
         }
     }
@@ -335,7 +423,13 @@ fn read_stats_snapshot(
         .file_progress
         .get(file_id)
         .copied()
-        .unwrap_or(stats.progress_bytes);
+        .unwrap_or_else(|| {
+            if file_len > 0 {
+                stats.progress_bytes.min(file_len)
+            } else {
+                stats.progress_bytes
+            }
+        });
     let pct = if file_len > 0 {
         ((downloaded as f64 / file_len as f64) * 100.0).min(100.0)
     } else {
@@ -371,7 +465,11 @@ pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
         ));
     }
 
-    let mut out = trimmed.to_owned();
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((b, f)) => (b.trim_end_matches('&'), Some(f)),
+        None => (trimmed.trim_end_matches('&'), None),
+    };
+    let mut out = base.to_owned();
     for tracker in DEFAULT_PUBLIC_TRACKERS {
         if existing_trackers.contains(*tracker) {
             continue;
@@ -379,6 +477,10 @@ pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
         let encoded: String = form_urlencoded::byte_serialize(tracker.as_bytes()).collect();
         out.push_str("&tr=");
         out.push_str(&encoded);
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
     }
 
     Ok(out)

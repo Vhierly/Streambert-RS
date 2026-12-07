@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{DownloadError, Result};
 
@@ -25,6 +25,13 @@ pub fn calculate_dir_usage(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Async-safe wrapper around [`calculate_dir_usage`] that offloads directory traversal.
+pub async fn calculate_dir_usage_async(dir: PathBuf) -> u64 {
+    tokio::task::spawn_blocking(move || calculate_dir_usage(&dir))
+        .await
+        .unwrap_or(0)
 }
 
 /// Checks whether adding `additional_bytes` stays within `quota_bytes`.

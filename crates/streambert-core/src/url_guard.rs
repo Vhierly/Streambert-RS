@@ -1,0 +1,269 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use reqwest::redirect::Policy;
+
+use crate::error::{CoreError, Result};
+
+/// Policy controlling whether loopback addresses (`127.0.0.0/8`, `::1`, `localhost`) are permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlPolicy {
+    PublicOnly,
+    AllowLoopbackForTests,
+}
+
+impl UrlPolicy {
+    /// Returns `true` when loopback targets are allowed (for offline wiremock tests).
+    pub fn allows_loopback(self) -> bool {
+        matches!(self, Self::AllowLoopbackForTests)
+    }
+}
+
+/// Validates an HTTP or HTTPS URL against SSRF and syntax rules for the given [`UrlPolicy`].
+pub fn validate_http_url(
+    raw: &str,
+    require_https: bool,
+    policy: UrlPolicy,
+) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig("URL must not be empty".to_owned()));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(CoreError::InvalidConfig(
+            "URL must not contain control characters".to_owned(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid URL: {err}")))?;
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" if !require_https => {}
+        "http" => {
+            return Err(CoreError::InvalidConfig("URL must use https://".to_owned()));
+        }
+        other => {
+            return Err(CoreError::InvalidConfig(format!(
+                "unsupported URL scheme '{other}'"
+            )));
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidConfig(
+            "URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+
+    let allow_loopback = policy.allows_loopback();
+    match parsed.host() {
+        None => {
+            return Err(CoreError::InvalidConfig(
+                "URL must include a valid host".to_owned(),
+            ));
+        }
+        Some(url::Host::Ipv4(v4)) => {
+            if is_forbidden_ip(IpAddr::V4(v4), allow_loopback) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "URL target IP '{v4}' is not permitted"
+                )));
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if is_forbidden_ip(IpAddr::V6(v6), allow_loopback) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "URL target IP '{v6}' is not permitted"
+                )));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "URL host must not be empty".to_owned(),
+                ));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                if is_forbidden_ip(ip, allow_loopback) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "URL target IP '{ip}' is not permitted"
+                    )));
+                }
+            } else if !allow_loopback && is_forbidden_hostname(&normalized) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "URL host '{normalized}' is not permitted"
+                )));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn is_forbidden_hostname(normalized_host: &str) -> bool {
+    normalized_host == "localhost"
+        || normalized_host.ends_with(".localhost")
+        || normalized_host.ends_with(".local")
+        || normalized_host.ends_with(".internal")
+        || normalized_host.ends_with(".localdomain")
+        || normalized_host == "home.arpa"
+        || normalized_host.ends_with(".home.arpa")
+}
+
+/// Returns `true` when `ip` is in a non-public / reserved range (optionally permitting loopback).
+pub fn is_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4, allow_loopback),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6, allow_loopback),
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    let octets = v4.octets();
+    if v4.is_loopback() {
+        return !allow_loopback;
+    }
+    // 0.0.0.0/8 ("this network" / unspecified)
+    if octets[0] == 0 {
+        return true;
+    }
+    if v4.is_private() || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() {
+        return true;
+    }
+    // 100.64.0.0/10 (CGNAT / Shared Address Space, RFC 6598)
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+        return true;
+    }
+    // 192.0.0.0/24 (IETF Protocol Assignments)
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return true;
+    }
+    // 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
+    if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+    {
+        return true;
+    }
+    // 198.18.0.0/15 (Benchmarking)
+    if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+        return true;
+    }
+    // 240.0.0.0/4 (Reserved for future use)
+    if octets[0] >= 240 {
+        return true;
+    }
+    false
+}
+
+fn is_forbidden_ipv6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped, allow_loopback);
+    }
+
+    let segs = v6.segments();
+    // Deprecated IPv4-compatible IPv6 (::w.x.y.z) excluding :: and ::1
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
+        let compat = Ipv4Addr::from(u32::from(segs[6]) << 16 | u32::from(segs[7]));
+        return is_forbidden_ipv4(compat, allow_loopback);
+    }
+
+    if v6.is_loopback() {
+        return !allow_loopback;
+    }
+    if v6.is_unspecified()
+        || v6.is_multicast()
+        || v6.is_unique_local()
+        || v6.is_unicast_link_local()
+    {
+        return true;
+    }
+    // Deprecated site-local fec0::/10
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    // Documentation prefix 2001:db8::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return true;
+    }
+    // Discard-only 100::/64
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+    false
+}
+
+/// Validates a set of DNS-resolved IP addresses against [`UrlPolicy`].
+pub fn validate_resolved_ips(ips: &[IpAddr], policy: UrlPolicy) -> Result<()> {
+    let allow_loopback = policy.allows_loopback();
+    if let Some(bad) = ips
+        .iter()
+        .copied()
+        .find(|ip| is_forbidden_ip(*ip, allow_loopback))
+    {
+        return Err(CoreError::Dns(format!(
+            "resolved IP '{bad}' is not permitted by URL policy"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a `reqwest` redirect policy that caps hop count and validates every redirect target.
+pub fn safe_redirect_policy(policy: UrlPolicy, max_hops: usize) -> Policy {
+    Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            return attempt.error(std::io::Error::other("too many HTTP redirects"));
+        }
+        if let Err(err) = validate_http_url(attempt.url().as_str(), false, policy) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                err.to_string(),
+            ));
+        }
+        attempt.follow()
+    })
+}
+
+/// Reads a `reqwest::Response` body up to `max_bytes`, failing fast if exceeded.
+pub async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(CoreError::Parse(format!(
+                "response body size ({len} bytes) exceeds limit of {max_bytes} bytes"
+            )));
+        }
+    }
+
+    let initial_cap = response
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| CoreError::Network(err.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Parse(format!(
+                "response body exceeded limit of {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Reads a UTF-8 `reqwest::Response` body up to `max_bytes`.
+pub async fn read_bounded_text(response: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let bytes = read_bounded_bytes(response, max_bytes).await?;
+    String::from_utf8(bytes)
+        .map_err(|err| CoreError::Parse(format!("response body is not valid UTF-8: {err}")))
+}

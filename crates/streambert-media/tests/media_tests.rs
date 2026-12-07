@@ -1,11 +1,17 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
-use streambert_media::external::{build_launch_args, ExternalPlayerKind};
+use streambert_core::url_guard::UrlPolicy;
+use streambert_media::external::{
+    build_launch_args, build_launch_args_with_allowed_origin, ExternalPlayerKind,
+};
 use streambert_media::ffmpeg::{
-    filename_suggests_audio_remux, filename_suggests_hevc, parse_ffmpeg_probe_output,
+    ensure_ffmpeg_from_url, filename_suggests_audio_remux, filename_suggests_hevc,
+    parse_ffmpeg_probe_output,
 };
 use streambert_media::progress::{
     clear_watch_progress, get_watch_progress, list_watch_progress, progress_key,
@@ -15,12 +21,15 @@ use streambert_media::server::LocalMediaServer;
 use streambert_media::skip::{SkipClient, SkipKind};
 use streambert_media::stremio::{
     build_magnet_uri, build_stream_url, detect_stream_quality, load_addons, normalize_addon_url,
-    remove_addon, toggle_addon, upsert_addon, StremioClient,
+    remove_addon, toggle_addon, upsert_addon, StremioAddon, StremioClient,
 };
 use streambert_media::subtitles::{
     parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt, SubtitleSearchClient,
 };
-use streambert_media::torrent::{enrich_magnet_uri, select_video_file};
+use streambert_media::torrent::{
+    default_p2p_session_options, enrich_magnet_uri, p2p_privacy_notice, select_video_file,
+    DEFAULT_PUBLIC_TRACKERS,
+};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -109,7 +118,8 @@ async fn test_stremio_addon_manifest_streams_and_persistence() {
     assert_eq!(detect_stream_quality("Movie 2160p WEB-DL"), "4K");
     assert!(build_stream_url(&base_url, MediaKind::Movie, "bad-id", None, None).is_err());
 
-    let client = StremioClient::new(reqwest::Client::new());
+    let client =
+        StremioClient::with_url_policy(reqwest::Client::new(), UrlPolicy::AllowLoopbackForTests);
     let addon = client
         .fetch_manifest(&format!("{}/addon", server.uri()))
         .await
@@ -298,9 +308,9 @@ async fn test_local_media_server_range_requests_subtitles_and_404() {
 
     // Ensure HEAD returns headers cleanly with empty body
     let addr = server.base_url().replace("http://", "");
-    let mut raw = TcpStream::connect(addr).await.unwrap();
+    let mut raw = TcpStream::connect(&addr).await.unwrap();
     let head_req = format!(
-        "HEAD /media/{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        "HEAD /media/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
         media.token
     );
     raw.write_all(head_req.as_bytes()).await.unwrap();
@@ -327,6 +337,7 @@ fn test_external_player_args_sanitization_and_watch_progress() {
             "--start=125",
             "--force-media-title=FrierenInjected",
             "--referrer=https://cdn.example.invalid/",
+            "--",
             "https://cdn.example.invalid/stream.m3u8",
         ]
     );
@@ -572,4 +583,635 @@ fn test_filename_heuristics_and_dv_hevc_copy_remux() {
     assert!(!probe.needs_video_transcode);
     assert!(probe.needs_audio_remux);
     assert_eq!(probe.audio_tracks.len(), 2);
+}
+
+#[tokio::test]
+async fn test_media_server_host_cors_ranges_m3u8_block_and_shutdown() {
+    let dir = tempdir().unwrap();
+    let m3u8_path = dir.path().join("evil.m3u8");
+    std::fs::write(&m3u8_path, "#EXTM3U\n").unwrap();
+
+    let video_path = dir.path().join("clip.mp4");
+    std::fs::write(&video_path, b"0123456789ABCDEF").unwrap();
+
+    let empty_path = dir.path().join("empty.mp4");
+    std::fs::write(&empty_path, b"").unwrap();
+
+    let server = LocalMediaServer::start().await.unwrap();
+    assert!(server.register_media_file(&m3u8_path).is_err());
+
+    let media = server.register_media_file(&video_path).unwrap();
+    let empty_media = server.register_media_file(&empty_path).unwrap();
+    let client = reqwest::Client::new();
+
+    // Reject spoofed Host header (DNS rebinding guard)
+    let addr = server.base_url().replace("http://", "");
+    let mut raw = TcpStream::connect(&addr).await.unwrap();
+    raw.write_all(
+        format!(
+            "GET /media/{} HTTP/1.1\r\nHost: evil.attacker\r\n\r\n",
+            media.token
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    raw.read_to_end(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Allow listed Tauri origin and expose range headers
+    let cors_ok = client
+        .get(&media.url)
+        .header("Origin", "http://tauri.localhost")
+        .header("Range", "Bytes=10-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cors_ok.status().as_u16(), 206);
+    assert_eq!(
+        cors_ok
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "http://tauri.localhost"
+    );
+    assert!(cors_ok
+        .headers()
+        .get("access-control-expose-headers")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("Content-Range"));
+    assert_eq!(cors_ok.text().await.unwrap(), "ABCDEF");
+
+    // Reject untrusted Origin
+    let cors_bad = client
+        .get(&media.url)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cors_bad.status().as_u16(), 403);
+
+    // Multi-range returns multipart/byteranges
+    let multi = client
+        .get(&media.url)
+        .header("Range", "bytes=0-2, 10-12")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi.status().as_u16(), 206);
+    let ctype = multi
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(ctype.starts_with("multipart/byteranges; boundary="));
+    let multi_body = multi.text().await.unwrap();
+    assert!(multi_body.contains("012"));
+    assert!(multi_body.contains("ABC"));
+
+    // Zero-length file with Range header returns 416
+    let empty_range = client
+        .get(&empty_media.url)
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_range.status().as_u16(), 416);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ensure_ffmpeg_sha256_verification_and_cover_art_probe() {
+    let probe = parse_ffmpeg_probe_output(
+        r#"
+  Stream #0:0(eng): Video: h264 (High), yuv420p, 1920x1080
+  Stream #0:1: Video: mjpeg, yuvj444p, 600x900 (attached pic)
+  Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo, fltp
+"#,
+    );
+    assert_eq!(probe.video_codec, "h264");
+    assert!(!probe.needs_video_transcode);
+
+    let server = MockServer::start().await;
+    let mut payload = b"MZ".to_vec();
+    payload.extend_from_slice(b"test-ffmpeg-binary-payload");
+    let expected_sha = Sha256::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    Mock::given(method("GET"))
+        .and(path("/ffmpeg-good"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let dir = tempdir().unwrap();
+    let http = reqwest::Client::new();
+
+    // Bad hash fails and cleans temp files
+    let bad = ensure_ffmpeg_from_url(
+        &http,
+        dir.path(),
+        &format!("{}/ffmpeg-good", server.uri()),
+        &"0".repeat(64),
+    )
+    .await;
+    assert!(bad.is_err());
+    let bin_dir = dir.path().join("bin");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+
+    // Valid SHA-256 succeeds
+    let installed = ensure_ffmpeg_from_url(
+        &http,
+        dir.path(),
+        &format!("{}/ffmpeg-good", server.uri()),
+        &expected_sha,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_media_server_remux_returns_500_when_ffmpeg_fails() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("sample.mkv");
+    std::fs::write(&video_path, b"not-real-mkv").unwrap();
+
+    // Point ffmpeg_bin to a non-executable or non-existent path so spawn fails cleanly
+    let fake_ffmpeg = dir.path().join("missing-ffmpeg");
+    let server = LocalMediaServer::start().await.unwrap();
+    server.set_ffmpeg_bin(fake_ffmpeg);
+    let media = server.register_media_file(&video_path).unwrap();
+
+    let resp = reqwest::Client::new()
+        .get(media.remux_url.as_ref().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 500);
+}
+
+#[tokio::test]
+async fn test_stremio_base32_headers_skip_nan_subtitles_and_progress_season_zero() {
+    // Base32 infoHash accepted; arbitrary tracker schemes dropped
+    let b32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let magnet = build_magnet_uri(
+        b32,
+        "Demo",
+        &[
+            "tracker:udp://tracker.example:80/announce".to_owned(),
+            "tracker:file:///etc/passwd".to_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(magnet.contains(b32));
+    assert!(magnet.contains("tracker.example"));
+    assert!(!magnet.contains("passwd"));
+
+    // Fragment preserved when enriching magnet URI
+    let enriched = enrich_magnet_uri(&format!("magnet:?xt=urn:btih:{b32}#frag")).unwrap();
+    assert!(enriched.ends_with("#frag"));
+
+    // Season 0 preserved in stream URL and watch progress key
+    let stream_url = build_stream_url(
+        "https://addon.example",
+        MediaKind::Tv,
+        "tt1234567",
+        Some(0),
+        Some(1),
+    )
+    .unwrap();
+    assert!(stream_url.contains("tt1234567%3A0%3A1.json"));
+    assert_eq!(
+        progress_key(MediaKind::Tv, 99, Some(0), Some(1)),
+        "tv:99:s0e1"
+    );
+
+    // Watch progress truncation keeps newest entries by updated_at
+    let storage = Storage::open_in_memory().unwrap();
+    for i in 1..=205_i64 {
+        save_watch_progress(
+            &storage,
+            WatchProgress {
+                key: format!("movie:{i}"),
+                media_kind: MediaKind::Movie,
+                tmdb_id: i as u64,
+                season: None,
+                episode: None,
+                position_secs: 10.0,
+                duration_secs: 100.0,
+                updated_at: i,
+                title: format!("Movie {i}"),
+                poster_path: None,
+                backdrop_path: None,
+                episode_name: None,
+            },
+        )
+        .unwrap();
+    }
+    // Saving an older timestamp must not evict entry 205
+    save_watch_progress(
+        &storage,
+        WatchProgress {
+            key: "movie:old".to_owned(),
+            media_kind: MediaKind::Movie,
+            tmdb_id: 9999,
+            season: None,
+            episode: None,
+            position_secs: 5.0,
+            duration_secs: 100.0,
+            updated_at: 1,
+            title: "Old".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            episode_name: None,
+        },
+    )
+    .unwrap();
+    let list = list_watch_progress(&storage).unwrap();
+    assert_eq!(list.len(), 200);
+    assert_eq!(list[0].key, "movie:205");
+    assert!(list.iter().all(|e| e.key != "movie:old"));
+
+    // Subtitle edge cases: whitespace separator, single-digit hour padding, math < >, ASS {\p1}, NaN shift
+    let srt =
+        "1\n0:00:01,500 --> 0:00:03,000\n<i>3 < 5</i>\n \n2\n00:00:04,000 --> 00:00:06,000\nNext\n";
+    let vtt = srt_to_vtt(srt);
+    assert!(vtt.contains("00:00:01.500 --> 00:00:03.000"));
+    assert!(vtt.contains("3 < 5"));
+    assert!(vtt.contains("Next"));
+    assert_eq!(shift_vtt_timestamps(&vtt, f64::NAN), vtt);
+
+    let ass_draw = "[Script Info]\n[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:01.00,0:00:02.00,{\\p1}m 0 0 l 100 100{\\p0}Clean\n";
+    let ass_vtt = srt_to_vtt(ass_draw);
+    assert!(ass_vtt.contains("Clean"));
+    assert!(!ass_vtt.contains("m 0 0"));
+
+    // Stremio CRLF header key & addon type filtering + Skip NaN/negative guard
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/stream/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "streams": [{
+                "title": "Valid",
+                "url": "https://cdn.example.invalid/video.mp4",
+                "behaviorHints": {
+                    "proxyHeaders": {
+                        "request": {
+                            "Bad\r\nKey": "val",
+                            "Referer": "https://cdn.example.invalid/"
+                        }
+                    }
+                }
+            }]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/media"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "intro": [
+                { "start_ms": -5000, "end_ms": 5000 },
+                { "start_ms": 10000, "end_ms": 40000 }
+            ]
+        })))
+        .mount(&mock)
+        .await;
+
+    let stremio =
+        StremioClient::with_url_policy(reqwest::Client::new(), UrlPolicy::AllowLoopbackForTests);
+    let addon = StremioAddon {
+        id: "a1".to_owned(),
+        name: "A1".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: String::new(),
+        logo: None,
+        manifest_url: format!("{}/manifest.json", mock.uri()),
+        base_url: mock.uri(),
+        types: vec!["movie".to_owned()],
+        enabled: true,
+    };
+    let streams = stremio
+        .fetch_streams(&[addon], MediaKind::Movie, "tt15239678", None, None)
+        .await
+        .unwrap();
+    assert_eq!(streams.len(), 1);
+    assert!(!streams[0].headers.contains_key("Bad\r\nKey"));
+    assert!(streams[0].headers.contains_key("Referer"));
+
+    let skip = SkipClient::with_bases(
+        reqwest::Client::new(),
+        mock.uri(),
+        format!("{}/v1", mock.uri()),
+    );
+    let segs = skip.fetch_introdb(1, 1, 1).await;
+    assert_eq!(segs.len(), 1);
+    assert!((segs[0].start_secs - 10.0).abs() < 0.01);
+
+    // External player rejects userinfo in URL
+    assert!(build_launch_args(
+        ExternalPlayerKind::Mpv,
+        "https://user:pass@cdn.example.invalid/stream.mp4",
+        None,
+        None,
+        None
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn test_url_policy_public_only_ssrf_guards_across_media_clients() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/stream/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "streams": [
+                { "title": "Meta", "url": "http://169.254.169.254/latest/meta-data/" },
+                { "title": "Loop", "externalUrl": "http://127.0.0.1:8080/admin" },
+                { "title": "Public", "url": "https://cdn.example.invalid/ok.mp4" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // PublicOnly StremioClient rejects loopback manifest & metadata IP
+    let public_stremio = StremioClient::new(reqwest::Client::new());
+    assert!(public_stremio
+        .fetch_manifest(&format!("{}/manifest.json", server.uri()))
+        .await
+        .is_err());
+    assert!(public_stremio
+        .fetch_manifest("http://169.254.169.254/manifest.json")
+        .await
+        .is_err());
+
+    // PublicOnly fetch_streams skips loopback addon without calling it
+    let loopback_addon = StremioAddon {
+        id: "loop".to_owned(),
+        name: "Loop".to_owned(),
+        version: "1.0.0".to_owned(),
+        description: String::new(),
+        logo: None,
+        manifest_url: format!("{}/manifest.json", server.uri()),
+        base_url: server.uri(),
+        types: vec!["movie".to_owned()],
+        enabled: true,
+    };
+    assert!(public_stremio
+        .fetch_streams(
+            std::slice::from_ref(&loopback_addon),
+            MediaKind::Movie,
+            "tt15239678",
+            None,
+            None
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Even under AllowLoopbackForTests, cloud metadata IP (169.254.169.254) is dropped while loopback/public pass
+    let loopback_stremio =
+        StremioClient::with_url_policy(reqwest::Client::new(), UrlPolicy::AllowLoopbackForTests);
+    let filtered = loopback_stremio
+        .fetch_streams(
+            &[loopback_addon],
+            MediaKind::Movie,
+            "tt15239678",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|s| s.title != "Meta"));
+
+    // Even when addon host is allowed (in test policy), PublicOnly parse_stremio_stream drops private/metadata URLs?
+    // Verify with PublicOnly SubtitleSearchClient rejecting loopback and metadata IPs
+    let public_subs = SubtitleSearchClient::new(reqwest::Client::new());
+    assert!(public_subs
+        .fetch_vtt("http://127.0.0.1:9000/sub.srt")
+        .await
+        .is_err());
+    assert!(public_subs
+        .fetch_vtt("http://169.254.169.254/latest/meta-data/")
+        .await
+        .is_err());
+
+    // External player PublicOnly rejects loopback and metadata URLs, but allows matching local server origin
+    assert!(build_launch_args(
+        ExternalPlayerKind::Mpv,
+        "http://127.0.0.1:4555/remux/tok",
+        None,
+        None,
+        None
+    )
+    .is_err());
+    assert!(build_launch_args(
+        ExternalPlayerKind::Vlc,
+        "http://169.254.169.254/latest/meta-data/",
+        None,
+        None,
+        None
+    )
+    .is_err());
+    let allowed_args = build_launch_args_with_allowed_origin(
+        ExternalPlayerKind::Mpv,
+        "http://127.0.0.1:4555/remux/tok?start=0",
+        None,
+        None,
+        None,
+        Some("http://127.0.0.1:4555"),
+    )
+    .unwrap();
+    assert_eq!(
+        allowed_args,
+        vec!["--", "http://127.0.0.1:4555/remux/tok?start=0"]
+    );
+    assert!(build_launch_args_with_allowed_origin(
+        ExternalPlayerKind::Mpv,
+        "http://127.0.0.1:9999/remux/tok",
+        None,
+        None,
+        None,
+        Some("http://127.0.0.1:4555"),
+    )
+    .is_err());
+
+    // LocalMediaServer rejects directories
+    let dir = tempdir().unwrap();
+    let media_srv = LocalMediaServer::start().await.unwrap();
+    assert!(media_srv.register_media_file(dir.path()).is_err());
+    media_srv.shutdown().await;
+}
+
+#[test]
+fn test_p2p_trackers_privacy_defaults_and_doh_notice() {
+    assert!(!DEFAULT_PUBLIC_TRACKERS.is_empty());
+    assert!(DEFAULT_PUBLIC_TRACKERS[0].starts_with("https://"));
+    assert!(DEFAULT_PUBLIC_TRACKERS[1].starts_with("https://"));
+    assert!(DEFAULT_PUBLIC_TRACKERS
+        .iter()
+        .all(|t| !t.starts_with("http://")));
+
+    let first_udp = DEFAULT_PUBLIC_TRACKERS
+        .iter()
+        .position(|t| t.starts_with("udp://"))
+        .unwrap();
+    let last_https = DEFAULT_PUBLIC_TRACKERS
+        .iter()
+        .rposition(|t| t.starts_with("https://"))
+        .unwrap();
+    assert!(last_https < first_udp);
+
+    let opts = default_p2p_session_options();
+    assert!(opts.listen.is_none());
+    assert!(opts.disable_local_service_discovery);
+    assert!(opts.persistence.is_none());
+    assert!(!opts.fastresume);
+    assert_eq!(opts.peer_limit, Some(64));
+    assert!(opts.dht.is_some());
+
+    let notice = p2p_privacy_notice();
+    assert!(notice.contains("BitTorrent"));
+    assert!(notice.contains("DoH"));
+}
+
+#[tokio::test]
+async fn test_media_server_shutdown_terminates_active_remux_process_immediately() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("demo.mkv");
+    std::fs::write(&video_path, b"dummy-mkv").unwrap();
+
+    let fake_ffmpeg = if cfg!(target_os = "windows") {
+        let p = dir.path().join("fake_ffmpeg.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\necho ftyp\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.path().join("fake_ffmpeg.sh");
+        std::fs::write(&p, "#!/bin/sh\necho ftyp\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    let server = LocalMediaServer::start().await.unwrap();
+    server.set_ffmpeg_bin(fake_ffmpeg);
+    let media = server.register_media_file(&video_path).unwrap();
+
+    let addr = server.base_url().replace("http://", "");
+    let mut raw = TcpStream::connect(&addr).await.unwrap();
+    let req = format!(
+        "GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        media.token
+    );
+    raw.write_all(req.as_bytes()).await.unwrap();
+
+    // Wait until headers + first chunk arrive, proving the child process is running
+    let mut initial = Vec::new();
+    let mut tmp = [0u8; 512];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for active remux stream"
+        );
+        let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        initial.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&initial);
+        if text.contains("HTTP/1.1 200 OK") && text.contains("ftyp") {
+            break;
+        }
+    }
+
+    let started = Instant::now();
+    server.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn test_watch_progress_atomic_concurrent_updates() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("progress.db");
+    let s1 = Storage::open(&db_path).unwrap();
+    let s2 = Storage::open(&db_path).unwrap();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 1..=25_i64 {
+                save_watch_progress(
+                    &s1,
+                    WatchProgress {
+                        key: format!("movie:a:{i}"),
+                        media_kind: MediaKind::Movie,
+                        tmdb_id: i as u64,
+                        season: None,
+                        episode: None,
+                        position_secs: 10.0,
+                        duration_secs: 100.0,
+                        updated_at: i,
+                        title: format!("A {i}"),
+                        poster_path: None,
+                        backdrop_path: None,
+                        episode_name: None,
+                    },
+                )
+                .unwrap();
+            }
+        });
+        scope.spawn(|| {
+            for i in 1..=25_i64 {
+                save_watch_progress(
+                    &s2,
+                    WatchProgress {
+                        key: format!("movie:b:{i}"),
+                        media_kind: MediaKind::Movie,
+                        tmdb_id: (1000 + i) as u64,
+                        season: None,
+                        episode: None,
+                        position_secs: 20.0,
+                        duration_secs: 100.0,
+                        updated_at: 100 + i,
+                        title: format!("B {i}"),
+                        poster_path: None,
+                        backdrop_path: None,
+                        episode_name: None,
+                    },
+                )
+                .unwrap();
+            }
+        });
+    });
+
+    let all = list_watch_progress(&s1).unwrap();
+    assert_eq!(all.len(), 50);
 }

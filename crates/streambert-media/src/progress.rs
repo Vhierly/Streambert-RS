@@ -41,8 +41,8 @@ pub fn progress_key(
         MediaKind::Movie => format!("movie:{tmdb_id}"),
         MediaKind::Tv => format!(
             "tv:{tmdb_id}:s{}e{}",
-            season.unwrap_or(1).max(1),
-            episode.unwrap_or(1).max(1)
+            season.unwrap_or(1),
+            episode.unwrap_or(1)
         ),
     }
 }
@@ -58,12 +58,17 @@ pub fn list_watch_progress(storage: &Storage) -> Result<Vec<WatchProgress>> {
 
 /// Retrieves saved playback progress for a specific movie or TV episode.
 pub fn get_watch_progress(storage: &Storage, key: &str) -> Result<Option<WatchProgress>> {
-    let entries = list_watch_progress(storage)?;
+    let entries = storage
+        .get_setting::<Vec<WatchProgress>>(WATCH_PROGRESS_KEY)?
+        .unwrap_or_default();
     Ok(entries.into_iter().find(|e| e.key == key))
 }
 
 /// Saves or updates playback progress for a title and bounds history to 200 entries.
 pub fn save_watch_progress(storage: &Storage, mut entry: WatchProgress) -> Result<WatchProgress> {
+    if entry.key.trim().is_empty() {
+        entry.key = progress_key(entry.media_kind, entry.tmdb_id, entry.season, entry.episode);
+    }
     if !entry.position_secs.is_finite() || entry.position_secs < 0.0 {
         entry.position_secs = 0.0;
     }
@@ -71,19 +76,23 @@ pub fn save_watch_progress(storage: &Storage, mut entry: WatchProgress) -> Resul
         entry.duration_secs = 0.0;
     }
 
-    let mut entries = list_watch_progress(storage)?;
-    entries.retain(|existing| existing.key != entry.key);
-    entries.insert(0, entry.clone());
-    entries.truncate(MAX_WATCH_PROGRESS_ENTRIES);
-    storage.set_setting(WATCH_PROGRESS_KEY, &entries)?;
-    Ok(entry)
+    let saved = entry.clone();
+    storage.update_setting::<Vec<WatchProgress>, _>(WATCH_PROGRESS_KEY, |entries| {
+        entries.retain(|existing| existing.key != entry.key);
+        entries.push(entry);
+        entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        entries.truncate(MAX_WATCH_PROGRESS_ENTRIES);
+    })?;
+    Ok(saved)
 }
 
 /// Deletes a saved watch progress entry by key and returns the updated list.
 pub fn remove_watch_progress(storage: &Storage, key: &str) -> Result<Vec<WatchProgress>> {
-    let mut entries = list_watch_progress(storage)?;
-    entries.retain(|existing| existing.key != key);
-    storage.set_setting(WATCH_PROGRESS_KEY, &entries)?;
+    let mut entries =
+        storage.update_setting::<Vec<WatchProgress>, _>(WATCH_PROGRESS_KEY, |entries| {
+            entries.retain(|existing| existing.key != key);
+        })?;
+    entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     Ok(entries)
 }
 

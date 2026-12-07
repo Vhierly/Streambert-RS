@@ -73,6 +73,29 @@ const SORT_OPTIONS: Array<{ value: DiscoverSort; label: string }> = [
   { value: "VoteCountDesc", label: "Most voted" },
 ];
 
+const LANG_OPTIONS = [
+  { value: "", label: "All languages" },
+  { value: "en", label: "English" },
+  { value: "ja", label: "Japanese" },
+  { value: "ko", label: "Korean" },
+  { value: "id", label: "Indonesian" },
+  { value: "fr", label: "French" },
+  { value: "es", label: "Spanish" },
+  { value: "de", label: "German" },
+];
+
+const REGION_OPTIONS = [
+  { value: "US", label: "Region: US" },
+  { value: "GB", label: "Region: UK" },
+  { value: "ID", label: "Region: ID" },
+  { value: "JP", label: "Region: JP" },
+  { value: "CA", label: "Region: CA" },
+  { value: "AU", label: "Region: AU" },
+  { value: "DE", label: "Region: DE" },
+  { value: "FR", label: "Region: FR" },
+  { value: "KR", label: "Region: KR" },
+];
+
 const DEFAULT_FILTERS: ExploreFilters = {
   mode: "Movie",
   genres: [],
@@ -88,29 +111,38 @@ const selectClass =
 
 export function ExplorePage({ onOpenDetail }: ExplorePageProps) {
   const [filters, setFilters] = useState<ExploreFilters>(DEFAULT_FILTERS);
+  const [watchRegion, setWatchRegion] = useState("US");
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
   const [results, setResults] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestIdRef = useRef(0);
 
   useEffect(() => {
     let active = true;
     const requestId = ++requestIdRef.current;
+    setPage(1);
 
     async function runDiscover() {
       setLoading(true);
+      setLoadingMore(false);
       setError(null);
       try {
-        const res = await api.discoverCatalog(filters, 1, "US");
+        const res = await api.discoverCatalog(filters, 1, watchRegion);
         if (!active || requestId !== requestIdRef.current) {
           return;
         }
         setResults(res.results);
+        setPage(res.page);
+        setTotalPages(Math.max(1, res.total_pages));
       } catch (err) {
         if (!active || requestId !== requestIdRef.current) {
           return;
         }
         setResults([]);
+        setTotalPages(1);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         if (active && requestId === requestIdRef.current) {
@@ -123,7 +155,40 @@ export function ExplorePage({ onOpenDetail }: ExplorePageProps) {
     return () => {
       active = false;
     };
-  }, [filters]);
+  }, [filters, watchRegion]);
+
+  async function handleLoadMore() {
+    if (loading || loadingMore || page >= totalPages) {
+      return;
+    }
+    const nextPage = page + 1;
+    const requestId = ++requestIdRef.current;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const res = await api.discoverCatalog(filters, nextPage, watchRegion);
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
+      setResults((prev) => {
+        const seen = new Set(prev.map((m) => `${m.media_type ?? ""}:${m.id}`));
+        const appended = res.results.filter(
+          (m) => !seen.has(`${m.media_type ?? ""}:${m.id}`),
+        );
+        return [...prev, ...appended];
+      });
+      setPage(res.page);
+      setTotalPages(Math.max(1, res.total_pages));
+    } catch (err) {
+      if (requestId === requestIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }
 
   function handleSurpriseMe() {
     if (results.length === 0) {
@@ -256,9 +321,45 @@ export function ExplorePage({ onOpenDetail }: ExplorePageProps) {
             ))}
           </select>
 
+          {filters.mode === "Movie" || filters.mode === "Tv" ? (
+            <select
+              aria-label="Original language filter"
+              className={selectClass}
+              value={filters.orig_lang}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  orig_lang: e.target.value,
+                }))
+              }
+            >
+              {LANG_OPTIONS.map((opt) => (
+                <option key={opt.value || "all"} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          <select
+            aria-label="Watch region"
+            className={selectClass}
+            value={watchRegion}
+            onChange={(e) => setWatchRegion(e.target.value)}
+          >
+            {REGION_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
           <button
             type="button"
-            onClick={() => setFilters(DEFAULT_FILTERS)}
+            onClick={() => {
+              setFilters(DEFAULT_FILTERS);
+              setWatchRegion("US");
+            }}
             className="px-2 text-[13px] text-ink-muted transition-colors duration-150 hover:text-ink"
           >
             Reset
@@ -291,15 +392,36 @@ export function ExplorePage({ onOpenDetail }: ExplorePageProps) {
           No titles match these filters. Try clearing a filter or switching mode.
         </p>
       ) : (
-        <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {results.map((item) => (
-            <MediaCard
-              key={`${item.media_type ?? filters.mode}-${item.id}`}
-              item={item}
-              onSelect={onOpenDetail}
-            />
-          ))}
-        </div>
+        <>
+          <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {results.map((item) => (
+              <MediaCard
+                key={`${item.media_type ?? filters.mode}-${item.id}`}
+                item={item}
+                onSelect={onOpenDetail}
+              />
+            ))}
+          </div>
+
+          {totalPages > 1 ? (
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.08] pt-6">
+              <span className="text-[13px] text-ink-muted tabular-nums">
+                Page {page} of {totalPages}
+              </span>
+              {page < totalPages ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                >
+                  {loadingMore ? "Loading more..." : "Load more"}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </>
       )}
     </div>
   );

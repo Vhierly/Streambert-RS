@@ -3,8 +3,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 
@@ -12,10 +14,18 @@ use crate::error::{MediaError, Result};
 pub const FFMPEG_STATIC_WIN64_URL: &str =
     "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-win32-x64";
 
+/// Verified SHA-256 hex digest of `ffmpeg-win32-x64` from `eugeneware/ffmpeg-static` tag `b6.1.1`.
+pub const FFMPEG_STATIC_WIN64_SHA256: &str =
+    "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00";
+
+const FFMPEG_PROTOCOL_WHITELIST: &str = "file,http,tcp,pipe";
 const BROWSER_SAFE_AUDIO: &[&str] = &["aac", "mp3", "vorbis", "opus"];
+const ATTACHED_IMAGE_CODECS: &[&str] = &["mjpeg", "png", "webp", "bmp", "gif", "tiff"];
 const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
+
+static FFMPEG_DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Detected audio track metadata from FFmpeg stream probing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,44 +109,133 @@ pub async fn ensure_ffmpeg(http: &reqwest::Client, app_data_dir: &Path) -> Resul
 
     if !cfg!(target_os = "windows") {
         return Err(MediaError::Process(
-            "FFmpeg executable was not found on PATH".to_owned(),
+            "FFmpeg executable was not found on PATH or app storage".to_owned(),
         ));
     }
 
+    ensure_ffmpeg_from_url(
+        http,
+        app_data_dir,
+        FFMPEG_STATIC_WIN64_URL,
+        FFMPEG_STATIC_WIN64_SHA256,
+    )
+    .await
+}
+
+/// Downloads an FFmpeg binary to `app_data_dir/bin/`, verifying `Content-Length` and SHA-256.
+pub async fn ensure_ffmpeg_from_url(
+    http: &reqwest::Client,
+    app_data_dir: &Path,
+    download_url: &str,
+    expected_sha256: &str,
+) -> Result<PathBuf> {
+    let _guard = FFMPEG_DOWNLOAD_LOCK.lock().await;
+    if let Some(existing) = resolve_ffmpeg_path(app_data_dir) {
+        return Ok(existing);
+    }
+
+    let expected_hex = expected_sha256.trim().to_ascii_lowercase();
+    if expected_hex.len() != 64 || !expected_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(MediaError::Process(
+            "Invalid expected SHA-256 digest for FFmpeg download".to_owned(),
+        ));
+    }
+
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
     let bin_dir = app_data_dir.join("bin");
     tokio::fs::create_dir_all(&bin_dir).await?;
-    let target = bin_dir.join("ffmpeg.exe");
-    let temp_target = bin_dir.join("ffmpeg.exe.tmp");
+    let target = bin_dir.join(exe_name);
+    let temp_target = bin_dir.join(format!("{exe_name}.{}.tmp", Uuid::new_v4().simple()));
 
-    let mut response = http
-        .get(FFMPEG_STATIC_WIN64_URL)
-        .header(reqwest::header::USER_AGENT, "Streambert-RS/0.1")
-        .timeout(Duration::from_secs(180))
-        .send()
-        .await
-        .map_err(|err| MediaError::Network(err.to_string()))?;
+    let download_result: Result<()> = async {
+        let mut response = http
+            .get(download_url)
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("Streambert-RS/", env!("CARGO_PKG_VERSION")),
+            )
+            .timeout(Duration::from_secs(180))
+            .send()
+            .await
+            .map_err(|err| MediaError::Network(err.to_string()))?;
 
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(MediaError::HttpStatus { status, body });
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(MediaError::HttpStatus { status, body });
+        }
+
+        let expected_len = response.content_length();
+        let mut downloaded_len: u64 = 0;
+        let mut hasher = Sha256::new();
+        let mut header_prefix = [0u8; 2];
+        let mut prefix_len = 0usize;
+
+        let mut file = tokio::fs::File::create(&temp_target).await?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| MediaError::Network(err.to_string()))?
+        {
+            if prefix_len < 2 {
+                let take = (2 - prefix_len).min(chunk.len());
+                header_prefix[prefix_len..prefix_len + take].copy_from_slice(&chunk[..take]);
+                prefix_len += take;
+            }
+            downloaded_len = downloaded_len
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| MediaError::Process("FFmpeg download size overflow".to_owned()))?;
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        drop(file);
+
+        if downloaded_len == 0 {
+            return Err(MediaError::Process(
+                "Downloaded FFmpeg binary was empty".to_owned(),
+            ));
+        }
+        if let Some(expected) = expected_len {
+            if downloaded_len != expected {
+                return Err(MediaError::Network(format!(
+                    "FFmpeg download truncated: expected {expected} bytes, received {downloaded_len}"
+                )));
+            }
+        }
+        if cfg!(target_os = "windows") && (prefix_len < 2 || &header_prefix != b"MZ") {
+            return Err(MediaError::Process(
+                "Downloaded FFmpeg binary is not a valid Windows PE executable".to_owned(),
+            ));
+        }
+
+        let digest = hasher.finalize();
+        let actual_hex = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if actual_hex != expected_hex {
+            return Err(MediaError::Process(format!(
+                "FFmpeg SHA-256 verification failed (expected {expected_hex}, got {actual_hex})"
+            )));
+        }
+
+        if target.exists() {
+            let _ = tokio::fs::remove_file(&target).await;
+        }
+        tokio::fs::rename(&temp_target, &target).await?;
+        Ok(())
     }
+    .await;
 
-    let mut file = tokio::fs::File::create(&temp_target).await?;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| MediaError::Network(err.to_string()))?
-    {
-        file.write_all(&chunk).await?;
+    if let Err(err) = download_result {
+        let _ = tokio::fs::remove_file(&temp_target).await;
+        return Err(err);
     }
-    file.flush().await?;
-    drop(file);
-
-    if target.exists() {
-        let _ = tokio::fs::remove_file(&target).await;
-    }
-    tokio::fs::rename(&temp_target, &target).await?;
 
     Ok(target)
 }
@@ -172,9 +271,16 @@ pub async fn probe_media_with_hint(
     input_url: &str,
     prefer_sequential: bool,
 ) -> MediaProbeResult {
+    if validate_ffmpeg_input(input_url).is_err() {
+        return MediaProbeResult::default();
+    }
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
-    let mut args = vec!["-hide_banner".to_owned()];
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
+    ];
     if input_url.starts_with("http://") || input_url.starts_with("https://") {
         if prefer_sequential {
             args.extend(["-seekable".to_owned(), "0".to_owned()]);
@@ -201,14 +307,28 @@ pub async fn probe_media_with_hint(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let Ok(output) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
+    let Ok(mut child) = cmd.spawn() else {
         return MediaProbeResult::default();
     };
-    let Ok(output) = output else {
+    let Some(mut stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill().await;
         return MediaProbeResult::default();
     };
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stderr_bytes = Vec::new();
+    let probe_fut = async {
+        let _ = stderr_pipe.read_to_end(&mut stderr_bytes).await;
+        let _ = child.wait().await;
+    };
+    if tokio::time::timeout(PROBE_TIMEOUT, probe_fut)
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        return MediaProbeResult::default();
+    }
+
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     parse_ffmpeg_probe_output(&stderr)
 }
 
@@ -294,15 +414,20 @@ pub fn parse_ffmpeg_probe_output(stderr: &str) -> MediaProbeResult {
         last_stream = None;
 
         if let Some((_, video_rest)) = trimmed.split_once(": Video:") {
+            let lower_video = video_rest.to_ascii_lowercase();
             let codec_tok = video_rest
                 .trim_start()
                 .split([' ', ','])
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            result.video_codec = codec_tok.clone();
-            let browser_video = matches!(codec_tok.as_str(), "h264" | "hevc" | "vp9" | "av1");
-            result.needs_video_transcode = !codec_tok.is_empty() && !browser_video;
+            let is_attached_pic = lower_video.contains("attached pic")
+                || ATTACHED_IMAGE_CODECS.contains(&codec_tok.as_str());
+            if !is_attached_pic && result.video_codec.is_empty() {
+                result.video_codec = codec_tok.clone();
+                let browser_video = matches!(codec_tok.as_str(), "h264" | "hevc" | "vp9" | "av1");
+                result.needs_video_transcode = !codec_tok.is_empty() && !browser_video;
+            }
             continue;
         }
 
@@ -397,12 +522,15 @@ pub async fn extract_embedded_subtitle_vtt(
     input_url: &str,
     sub_idx: usize,
 ) -> Result<String> {
+    validate_ffmpeg_input(input_url)?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
     ];
     if input_url.starts_with("http://") || input_url.starts_with("https://") {
         args.extend([
@@ -430,12 +558,43 @@ pub async fn extract_embedded_subtitle_vtt(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(SUB_EXTRACT_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| MediaError::Process("Timed out extracting embedded subtitle".to_owned()))??;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| MediaError::Process(err.to_string()))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| MediaError::Process("Missing FFmpeg stdout pipe".to_owned()))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| MediaError::Process("Missing FFmpeg stderr pipe".to_owned()))?;
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let extract_fut = async {
+        let (out_res, err_res, wait_res) = tokio::join!(
+            stdout_pipe.read_to_end(&mut stdout_bytes),
+            stderr_pipe.read_to_end(&mut stderr_bytes),
+            child.wait(),
+        );
+        out_res?;
+        err_res?;
+        wait_res
+    };
+
+    let status = match tokio::time::timeout(SUB_EXTRACT_TIMEOUT, extract_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(MediaError::Process(
+                "Timed out extracting embedded subtitle".to_owned(),
+            ));
+        }
+    };
+
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(MediaError::Process(if err.is_empty() {
             "Failed to extract embedded subtitle track".to_owned()
         } else {
@@ -443,7 +602,7 @@ pub async fn extract_embedded_subtitle_vtt(
         }));
     }
 
-    let vtt = String::from_utf8_lossy(&output.stdout).into_owned();
+    let vtt = String::from_utf8_lossy(&stdout_bytes).into_owned();
     if vtt.trim().is_empty() {
         return Err(MediaError::NotFound(
             "Selected subtitle track produced empty WebVTT output".to_owned(),
@@ -459,6 +618,18 @@ pub fn spawn_subtitle_extract_process(
     sub_idx: usize,
     start_secs: f64,
 ) -> Result<Child> {
+    spawn_subtitle_extract_process_with_hint(ffmpeg_bin, input_url, sub_idx, start_secs, false)
+}
+
+/// Spawns FFmpeg writing an embedded subtitle track as WebVTT with optional sequential HTTP hint.
+pub fn spawn_subtitle_extract_process_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+    start_secs: f64,
+    prefer_sequential: bool,
+) -> Result<Child> {
+    validate_ffmpeg_input(input_url)?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
     let has_seek = start_secs.is_finite() && start_secs > 0.5;
@@ -467,18 +638,24 @@ pub fn spawn_subtitle_extract_process(
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
     ];
     if has_seek {
         args.push("-ss".to_owned());
         args.push(format!("{start_secs:.3}"));
     }
     if input_url.starts_with("http://") || input_url.starts_with("https://") {
-        args.extend([
-            "-seekable".to_owned(),
-            "1".to_owned(),
-            "-multiple_requests".to_owned(),
-            "1".to_owned(),
-        ]);
+        if prefer_sequential {
+            args.extend(["-seekable".to_owned(), "0".to_owned()]);
+        } else {
+            args.extend([
+                "-seekable".to_owned(),
+                "1".to_owned(),
+                "-multiple_requests".to_owned(),
+                "1".to_owned(),
+            ]);
+        }
     }
     args.extend(["-i".to_owned(), input_url.to_owned()]);
     if has_seek {
@@ -502,7 +679,7 @@ pub fn spawn_subtitle_extract_process(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     cmd.spawn()
@@ -518,6 +695,22 @@ pub fn spawn_remux_process(
     vtranscode: bool,
     is_hevc: bool,
 ) -> Result<Child> {
+    spawn_remux_process_with_hint(
+        ffmpeg_bin, input_url, start_secs, audio_idx, vtranscode, is_hevc, false,
+    )
+}
+
+/// Spawns FFmpeg writing fragmented MP4 with an optional sequential-read hint for P2P MKV streams.
+pub fn spawn_remux_process_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+    is_hevc: bool,
+    prefer_sequential: bool,
+) -> Result<Child> {
+    validate_ffmpeg_input(input_url)?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
 
@@ -525,6 +718,8 @@ pub fn spawn_remux_process(
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-protocol_whitelist".to_owned(),
+        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
         "-fflags".to_owned(),
         "+genpts".to_owned(),
     ];
@@ -533,12 +728,16 @@ pub fn spawn_remux_process(
         args.push(format!("{start_secs:.3}"));
     }
     if input_url.starts_with("http://") || input_url.starts_with("https://") {
-        args.extend([
-            "-seekable".to_owned(),
-            "1".to_owned(),
-            "-multiple_requests".to_owned(),
-            "1".to_owned(),
-        ]);
+        if prefer_sequential {
+            args.extend(["-seekable".to_owned(), "0".to_owned()]);
+        } else {
+            args.extend([
+                "-seekable".to_owned(),
+                "1".to_owned(),
+                "-multiple_requests".to_owned(),
+                "1".to_owned(),
+            ]);
+        }
     }
     args.extend([
         "-i".to_owned(),
@@ -590,11 +789,37 @@ pub fn spawn_remux_process(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     cmd.spawn()
         .map_err(|err| MediaError::Process(err.to_string()))
+}
+
+fn validate_ffmpeg_input(input_url: &str) -> Result<()> {
+    let trimmed = input_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(MediaError::InvalidUrl(
+            "FFmpeg input must be non-empty without control characters".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(MediaError::InvalidUrl(
+            "FFmpeg input cannot start with '-'".to_owned(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "concat:", "subfile:", "crypto:", "data:", "pipe:", "gopher:", "ftp:", "rtmp:", "rtsp:",
+        "file:",
+    ] {
+        if lower.starts_with(forbidden) {
+            return Err(MediaError::InvalidUrl(format!(
+                "Disallowed FFmpeg input protocol: {forbidden}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn configure_hidden_window(cmd: &mut Command) {

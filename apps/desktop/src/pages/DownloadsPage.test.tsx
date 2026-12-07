@@ -302,4 +302,53 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
       ]);
     });
   });
+
+  it("preserves user edits in Settings & Tools during polling and skips saving watch progress for tmdbId 0", async () => {
+    await api.enqueueDownload({
+      title: "Manual Offline Item",
+      url: "https://cdn.example.invalid/manual.mp4",
+    });
+
+    const saveProgressSpy = vi.spyOn(api, "saveWatchProgress");
+
+    render(<DownloadsPage />);
+    await screen.findByText("Manual Offline Item");
+
+    fireEvent.click(screen.getByRole("button", { name: /Settings & Tools/i }));
+    const quotaInput = screen.getByLabelText("Disk quota MB");
+    fireEvent.change(quotaInput, { target: { value: "4096" } });
+
+    // Wait past one 1200ms poll cycle; dirty user edit must remain intact.
+    await new Promise((r) => setTimeout(r, 1350));
+    expect(screen.getByLabelText("Disk quota MB")).toHaveValue(4096);
+
+    // Complete the manual item and play offline: must not persist bogus movie:0 progress.
+    const snap = await api.getDownloadsSnapshot();
+    const manualJob = snap.jobs.find((j) => j.title === "Manual Offline Item")!;
+    manualJob.status = "completed";
+    vi.spyOn(api, "registerLocalMedia").mockResolvedValue({
+      token: "local-manual",
+      url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      file_name: "manual.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 1024,
+      duration_secs: 600,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Active" }));
+    fireEvent.click(screen.getByRole("button", { name: "Completed" }));
+
+    const row = (await screen.findByText("Manual Offline Item")).closest(
+      "[data-download-row]",
+    ) as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: /Play Offline/i }));
+
+    const playerDialog = await screen.findByRole("dialog", { name: /Playing Manual Offline Item/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { configurable: true, writable: true, value: 45 });
+    fireEvent.timeUpdate(videoEl);
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+
+    expect(saveProgressSpy).not.toHaveBeenCalled();
+  });
 });

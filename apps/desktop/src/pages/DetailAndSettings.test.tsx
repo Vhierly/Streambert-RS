@@ -567,4 +567,131 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
     expect(await screen.findByText(/Watch history cleared\./i)).toBeInTheDocument();
   });
+
+  it("tests URLs against the privacy filter, displays recent_blocked, and preserves Discord disabled state during Test Discord", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.2.0",
+    };
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const testUrlInput = await screen.findByLabelText(/Test URL against privacy filter/i);
+    fireEvent.change(testUrlInput, {
+      target: { value: "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Test URL filter/i }));
+
+    expect(await screen.findByText(/Blocked by filter/i)).toBeInTheDocument();
+    expect(screen.getByText("Recent blocked domains")).toBeInTheDocument();
+    expect(screen.getByText("pagead2.googlesyndication.com")).toBeInTheDocument();
+
+    const discordToggle = screen.getByLabelText(/Enable Discord Rich Presence/i);
+    expect(discordToggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Discord/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Discord desktop client not detected/i)).toBeInTheDocument();
+    });
+    expect(discordToggle).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("renders DNS-over-HTTPS Scope transparency panel and supports Backup & Restore flow", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.2.0",
+    };
+
+    const exportSpy = vi.spyOn(api, "exportAppBackup");
+    const previewSpy = vi.spyOn(api, "previewAppBackup");
+    const restoreSpy = vi.spyOn(api, "restoreAppBackup");
+
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost/backup"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    try {
+      render(
+        <SettingsPage
+          bootstrap={bootstrap}
+          onBootstrapUpdated={vi.fn()}
+          onDohUpdated={vi.fn()}
+          onOpenTokenModal={vi.fn()}
+        />,
+      );
+
+      // Verify DoH Scope panel
+      const scopePanel = await screen.findByLabelText("DNS-over-HTTPS Scope");
+      expect(within(scopePanel).getByText("Protected by Rust DoH")).toBeInTheDocument();
+      expect(within(scopePanel).getByText(/Outside Rust DoH/i)).toBeInTheDocument();
+
+      // Export Backup JSON
+      fireEvent.click(screen.getByRole("button", { name: /Export Backup JSON/i }));
+      await waitFor(() => {
+        expect(exportSpy).toHaveBeenCalledTimes(1);
+      });
+      const exported = await exportSpy.mock.results[0].value;
+      expect(await screen.findByText(/SHA-256:/i)).toBeInTheDocument();
+
+      // Upload JSON file for preview
+      const fileInput = screen.getByLabelText(/Choose backup JSON file/i);
+      const backupFile = new File([exported.backup_json], exported.file_name, {
+        type: "application/json",
+      });
+      if (typeof backupFile.text !== "function") {
+        Object.defineProperty(backupFile, "text", {
+          value: async () => exported.backup_json,
+        });
+      }
+      fireEvent.change(fileInput, { target: { files: [backupFile] } });
+
+      await waitFor(() => {
+        expect(previewSpy).toHaveBeenCalledWith(exported.backup_json);
+      });
+      expect(await screen.findByText("Checksum verified")).toBeInTheDocument();
+
+      // Switch to Full Replace mode and confirm restore
+      fireEvent.click(screen.getByRole("radio", { name: "Full Replace" }));
+      expect(screen.getByText(/Full Replace removes existing library entries/i)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Restore Backup" }));
+      fireEvent.click(screen.getByRole("button", { name: /Confirm Restore \(Full Replace\)/i }));
+
+      await waitFor(() => {
+        expect(restoreSpy).toHaveBeenCalledWith(exported.backup_json, true);
+      });
+      expect(await screen.findByText(/Safety backup saved:/i)).toBeInTheDocument();
+    } finally {
+      if (prevCreate) {
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: prevCreate });
+      } else {
+        delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      }
+      if (prevRevoke) {
+        Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: prevRevoke });
+      } else {
+        delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+      }
+    }
+  });
 });

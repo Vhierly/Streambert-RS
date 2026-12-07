@@ -12,6 +12,7 @@ use streambert_downloads::types::{
     sanitize_filename, validate_download_source, validate_download_url, DownloadJob, DownloadKind,
     DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
 };
+use streambert_downloads::UrlPolicy;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -21,6 +22,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn make_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(streambert_core::url_guard::safe_redirect_policy(
+            UrlPolicy::AllowLoopbackForTests,
+            10,
+        ))
         .build()
         .expect("client")
 }
@@ -102,6 +107,8 @@ fn test_store_persistence_and_crash_recovery() {
             speed_bps: 0,
             retries: 0,
             error_message: None,
+            etag: None,
+            last_modified: None,
             created_at: 100,
             updated_at: 100,
         };
@@ -146,7 +153,10 @@ fn test_tool_detection_in_custom_dir() {
     std::fs::write(bin_dir.join(ffmpeg_name), b"stub").expect("write ffmpeg");
 
     let detected_yt = detect_yt_dlp_in_dirs(std::slice::from_ref(&bin_dir));
-    assert_eq!(detected_yt.as_deref(), Some(bin_dir.join(ytdlp_name).as_path()));
+    assert_eq!(
+        detected_yt.as_deref(),
+        Some(bin_dir.join(ytdlp_name).as_path())
+    );
 
     let status = detect_download_tools(dir.path());
     assert!(status.ffmpeg_available);
@@ -202,7 +212,10 @@ async fn test_http_download_complete_and_range_resume() {
         episode: None,
         file_idx: None,
         poster_path: None,
-        output_path: dl_dir.join("Resumable_Film.mp4").to_string_lossy().into_owned(),
+        output_path: dl_dir
+            .join("Resumable_Film.mp4")
+            .to_string_lossy()
+            .into_owned(),
         bytes_downloaded: 6,
         total_bytes: Some(12),
         segments_done: 0,
@@ -211,6 +224,8 @@ async fn test_http_download_complete_and_range_resume() {
         speed_bps: 0,
         retries: 0,
         error_message: None,
+        etag: None,
+        last_modified: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -223,25 +238,53 @@ async fn test_http_download_complete_and_range_resume() {
     fallback_job.id = "fallback-1".to_owned();
     fallback_job.title = "Fallback Film".to_owned();
     fallback_job.url = format!("{}/fallback.mp4", server.uri());
-    fallback_job.output_path = dl_dir.join("Fallback_Film.mp4").to_string_lossy().into_owned();
+    fallback_job.output_path = dl_dir
+        .join("Fallback_Film.mp4")
+        .to_string_lossy()
+        .into_owned();
     fallback_job.bytes_downloaded = 8;
     fallback_job.total_bytes = Some(8);
     store.insert_job(&fallback_job).expect("insert fallback");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
 
     manager.resume("resume-1").expect("resume 1");
     manager.resume("fallback-1").expect("resume 2");
 
-    let done1 = wait_for_status(&manager, "resume-1", &[DownloadStatus::Completed, DownloadStatus::Failed]).await;
-    assert_eq!(done1.status, DownloadStatus::Completed, "err={:?}", done1.error_message);
+    let done1 = wait_for_status(
+        &manager,
+        "resume-1",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done1.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done1.error_message
+    );
     assert_eq!(done1.bytes_downloaded, 12);
     assert_eq!(std::fs::read(&done1.output_path).unwrap(), b"HELLO-WORLD!");
     assert!(!part_path.exists());
 
-    let done2 = wait_for_status(&manager, "fallback-1", &[DownloadStatus::Completed, DownloadStatus::Failed]).await;
-    assert_eq!(done2.status, DownloadStatus::Completed, "err={:?}", done2.error_message);
+    let done2 = wait_for_status(
+        &manager,
+        "fallback-1",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done2.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done2.error_message
+    );
     assert_eq!(std::fs::read(&done2.output_path).unwrap(), b"FRESH_STREAM");
 }
 
@@ -274,8 +317,13 @@ async fn test_disk_quota_enforced_rejects_oversized_download() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
     let queued = manager
         .enqueue(EnqueueDownloadRequest {
             title: "Oversized Movie".to_owned(),
@@ -291,7 +339,12 @@ async fn test_disk_quota_enforced_rejects_oversized_download() {
         })
         .expect("enqueue");
 
-    let settled = wait_for_status(&manager, &queued.id, &[DownloadStatus::Failed, DownloadStatus::Completed]).await;
+    let settled = wait_for_status(
+        &manager,
+        &queued.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
     assert_eq!(settled.status, DownloadStatus::Failed);
     let err = settled.error_message.unwrap_or_default().to_lowercase();
     assert!(err.contains("quota"), "unexpected error: {err}");
@@ -341,8 +394,13 @@ async fn test_hls_master_and_media_playlist_download() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
     let job = manager
         .enqueue(EnqueueDownloadRequest {
             title: "Anime Ep 01".to_owned(),
@@ -359,11 +417,24 @@ async fn test_hls_master_and_media_playlist_download() {
         .expect("enqueue hls");
 
     assert_eq!(job.kind, DownloadKind::Hls);
-    let done = wait_for_status(&manager, &job.id, &[DownloadStatus::Completed, DownloadStatus::Failed]).await;
-    assert_eq!(done.status, DownloadStatus::Completed, "err={:?}", done.error_message);
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
     assert_eq!(done.segments_done, 3);
     assert_eq!(done.segments_total, Some(3));
-    assert_eq!(std::fs::read(&done.output_path).unwrap(), b"SEG1-SEG2-SEG3-");
+    assert_eq!(
+        std::fs::read(&done.output_path).unwrap(),
+        b"SEG1-SEG2-SEG3-"
+    );
 }
 
 #[tokio::test]
@@ -388,7 +459,9 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
                 let _ = sock.read(&mut buf).await;
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA",
+                    )
                     .await;
                 let _ = sock.shutdown().await;
                 in_flight_conn.fetch_sub(1, Ordering::SeqCst);
@@ -407,8 +480,13 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
 
     let reqs: Vec<_> = (1..=4)
         .map(|i| EnqueueDownloadRequest {
@@ -429,7 +507,12 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
     assert_eq!(jobs.len(), 4);
 
     for j in &jobs {
-        let settled = wait_for_status(&manager, &j.id, &[DownloadStatus::Completed, DownloadStatus::Failed]).await;
+        let settled = wait_for_status(
+            &manager,
+            &j.id,
+            &[DownloadStatus::Completed, DownloadStatus::Failed],
+        )
+        .await;
         assert_eq!(settled.status, DownloadStatus::Completed);
     }
 
@@ -464,8 +547,13 @@ async fn test_retry_and_cancel_cleanup() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
     let job = manager
         .enqueue(EnqueueDownloadRequest {
             title: "Flaky Ep".to_owned(),
@@ -485,7 +573,12 @@ async fn test_retry_and_cancel_cleanup() {
     assert_eq!(failed.retries, 0);
 
     manager.retry(&job.id).expect("retry");
-    let recovered = wait_for_status(&manager, &job.id, &[DownloadStatus::Completed, DownloadStatus::Failed]).await;
+    let recovered = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
     assert_eq!(recovered.status, DownloadStatus::Completed);
     assert_eq!(recovered.retries, 1);
     assert_eq!(std::fs::read(&recovered.output_path).unwrap(), b"RECOVERED");
@@ -529,6 +622,8 @@ fn test_magnet_url_validation_and_persistence() {
         speed_bps: 2_400_000,
         retries: 0,
         error_message: None,
+        etag: None,
+        last_modified: None,
         created_at: 10,
         updated_at: 20,
     };
@@ -553,12 +648,13 @@ async fn test_magnet_enqueue_and_fast_cancel() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager =
+        DownloadManager::new(store, make_client(), temp.path().to_path_buf()).expect("manager");
     let job = manager
         .enqueue(EnqueueDownloadRequest {
             title: "Magnet Cancel Test".to_owned(),
-            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample".to_owned(),
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sample"
+                .to_owned(),
             referer: None,
             filename: None,
             media_kind: Some(MediaKind::Movie),
@@ -576,8 +672,14 @@ async fn test_magnet_enqueue_and_fast_cancel() {
 
     let cancelled = manager.cancel(&job.id).expect("cancel magnet");
     assert_eq!(cancelled.status, DownloadStatus::Cancelled);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!dl_dir.join(".p2p").join(&job.id).exists());
+    let p2p_dir = dl_dir.join(".p2p").join(&job.id);
+    for _ in 0..80 {
+        if !p2p_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!p2p_dir.exists());
 }
 
 #[test]
@@ -593,8 +695,8 @@ fn test_enqueue_outside_tokio_runtime_returns_error_without_panic() {
         })
         .expect("save settings");
 
-    let manager = DownloadManager::new(store, make_client(), temp.path().to_path_buf())
-        .expect("manager");
+    let manager =
+        DownloadManager::new(store, make_client(), temp.path().to_path_buf()).expect("manager");
     let err = manager
         .enqueue(EnqueueDownloadRequest {
             title: "No Runtime Guard".to_owned(),
@@ -611,8 +713,1094 @@ fn test_enqueue_outside_tokio_runtime_returns_error_without_panic() {
         })
         .expect_err("enqueue outside Tokio runtime must fail cleanly instead of panicking");
 
-    assert!(matches!(err, streambert_downloads::DownloadError::InvalidInput(_)));
+    assert!(matches!(
+        err,
+        streambert_downloads::DownloadError::InvalidInput(_)
+    ));
     let snap = manager.snapshot().expect("snapshot");
     assert_eq!(snap.jobs.len(), 1);
     assert_eq!(snap.jobs[0].status, DownloadStatus::Queued);
+}
+
+#[test]
+fn test_sanitize_filename_dotted_titles_slashes_and_windows_reserved() {
+    assert_eq!(
+        sanitize_filename("Mr. Robot", "fallback", "mp4"),
+        "Mr._Robot.mp4"
+    );
+    assert_eq!(sanitize_filename("S01.E01", "fallback", "ts"), "S01.E01.ts");
+    assert_eq!(
+        sanitize_filename("Face/Off", "fallback", "mp4"),
+        "Face_Off.mp4"
+    );
+    assert_eq!(sanitize_filename("CON", "fallback", "mp4"), "CON_file.mp4");
+    assert_eq!(
+        sanitize_filename("nul.mkv", "fallback", "mp4"),
+        "nul_file.mkv"
+    );
+    assert_eq!(
+        sanitize_filename("COM1", "fallback", "mp4"),
+        "COM1_file.mp4"
+    );
+}
+
+#[tokio::test]
+async fn test_http_truncated_eof_never_completes_and_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if n < 2 {
+                    // Send Content-Length: 12 but drop socket after 6 bytes (truncated stream).
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nHELLO-")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-11/12\r\nContent-Length: 6\r\nConnection: close\r\n\r\nWORLD!",
+                        )
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Truncated Recovery".to_owned(),
+            url: format!("http://{addr}/trunc.mp4"),
+            referer: None,
+            filename: Some("trunc.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(std::fs::read(&done.output_path).unwrap(), b"HELLO-WORLD!");
+}
+
+#[tokio::test]
+async fn test_http_etag_mismatch_restarts_and_416_completes() {
+    let server = MockServer::start().await;
+
+    // Server returns 206 with a mismatched ETag -> client must restart from byte 0 (200 OK).
+    Mock::given(method("GET"))
+        .and(path("/etag.mp4"))
+        .and(header("range", "bytes=4-"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("etag", "\"v2\"")
+                .insert_header("content-range", "bytes 4-7/8")
+                .set_body_bytes(b"NEW2".to_vec()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/etag.mp4"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v2\"")
+                .set_body_bytes(b"CLEANNEW".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    // Server returns 416 when .part is already complete.
+    Mock::given(method("GET"))
+        .and(path("/done416.mp4"))
+        .and(header("range", "bytes=8-"))
+        .respond_with(ResponseTemplate::new(416).insert_header("content-range", "bytes */8"))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    std::fs::write(dl_dir.join("etag.mp4.part"), b"OLD1").expect("seed etag part");
+    std::fs::write(dl_dir.join("done416.mp4.part"), b"COMPLETE").expect("seed 416 part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let etag_job = DownloadJob {
+        id: "etag-1".to_owned(),
+        title: "ETag Mismatch".to_owned(),
+        url: format!("{}/etag.mp4", server.uri()),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("etag.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 4,
+        total_bytes: Some(8),
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    let mut job_416 = etag_job.clone();
+    job_416.id = "job-416".to_owned();
+    job_416.title = "416 Complete".to_owned();
+    job_416.url = format!("{}/done416.mp4", server.uri());
+    job_416.output_path = dl_dir.join("done416.mp4").to_string_lossy().into_owned();
+    job_416.bytes_downloaded = 8;
+    job_416.etag = None;
+
+    store.insert_job(&etag_job).expect("insert etag");
+    store.insert_job(&job_416).expect("insert 416");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("etag-1").expect("resume etag");
+    manager.resume("job-416").expect("resume 416");
+
+    let r1 = wait_for_status(
+        &manager,
+        "etag-1",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        r1.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        r1.error_message
+    );
+    assert_eq!(std::fs::read(&r1.output_path).unwrap(), b"CLEANNEW");
+
+    let r2 = wait_for_status(
+        &manager,
+        "job-416",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        r2.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        r2.error_message
+    );
+    assert_eq!(std::fs::read(&r2.output_path).unwrap(), b"COMPLETE");
+}
+
+#[tokio::test]
+async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
+    let server = MockServer::start().await;
+    let master_body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nvariant.m3u8\n";
+    let media_body = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-BYTERANGE:4@0\nseg.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-BYTERANGE:4@4\nseg.m4s\n#EXT-X-ENDLIST\n";
+
+    Mock::given(method("GET"))
+        .and(path("/redirect.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/cdn/master.m3u8", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/variant.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(media_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/init.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"INIT".to_vec()))
+        .mount(&server)
+        .await;
+    // First attempt on seg.m4s fails with 503, then retries succeed.
+    Mock::given(method("GET"))
+        .and(path("/cdn/seg.m4s"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/seg.m4s"))
+        .and(header("range", "bytes=0-3"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"AAA1".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/seg.m4s"))
+        .and(header("range", "bytes=4-7"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"BBB2".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "HLS Advanced".to_owned(),
+            url: format!("{}/redirect.m3u8", server.uri()),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(
+        std::fs::read(&done.output_path).unwrap(),
+        b"INITAAA1INITBBB2"
+    );
+}
+
+#[tokio::test]
+async fn test_enqueue_batch_atomicity_duplicates_and_state_guards() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ok.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"DATA".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    // Item 2 has an invalid URL -> entire batch must be rolled back (0 items persisted).
+    let batch_err = manager
+        .enqueue_batch(vec![
+            EnqueueDownloadRequest {
+                title: "Valid".to_owned(),
+                url: format!("{}/ok.mp4", server.uri()),
+                referer: None,
+                filename: None,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            },
+            EnqueueDownloadRequest {
+                title: "Invalid".to_owned(),
+                url: "file:///etc/passwd".to_owned(),
+                referer: None,
+                filename: None,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            },
+        ])
+        .expect_err("invalid batch must fail");
+    assert!(matches!(batch_err, DownloadError::UnsupportedProtocol(_)));
+    assert!(manager.snapshot().unwrap().jobs.is_empty());
+
+    // Enqueue valid item, then reject duplicate while active/queued.
+    let slow_server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let slow_addr = slow_server.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = slow_server.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nAB")
+                .await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = sock.write_all(b"CD").await;
+        }
+    });
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Slow Job".to_owned(),
+            url: format!("http://{slow_addr}/slow.mp4"),
+            referer: None,
+            filename: Some("slow.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue slow");
+
+    assert!(manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Slow Job Dup".to_owned(),
+            url: format!("http://{slow_addr}/slow.mp4"),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .is_err());
+
+    // Cannot retry while Downloading.
+    assert!(manager.retry(&job.id).is_err());
+
+    // Rapid pause + resume must not corrupt the output file.
+    manager.pause(&job.id).expect("pause");
+    manager.resume(&job.id).expect("resume");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert!(
+        manager.cancel(&job.id).is_err(),
+        "cannot cancel completed job"
+    );
+    assert!(
+        manager.retry(&job.id).is_err(),
+        "cannot retry completed job"
+    );
+}
+
+#[test]
+fn test_magnet_extension_alignment_avoids_overwriting_existing_file() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let existing = dl_dir.join("Movie.mp4");
+    std::fs::write(&existing, b"EXISTING").expect("write existing");
+
+    let store = DownloadStore::open_in_memory().expect("store");
+    let aligned = streambert_downloads::magnet_dl::resolve_unique_aligned_output(
+        &dl_dir.join("Movie.mkv"),
+        std::path::Path::new("Release/Movie.mp4"),
+        &store,
+        "mag-job-1",
+    )
+    .expect("resolve");
+    assert_eq!(aligned, dl_dir.join("Movie_2.mp4"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"EXISTING");
+}
+
+#[tokio::test]
+async fn test_startup_schedules_queued_jobs_and_shutdown_pauses_cleanly() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/queued.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"QUEUED_OK".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let crashed_job = DownloadJob {
+        id: "crashed-1".to_owned(),
+        title: "Crashed".to_owned(),
+        url: format!("{}/crashed.mp4", server.uri()),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("crashed.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 100,
+        total_bytes: Some(500),
+        segments_done: 0,
+        segments_total: None,
+        peers: 7,
+        speed_bps: 123_456,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    let mut queued_job = crashed_job.clone();
+    queued_job.id = "queued-1".to_owned();
+    queued_job.title = "Queued".to_owned();
+    queued_job.url = format!("{}/queued.mp4", server.uri());
+    queued_job.status = DownloadStatus::Queued;
+    queued_job.output_path = dl_dir.join("queued.mp4").to_string_lossy().into_owned();
+    queued_job.bytes_downloaded = 0;
+    queued_job.peers = 0;
+    queued_job.speed_bps = 0;
+
+    store.insert_job(&crashed_job).expect("insert crashed");
+    store.insert_job(&queued_job).expect("insert queued");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let done = wait_for_status(
+        &manager,
+        "queued-1",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(done.status, DownloadStatus::Completed);
+
+    let snap = manager.snapshot().expect("snapshot");
+    let crashed_after = snap.jobs.into_iter().find(|j| j.id == "crashed-1").unwrap();
+    assert_eq!(crashed_after.status, DownloadStatus::Paused);
+    assert_eq!(crashed_after.speed_bps, 0);
+    assert_eq!(crashed_after.peers, 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_public_only_ssrf_blocks_loopback_private_and_hls_playlist_targets() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    // Production DownloadManager::new defaults to UrlPolicy::PublicOnly.
+    let manager =
+        DownloadManager::new(store, make_client(), temp.path().to_path_buf()).expect("manager");
+
+    for blocked in [
+        "http://127.0.0.1:8080/movie.mp4",
+        "http://localhost/movie.mp4",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal.m3u8",
+    ] {
+        let err = manager
+            .enqueue(EnqueueDownloadRequest {
+                title: "Blocked SSRF".to_owned(),
+                url: blocked.to_owned(),
+                referer: None,
+                filename: None,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            })
+            .expect_err("SSRF target must be rejected under PublicOnly");
+        assert!(
+            matches!(err, DownloadError::Core(_)),
+            "url={blocked}, err={err:?}"
+        );
+    }
+
+    // HLS parser under PublicOnly must reject private/metadata URLs in segments, #EXT-X-MAP, and #EXT-X-KEY.
+    let base = url::Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
+    let master_ssrf =
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhttp://169.254.169.254/secret.m3u8\n";
+    assert!(
+        streambert_downloads::hls::parse_master_playlist_with_policy(
+            &base,
+            master_ssrf,
+            UrlPolicy::PublicOnly
+        )
+        .is_none()
+    );
+
+    let map_ssrf = "#EXTM3U\n#EXT-X-MAP:URI=\"http://127.0.0.1:8080/init.mp4\"\nseg1.m4s\n";
+    assert!(
+        streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+            &base,
+            map_ssrf,
+            UrlPolicy::PublicOnly
+        )
+        .is_err()
+    );
+
+    let key_ssrf = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE,URI=\"http://169.254.169.254/key\"\nseg1.ts\n";
+    assert!(
+        streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+            &base,
+            key_ssrf,
+            UrlPolicy::PublicOnly
+        )
+        .is_err()
+    );
+
+    let seg_ssrf = "#EXTM3U\nhttp://10.0.0.1/seg1.ts\n";
+    assert!(
+        streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+            &base,
+            seg_ssrf,
+            UrlPolicy::PublicOnly
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_http_and_hls_redirect_to_metadata_ip_rejected() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/redir-meta.mp4"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/redir-hls.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/playlist.m3u8"),
+        )
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let http_job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Redirect HTTP SSRF".to_owned(),
+            url: format!("{}/redir-meta.mp4", server.uri()),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue http");
+    let settled = wait_for_status(
+        &manager,
+        &http_job.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    assert!(settled
+        .error_message
+        .unwrap_or_default()
+        .contains("169.254.169.254"));
+
+    let hls_job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Redirect HLS SSRF".to_owned(),
+            url: format!("{}/redir-hls.m3u8", server.uri()),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue hls");
+    let settled_hls = wait_for_status(
+        &manager,
+        &hls_job.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled_hls.status, DownloadStatus::Failed);
+    assert!(settled_hls
+        .error_message
+        .unwrap_or_default()
+        .contains("169.254.169.254"));
+}
+
+#[tokio::test]
+async fn test_update_settings_validates_download_dir() {
+    let temp = tempdir().expect("tempdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    let manager =
+        DownloadManager::new(store, make_client(), temp.path().to_path_buf()).expect("manager");
+
+    // Relative path rejected
+    assert!(manager
+        .update_settings(DownloadSettings {
+            download_dir: "relative/downloads".to_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .is_err());
+
+    // Parent traversal rejected
+    let traversal = temp.path().join("sub").join("..").join("escape");
+    assert!(manager
+        .update_settings(DownloadSettings {
+            download_dir: traversal.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .is_err());
+
+    // Existing file rejected
+    let file_path = temp.path().join("not_a_dir.txt");
+    std::fs::write(&file_path, b"hello").expect("write file");
+    assert!(manager
+        .update_settings(DownloadSettings {
+            download_dir: file_path.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .is_err());
+
+    // Valid directory accepted and canonicalized
+    let valid_dir = temp.path().join("valid_downloads");
+    let saved = manager
+        .update_settings(DownloadSettings {
+            download_dir: valid_dir.to_string_lossy().into_owned(),
+            max_concurrent: 3,
+            disk_quota_mb: 256,
+        })
+        .expect("valid dir");
+    assert!(std::path::Path::new(&saved.download_dir).is_dir());
+    assert_eq!(saved.max_concurrent, 3);
+}
+
+#[tokio::test]
+async fn test_store_clone_and_async_spawn_blocking_concurrency() {
+    let temp = tempdir().expect("tempdir");
+    let store = DownloadStore::open(temp.path().join("concurrent.db")).expect("open");
+
+    let base_job = DownloadJob {
+        id: "conc-0".to_owned(),
+        title: "Concurrent".to_owned(),
+        url: "https://cdn.example.com/file.mp4".to_owned(),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: temp.path().join("file.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: Some(10_000),
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    for i in 0..8 {
+        let mut j = base_job.clone();
+        j.id = format!("conc-{i}");
+        store.insert_job(&j).expect("insert");
+    }
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store_cloned = store.clone();
+        handles.push(tokio::spawn(async move {
+            let id = format!("conc-{i}");
+            let mut job = store_cloned
+                .get_job_async(id.clone())
+                .await
+                .expect("get_job_async")
+                .expect("present");
+            job.bytes_downloaded = (i as u64 + 1) * 100;
+            job.speed_bps = 5_000;
+            store_cloned
+                .update_job_async(job)
+                .await
+                .expect("update_job_async");
+            let list = store_cloned
+                .list_jobs_async()
+                .await
+                .expect("list_jobs_async");
+            assert_eq!(list.len(), 8);
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("join");
+    }
+
+    let paused = store
+        .reset_in_flight_to_paused_async()
+        .await
+        .expect("reset_in_flight_to_paused_async");
+    assert_eq!(paused, 8);
+}
+
+#[tokio::test]
+async fn test_shutdown_pauses_in_flight_slow_download_and_preserves_part() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nPART")
+                .await;
+            let _ = sock.flush().await;
+            let _ = sent_tx.send(());
+            // Hold connection open until client shuts down.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "In Flight Shutdown".to_owned(),
+            url: format!("http://{addr}/slow-shutdown.mp4"),
+            referer: None,
+            filename: Some("slow-shutdown.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut sent_rx)
+        .await
+        .expect("server sent partial data");
+
+    // Wait briefly for the 4 bytes to be written to .part before shutting down.
+    let part_path = dl_dir.join("slow-shutdown.mp4.part");
+    for _ in 0..40 {
+        if std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
+        .await
+        .expect("shutdown completes promptly");
+
+    let snap = manager.snapshot().expect("snapshot");
+    let after = snap.jobs.into_iter().find(|j| j.id == job.id).expect("job");
+    assert_eq!(after.status, DownloadStatus::Paused);
+    assert_eq!(after.speed_bps, 0);
+    assert_eq!(after.peers, 0);
+    assert_eq!(std::fs::read(&part_path).expect("part preserved"), b"PART");
+}
+
+#[test]
+fn test_hls_byterange_resets_offset_across_distinct_uris() {
+    let base = url::Url::parse("https://cdn.example.com/playlist.m3u8").unwrap();
+    let playlist = "#EXTM3U\n\
+        #EXT-X-BYTERANGE:100@50\n\
+        a.m4s\n\
+        #EXT-X-BYTERANGE:200\n\
+        a.m4s\n\
+        #EXT-X-BYTERANGE:80\n\
+        b.m4s\n";
+    let segs = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        playlist,
+        UrlPolicy::PublicOnly,
+    )
+    .expect("parse");
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0].byte_range.unwrap().offset, 50);
+    assert_eq!(segs[0].byte_range.unwrap().length, 100);
+    assert_eq!(segs[1].byte_range.unwrap().offset, 150);
+    assert_eq!(segs[1].byte_range.unwrap().length, 200);
+    // Changing URI without @offset resets offset to 0.
+    assert_eq!(segs[2].byte_range.unwrap().offset, 0);
+    assert_eq!(segs[2].byte_range.unwrap().length, 80);
+}
+
+#[tokio::test]
+async fn test_http_206_wildcard_total_truncation_fails_and_preserves_part() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let start = req_str
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")?
+                            .split('-')
+                            .next()?
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .unwrap_or(4);
+                let end = start + 5;
+                // Advertise bytes <start>-<end>/* without Content-Length and close after 2 bytes ("56").
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/*\r\nConnection: close\r\n\r\n56"
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let part_path = dl_dir.join("wild.mp4.part");
+    std::fs::write(&part_path, b"1234").expect("seed part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "wild-1".to_owned(),
+        title: "Wildcard Range".to_owned(),
+        url: format!("http://{addr}/wild.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("wild.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 4,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("wild-1").expect("resume");
+
+    let settled = wait_for_status(
+        &manager,
+        "wild-1",
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    assert!(settled
+        .error_message
+        .unwrap_or_default()
+        .contains("truncated"));
+    assert!(!dl_dir.join("wild.mp4").exists());
+    assert!(part_path.exists());
 }

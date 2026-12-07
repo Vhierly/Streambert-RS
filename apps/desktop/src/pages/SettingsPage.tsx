@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import { Download, ExternalLink, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/ipc";
+import type {
+  AppBackupExport,
+  AppBackupPreview,
+  AppBackupRestoreResult,
+  LocalBackupEntry,
+} from "@/types/backup";
 import type {
   BootstrapStatus,
   DohProbeDto,
@@ -12,7 +18,6 @@ import type {
 import type { ExternalPlayerInfo, FfmpegStatus, StremioAddon } from "@/types/player";
 import type { DiscordRpcStatus, PrivacyBlockStats } from "@/types/privacy";
 import {
-  GAMEPAD_EVENT_NAME,
   getConnectedGamepadNames,
   isGamepadEnabled,
   setGamepadEnabled as persistGamepadEnabled,
@@ -91,6 +96,7 @@ export function SettingsPage({
   const networkRef = useRef<HTMLElement | null>(null);
   const playerRef = useRef<HTMLElement | null>(null);
   const privacyRef = useRef<HTMLElement | null>(null);
+  const backupRef = useRef<HTMLElement | null>(null);
   const aboutRef = useRef<HTMLElement | null>(null);
 
   const [addons, setAddons] = useState<StremioAddon[]>([]);
@@ -110,6 +116,10 @@ export function SettingsPage({
     recent_blocked: [],
   });
   const [customDomainInput, setCustomDomainInput] = useState("");
+  const [testUrlInput, setTestUrlInput] = useState("");
+  const [urlCheckResult, setUrlCheckResult] = useState<{ url: string; blocked: boolean } | null>(
+    null,
+  );
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const [privacyError, setPrivacyError] = useState<string | null>(null);
 
@@ -122,6 +132,7 @@ export function SettingsPage({
     last_error: null,
   });
   const [discordClientIdInput, setDiscordClientIdInput] = useState("1522558650076627076");
+  const [discordTestNotice, setDiscordTestNotice] = useState<string | null>(null);
   const [discordBusy, setDiscordBusy] = useState(false);
 
   const [gamepadEnabled, setGamepadEnabledState] = useState<boolean>(() => isGamepadEnabled());
@@ -131,6 +142,17 @@ export function SettingsPage({
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyMessage, setHistoryMessage] = useState<string | null>(null);
 
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<AppBackupExport | null>(null);
+  const [backupJsonInput, setBackupJsonInput] = useState("");
+  const [backupPreview, setBackupPreview] = useState<AppBackupPreview | null>(null);
+  const [replaceExisting, setReplaceExisting] = useState(false);
+  const [confirmUploadRestore, setConfirmUploadRestore] = useState(false);
+  const [confirmLocalFile, setConfirmLocalFile] = useState<string | null>(null);
+  const [restoreResult, setRestoreResult] = useState<AppBackupRestoreResult | null>(null);
+  const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+
   useEffect(() => {
     let active = true;
     Promise.all([
@@ -139,7 +161,8 @@ export function SettingsPage({
       api.getFfmpegStatus().catch(() => ({ available: false, executable_path: null })),
       api.getPrivacyStats().catch(() => null),
       api.getDiscordRpcStatus().catch(() => null),
-    ]).then(([loadedAddons, players, ff, pStats, dStatus]) => {
+      api.listLocalBackups().catch(() => []),
+    ]).then(([loadedAddons, players, ff, pStats, dStatus, backups]) => {
       if (!active) {
         return;
       }
@@ -153,6 +176,7 @@ export function SettingsPage({
         setDiscordStatus(dStatus);
         setDiscordClientIdInput(dStatus.client_id);
       }
+      setLocalBackups(backups);
     });
     function syncPads() {
       setConnectedGamepads(getConnectedGamepadNames());
@@ -398,6 +422,26 @@ export function SettingsPage({
     }
   }
 
+  async function handleTestUrlFilter(event: React.FormEvent) {
+    event.preventDefault();
+    const candidate = testUrlInput.trim();
+    if (!candidate) {
+      return;
+    }
+    setPrivacyBusy(true);
+    setPrivacyError(null);
+    try {
+      const blocked = await api.checkPrivacyUrl(candidate);
+      const updated = await api.getPrivacyStats();
+      setPrivacyStats(updated);
+      setUrlCheckResult({ url: candidate, blocked });
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrivacyBusy(false);
+    }
+  }
+
   async function handleApplyDiscord(nextSettings: {
     enabled: boolean;
     client_id: string;
@@ -405,6 +449,7 @@ export function SettingsPage({
   }) {
     setDiscordBusy(true);
     setPrivacyError(null);
+    setDiscordTestNotice(null);
     try {
       const next = await api.setDiscordRpcSettings(nextSettings);
       setDiscordStatus(next);
@@ -417,8 +462,10 @@ export function SettingsPage({
   }
 
   async function handleTestDiscord() {
+    const wasEnabled = discordStatus.enabled;
     setDiscordBusy(true);
     setPrivacyError(null);
+    setDiscordTestNotice(null);
     try {
       await api.setDiscordRpcSettings({
         enabled: true,
@@ -435,8 +482,26 @@ export function SettingsPage({
         start_timestamp: Math.floor(Date.now() / 1000),
         end_timestamp: null,
       });
-      setDiscordStatus(tested);
-      setDiscordClientIdInput(tested.client_id);
+      if (!wasEnabled) {
+        const restored = await api.setDiscordRpcSettings({
+          enabled: false,
+          client_id: tested.client_id,
+          show_timestamps: discordStatus.show_timestamps,
+        });
+        setDiscordStatus({
+          ...restored,
+          last_error: tested.last_error,
+        });
+        setDiscordClientIdInput(restored.client_id);
+      } else {
+        setDiscordStatus(tested);
+        setDiscordClientIdInput(tested.client_id);
+      }
+      setDiscordTestNotice(
+        tested.connected
+          ? "Connected to Discord Rich Presence IPC."
+          : tested.last_error ?? "Discord desktop client not detected.",
+      );
     } catch (err) {
       setPrivacyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -447,8 +512,116 @@ export function SettingsPage({
   function handleToggleGamepad(next: boolean) {
     setGamepadEnabledState(next);
     persistGamepadEnabled(next);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent(GAMEPAD_EVENT_NAME, { detail: next }));
+  }
+
+  async function refreshAfterBackupChange() {
+    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups] = await Promise.all([
+      api.bootstrap().catch(() => null),
+      api.getDohSettings().catch(() => null),
+      api.getPrivacyStats().catch(() => null),
+      api.getDiscordRpcStatus().catch(() => null),
+      api.listLocalBackups().catch(() => []),
+    ]);
+    if (nextBoot) {
+      onBootstrapUpdated(nextBoot);
+    }
+    if (nextDoh) {
+      setDoh(nextDoh);
+      setCustomUrlInput(nextDoh.custom_url);
+      setActiveServer(resolveDisplayEndpoint(nextDoh));
+      onDohUpdated(nextDoh);
+    }
+    if (nextPrivacy) {
+      setPrivacyStats(nextPrivacy);
+    }
+    if (nextDiscord) {
+      setDiscordStatus(nextDiscord);
+      setDiscordClientIdInput(nextDiscord.client_id);
+    }
+    setLocalBackups(backups);
+  }
+
+  async function handleExportBackup() {
+    setBackupBusy(true);
+    setBackupError(null);
+    setRestoreResult(null);
+    try {
+      const exported = await api.exportAppBackup();
+      setExportResult(exported);
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([exported.backup_json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = exported.file_name;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      }
+      const backups = await api.listLocalBackups().catch(() => []);
+      setLocalBackups(backups);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleBackupFileSelect(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupPreview(null);
+    setConfirmUploadRestore(false);
+    setRestoreResult(null);
+    try {
+      const text = await file.text();
+      setBackupJsonInput(text);
+      const preview = await api.previewAppBackup(text);
+      setBackupPreview(preview);
+    } catch (err) {
+      setBackupJsonInput("");
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+      event.target.value = "";
+    }
+  }
+
+  async function handleConfirmUploadRestore() {
+    if (!backupJsonInput || !backupPreview) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      const res = await api.restoreAppBackup(backupJsonInput, replaceExisting);
+      setRestoreResult(res);
+      setConfirmUploadRestore(false);
+      await refreshAfterBackupChange();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleConfirmLocalRestore(fileName: string) {
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      const res = await api.restoreLocalBackup(fileName, replaceExisting);
+      setRestoreResult(res);
+      setConfirmLocalFile(null);
+      await refreshAfterBackupChange();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
     }
   }
 
@@ -486,6 +659,13 @@ export function SettingsPage({
             className="text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
           >
             Privacy & Experience
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpTo(backupRef.current)}
+            className="text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
+          >
+            Backup & Restore
           </button>
           <button
             type="button"
@@ -592,7 +772,13 @@ export function SettingsPage({
               aria-label="Enable Anti-ISP Encrypted DNS (DoH)"
               checked={doh.enabled}
               disabled={dohBusy}
-              onCheckedChange={(checked) => void applyDoh({ ...doh, enabled: checked })}
+              onCheckedChange={(checked) =>
+                void applyDoh({
+                  ...doh,
+                  enabled: checked,
+                  custom_url: doh.provider === "custom" ? customUrlInput : doh.custom_url,
+                })
+              }
             />
           </div>
 
@@ -626,7 +812,18 @@ export function SettingsPage({
           </label>
 
           {doh.provider === "custom" ? (
-            <div className="flex flex-wrap items-end gap-3">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void applyDoh({
+                  ...doh,
+                  enabled: true,
+                  provider: "custom",
+                  custom_url: customUrlInput,
+                });
+              }}
+              className="flex flex-wrap items-end gap-3"
+            >
               <label className="flex min-w-[260px] flex-1 flex-col gap-2">
                 <span className="text-[15px] font-medium text-ink">Custom HTTPS URL</span>
                 <input
@@ -639,21 +836,10 @@ export function SettingsPage({
                   className="h-10 rounded-[4px] border border-white/10 bg-surface px-3.5 text-[15px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
                 />
               </label>
-              <Button
-                variant="primary"
-                disabled={dohBusy}
-                onClick={() =>
-                  void applyDoh({
-                    ...doh,
-                    enabled: true,
-                    provider: "custom",
-                    custom_url: customUrlInput,
-                  })
-                }
-              >
+              <Button type="submit" variant="primary" disabled={dohBusy}>
                 Save custom URL
               </Button>
-            </div>
+            </form>
           ) : null}
 
           {dohError ? (
@@ -685,6 +871,30 @@ export function SettingsPage({
                 </span>
               )
             ) : null}
+          </div>
+
+          <div
+            aria-label="DNS-over-HTTPS Scope"
+            className="rounded-[4px] border border-white/[0.08] bg-surface/60 p-4 space-y-3"
+          >
+            <div className="text-[13px] font-semibold text-ink">DNS-over-HTTPS Scope</div>
+            <div className="grid gap-4 sm:grid-cols-2 text-[12.5px]">
+              <div className="space-y-1">
+                <div className="font-medium text-emerald-400">Protected by Rust DoH</div>
+                <p className="text-ink-muted">
+                  TMDB catalog &amp; search, AniList season &amp; sync APIs, Stremio addon
+                  manifests/streams, OpenSubtitles lookups, HTTP/HLS downloads, and OAuth cloud
+                  sync.
+                </p>
+              </div>
+              <div className="space-y-1">
+                <div className="font-medium text-amber-300">Outside Rust DoH (Direct / OS DNS)</div>
+                <p className="text-ink-muted">
+                  WebView2 video playback, poster images, YouTube trailer embeds, and BitTorrent
+                  P2P swarm/DHT peer traffic.
+                </p>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -906,6 +1116,48 @@ export function SettingsPage({
                 ))}
               </div>
             ) : null}
+
+            <form onSubmit={(e) => void handleTestUrlFilter(e)} className="flex flex-wrap items-center gap-3">
+              <input
+                type="url"
+                aria-label="Test URL against privacy filter"
+                value={testUrlInput}
+                onChange={(e) => setTestUrlInput(e.target.value)}
+                placeholder="https://doubleclick.net/ad.mp4"
+                className={controlClass}
+              />
+              <Button type="submit" variant="ghost" size="sm" disabled={privacyBusy}>
+                Test URL filter
+              </Button>
+              {urlCheckResult ? (
+                <span
+                  className={`text-[12px] font-medium ${
+                    urlCheckResult.blocked ? "text-amber-300" : "text-emerald-400"
+                  }`}
+                >
+                  {urlCheckResult.blocked ? "Blocked by filter" : "Allowed"}
+                </span>
+              ) : null}
+            </form>
+
+            {privacyStats.recent_blocked.length > 0 ? (
+              <div className="rounded-[4px] border border-white/[0.08] bg-surface/50 p-3 space-y-1.5">
+                <div className="text-[12px] font-semibold uppercase tracking-wide text-ink-muted">
+                  Recent blocked domains
+                </div>
+                <div className="max-h-32 divide-y divide-white/[0.06] overflow-y-auto text-[12px]">
+                  {privacyStats.recent_blocked.map((entry, idx) => (
+                    <div
+                      key={`${entry.domain}-${entry.blocked_at}-${idx}`}
+                      className="flex items-center justify-between gap-3 py-1.5"
+                    >
+                      <span className="truncate font-medium text-ink">{entry.domain}</span>
+                      <span className="shrink-0 text-ink-muted">{entry.reason}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="flex flex-col gap-4 border-b border-white/[0.06] pb-6">
@@ -984,13 +1236,16 @@ export function SettingsPage({
                 Test Discord
               </Button>
             </div>
+            {discordTestNotice ? (
+              <p className="text-[12px] text-ink-muted">{discordTestNotice}</p>
+            ) : null}
             <p className="text-[12px] text-ink-muted">
               Works out of the box with the built-in Streambert Discord App ID while Discord Desktop
               is running. Optional: override with your own ID from{" "}
               <a
                 href="https://discord.com/developers/applications"
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="text-brass underline-offset-2 hover:underline"
               >
                 discord.com/developers/applications
@@ -1037,13 +1292,255 @@ export function SettingsPage({
           </div>
         </section>
 
+        <section
+          ref={backupRef}
+          aria-label="Backup and Restore"
+          className="flex flex-col gap-6 py-10"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 className="font-display text-[20px] font-semibold text-ink">
+                Backup &amp; Restore
+              </h2>
+              <p className="mt-1 text-[15px] text-ink-muted">
+                Export settings, Library 2.0 entries, and collections as a SHA-256 verified JSON
+                archive. API keys and OAuth tokens stay encrypted in your OS keychain and are never
+                included.
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={backupBusy}
+              onClick={() => void handleExportBackup()}
+            >
+              <Download size={14} aria-hidden="true" />
+              <span>{backupBusy ? "Working..." : "Export Backup JSON"}</span>
+            </Button>
+          </div>
+
+          {backupError ? (
+            <div
+              role="alert"
+              className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-3 text-[13px] text-red-300"
+            >
+              {backupError}
+            </div>
+          ) : null}
+
+          {exportResult ? (
+            <div className="rounded-[4px] border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-[13px] text-emerald-200 space-y-1">
+              <div className="font-medium">
+                Exported {exportResult.file_name} ({exportResult.library_entries_count} library
+                entries, {exportResult.collections_count} collections)
+              </div>
+              <div className="text-[12px] text-emerald-300/80 break-all tabular-nums">
+                SHA-256: {exportResult.sha256}
+              </div>
+              <div className="text-[12px] text-emerald-300/80 break-all">
+                Saved to: {exportResult.saved_path}
+              </div>
+            </div>
+          ) : null}
+
+          {restoreResult ? (
+            <div className="rounded-[4px] border border-brass/40 bg-brass/10 px-4 py-3 text-[13px] text-ink space-y-1">
+              <div className="font-medium text-brass">
+                Restored {restoreResult.settings_restored} setting groups,{" "}
+                {restoreResult.library_entries_restored} library entries, and{" "}
+                {restoreResult.collections_restored} collections.
+              </div>
+              <div className="text-[12px] text-ink-muted break-all">
+                Safety backup saved: {restoreResult.safety_backup_path}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="rounded-[4px] border border-white/[0.08] bg-surface/50 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[14px] font-medium text-ink">Restore mode</div>
+              <div
+                role="radiogroup"
+                aria-label="Restore mode"
+                className="inline-flex rounded-[4px] border border-white/15 bg-void p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!replaceExisting}
+                  onClick={() => setReplaceExisting(false)}
+                  className={`rounded-[3px] px-3 py-1 text-[12px] font-medium transition-colors ${
+                    !replaceExisting ? "bg-brass text-void" : "text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  Merge (keep existing)
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={replaceExisting}
+                  onClick={() => setReplaceExisting(true)}
+                  className={`rounded-[3px] px-3 py-1 text-[12px] font-medium transition-colors ${
+                    replaceExisting ? "bg-brass text-void" : "text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  Full Replace
+                </button>
+              </div>
+            </div>
+
+            {replaceExisting ? (
+              <p className="rounded-[4px] border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200">
+                Full Replace removes existing library entries, collections, and non-secret settings
+                not present in the backup after saving an automatic safety backup first.
+              </p>
+            ) : null}
+
+            <div className="space-y-3 border-t border-white/[0.06] pt-3">
+              <label className="flex flex-col gap-2">
+                <span className="text-[13px] font-medium text-ink">
+                  Restore from backup JSON file
+                </span>
+                <input
+                  type="file"
+                  aria-label="Choose backup JSON file"
+                  accept=".json,application/json"
+                  disabled={backupBusy}
+                  onChange={(e) => void handleBackupFileSelect(e)}
+                  className="text-[12px] text-ink-muted file:mr-3 file:rounded-[4px] file:border file:border-white/15 file:bg-void file:px-3 file:py-1.5 file:text-[12px] file:text-ink"
+                />
+              </label>
+
+              {backupPreview ? (
+                <div className="rounded-[4px] border border-white/10 bg-void/70 p-3 space-y-2 text-[12.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-ink">
+                      Backup v{backupPreview.version} • {backupPreview.exported_at}
+                    </span>
+                    <span
+                      className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+                        backupPreview.sha256_verified
+                          ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
+                          : "border-amber-400/35 bg-amber-500/10 text-amber-200"
+                      }`}
+                    >
+                      {backupPreview.sha256_verified
+                        ? "Checksum verified"
+                        : "Checksum unverified"}
+                    </span>
+                  </div>
+                  <div className="text-ink-muted tabular-nums">
+                    {backupPreview.settings_count} settings •{" "}
+                    {backupPreview.library_entries_count} library entries •{" "}
+                    {backupPreview.collections_count} collections
+                    {backupPreview.has_download_settings ? " • includes download settings" : ""}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {!confirmUploadRestore ? (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={backupBusy}
+                        onClick={() => setConfirmUploadRestore(true)}
+                      >
+                        <RotateCcw size={13} aria-hidden="true" />
+                        <span>Restore Backup</span>
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          disabled={backupBusy}
+                          onClick={() => void handleConfirmUploadRestore()}
+                        >
+                          Confirm Restore ({replaceExisting ? "Full Replace" : "Merge"})
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={backupBusy}
+                          onClick={() => setConfirmUploadRestore(false)}
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="space-y-2 border-t border-white/[0.06] pt-3">
+              <div className="text-[13px] font-medium text-ink">Local safety backups</div>
+              {localBackups.length === 0 ? (
+                <p className="text-[12px] text-ink-muted">No local backups saved yet.</p>
+              ) : (
+                <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
+                  {localBackups.map((item) => (
+                    <div
+                      key={item.file_name}
+                      className="flex flex-wrap items-center justify-between gap-3 py-2 text-[12.5px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-ink">{item.file_name}</div>
+                        <div className="text-[11.5px] text-ink-muted tabular-nums">
+                          {item.size_bytes} B • {item.modified_at}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {confirmLocalFile === item.file_name ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="danger"
+                              size="sm"
+                              disabled={backupBusy}
+                              onClick={() => void handleConfirmLocalRestore(item.file_name)}
+                            >
+                              Confirm Restore
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={backupBusy}
+                              onClick={() => setConfirmLocalFile(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={backupBusy}
+                            onClick={() => setConfirmLocalFile(item.file_name)}
+                          >
+                            Restore
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
         <section ref={aboutRef} aria-label="About and Credits" className="flex flex-col gap-4 pt-10">
           <div className="flex items-baseline justify-between gap-4">
             <h2 className="font-display text-[20px] font-semibold text-ink">
               About & Credits
             </h2>
             <span className="text-[13px] text-ink-muted tabular-nums">
-              v{bootstrap?.app_version ?? "0.2.0"}
+              v{bootstrap?.app_version ?? "0.5.0"}
             </span>
           </div>
 
@@ -1056,7 +1553,7 @@ export function SettingsPage({
             <a
               href="https://github.com/truelockmc/streambert"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-2 text-ink transition-colors duration-150 hover:text-brass"
             >
               <span>truelockmc/streambert (Original Streambert)</span>
@@ -1065,7 +1562,7 @@ export function SettingsPage({
             <a
               href="https://github.com/Vhierly/streambert"
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-2 text-ink transition-colors duration-150 hover:text-brass"
             >
               <span>Vhierly/streambert (v3.0 Feature Inspiration)</span>

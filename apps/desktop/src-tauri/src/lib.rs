@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use tauri::Manager;
 
 pub mod commands;
@@ -5,7 +8,7 @@ pub mod state;
 
 /// Builds and runs the Streambert-RS Tauri v2 desktop application.
 pub fn run() {
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .setup(|app| {
             let base_app_data_dir = app.path().app_data_dir()?;
             let app_data_dir = if cfg!(debug_assertions) {
@@ -92,7 +95,31 @@ pub fn run() {
             commands::set_discord_rpc_settings,
             commands::update_discord_activity,
             commands::clear_discord_activity,
+            commands::export_app_backup,
+            commands::preview_app_backup,
+            commands::restore_app_backup,
+            commands::list_local_backups,
+            commands::restore_local_backup,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+    {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("error while building tauri application: {err}");
+            return;
+        }
+    };
+
+    let shutdown_once = Arc::new(AtomicBool::new(false));
+    app.run(move |app_handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) && !shutdown_once.swap(true, Ordering::SeqCst)
+        {
+            if let Some(state) = app_handle.try_state::<state::AppState>() {
+                tauri::async_runtime::block_on(state.shutdown());
+            }
+        }
+    });
 }

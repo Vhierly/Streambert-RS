@@ -5,6 +5,7 @@ import App from "../App";
 import { MediaCard } from "../components/MediaCard";
 import { api, resetDemoState } from "../lib/ipc";
 import type { MediaItem, SmartSearchResponse } from "../types/catalog";
+import { ExplorePage } from "./ExplorePage";
 import { HomePage } from "./HomePage";
 
 function deferred<T>() {
@@ -290,5 +291,109 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
       />,
     );
     expect(screen.getByText(/In \d+d/i)).toBeInTheDocument();
+  });
+
+  it("cancels pending SearchModal debounce timer on immediate tab switch and blocks Ctrl+F during playback", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+    const smartSearchSpy = vi.spyOn(api, "smartSearch");
+
+    render(<App />);
+    await screen.findByText("Trending today");
+
+    // Simulate active player overlay in DOM: Ctrl+F must not open SearchModal underneath.
+    const playerMarker = document.createElement("div");
+    playerMarker.setAttribute("data-streambert-player", "true");
+    document.body.appendChild(playerMarker);
+    try {
+      fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+      expect(screen.queryByRole("dialog", { name: "Smart search" })).not.toBeInTheDocument();
+    } finally {
+      playerMarker.remove();
+    }
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchDialog = await screen.findByRole("dialog", { name: "Smart search" });
+    const searchInput = within(searchDialog).getByPlaceholderText(
+      "Search movies, series, anime, people...",
+    );
+
+    // Type query and switch to Anime tab within 180ms: old "All" timer must be cancelled.
+    fireEvent.change(searchInput, { target: { value: "Frieren" } });
+    const animeTab = within(searchDialog).getByRole("tab", { name: "Anime" });
+    fireEvent.mouseDown(animeTab);
+    fireEvent.click(animeTab);
+
+    await new Promise((r) => setTimeout(r, 240));
+    expect(smartSearchSpy).not.toHaveBeenCalledWith("Frieren", 1, "All");
+    expect(smartSearchSpy).toHaveBeenCalledTimes(1);
+    expect(smartSearchSpy).toHaveBeenCalledWith("Frieren", 1, "Anime");
+  });
+
+  it("supports ExplorePage pagination (Load more), original language, and watch region filters", async () => {
+    const discoverSpy = vi
+      .spyOn(api, "discoverCatalog")
+      .mockResolvedValueOnce({
+        media_kind: "Movie",
+        page: 1,
+        total_pages: 2,
+        results: [
+          {
+            id: 101,
+            media_type: "movie",
+            title: "Page One Film",
+            release_date: "2024-01-01",
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        media_kind: "Movie",
+        page: 2,
+        total_pages: 2,
+        results: [
+          {
+            id: 102,
+            media_type: "movie",
+            title: "Page Two Film",
+            release_date: "2024-02-01",
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        media_kind: "Movie",
+        page: 1,
+        total_pages: 1,
+        results: [
+          {
+            id: 103,
+            media_type: "movie",
+            title: "Japanese Region Film",
+            release_date: "2024-03-01",
+          },
+        ],
+      });
+
+    render(<ExplorePage onOpenDetail={vi.fn()} />);
+
+    expect(await screen.findByText("Page One Film")).toBeInTheDocument();
+    expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+    expect(await screen.findByText("Page Two Film")).toBeInTheDocument();
+    expect(screen.getByText("Page One Film")).toBeInTheDocument();
+    expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Watch region"), {
+      target: { value: "JP" },
+    });
+
+    await waitFor(() => {
+      expect(discoverSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "Movie" }),
+        1,
+        "JP",
+      );
+    });
+    expect(await screen.findByText("Japanese Region Film")).toBeInTheDocument();
   });
 });

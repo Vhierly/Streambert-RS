@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde_json::Value;
-use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
 use streambert_core::discord_rpc::{DiscordActivity, DiscordRpcSettings, DiscordRpcStatus};
+use streambert_core::discover::{ExploreFilters, MediaKind, SearchTab};
 use streambert_core::doh::DohSettings;
 use streambert_core::privacy::{PrivacyBlockStats, PrivacyFilterSettings};
 use streambert_downloads::{
@@ -23,52 +23,295 @@ use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
 use tauri::State;
 
 use crate::state::{
-    AppState, BootstrapStatus, DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse,
+    AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, BootstrapStatus,
+    DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse, LocalBackupEntry,
     NewEpisodeAlert, SmartSearchResponse,
 };
 
+const MAX_ID_LEN: usize = 256;
+const MAX_QUERY_LEN: usize = 512;
+const MAX_TOKEN_LEN: usize = 2048;
+const MAX_URL_LEN: usize = 4096;
+const MAX_TEXT_LEN: usize = 4096;
+const MAX_MAGNET_LEN: usize = 8192;
+const MAX_SUBTITLE_RAW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH_DOWNLOADS: usize = 500;
+const MAX_BLOCKED_DOMAINS: usize = 2000;
+const MAX_IPC_ERROR_CHARS: usize = 512;
+
+async fn run_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(AppState) -> T + Send + 'static,
+{
+    let app_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || f(app_state))
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+async fn run_blocking_result<T, E, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+    F: FnOnce(AppState) -> Result<T, E> + Send + 'static,
+{
+    let app_state = state.inner().clone();
+    tokio::task::spawn_blocking(move || f(app_state))
+        .await
+        .map_err(sanitize_ipc_error)?
+        .map_err(sanitize_ipc_error)
+}
+
+fn validate_non_empty_bounded(value: &str, field: &str, max_len: usize) -> Result<(), String> {
+    if value.contains('\0') {
+        return Err(format!("{field} contains invalid null byte"));
+    }
+    if value.trim().is_empty() {
+        return Err(format!("{field} cannot be empty"));
+    }
+    if value.len() > max_len {
+        return Err(format!("{field} exceeds maximum length of {max_len} bytes"));
+    }
+    Ok(())
+}
+
+fn validate_optional_bounded(
+    value: Option<&str>,
+    field: &str,
+    max_len: usize,
+) -> Result<(), String> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    if raw.contains('\0') {
+        return Err(format!("{field} contains invalid null byte"));
+    }
+    if raw.len() > max_len {
+        return Err(format!("{field} exceeds maximum length of {max_len} bytes"));
+    }
+    Ok(())
+}
+
+fn validate_finite_non_negative(value: f64, field: &str) -> Result<(), String> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("{field} must be a finite non-negative number"));
+    }
+    Ok(())
+}
+
+fn validate_backup_json(backup_json: &str) -> Result<(), String> {
+    validate_non_empty_bounded(backup_json, "backup JSON", MAX_IMPORT_BYTES)
+}
+
+fn validate_backup_filename(file_name: &str) -> Result<(), String> {
+    validate_non_empty_bounded(file_name, "backup filename", MAX_ID_LEN)?;
+    let trimmed = file_name.trim();
+    if trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || !trimmed.to_ascii_lowercase().ends_with(".json")
+        || trimmed.len() <= ".json".len()
+    {
+        return Err("invalid backup filename".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_download_request(req: &EnqueueDownloadRequest) -> Result<(), String> {
+    validate_non_empty_bounded(&req.title, "download title", MAX_TEXT_LEN)?;
+    validate_non_empty_bounded(&req.url, "download URL", MAX_MAGNET_LEN)?;
+    validate_optional_bounded(req.referer.as_deref(), "download referer", MAX_URL_LEN)?;
+    validate_optional_bounded(req.filename.as_deref(), "download filename", MAX_ID_LEN)?;
+    validate_optional_bounded(req.poster_path.as_deref(), "poster path", MAX_URL_LEN)?;
+    Ok(())
+}
+
+fn sanitize_ipc_error(err: impl std::fmt::Display) -> String {
+    let collapsed = err
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let redacted = redact_sensitive_patterns(&collapsed);
+    if redacted.chars().count() <= MAX_IPC_ERROR_CHARS {
+        redacted
+    } else {
+        let mut truncated: String = redacted
+            .chars()
+            .take(MAX_IPC_ERROR_CHARS.saturating_sub(3))
+            .collect();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
+fn redact_sensitive_patterns(input: &str) -> String {
+    let mut out = redact_bearer_tokens(input);
+    for key in [
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "code_verifier",
+        "tmdb_read_token",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+    ] {
+        out = redact_key_value_pattern(&out, key);
+    }
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, "bearer ") {
+        result.push_str(&rest[..pos + "bearer ".len()]);
+        let after = &rest[pos + "bearer ".len()..];
+        let token_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        if token_len > 0 {
+            result.push_str("[REDACTED]");
+            rest = &after[token_len..];
+        } else {
+            rest = after;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_key_value_pattern(input: &str, key: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, key) {
+        let boundary_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !boundary_ok {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = &rest[pos + key.len()..];
+            continue;
+        }
+
+        let after_key = &rest[pos + key.len()..];
+        let mut cursor = after_key;
+        if let Some(stripped) = cursor.strip_prefix('"') {
+            cursor = stripped;
+        } else if let Some(stripped) = cursor.strip_prefix('\'') {
+            cursor = stripped;
+        }
+        let trimmed = cursor.trim_start_matches(' ');
+        let sep = if trimmed.starts_with('=') {
+            '='
+        } else if trimmed.starts_with(':') {
+            ':'
+        } else {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = after_key;
+            continue;
+        };
+
+        let after_sep = trimmed[sep.len_utf8()..].trim_start_matches(' ');
+        let prefix_len = rest.len() - after_sep.len();
+        result.push_str(&rest[..prefix_len]);
+
+        if let Some(quote) = after_sep.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner = &after_sep[1..];
+            let end = inner.find(quote).unwrap_or(inner.len());
+            result.push(quote);
+            result.push_str("[REDACTED]");
+            if end < inner.len() {
+                result.push(quote);
+                rest = &inner[end + 1..];
+            } else {
+                rest = "";
+            }
+        } else {
+            let end = after_sep
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+                .unwrap_or(after_sep.len());
+            result.push_str("[REDACTED]");
+            rest = &after_sep[end..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle_lower.as_bytes();
+    if n_bytes.is_empty() || h_bytes.len() < n_bytes.len() {
+        return None;
+    }
+    h_bytes
+        .windows(n_bytes.len())
+        .position(|w| w.eq_ignore_ascii_case(n_bytes))
+}
+
 /// Returns bootstrap status without exposing stored secrets.
 #[tauri::command]
-pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapStatus, String> {
-    state.bootstrap().map_err(|e| e.to_string())
+pub async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapStatus, String> {
+    run_blocking_result(&state, |s| s.bootstrap()).await
 }
 
 /// Validates and saves the TMDB read access token in the OS secret store.
 #[tauri::command]
-pub fn set_tmdb_token(
+pub async fn set_tmdb_token(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<BootstrapStatus, String> {
-    state.set_tmdb_token(&token).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&token, "TMDB token", MAX_TOKEN_LEN)?;
+    run_blocking_result(&state, move |s| s.set_tmdb_token(&token)).await
 }
 
 /// Clears the stored TMDB token and resets the cached TMDB client.
 #[tauri::command]
-pub fn clear_tmdb_token(state: State<'_, AppState>) -> Result<BootstrapStatus, String> {
-    state.clear_tmdb_token().map_err(|e| e.to_string())
+pub async fn clear_tmdb_token(state: State<'_, AppState>) -> Result<BootstrapStatus, String> {
+    run_blocking_result(&state, |s| s.clear_tmdb_token()).await
 }
 
 /// Persists and applies the preferred TMDB response language.
 #[tauri::command]
-pub fn set_tmdb_language(state: State<'_, AppState>, language: String) -> Result<String, String> {
-    state
-        .set_tmdb_language(&language)
-        .map_err(|e| e.to_string())
+pub async fn set_tmdb_language(
+    state: State<'_, AppState>,
+    language: String,
+) -> Result<String, String> {
+    validate_non_empty_bounded(&language, "TMDB language", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.set_tmdb_language(&language)).await
 }
 
 /// Loads persisted DNS-over-HTTPS settings.
 #[tauri::command]
-pub fn get_doh_settings(state: State<'_, AppState>) -> Result<DohSettings, String> {
-    state.get_doh_settings().map_err(|e| e.to_string())
+pub async fn get_doh_settings(state: State<'_, AppState>) -> Result<DohSettings, String> {
+    run_blocking_result(&state, |s| s.get_doh_settings()).await
 }
 
 /// Validates, persists, and immediately applies DNS-over-HTTPS settings.
 #[tauri::command]
-pub fn set_doh_settings(
+pub async fn set_doh_settings(
     state: State<'_, AppState>,
     settings: DohSettings,
 ) -> Result<DohApplyResult, String> {
-    state.set_doh_settings(settings).map_err(|e| e.to_string())
+    validate_optional_bounded(
+        Some(settings.custom_url.as_str()),
+        "DoH custom URL",
+        MAX_URL_LEN,
+    )?;
+    run_blocking_result(&state, move |s| s.set_doh_settings(settings)).await
 }
 
 /// Runs a live connectivity probe using the active HTTP client and DoH settings.
@@ -82,7 +325,10 @@ pub async fn test_doh_connection(state: State<'_, AppState>) -> Result<DohProbeD
 pub async fn fetch_home_trending(
     state: State<'_, AppState>,
 ) -> Result<HomeTrendingResponse, String> {
-    state.fetch_home_trending().await.map_err(|e| e.to_string())
+    state
+        .fetch_home_trending()
+        .await
+        .map_err(sanitize_ipc_error)
 }
 
 /// Executes a filtered TMDB Discover query.
@@ -94,11 +340,13 @@ pub async fn discover_catalog(
     watch_region: String,
     today_ymd: Option<String>,
 ) -> Result<DiscoverResponse, String> {
+    validate_non_empty_bounded(&watch_region, "watch region", MAX_ID_LEN)?;
+    validate_optional_bounded(today_ymd.as_deref(), "today_ymd", MAX_ID_LEN)?;
     let today = today_ymd.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
     state
         .discover_catalog(&filters, page, &watch_region, &today)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Executes a tab-filtered TMDB multi-search query.
@@ -109,10 +357,11 @@ pub async fn smart_search(
     page: u32,
     tab: SearchTab,
 ) -> Result<SmartSearchResponse, String> {
+    validate_optional_bounded(Some(query.as_str()), "search query", MAX_QUERY_LEN)?;
     state
         .smart_search(&query, page, tab)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Fetches media details and enriches Japanese animation entries with AniList seasons.
@@ -125,7 +374,7 @@ pub async fn fetch_media_detail(
     state
         .fetch_media_detail(media_kind, id, Utc::now().timestamp())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Fetches TMDB episode metadata for a TV season.
@@ -138,7 +387,7 @@ pub async fn fetch_tv_season(
     state
         .fetch_tv_season(tv_id, season_number)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Fetches a person's profile and combined filmography credits.
@@ -150,13 +399,13 @@ pub async fn fetch_person_credits(
     state
         .fetch_person_credits(person_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Lists installed Stremio addon manifests.
 #[tauri::command]
-pub fn list_stremio_addons(state: State<'_, AppState>) -> Result<Vec<StremioAddon>, String> {
-    state.list_stremio_addons().map_err(|e| e.to_string())
+pub async fn list_stremio_addons(state: State<'_, AppState>) -> Result<Vec<StremioAddon>, String> {
+    run_blocking_result(&state, |s| s.list_stremio_addons()).await
 }
 
 /// Validates and installs a Stremio addon manifest URL.
@@ -165,33 +414,32 @@ pub async fn add_stremio_addon(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<Vec<StremioAddon>, String> {
+    validate_non_empty_bounded(&url, "addon URL", MAX_URL_LEN)?;
     state
         .add_stremio_addon(&url)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Removes an installed Stremio addon by ID.
 #[tauri::command]
-pub fn remove_stremio_addon(
+pub async fn remove_stremio_addon(
     state: State<'_, AppState>,
     addon_id: String,
 ) -> Result<Vec<StremioAddon>, String> {
-    state
-        .remove_stremio_addon(&addon_id)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&addon_id, "addon ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.remove_stremio_addon(&addon_id)).await
 }
 
 /// Enables or disables an installed Stremio addon.
 #[tauri::command]
-pub fn toggle_stremio_addon(
+pub async fn toggle_stremio_addon(
     state: State<'_, AppState>,
     addon_id: String,
     enabled: bool,
 ) -> Result<Vec<StremioAddon>, String> {
-    state
-        .toggle_stremio_addon(&addon_id, enabled)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&addon_id, "addon ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.toggle_stremio_addon(&addon_id, enabled)).await
 }
 
 /// Pings an installed Stremio addon manifest endpoint.
@@ -200,10 +448,11 @@ pub async fn ping_stremio_addon(
     state: State<'_, AppState>,
     addon_id: String,
 ) -> Result<AddonHealthResult, String> {
+    validate_non_empty_bounded(&addon_id, "addon ID", MAX_ID_LEN)?;
     state
         .ping_stremio_addon(&addon_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Queries enabled Stremio addons for stream candidates matching an IMDb ID.
@@ -215,10 +464,11 @@ pub async fn fetch_stremio_streams(
     season: Option<u32>,
     episode: Option<u32>,
 ) -> Result<Vec<ResolvedStream>, String> {
+    validate_non_empty_bounded(&imdb_id, "IMDb ID", MAX_QUERY_LEN)?;
     state
         .fetch_stremio_streams(media_kind, &imdb_id, season, episode)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Fetches Intro/Outro/Recap/Preview timestamps from SkipDB, AniSkip, or TheIntroDB.
@@ -253,27 +503,33 @@ pub async fn register_local_media(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<RegisteredMedia, String> {
+    validate_non_empty_bounded(&file_path, "file path", MAX_TEXT_LEN)?;
     state
         .register_local_media(&file_path)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Converts raw SRT, ASS, or VTT subtitle text into WebVTT.
 #[tauri::command]
 pub fn convert_subtitle_text(state: State<'_, AppState>, raw: String) -> String {
+    if raw.len() > MAX_SUBTITLE_RAW_BYTES {
+        return "WEBVTT\n\n".to_owned();
+    }
     state.convert_subtitle_text(&raw)
 }
 
 /// Detects installed MPV and VLC binaries on the host machine.
 #[tauri::command]
-pub fn detect_external_players(state: State<'_, AppState>) -> Vec<ExternalPlayerInfo> {
-    state.detect_external_players()
+pub async fn detect_external_players(
+    state: State<'_, AppState>,
+) -> Result<Vec<ExternalPlayerInfo>, String> {
+    run_blocking(&state, |s| s.detect_external_players()).await
 }
 
 /// Launches MPV or VLC with validated URL/file and optional resume time.
 #[tauri::command]
-pub fn launch_external_player(
+pub async fn launch_external_player(
     state: State<'_, AppState>,
     kind: ExternalPlayerKind,
     target: String,
@@ -281,35 +537,43 @@ pub fn launch_external_player(
     title: Option<String>,
     referer: Option<String>,
 ) -> Result<(), String> {
-    state
-        .launch_external_player(
+    validate_non_empty_bounded(&target, "playback target", MAX_URL_LEN)?;
+    if let Some(secs) = start_secs {
+        validate_finite_non_negative(secs, "start_secs")?;
+    }
+    validate_optional_bounded(title.as_deref(), "title", MAX_TEXT_LEN)?;
+    validate_optional_bounded(referer.as_deref(), "referer", MAX_URL_LEN)?;
+    run_blocking_result(&state, move |s| {
+        s.launch_external_player(
             kind,
             &target,
             start_secs,
             title.as_deref(),
             referer.as_deref(),
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Reads saved playback position for resuming a movie or episode.
 #[tauri::command]
-pub fn get_watch_progress(
+pub async fn get_watch_progress(
     state: State<'_, AppState>,
     media_kind: MediaKind,
     tmdb_id: u64,
     season: Option<u32>,
     episode: Option<u32>,
 ) -> Result<Option<WatchProgress>, String> {
-    state
-        .get_watch_progress(media_kind, tmdb_id, season, episode)
-        .map_err(|e| e.to_string())
+    run_blocking_result(&state, move |s| {
+        s.get_watch_progress(media_kind, tmdb_id, season, episode)
+    })
+    .await
 }
 
 /// Saves playback position and metadata for a movie or episode.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn save_watch_progress(
+pub async fn save_watch_progress(
     state: State<'_, AppState>,
     media_kind: MediaKind,
     tmdb_id: u64,
@@ -322,8 +586,14 @@ pub fn save_watch_progress(
     backdrop_path: Option<String>,
     episode_name: Option<String>,
 ) -> Result<WatchProgress, String> {
-    state
-        .save_watch_progress(
+    validate_finite_non_negative(position_secs, "position_secs")?;
+    validate_finite_non_negative(duration_secs, "duration_secs")?;
+    validate_optional_bounded(title.as_deref(), "title", MAX_TEXT_LEN)?;
+    validate_optional_bounded(poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
+    validate_optional_bounded(backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
+    validate_optional_bounded(episode_name.as_deref(), "episode_name", MAX_TEXT_LEN)?;
+    run_blocking_result(&state, move |s| {
+        s.save_watch_progress(
             media_kind,
             tmdb_id,
             season,
@@ -335,22 +605,24 @@ pub fn save_watch_progress(
             backdrop_path,
             episode_name,
         )
-        .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Lists all Continue Watching entries ordered most-recent first.
 #[tauri::command]
-pub fn list_watch_progress(state: State<'_, AppState>) -> Result<Vec<WatchProgress>, String> {
-    state.list_watch_progress().map_err(|e| e.to_string())
+pub async fn list_watch_progress(state: State<'_, AppState>) -> Result<Vec<WatchProgress>, String> {
+    run_blocking_result(&state, |s| s.list_watch_progress()).await
 }
 
 /// Deletes a Continue Watching entry by key.
 #[tauri::command]
-pub fn remove_watch_progress(
+pub async fn remove_watch_progress(
     state: State<'_, AppState>,
     key: String,
 ) -> Result<Vec<WatchProgress>, String> {
-    state.remove_watch_progress(&key).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&key, "watch progress key", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.remove_watch_progress(&key)).await
 }
 
 /// Clears all Continue Watching watch history entries.
@@ -373,14 +645,14 @@ pub async fn check_new_episodes(
 
 /// Checks whether FFmpeg is installed on PATH or in local app bin storage.
 #[tauri::command]
-pub fn get_ffmpeg_status(state: State<'_, AppState>) -> FfmpegStatus {
-    state.get_ffmpeg_status()
+pub async fn get_ffmpeg_status(state: State<'_, AppState>) -> Result<FfmpegStatus, String> {
+    run_blocking(&state, |s| s.get_ffmpeg_status()).await
 }
 
 /// Ensures FFmpeg binary is available (downloading static build on Windows if missing).
 #[tauri::command]
 pub async fn ensure_ffmpeg(state: State<'_, AppState>) -> Result<FfmpegStatus, String> {
-    state.ensure_ffmpeg().await.map_err(|e| e.to_string())
+    state.ensure_ffmpeg().await.map_err(sanitize_ipc_error)
 }
 
 /// Searches OpenSubtitles v3 and enabled Stremio addon subtitle endpoints.
@@ -392,6 +664,7 @@ pub async fn search_online_subtitles(
     season: Option<u32>,
     episode: Option<u32>,
 ) -> Result<Vec<OnlineSubtitleItem>, String> {
+    validate_non_empty_bounded(&imdb_id, "IMDb ID", MAX_QUERY_LEN)?;
     Ok(state
         .search_online_subtitles(media_kind, &imdb_id, season, episode)
         .await)
@@ -400,10 +673,11 @@ pub async fn search_online_subtitles(
 /// Downloads and converts an online SRT/ASS/VTT subtitle URL into WebVTT.
 #[tauri::command]
 pub async fn fetch_subtitle_vtt(state: State<'_, AppState>, url: String) -> Result<String, String> {
+    validate_non_empty_bounded(&url, "subtitle URL", MAX_URL_LEN)?;
     state
         .fetch_subtitle_vtt(&url)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Extracts an embedded text subtitle track from an active local or torrent stream token.
@@ -413,10 +687,11 @@ pub async fn extract_embedded_subtitle(
     token: String,
     sub_idx: usize,
 ) -> Result<String, String> {
+    validate_non_empty_bounded(&token, "stream token", MAX_ID_LEN)?;
     state
         .extract_embedded_subtitle(&token, sub_idx)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Resolves a magnet URI sequentially via librqbit and returns a loopback HTTP 206 URL.
@@ -426,30 +701,31 @@ pub async fn start_magnet_stream(
     magnet_uri: String,
     file_idx: Option<usize>,
 ) -> Result<MagnetStreamInfo, String> {
+    validate_non_empty_bounded(&magnet_uri, "magnet URI", MAX_MAGNET_LEN)?;
     state
         .start_magnet_stream(&magnet_uri, file_idx)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Returns live swarm stats for an active magnet playback session.
 #[tauri::command]
-pub fn get_magnet_stream_status(
+pub async fn get_magnet_stream_status(
     state: State<'_, AppState>,
     token: String,
 ) -> Result<MagnetStreamStatus, String> {
-    state
-        .get_magnet_stream_status(&token)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&token, "stream token", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.get_magnet_stream_status(&token)).await
 }
 
 /// Stops an active magnet playback session and removes temporary P2P files.
 #[tauri::command]
 pub async fn stop_magnet_stream(state: State<'_, AppState>, token: String) -> Result<(), String> {
+    validate_non_empty_bounded(&token, "stream token", MAX_ID_LEN)?;
     state
         .stop_magnet_stream(&token)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
@@ -457,7 +733,7 @@ pub async fn stop_magnet_stream(state: State<'_, AppState>, token: String) -> Re
 pub async fn get_downloads_snapshot(
     state: State<'_, AppState>,
 ) -> Result<DownloadQueueSnapshot, String> {
-    state.get_downloads_snapshot().map_err(|e| e.to_string())
+    run_blocking_result(&state, |s| s.get_downloads_snapshot()).await
 }
 
 /// Queues a single HTTP or HLS download job.
@@ -466,7 +742,8 @@ pub async fn enqueue_download(
     state: State<'_, AppState>,
     req: EnqueueDownloadRequest,
 ) -> Result<DownloadJob, String> {
-    state.enqueue_download(req).map_err(|e| e.to_string())
+    validate_download_request(&req)?;
+    run_blocking_result(&state, move |s| s.enqueue_download(req)).await
 }
 
 /// Queues a batch of episode or movie download jobs.
@@ -475,33 +752,52 @@ pub async fn enqueue_batch_downloads(
     state: State<'_, AppState>,
     reqs: Vec<EnqueueDownloadRequest>,
 ) -> Result<Vec<DownloadJob>, String> {
-    state
-        .enqueue_batch_downloads(reqs)
-        .map_err(|e| e.to_string())
+    if reqs.is_empty() {
+        return Err("at least one download item is required".to_owned());
+    }
+    if reqs.len() > MAX_BATCH_DOWNLOADS {
+        return Err(format!(
+            "batch download count exceeds maximum of {MAX_BATCH_DOWNLOADS}"
+        ));
+    }
+    for req in &reqs {
+        validate_download_request(req)?;
+    }
+    run_blocking_result(&state, move |s| s.enqueue_batch_downloads(reqs)).await
 }
 
 /// Pauses an active or queued download job.
 #[tauri::command]
 pub async fn pause_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
-    state.pause_download(&id).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.pause_download(&id)).await
 }
 
 /// Resumes a paused or failed download job.
 #[tauri::command]
-pub async fn resume_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
-    state.resume_download(&id).map_err(|e| e.to_string())
+pub async fn resume_download(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DownloadJob, String> {
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.resume_download(&id)).await
 }
 
 /// Retries a failed or cancelled download job.
 #[tauri::command]
 pub async fn retry_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
-    state.retry_download(&id).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.retry_download(&id)).await
 }
 
 /// Cancels a download job and deletes partial files.
 #[tauri::command]
-pub async fn cancel_download(state: State<'_, AppState>, id: String) -> Result<DownloadJob, String> {
-    state.cancel_download(&id).map_err(|e| e.to_string())
+pub async fn cancel_download(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DownloadJob, String> {
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.cancel_download(&id)).await
 }
 
 /// Removes a download job from history and optionally deletes its file.
@@ -511,17 +807,14 @@ pub async fn remove_download(
     id: String,
     delete_file: bool,
 ) -> Result<(), String> {
-    state
-        .remove_download(&id, delete_file)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.remove_download(&id, delete_file)).await
 }
 
 /// Clears completed and cancelled download jobs from the queue.
 #[tauri::command]
 pub async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<usize, String> {
-    state
-        .clear_completed_downloads()
-        .map_err(|e| e.to_string())
+    run_blocking_result(&state, |s| s.clear_completed_downloads()).await
 }
 
 /// Updates download directory, concurrency cap (1x-4x), and disk quota settings.
@@ -530,135 +823,160 @@ pub async fn update_download_settings(
     state: State<'_, AppState>,
     settings: DownloadSettings,
 ) -> Result<DownloadSettings, String> {
-    state
-        .update_download_settings(settings)
-        .map_err(|e| e.to_string())
+    validate_optional_bounded(
+        Some(settings.download_dir.as_str()),
+        "download_dir",
+        MAX_TEXT_LEN,
+    )?;
+    run_blocking_result(&state, move |s| s.update_download_settings(settings)).await
 }
 
 /// Lists Library 2.0 entries optionally filtered by status.
 #[tauri::command]
-pub fn list_library_entries(
+pub async fn list_library_entries(
     state: State<'_, AppState>,
     status: Option<LibraryStatus>,
 ) -> Result<Vec<LibraryEntry>, String> {
-    state
-        .list_library_entries(status)
-        .map_err(|e| e.to_string())
+    run_blocking_result(&state, move |s| s.list_library_entries(status)).await
 }
 
 /// Retrieves a single Library 2.0 entry by ID.
 #[tauri::command]
-pub fn get_library_entry(
+pub async fn get_library_entry(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<LibraryEntry>, String> {
-    state.get_library_entry(&id).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&id, "library entry ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.get_library_entry(&id)).await
 }
 
 /// Creates or updates a Library 2.0 entry.
 #[tauri::command]
-pub fn upsert_library_entry(
+pub async fn upsert_library_entry(
     state: State<'_, AppState>,
     req: UpsertLibraryEntryRequest,
 ) -> Result<LibraryEntry, String> {
-    state.upsert_library_entry(req).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&req.title, "library title", MAX_TEXT_LEN)?;
+    validate_optional_bounded(req.id.as_deref(), "library entry ID", MAX_ID_LEN)?;
+    validate_optional_bounded(req.external_id.as_deref(), "external ID", MAX_ID_LEN)?;
+    validate_optional_bounded(req.poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
+    validate_optional_bounded(req.backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
+    validate_optional_bounded(req.notes.as_deref(), "notes", MAX_TEXT_LEN)?;
+    run_blocking_result(&state, move |s| s.upsert_library_entry(req)).await
 }
 
 /// Deletes a Library 2.0 entry and removes collection links.
 #[tauri::command]
-pub fn delete_library_entry(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.delete_library_entry(&id).map_err(|e| e.to_string())
+pub async fn delete_library_entry(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    validate_non_empty_bounded(&id, "library entry ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.delete_library_entry(&id)).await
 }
 
 /// Lists all custom collections.
 #[tauri::command]
-pub fn list_custom_collections(
+pub async fn list_custom_collections(
     state: State<'_, AppState>,
 ) -> Result<Vec<CustomCollection>, String> {
-    state.list_custom_collections().map_err(|e| e.to_string())
+    run_blocking_result(&state, |s| s.list_custom_collections()).await
 }
 
 /// Creates a new custom collection.
 #[tauri::command]
-pub fn create_custom_collection(
+pub async fn create_custom_collection(
     state: State<'_, AppState>,
     name: String,
     description: Option<String>,
 ) -> Result<CustomCollection, String> {
-    state
-        .create_custom_collection(&name, description.as_deref())
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&name, "collection name", MAX_ID_LEN)?;
+    validate_optional_bounded(
+        description.as_deref(),
+        "collection description",
+        MAX_TEXT_LEN,
+    )?;
+    run_blocking_result(&state, move |s| {
+        s.create_custom_collection(&name, description.as_deref())
+    })
+    .await
 }
 
 /// Deletes a custom collection.
 #[tauri::command]
-pub fn delete_custom_collection(
+pub async fn delete_custom_collection(
     state: State<'_, AppState>,
     collection_id: String,
 ) -> Result<(), String> {
-    state
-        .delete_custom_collection(&collection_id)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&collection_id, "collection ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.delete_custom_collection(&collection_id)).await
 }
 
 /// Adds a library entry to a custom collection.
 #[tauri::command]
-pub fn add_entry_to_collection(
+pub async fn add_entry_to_collection(
     state: State<'_, AppState>,
     collection_id: String,
     entry_id: String,
 ) -> Result<(), String> {
-    state
-        .add_entry_to_collection(&collection_id, &entry_id)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&collection_id, "collection ID", MAX_ID_LEN)?;
+    validate_non_empty_bounded(&entry_id, "entry ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| {
+        s.add_entry_to_collection(&collection_id, &entry_id)
+    })
+    .await
 }
 
 /// Removes a library entry from a custom collection.
 #[tauri::command]
-pub fn remove_entry_from_collection(
+pub async fn remove_entry_from_collection(
     state: State<'_, AppState>,
     collection_id: String,
     entry_id: String,
 ) -> Result<(), String> {
-    state
-        .remove_entry_from_collection(&collection_id, &entry_id)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&collection_id, "collection ID", MAX_ID_LEN)?;
+    validate_non_empty_bounded(&entry_id, "entry ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| {
+        s.remove_entry_from_collection(&collection_id, &entry_id)
+    })
+    .await
 }
 
 /// Computes Library 2.0 statistics.
 #[tauri::command]
-pub fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
-    state.get_library_stats().map_err(|e| e.to_string())
+pub async fn get_library_stats(state: State<'_, AppState>) -> Result<LibraryStats, String> {
+    run_blocking_result(&state, |s| s.get_library_stats()).await
 }
 
 /// Returns upcoming airings sorted chronologically.
 #[tauri::command]
-pub fn get_airing_calendar(
+pub async fn get_airing_calendar(
     state: State<'_, AppState>,
     from_ymd: Option<String>,
     to_ymd: Option<String>,
 ) -> Result<Vec<AiringCalendarItem>, String> {
-    state
-        .get_airing_calendar(from_ymd.as_deref(), to_ymd.as_deref())
-        .map_err(|e| e.to_string())
+    validate_optional_bounded(from_ymd.as_deref(), "from_ymd", MAX_ID_LEN)?;
+    validate_optional_bounded(to_ymd.as_deref(), "to_ymd", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| {
+        s.get_airing_calendar(from_ymd.as_deref(), to_ymd.as_deref())
+    })
+    .await
 }
 
 /// Imports IMDb CSV, Letterboxd CSV, or MyAnimeList XML content into Library 2.0.
 #[tauri::command]
-pub fn import_library_file(
+pub async fn import_library_file(
     state: State<'_, AppState>,
     format: ImportFormat,
     content: String,
 ) -> Result<ImportSummary, String> {
-    state
-        .import_library_file(format, &content)
-        .map_err(|e| e.to_string())
+    validate_non_empty_bounded(&content, "import content", MAX_IMPORT_BYTES)?;
+    run_blocking_result(&state, move |s| s.import_library_file(format, &content)).await
 }
 
 /// Returns connection status and last sync timestamps for cloud sync providers.
 #[tauri::command]
-pub fn get_sync_statuses(state: State<'_, AppState>) -> Result<Vec<SyncProviderStatus>, String> {
-    state.get_sync_statuses().map_err(|e| e.to_string())
+pub async fn get_sync_statuses(
+    state: State<'_, AppState>,
+) -> Result<Vec<SyncProviderStatus>, String> {
+    run_blocking_result(&state, |s| s.get_sync_statuses()).await
 }
 
 /// Starts a loopback OAuth 2.0 PKCE session and returns the browser authorize URL.
@@ -668,10 +986,11 @@ pub async fn start_oauth_pkce(
     provider: SyncProvider,
     client_id: String,
 ) -> Result<OAuthStartResult, String> {
+    validate_non_empty_bounded(&client_id, "OAuth client ID", MAX_ID_LEN)?;
     state
         .start_oauth_pkce(provider, &client_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Exchanges a manual OAuth authorization code using the pending PKCE verifier.
@@ -681,10 +1000,11 @@ pub async fn complete_oauth_code(
     provider: SyncProvider,
     code: String,
 ) -> Result<(), String> {
+    validate_non_empty_bounded(&code, "OAuth authorization code", MAX_TOKEN_LEN)?;
     state
         .complete_oauth_code(provider, &code)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Synchronizes AniList or Trakt list entries into Library 2.0.
@@ -694,27 +1014,26 @@ pub async fn sync_cloud_provider(
     provider: SyncProvider,
     client_id: String,
 ) -> Result<SyncRunResult, String> {
+    validate_non_empty_bounded(&client_id, "OAuth client ID", MAX_ID_LEN)?;
     state
         .sync_cloud_provider(provider, &client_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Disconnects a cloud sync provider and deletes its stored OAuth token.
 #[tauri::command]
-pub fn disconnect_cloud_provider(
+pub async fn disconnect_cloud_provider(
     state: State<'_, AppState>,
     provider: SyncProvider,
 ) -> Result<(), String> {
-    state
-        .disconnect_cloud_provider(provider)
-        .map_err(|e| e.to_string())
+    run_blocking_result(&state, move |s| s.disconnect_cloud_provider(provider)).await
 }
 
 /// Returns current privacy filter settings and blocked request counter.
 #[tauri::command]
 pub async fn get_privacy_stats(state: State<'_, AppState>) -> Result<PrivacyBlockStats, String> {
-    state.get_privacy_stats().map_err(|e| e.to_string())
+    run_blocking_result(&state, |s| s.get_privacy_stats()).await
 }
 
 /// Persists updated privacy filter settings and custom blocklist domains.
@@ -723,21 +1042,28 @@ pub async fn set_privacy_settings(
     state: State<'_, AppState>,
     settings: PrivacyFilterSettings,
 ) -> Result<PrivacyBlockStats, String> {
-    state
-        .set_privacy_settings(settings)
-        .map_err(|e| e.to_string())
+    if settings.custom_blocked_domains.len() > MAX_BLOCKED_DOMAINS {
+        return Err(format!(
+            "custom blocked domains exceed maximum of {MAX_BLOCKED_DOMAINS}"
+        ));
+    }
+    for domain in &settings.custom_blocked_domains {
+        validate_optional_bounded(Some(domain.as_str()), "custom blocked domain", MAX_ID_LEN)?;
+    }
+    run_blocking_result(&state, move |s| s.set_privacy_settings(settings)).await
 }
 
 /// Resets the persistent ad/tracker blocked request counter.
 #[tauri::command]
 pub async fn reset_privacy_stats(state: State<'_, AppState>) -> Result<PrivacyBlockStats, String> {
-    state.reset_privacy_stats().map_err(|e| e.to_string())
+    run_blocking_result(&state, |s| s.reset_privacy_stats()).await
 }
 
 /// Checks one URL against the privacy filter and records a block when matched.
 #[tauri::command]
 pub async fn check_privacy_url(state: State<'_, AppState>, url: String) -> Result<bool, String> {
-    state.check_privacy_url(&url).map_err(|e| e.to_string())
+    validate_non_empty_bounded(&url, "URL", MAX_URL_LEN)?;
+    run_blocking_result(&state, move |s| s.check_privacy_url(&url)).await
 }
 
 /// Returns the live Discord Rich Presence connection state.
@@ -745,7 +1071,7 @@ pub async fn check_privacy_url(state: State<'_, AppState>, url: String) -> Resul
 pub async fn get_discord_rpc_status(
     state: State<'_, AppState>,
 ) -> Result<DiscordRpcStatus, String> {
-    Ok(state.get_discord_rpc_status())
+    run_blocking(&state, |s| s.get_discord_rpc_status()).await
 }
 
 /// Persists and applies Discord Rich Presence settings.
@@ -754,9 +1080,12 @@ pub async fn set_discord_rpc_settings(
     state: State<'_, AppState>,
     settings: DiscordRpcSettings,
 ) -> Result<DiscordRpcStatus, String> {
-    state
-        .set_discord_rpc_settings(settings)
-        .map_err(|e| e.to_string())
+    validate_optional_bounded(
+        Some(settings.client_id.as_str()),
+        "Discord client ID",
+        MAX_ID_LEN,
+    )?;
+    run_blocking_result(&state, move |s| s.set_discord_rpc_settings(settings)).await
 }
 
 /// Updates Discord Rich Presence with active playback metadata.
@@ -765,7 +1094,33 @@ pub async fn update_discord_activity(
     state: State<'_, AppState>,
     activity: DiscordActivity,
 ) -> Result<DiscordRpcStatus, String> {
-    Ok(state.update_discord_activity(activity))
+    validate_non_empty_bounded(&activity.details, "Discord activity details", MAX_QUERY_LEN)?;
+    validate_optional_bounded(
+        activity.state.as_deref(),
+        "Discord activity state",
+        MAX_QUERY_LEN,
+    )?;
+    validate_optional_bounded(
+        activity.large_text.as_deref(),
+        "Discord large_text",
+        MAX_QUERY_LEN,
+    )?;
+    validate_optional_bounded(
+        activity.large_image.as_deref(),
+        "Discord large_image",
+        MAX_URL_LEN,
+    )?;
+    validate_optional_bounded(
+        activity.small_image.as_deref(),
+        "Discord small_image",
+        MAX_URL_LEN,
+    )?;
+    validate_optional_bounded(
+        activity.small_text.as_deref(),
+        "Discord small_text",
+        MAX_QUERY_LEN,
+    )?;
+    run_blocking(&state, move |s| s.update_discord_activity(activity)).await
 }
 
 /// Clears active Discord Rich Presence status.
@@ -773,5 +1128,153 @@ pub async fn update_discord_activity(
 pub async fn clear_discord_activity(
     state: State<'_, AppState>,
 ) -> Result<DiscordRpcStatus, String> {
-    Ok(state.clear_discord_activity())
+    run_blocking(&state, |s| s.clear_discord_activity()).await
+}
+
+/// Exports settings, Library 2.0, and download settings into a checksummed JSON backup.
+#[tauri::command]
+pub async fn export_app_backup(state: State<'_, AppState>) -> Result<AppBackupExport, String> {
+    state.export_app_backup().await.map_err(sanitize_ipc_error)
+}
+
+/// Validates and summarizes a backup JSON payload without mutating any database.
+#[tauri::command]
+pub async fn preview_app_backup(
+    state: State<'_, AppState>,
+    backup_json: String,
+) -> Result<AppBackupPreview, String> {
+    validate_backup_json(&backup_json)?;
+    state
+        .preview_app_backup(&backup_json)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Restores settings, Library 2.0, and download settings from a validated backup JSON payload.
+#[tauri::command]
+pub async fn restore_app_backup(
+    state: State<'_, AppState>,
+    backup_json: String,
+    replace_existing: bool,
+) -> Result<AppBackupRestoreResult, String> {
+    validate_backup_json(&backup_json)?;
+    state
+        .restore_app_backup(&backup_json, replace_existing)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Lists local `.json` backup files stored in the application backups directory.
+#[tauri::command]
+pub async fn list_local_backups(
+    state: State<'_, AppState>,
+) -> Result<Vec<LocalBackupEntry>, String> {
+    state.list_local_backups().await.map_err(sanitize_ipc_error)
+}
+
+/// Restores a local backup `.json` file from the application backups directory.
+#[tauri::command]
+pub async fn restore_local_backup(
+    state: State<'_, AppState>,
+    file_name: String,
+    replace_existing: bool,
+) -> Result<AppBackupRestoreResult, String> {
+    validate_backup_filename(&file_name)?;
+    state
+        .restore_local_backup(&file_name, replace_existing)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_non_empty_bounded_enforces_null_empty_and_len() {
+        assert!(validate_non_empty_bounded("ok", "field", 10).is_ok());
+        assert!(validate_non_empty_bounded("", "field", 10).is_err());
+        assert!(validate_non_empty_bounded("   ", "field", 10).is_err());
+        assert!(validate_non_empty_bounded("a\0b", "field", 10).is_err());
+        assert!(validate_non_empty_bounded("0123456789a", "field", 10).is_err());
+    }
+
+    #[test]
+    fn validate_optional_bounded_and_numbers() {
+        assert!(validate_optional_bounded(None, "opt", 4).is_ok());
+        assert!(validate_optional_bounded(Some(""), "opt", 4).is_ok());
+        assert!(validate_optional_bounded(Some("a\0"), "opt", 4).is_err());
+        assert!(validate_optional_bounded(Some("12345"), "opt", 4).is_err());
+
+        assert!(validate_finite_non_negative(0.0, "pos").is_ok());
+        assert!(validate_finite_non_negative(12.5, "pos").is_ok());
+        assert!(validate_finite_non_negative(-0.1, "pos").is_err());
+        assert!(validate_finite_non_negative(f64::NAN, "pos").is_err());
+        assert!(validate_finite_non_negative(f64::INFINITY, "pos").is_err());
+    }
+
+    #[test]
+    fn validate_download_request_rejects_oversized_and_nulls() {
+        let valid = EnqueueDownloadRequest {
+            title: "Movie".to_owned(),
+            url: "https://cdn.example.invalid/movie.mp4".to_owned(),
+            referer: None,
+            filename: None,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        };
+        assert!(validate_download_request(&valid).is_ok());
+
+        let mut bad = valid.clone();
+        bad.title = "   ".to_owned();
+        assert!(validate_download_request(&bad).is_err());
+
+        let mut null_url = valid;
+        null_url.url = "https://cdn.example.invalid/\0movie.mp4".to_owned();
+        assert!(validate_download_request(&null_url).is_err());
+    }
+
+    #[test]
+    fn validate_backup_json_and_filename_reject_invalid_inputs() {
+        assert!(validate_backup_json("{\"version\":2}").is_ok());
+        assert!(validate_backup_json("").is_err());
+        assert!(validate_backup_json("   ").is_err());
+        assert!(validate_backup_json("{\"a\":\"\0\"}").is_err());
+        assert!(validate_backup_json(&"a".repeat(MAX_IMPORT_BYTES + 1)).is_err());
+
+        assert!(validate_backup_filename("streambert-full-backup-2026.json").is_ok());
+        assert!(validate_backup_filename("").is_err());
+        assert!(validate_backup_filename(".json").is_err());
+        assert!(validate_backup_filename(".hidden.json").is_err());
+        assert!(validate_backup_filename("../secret.json").is_err());
+        assert!(validate_backup_filename("dir/backup.json").is_err());
+        assert!(validate_backup_filename("dir\\backup.json").is_err());
+        assert!(validate_backup_filename("C:backup.json").is_err());
+        assert!(validate_backup_filename("backup\0.json").is_err());
+        assert!(validate_backup_filename("backup.txt").is_err());
+        assert!(validate_backup_filename(&format!("{}.json", "a".repeat(MAX_ID_LEN))).is_err());
+    }
+
+    #[test]
+    fn sanitize_ipc_error_redacts_secrets_collapses_controls_and_truncates() {
+        let msg = "HTTP 401:\n\tAuthorization: Bearer secret-jwt-123\r\n{\"access_token\":\"tok_abc\",\"client_secret\":\"sec_xyz\",token=raw_999}";
+        let clean = sanitize_ipc_error(msg);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\t'));
+        assert!(!clean.contains("secret-jwt-123"));
+        assert!(!clean.contains("tok_abc"));
+        assert!(!clean.contains("sec_xyz"));
+        assert!(!clean.contains("raw_999"));
+        assert!(clean.contains("[REDACTED]"));
+
+        let long = "x".repeat(MAX_IPC_ERROR_CHARS + 100);
+        let truncated = sanitize_ipc_error(long);
+        assert_eq!(truncated.chars().count(), MAX_IPC_ERROR_CHARS);
+        assert!(truncated.ends_with("..."));
+    }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import Hls from "hls.js";
+import type HlsType from "hls.js";
 import {
   ArrowLeft,
   Captions,
@@ -94,7 +94,7 @@ export function VideoPlayerModal({
 }: VideoPlayerModalProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<Hls | null>(null);
+  const hlsRef = useRef<HlsType | null>(null);
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const subInputRef = useRef<HTMLInputElement | null>(null);
   const hudTimerRef = useRef<number | null>(null);
@@ -106,6 +106,10 @@ export function VideoPlayerModal({
     null,
   );
   const subTracksRef = useRef<LoadedSubtitleTrack[]>([]);
+  const mountedRef = useRef(true);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const isFullscreenRef = useRef(false);
+  const isPipRef = useRef(false);
 
   const [remuxEnabled, setRemuxEnabled] = useState<boolean>(
     Boolean(session.remuxUrl && (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1)),
@@ -169,7 +173,7 @@ export function VideoPlayerModal({
 
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
-      if (!Number.isFinite(pos) || pos < 1) {
+      if (!session.tmdbId || session.tmdbId <= 0 || !Number.isFinite(pos) || pos < 1) {
         return;
       }
       void api
@@ -229,16 +233,39 @@ export function VideoPlayerModal({
   }, [subTracks]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const prevFocused =
+      typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    previousFocusRef.current = prevFocused;
     const prevHtmlOverflow = document.documentElement.style.overflow;
     const prevBodyOverflow = document.body.style.overflow;
     document.documentElement.style.overflow = "hidden";
     document.body.style.overflow = "hidden";
+    containerRef.current?.focus?.();
     return () => {
+      mountedRef.current = false;
       document.documentElement.style.overflow = prevHtmlOverflow;
       document.body.style.overflow = prevBodyOverflow;
       embeddedSubAbortRef.current?.abort();
+      if (session.streamUrl.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(session.streamUrl);
+      }
+      if (document.pictureInPictureElement) {
+        void document.exitPictureInPicture?.()?.catch?.(() => {});
+      }
+      if (isTauriRuntime()) {
+        if (isPipRef.current) {
+          void getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
+        }
+        if (isFullscreenRef.current) {
+          void getCurrentWindow().setFullscreen(false).catch(() => {});
+        }
+      } else if (document.fullscreenElement) {
+        void document.exitFullscreen?.()?.catch?.(() => {});
+      }
+      prevFocused?.focus?.();
     };
-  }, []);
+  }, [session.streamUrl]);
 
   useEffect(() => {
     const onWinMouseMove = () => scheduleHideHud();
@@ -253,7 +280,9 @@ export function VideoPlayerModal({
 
   const fetchOnlineSubtitles = useCallback(async () => {
     if (!session.imdbId) {
-      setOnlineSubs([]);
+      if (mountedRef.current) {
+        setOnlineSubs([]);
+      }
       return;
     }
     setLoadingOnlineSubs(true);
@@ -264,11 +293,15 @@ export function VideoPlayerModal({
         session.season,
         session.episode,
       );
-      setOnlineSubs(subs);
+      if (mountedRef.current) {
+        setOnlineSubs(subs);
+      }
     } catch {
       // Preserve UI state when subtitle endpoints time out.
     } finally {
-      setLoadingOnlineSubs(false);
+      if (mountedRef.current) {
+        setLoadingOnlineSubs(false);
+      }
     }
   }, [session.mediaKind, session.imdbId, session.season, session.episode]);
 
@@ -278,28 +311,34 @@ export function VideoPlayerModal({
     setOnlineSubs([]);
     setSubError(null);
 
-    api
-      .getWatchProgress(session.mediaKind, session.tmdbId, session.season, session.episode)
-      .then((saved) => {
-        if (!active || !saved) {
-          return;
-        }
-        const safeCeiling = saved.duration_secs > 30 ? saved.duration_secs - 15 : saved.duration_secs;
-        if (saved.position_secs > 5 && saved.position_secs < safeCeiling) {
-          if (session.remuxUrl && session.needsAudioRemux) {
-            setRemuxOffsetSecs(Math.floor(saved.position_secs));
-            setCurrentTime(saved.position_secs);
-          } else {
-            resumeTargetRef.current = saved.position_secs;
-            const video = videoRef.current;
-            if (video && video.readyState >= 1) {
-              video.currentTime = saved.position_secs;
-              resumeTargetRef.current = null;
+    if (session.tmdbId > 0) {
+      api
+        .getWatchProgress(session.mediaKind, session.tmdbId, session.season, session.episode)
+        .then((saved) => {
+          if (!active || !saved) {
+            return;
+          }
+          const safeCeiling = saved.duration_secs > 30 ? saved.duration_secs - 15 : saved.duration_secs;
+          if (saved.position_secs > 5 && saved.position_secs < safeCeiling) {
+            const willUseRemux = Boolean(
+              session.remuxUrl &&
+                (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1),
+            );
+            if (willUseRemux) {
+              setRemuxOffsetSecs(Math.floor(saved.position_secs));
+              setCurrentTime(saved.position_secs);
+            } else {
+              resumeTargetRef.current = saved.position_secs;
+              const video = videoRef.current;
+              if (video && video.readyState >= 1) {
+                video.currentTime = saved.position_secs;
+                resumeTargetRef.current = null;
+              }
             }
           }
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {});
+    }
 
     if (session.imdbId) {
       setLoadingOnlineSubs(true);
@@ -409,45 +448,66 @@ export function VideoPlayerModal({
 
     const wantsHls =
       !useRemux && (session.isHls || activeStreamUrl.toLowerCase().includes(".m3u8"));
-    let hls: Hls | null = null;
+    let cancelled = false;
+    let hls: HlsType | null = null;
 
-    if (wantsHls && Hls.isSupported()) {
-      hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-      });
-      hlsRef.current = hls;
-      hls.loadSource(activeStreamUrl);
-      hls.attachMedia(video);
+    if (wantsHls) {
+      void import("hls.js")
+        .then(({ default: Hls }) => {
+          if (cancelled) {
+            return;
+          }
+          if (Hls.isSupported()) {
+            hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: false,
+            });
+            hlsRef.current = hls;
+            hls.loadSource(activeStreamUrl);
+            hls.attachMedia(video);
 
-      hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        const parsedLevels: QualityLevelOption[] = (data.levels ?? []).map((lvl, idx) => ({
-          index: idx,
-          label: lvl.height ? `${lvl.height}p` : `Track ${idx + 1}`,
-        }));
-        setLevels(parsedLevels);
-        const tracks: AudioTrackOption[] = (hls?.audioTracks ?? []).map((tr, idx) => ({
-          index: idx,
-          label: tr.name || tr.lang || `Audio ${idx + 1}`,
-        }));
-        setHlsAudioTracks(tracks);
-        setCurrentHlsAudio(hls?.audioTrack ?? -1);
-        const playPromise = video.play?.();
-        if (playPromise && typeof playPromise.catch === "function") {
-          playPromise.catch(() => {});
-        }
-      });
+            hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+              const parsedLevels: QualityLevelOption[] = (data.levels ?? []).map((lvl, idx) => ({
+                index: idx,
+                label: lvl.height ? `${lvl.height}p` : `Track ${idx + 1}`,
+              }));
+              setLevels(parsedLevels);
+              const tracks: AudioTrackOption[] = (hls?.audioTracks ?? []).map((tr, idx) => ({
+                index: idx,
+                label: tr.name || tr.lang || `Audio ${idx + 1}`,
+              }));
+              setHlsAudioTracks(tracks);
+              setCurrentHlsAudio(hls?.audioTrack ?? -1);
+              const playPromise = video.play?.();
+              if (playPromise && typeof playPromise.catch === "function") {
+                playPromise.catch(() => {});
+              }
+            });
 
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-        setCurrentLevel(hls?.autoLevelEnabled ? -1 : data.level);
-      });
+            hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+              setCurrentLevel(hls?.autoLevelEnabled ? -1 : data.level);
+            });
 
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          setBuffering(false);
-          setError(`Stream playback error (${data.details || data.type}).`);
-        }
-      });
+            hls.on(Hls.Events.ERROR, (_event, data) => {
+              if (data.fatal) {
+                setBuffering(false);
+                setError(`Stream playback error (${data.details || data.type}).`);
+              }
+            });
+          } else {
+            video.src = activeStreamUrl;
+            const playPromise = video.play?.();
+            if (playPromise && typeof playPromise.catch === "function") {
+              playPromise.catch(() => {});
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setBuffering(false);
+            setError("Failed to load HLS playback engine.");
+          }
+        });
     } else {
       video.src = activeStreamUrl;
       const playPromise = video.play?.();
@@ -457,6 +517,7 @@ export function VideoPlayerModal({
     }
 
     return () => {
+      cancelled = true;
       const pos = useRemux
         ? remuxOffsetSecs + (video.currentTime || 0)
         : video.currentTime || 0;
@@ -466,6 +527,11 @@ export function VideoPlayerModal({
         hls.destroy();
       }
       hlsRef.current = null;
+      if (!hls) {
+        video.pause?.();
+        video.removeAttribute("src");
+        video.load?.();
+      }
     };
   }, [activeStreamUrl, useRemux, session.isHls, session.durationHintSecs, remuxOffsetSecs, persistProgress]);
 
@@ -511,10 +577,6 @@ export function VideoPlayerModal({
         return;
       }
 
-      const streamOrigin = new URL(session.remuxUrl).origin;
-      const startParam = Math.max(0, Math.floor(startSecs));
-      const extractUrl = `${streamOrigin}/extract-sub/${token}/${subIdx}.vtt?start=${startParam}`;
-
       setSubTracks((prev) => {
         if (prev.some((t) => t.id === trackId)) {
           return prev;
@@ -523,6 +585,9 @@ export function VideoPlayerModal({
       });
 
       try {
+        const streamOrigin = new URL(session.remuxUrl).origin;
+        const startParam = Math.max(0, Math.floor(startSecs));
+        const extractUrl = `${streamOrigin}/extract-sub/${token}/${subIdx}.vtt?start=${startParam}`;
         const res = await fetch(extractUrl, { signal: controller.signal });
         if (!res.ok) {
           const msg = await res.text().catch(() => "");
@@ -551,11 +616,15 @@ export function VideoPlayerModal({
         let accumulated = "";
         while (true) {
           const { done, value } = await reader.read();
-          if (done || controller.signal.aborted) {
+          if (controller.signal.aborted) {
             break;
           }
           if (value && value.length > 0) {
             accumulated += decoder.decode(value, { stream: true });
+          } else if (done) {
+            accumulated += decoder.decode();
+          }
+          if ((value && value.length > 0) || done) {
             const stripped = baseVtt
               ? accumulated.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "")
               : accumulated;
@@ -571,6 +640,9 @@ export function VideoPlayerModal({
                 return next;
               });
             }
+          }
+          if (done) {
+            break;
           }
         }
       } catch (err) {
@@ -592,7 +664,12 @@ export function VideoPlayerModal({
       const clamped = clampSeekTarget(targetSecs, effectiveDuration);
       setCurrentTime(clamped);
       if (useRemux) {
-        setRemuxOffsetSecs(Math.floor(clamped));
+        const nextOffset = Math.floor(clamped);
+        if (nextOffset === remuxOffsetSecs && videoRef.current) {
+          videoRef.current.currentTime = Math.max(0, clamped - remuxOffsetSecs);
+        } else {
+          setRemuxOffsetSecs(nextOffset);
+        }
       } else if (videoRef.current) {
         try {
           if (videoRef.current.readyState === 0 && navigator.userAgent.includes("jsdom") === false) {
@@ -623,6 +700,7 @@ export function VideoPlayerModal({
     [
       effectiveDuration,
       useRemux,
+      remuxOffsetSecs,
       scheduleHideHud,
       session.remuxUrl,
       selectedSubId,
@@ -672,6 +750,7 @@ export function VideoPlayerModal({
         const current = await win.isFullscreen();
         const next = !current;
         await win.setFullscreen(next);
+        isFullscreenRef.current = next;
         setIsFullscreen(next);
         scheduleHideHud();
       } catch {
@@ -700,28 +779,46 @@ export function VideoPlayerModal({
       | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> })
       | null;
     try {
+      if (isTauriRuntime()) {
+        const nextPin = !isPip;
+        await getCurrentWindow().setAlwaysOnTop(nextPin);
+        isPipRef.current = nextPin;
+        setIsPip(nextPin);
+        scheduleHideHud();
+        return;
+      }
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture?.();
+        isPipRef.current = false;
         setIsPip(false);
         scheduleHideHud();
         return;
       }
       if (video && typeof video.requestPictureInPicture === "function") {
         await video.requestPictureInPicture();
+        isPipRef.current = true;
         setIsPip(true);
-        scheduleHideHud();
-        return;
-      }
-      if (isTauriRuntime()) {
-        const nextPin = !isPip;
-        await getCurrentWindow().setAlwaysOnTop(nextPin);
-        setIsPip(nextPin);
         scheduleHideHud();
       }
     } catch {
       // Ignore PiP denial when WebView2 or browser disallows pop-out.
     }
   }, [isPip, scheduleHideHud]);
+
+  const cleanupOverlays = useCallback(() => {
+    if (document.pictureInPictureElement) {
+      void document.exitPictureInPicture?.()?.catch?.(() => {});
+    }
+    isPipRef.current = false;
+    isFullscreenRef.current = false;
+    if (isTauriRuntime()) {
+      void getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
+      void getCurrentWindow().setFullscreen(false).catch(() => {});
+    } else if (document.fullscreenElement) {
+      void document.exitFullscreen?.()?.catch?.(() => {});
+    }
+    void api.clearDiscordActivity().catch(() => {});
+  }, []);
 
   const handleClose = useCallback(() => {
     if (videoRef.current) {
@@ -730,18 +827,9 @@ export function VideoPlayerModal({
         : videoRef.current.currentTime || 0;
       persistProgress(pos, effectiveDuration || videoRef.current.duration || 0);
     }
-    if (document.pictureInPictureElement) {
-      void document.exitPictureInPicture?.()?.catch?.(() => {});
-    }
-    if (isTauriRuntime()) {
-      void getCurrentWindow().setAlwaysOnTop(false).catch(() => {});
-      void getCurrentWindow().setFullscreen(false).catch(() => {});
-    } else if (document.fullscreenElement) {
-      void document.exitFullscreen?.()?.catch?.(() => {});
-    }
-    void api.clearDiscordActivity().catch(() => {});
+    cleanupOverlays();
     onClose();
-  }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, onClose]);
+  }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, cleanupOverlays, onClose]);
 
   useEffect(() => {
     const baseState =
@@ -798,106 +886,26 @@ export function VideoPlayerModal({
         .isFullscreen()
         .then((fs) => {
           if (mounted) {
+            isFullscreenRef.current = fs;
             setIsFullscreen(fs);
           }
         })
         .catch(() => {});
       return () => {
         mounted = false;
-        void getCurrentWindow().setFullscreen(false).catch(() => {});
       };
     }
 
     function onFullscreenChange() {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const activeFs = Boolean(document.fullscreenElement);
+      isFullscreenRef.current = activeFs;
+      setIsFullscreen(activeFs);
     }
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
   }, []);
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
-        return;
-      }
-
-      if (event.key === "Escape") {
-        event.preventDefault();
-        if (openMenu) {
-          setOpenMenu(null);
-        } else if (isFullscreen) {
-          void toggleFullscreen();
-        } else {
-          handleClose();
-        }
-        return;
-      }
-      if (event.key === " " || event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        togglePlay();
-        return;
-      }
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        seekBy(-10);
-        return;
-      }
-      if (event.key === "ArrowRight") {
-        event.preventDefault();
-        seekBy(10);
-        return;
-      }
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        const nextVol = Math.min(1, Number((volume + 0.1).toFixed(2)));
-        setVolume(nextVol);
-        if (videoRef.current) {
-          videoRef.current.volume = nextVol;
-          videoRef.current.muted = false;
-        }
-        setMuted(false);
-        return;
-      }
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        const nextVol = Math.max(0, Number((volume - 0.1).toFixed(2)));
-        setVolume(nextVol);
-        if (videoRef.current) {
-          videoRef.current.volume = nextVol;
-        }
-        return;
-      }
-      if (event.key.toLowerCase() === "m") {
-        event.preventDefault();
-        toggleMute();
-        return;
-      }
-      if (event.key.toLowerCase() === "f") {
-        event.preventDefault();
-        void toggleFullscreen();
-        return;
-      }
-      if (event.key.toLowerCase() === "p") {
-        event.preventDefault();
-        void togglePip();
-        return;
-      }
-      if (event.key.toLowerCase() === "c") {
-        event.preventDefault();
-        if (selectedSubId !== "off") {
-          setSelectedSubId("off");
-        } else if (subTracks.length > 0) {
-          setSelectedSubId(subTracks[0].id);
-        } else {
-          setOpenMenu("cc");
-        }
-      }
-    }
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
+  const keyStateRef = useRef({
     openMenu,
     isFullscreen,
     handleClose,
@@ -909,7 +917,133 @@ export function VideoPlayerModal({
     togglePip,
     selectedSubId,
     subTracks,
-  ]);
+  });
+  keyStateRef.current = {
+    openMenu,
+    isFullscreen,
+    handleClose,
+    togglePlay,
+    seekBy,
+    volume,
+    toggleMute,
+    toggleFullscreen,
+    togglePip,
+    selectedSubId,
+    subTracks,
+  };
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const st = keyStateRef.current;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const root = containerRef.current;
+        if (root) {
+          const focusables = Array.from(
+            root.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null || el.getBoundingClientRect().width > 0);
+          if (focusables.length > 0) {
+            const idx = focusables.indexOf(document.activeElement as HTMLElement);
+            if (idx === -1) {
+              event.preventDefault();
+              focusables[0].focus();
+            } else if (event.shiftKey && idx === 0) {
+              event.preventDefault();
+              focusables[focusables.length - 1].focus();
+            } else if (!event.shiftKey && idx === focusables.length - 1) {
+              event.preventDefault();
+              focusables[0].focus();
+            }
+          }
+        }
+        return;
+      }
+
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (st.openMenu) {
+          setOpenMenu(null);
+        } else if (st.isFullscreen) {
+          void st.toggleFullscreen();
+        } else {
+          st.handleClose();
+        }
+        return;
+      }
+      if (event.key === " " || event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        st.togglePlay();
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        st.seekBy(-10);
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        st.seekBy(10);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const nextVol = Math.min(1, Number((st.volume + 0.1).toFixed(2)));
+        setVolume(nextVol);
+        if (videoRef.current) {
+          videoRef.current.volume = nextVol;
+          videoRef.current.muted = false;
+        }
+        setMuted(false);
+        return;
+      }
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const nextVol = Math.max(0, Number((st.volume - 0.1).toFixed(2)));
+        setVolume(nextVol);
+        if (videoRef.current) {
+          videoRef.current.volume = nextVol;
+        }
+        return;
+      }
+      if (event.key.toLowerCase() === "m") {
+        event.preventDefault();
+        st.toggleMute();
+        return;
+      }
+      if (event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        void st.toggleFullscreen();
+        return;
+      }
+      if (event.key.toLowerCase() === "p") {
+        event.preventDefault();
+        void st.togglePip();
+        return;
+      }
+      if (event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        if (st.selectedSubId !== "off") {
+          embeddedSubAbortRef.current?.abort();
+          activeEmbeddedRef.current = null;
+          setEmbeddedStreaming(false);
+          setSelectedSubId("off");
+        } else if (st.subTracks.length > 0) {
+          setSelectedSubId(st.subTracks[0].id);
+        } else {
+          setOpenMenu("cc");
+        }
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const safeSkipSegments = useMemo(
     () => sanitizeSkipSegments(skipSegments, effectiveDuration),
@@ -1006,6 +1140,8 @@ export function VideoPlayerModal({
       setSubTracks((prev) => [...prev, { id, label: file.name, vtt }]);
       setSelectedSubId(id);
       setOpenMenu("cc");
+    } catch (err) {
+      setSubError(err instanceof Error ? err.message : String(err));
     } finally {
       event.target.value = "";
     }
@@ -1139,12 +1275,14 @@ export function VideoPlayerModal({
   const modalContent = (
     <div
       ref={containerRef}
+      tabIndex={-1}
+      data-streambert-player="true"
       role="dialog"
       aria-modal="true"
       aria-label={`Playing ${session.title}`}
       onMouseMove={scheduleHideHud}
       onPointerMove={scheduleHideHud}
-      className="fixed inset-0 z-[9999] h-screen w-screen overflow-hidden bg-black text-ink select-none"
+      className="fixed inset-0 z-[9999] h-screen w-screen overflow-hidden bg-black text-ink select-none focus:outline-none"
     >
       <video
         ref={videoRef}
@@ -1202,6 +1340,7 @@ export function VideoPlayerModal({
           setPlaying(false);
           setHudVisible(true);
           if (hasNextEpisode && onNextEpisode) {
+            cleanupOverlays();
             onNextEpisode();
           }
         }}
@@ -1231,12 +1370,16 @@ export function VideoPlayerModal({
           hudVisible ? "opacity-100" : "opacity-0"
         }`}
       >
-        <div className="pointer-events-auto flex items-center gap-4">
-          <Button variant="secondary" size="sm" onClick={handleClose}>
+        <div
+          className={`flex min-w-0 flex-1 items-center gap-4 ${
+            hudVisible ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+        >
+          <Button variant="secondary" size="sm" onClick={handleClose} className="shrink-0">
             <ArrowLeft size={16} aria-hidden="true" />
             <span>Exit Player</span>
           </Button>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h2 className="truncate font-display text-[18px] font-semibold text-ink">
               {session.title}
             </h2>
@@ -1246,7 +1389,11 @@ export function VideoPlayerModal({
           </div>
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div
+          className={`flex shrink-0 items-center gap-2 ${
+            hudVisible ? "pointer-events-auto" : "pointer-events-none"
+          }`}
+        >
           {probedAudioTracks.length > 1 ? (
             <button
               type="button"
@@ -1281,13 +1428,15 @@ export function VideoPlayerModal({
               size="sm"
               onClick={() => {
                 keepMagnetAliveRef.current = true;
-                void api.launchExternalPlayer(
-                  player.kind,
-                  session.streamUrl,
-                  currentTime,
-                  session.title,
-                  session.referer ?? null,
-                );
+                void api
+                  .launchExternalPlayer(
+                    player.kind,
+                    session.streamUrl,
+                    currentTime,
+                    session.title,
+                    session.referer ?? null,
+                  )
+                  .catch((err) => setError(err instanceof Error ? err.message : String(err)));
               }}
             >
               <ExternalLink size={14} aria-hidden="true" />
@@ -1336,13 +1485,15 @@ export function VideoPlayerModal({
                   size="sm"
                   onClick={() => {
                     keepMagnetAliveRef.current = true;
-                    void api.launchExternalPlayer(
-                      player.kind,
-                      session.streamUrl,
-                      currentTime,
-                      session.title,
-                      session.referer ?? null,
-                    );
+                    void api
+                      .launchExternalPlayer(
+                        player.kind,
+                        session.streamUrl,
+                        currentTime,
+                        session.title,
+                        session.referer ?? null,
+                      )
+                      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
                   }}
                 >
                   Open in {player.name}
@@ -1514,7 +1665,7 @@ export function VideoPlayerModal({
                   videoRef.current.muted = next === 0;
                 }
               }}
-              className="hidden w-20 accent-[#E5A93B] sm:block"
+              className="hidden w-20 accent-[#e1b866] sm:block"
             />
 
             <span className="ml-1 text-[13px] text-ink-muted tabular-nums">
@@ -1524,7 +1675,14 @@ export function VideoPlayerModal({
 
           <div className="flex items-center gap-2">
             {hasNextEpisode && onNextEpisode ? (
-              <Button variant="secondary" size="sm" onClick={onNextEpisode}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  cleanupOverlays();
+                  onNextEpisode();
+                }}
+              >
                 <SkipForward size={15} aria-hidden="true" />
                 <span>Next Episode</span>
               </Button>
@@ -1620,7 +1778,14 @@ export function VideoPlayerModal({
                   <button
                     key={track.id}
                     type="button"
-                    onClick={() => setSelectedSubId(track.id)}
+                    onClick={() => {
+                      if (!track.id.startsWith("emb-")) {
+                        embeddedSubAbortRef.current?.abort();
+                        activeEmbeddedRef.current = null;
+                        setEmbeddedStreaming(false);
+                      }
+                      setSelectedSubId(track.id);
+                    }}
                     className={`block w-full truncate rounded-[4px] px-2.5 py-1.5 text-left ${
                       selectedSubId === track.id
                         ? "bg-brass text-void font-medium"
