@@ -345,6 +345,128 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     setModalPersonError(null);
   }
 
+  const active = detail ?? item;
+  const title = active.title ?? active.name ?? "Untitled";
+  const backdropUrl = resolveMediaImageUrl(active.backdrop_path ?? active.poster_path, "w1280");
+  const dateStr = active.release_date ?? active.first_air_date ?? "";
+  const year = dateStr.slice(0, 4);
+  const nowDate = useMemo(() => new Date(nowTick), [nowTick]);
+  const titleCountdown = useMemo(
+    () =>
+      isPerson
+        ? null
+        : getReleaseCountdown(dateStr, {
+            now: nowDate,
+            kind: mediaKind === "Tv" ? "tv" : "movie",
+            status: typeof active.status === "string" ? active.status : null,
+          }),
+    [isPerson, dateStr, nowDate, mediaKind, active.status],
+  );
+  const seasons = extractSeasons(detail);
+  const anilistSeasons = useMemo(
+    () => (Array.isArray(active.anilist_seasons) ? active.anilist_seasons : []),
+    [active.anilist_seasons],
+  );
+  const activeAniListSeason = useMemo(
+    () =>
+      anilistSeasons.find((s) => s.season_num === selectedSeason) ??
+      (selectedSeason === 1 ? anilistSeasons[0] ?? null : null),
+    [anilistSeasons, selectedSeason],
+  );
+  const lastEpisodeToAir = active.last_episode_to_air ?? null;
+
+  const allSeasonEpisodes = useMemo(
+    () => seasonDetail?.episodes ?? [],
+    [seasonDetail?.episodes],
+  );
+  const hasAnyUnreleased = useMemo(
+    () =>
+      !isPerson &&
+      (Boolean(titleCountdown?.isUnreleased) ||
+        allSeasonEpisodes.some((ep) => {
+          const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
+          const hasProgress = Boolean(epProgress && epProgress.duration_secs > 0);
+          return Boolean(
+            getEpisodeReleaseCountdown({
+              episodeNumber: ep.episode_number,
+              seasonNumber: ep.season_number,
+              airDate: ep.air_date,
+              hasProgress,
+              now: nowDate,
+              anilistSeason: activeAniListSeason,
+              lastEpisodeToAir,
+            })?.isUnreleased,
+          );
+        })),
+    [
+      isPerson,
+      titleCountdown,
+      allSeasonEpisodes,
+      tvProgressMap,
+      nowDate,
+      activeAniListSeason,
+      lastEpisodeToAir,
+    ],
+  );
+
+  useEffect(() => {
+    if (isPerson || !hasAnyUnreleased) {
+      return;
+    }
+    const timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [isPerson, hasAnyUnreleased]);
+
+  const episodePageSize = getEpisodePageSize(allSeasonEpisodes.length);
+  const allowShowAll = allSeasonEpisodes.length <= 60;
+  const episodeChunks = useMemo(() => {
+    const chunks: Array<{ index: number; label: string; start: number; end: number }> = [];
+    for (let i = 0; i < allSeasonEpisodes.length; i += episodePageSize) {
+      const end = Math.min(allSeasonEpisodes.length, i + episodePageSize);
+      const firstNum = allSeasonEpisodes[i]?.episode_number ?? i + 1;
+      const lastNum = allSeasonEpisodes[end - 1]?.episode_number ?? end;
+      chunks.push({
+        index: chunks.length,
+        label: `${firstNum}-${lastNum}`,
+        start: i,
+        end,
+      });
+    }
+    return chunks;
+  }, [allSeasonEpisodes, episodePageSize]);
+  const effectivePageIdx: number | "all" = useMemo(() => {
+    if (episodePageIdx === "all") {
+      return allowShowAll ? "all" : 0;
+    }
+    return Math.min(episodePageIdx, Math.max(0, episodeChunks.length - 1));
+  }, [episodePageIdx, allowShowAll, episodeChunks.length]);
+  const { visibleEpisodes, filteredTotalCount } = useMemo(() => {
+    const q = episodeFilter.trim().toLowerCase();
+    if (q) {
+      const matches = allSeasonEpisodes.filter(
+        (ep) =>
+          String(ep.episode_number).includes(q) ||
+          ep.name.toLowerCase().includes(q) ||
+          (ep.overview ?? "").toLowerCase().includes(q),
+      );
+      return {
+        visibleEpisodes: matches.slice(0, MAX_FILTERED_EPISODES_DISPLAY),
+        filteredTotalCount: matches.length,
+      };
+    }
+    if (effectivePageIdx !== "all" && episodeChunks[effectivePageIdx]) {
+      const ch = episodeChunks[effectivePageIdx];
+      return {
+        visibleEpisodes: allSeasonEpisodes.slice(ch.start, ch.end),
+        filteredTotalCount: 0,
+      };
+    }
+    return {
+      visibleEpisodes: allSeasonEpisodes,
+      filteredTotalCount: 0,
+    };
+  }, [allSeasonEpisodes, episodeFilter, effectivePageIdx, episodeChunks]);
+
   if (isPerson) {
     const p = personProfile ?? item;
     const portraitUrl = resolveMediaImageUrl(p.profile_path ?? p.poster_path, "w500");
@@ -414,36 +536,6 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     );
   }
 
-  const active = detail ?? item;
-  const title = active.title ?? active.name ?? "Untitled";
-  const backdropUrl = resolveMediaImageUrl(active.backdrop_path ?? active.poster_path, "w1280");
-  const dateStr = active.release_date ?? active.first_air_date ?? "";
-  const year = dateStr.slice(0, 4);
-  const nowDate = useMemo(() => new Date(nowTick), [nowTick]);
-  const titleCountdown = useMemo(
-    () =>
-      isPerson
-        ? null
-        : getReleaseCountdown(dateStr, {
-            now: nowDate,
-            kind: mediaKind === "Tv" ? "tv" : "movie",
-            status: typeof active.status === "string" ? active.status : null,
-          }),
-    [isPerson, dateStr, nowDate, mediaKind, active.status],
-  );
-  const seasons = extractSeasons(detail);
-  const anilistSeasons = useMemo(
-    () => (Array.isArray(active.anilist_seasons) ? active.anilist_seasons : []),
-    [active.anilist_seasons],
-  );
-  const activeAniListSeason = useMemo(
-    () =>
-      anilistSeasons.find((s) => s.season_num === selectedSeason) ??
-      (selectedSeason === 1 ? anilistSeasons[0] ?? null : null),
-    [anilistSeasons, selectedSeason],
-  );
-  const lastEpisodeToAir = active.last_episode_to_air ?? null;
-
   const creditsObj = (active.credits ?? {}) as { cast?: CastMember[] };
   const cast = Array.isArray(creditsObj.cast) ? creditsObj.cast.slice(0, 10) : [];
 
@@ -490,88 +582,6 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     mediaKind === "Tv" && latestTvProgress && latestTvProgress.position_secs > 10
       ? latestTvProgress
       : null;
-
-  const allSeasonEpisodes = useMemo(
-    () => seasonDetail?.episodes ?? [],
-    [seasonDetail?.episodes],
-  );
-  const hasAnyUnreleased = useMemo(
-    () =>
-      Boolean(titleCountdown?.isUnreleased) ||
-      allSeasonEpisodes.some((ep) => {
-        const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
-        const hasProgress = Boolean(epProgress && epProgress.duration_secs > 0);
-        return Boolean(
-          getEpisodeReleaseCountdown({
-            episodeNumber: ep.episode_number,
-            seasonNumber: ep.season_number,
-            airDate: ep.air_date,
-            hasProgress,
-            now: nowDate,
-            anilistSeason: activeAniListSeason,
-            lastEpisodeToAir,
-          })?.isUnreleased,
-        );
-      }),
-    [titleCountdown, allSeasonEpisodes, tvProgressMap, nowDate, activeAniListSeason, lastEpisodeToAir],
-  );
-
-  useEffect(() => {
-    if (!hasAnyUnreleased) {
-      return;
-    }
-    const timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [hasAnyUnreleased]);
-  const episodePageSize = getEpisodePageSize(allSeasonEpisodes.length);
-  const allowShowAll = allSeasonEpisodes.length <= 60;
-  const episodeChunks = useMemo(() => {
-    const chunks: Array<{ index: number; label: string; start: number; end: number }> = [];
-    for (let i = 0; i < allSeasonEpisodes.length; i += episodePageSize) {
-      const end = Math.min(allSeasonEpisodes.length, i + episodePageSize);
-      const firstNum = allSeasonEpisodes[i]?.episode_number ?? i + 1;
-      const lastNum = allSeasonEpisodes[end - 1]?.episode_number ?? end;
-      chunks.push({
-        index: chunks.length,
-        label: `${firstNum}-${lastNum}`,
-        start: i,
-        end,
-      });
-    }
-    return chunks;
-  }, [allSeasonEpisodes, episodePageSize]);
-  const effectivePageIdx: number | "all" = useMemo(() => {
-    if (episodePageIdx === "all") {
-      return allowShowAll ? "all" : 0;
-    }
-    return Math.min(episodePageIdx, Math.max(0, episodeChunks.length - 1));
-  }, [episodePageIdx, allowShowAll, episodeChunks.length]);
-  const { visibleEpisodes, filteredTotalCount } = useMemo(() => {
-    const q = episodeFilter.trim().toLowerCase();
-    if (q) {
-      const matches = allSeasonEpisodes.filter(
-        (ep) =>
-          String(ep.episode_number).includes(q) ||
-          ep.name.toLowerCase().includes(q) ||
-          (ep.overview ?? "").toLowerCase().includes(q),
-      );
-      return {
-        visibleEpisodes: matches.slice(0, MAX_FILTERED_EPISODES_DISPLAY),
-        filteredTotalCount: matches.length,
-      };
-    }
-    if (effectivePageIdx !== "all" && episodeChunks[effectivePageIdx]) {
-      const ch = episodeChunks[effectivePageIdx];
-      return {
-        visibleEpisodes: allSeasonEpisodes.slice(ch.start, ch.end),
-        filteredTotalCount: 0,
-      };
-    }
-    return {
-      visibleEpisodes: allSeasonEpisodes,
-      filteredTotalCount: 0,
-    };
-  }, [allSeasonEpisodes, episodeFilter, effectivePageIdx, episodeChunks]);
 
   function handleJumpToEpisode(e: React.FormEvent) {
     e.preventDefault();

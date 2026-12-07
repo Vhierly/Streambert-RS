@@ -768,4 +768,46 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       }
     }
   });
+
+  it("navigates cleanly between Person and Movie/TV in DetailPage without Rules-of-Hooks crash (#3)", async () => {
+    const onBack = vi.fn();
+    const onSelectMedia = vi.fn();
+
+    const { rerender } = render(
+      <DetailPage item={DEMO_PEOPLE[0]} onBack={onBack} onSelectMedia={onSelectMedia} />,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Denis Villeneuve" }),
+    ).toBeInTheDocument();
+
+    // Same-instance rerender from Person -> Movie triggers the pre-fix Rules-of-Hooks crash.
+    rerender(
+      <DetailPage item={DEMO_MOVIES[0]} onBack={onBack} onSelectMedia={onSelectMedia} />,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
+    ).toBeInTheDocument();
+
+    // Reverse transition Movie -> TV -> Person -> Movie on the same instance.
+    rerender(
+      <DetailPage item={DEMO_ANIME[0]} onBack={onBack} onSelectMedia={onSelectMedia} />,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Frieren: Beyond Journey's End" }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <DetailPage item={DEMO_PEOPLE[0]} onBack={onBack} onSelectMedia={onSelectMedia} />,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Denis Villeneuve" }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <DetailPage item={DEMO_MOVIES[0]} onBack={onBack} onSelectMedia={onSelectMedia} />,
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
+    ).toBeInTheDocument();
+  });
 });

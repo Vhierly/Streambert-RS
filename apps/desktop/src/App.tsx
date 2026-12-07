@@ -491,6 +491,7 @@ export function App() {
 
           {route.page === "detail" ? (
             <DetailPage
+              key={`${route.item.media_type ?? (route.item.title ? "movie" : "tv")}-${route.item.id}`}
               item={route.item}
               onBack={() => {
                 refreshContinueWatching();
