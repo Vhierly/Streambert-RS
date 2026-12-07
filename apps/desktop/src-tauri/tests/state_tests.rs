@@ -1090,3 +1090,133 @@ fn test_nsis_postuninstall_hook_preserves_user_data_dir() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_backup_restore_validates_doh_preserves_merge_mode_and_survives_corrupt_doh_db() {
+    use streambert_core::storage::{sha256_hex, Storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+    let existing_entry = state
+        .upsert_library_entry(streambert_library::UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(693134),
+            external_id: None,
+            title: "Dune: Part Two".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: streambert_library::LibraryStatus::PlanToWatch,
+            rating: Some(9),
+            episodes_watched: 0,
+            total_episodes: Some(1),
+            runtime_mins: Some(166),
+            genres: vec!["Sci-Fi".to_owned()],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    // Helper to sign valid v2 backup envelopes
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-07T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    // 1. Valid-SHA256 backup with invalid doh_settings (http loopback) is rejected cleanly.
+    let bad_doh_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR",
+            "doh_settings": {
+                "enabled": true,
+                "provider": "custom",
+                "custom_url": "http://127.0.0.1/dns-query"
+            }
+        }
+    }));
+    assert!(state.preview_app_backup(&bad_doh_backup).await.is_err());
+    assert!(state.restore_app_backup(&bad_doh_backup, true).await.is_err());
+    assert_eq!(state.bootstrap().unwrap().tmdb_language, "en-US");
+
+    // 2. Library failure rolls back settings cleanly (dangling entry_id in replace_existing=true).
+    let broken_lib_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "de-DE"
+        },
+        "library": {
+            "version": 1,
+            "exported_at": "2026-12-07T00:00:00Z",
+            "entries": [],
+            "collections": [{
+                "id": "col-broken",
+                "name": "Broken Collection",
+                "description": null,
+                "entry_ids": ["tmdb:movie:99999999"],
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }],
+            "sync_states": []
+        }
+    }));
+    assert!(state
+        .restore_app_backup(&broken_lib_backup, true)
+        .await
+        .is_err());
+    assert_eq!(state.bootstrap().unwrap().tmdb_language, "en-US");
+    assert_eq!(state.list_library_entries(None).unwrap().len(), 1);
+
+    // 3. Merge-mode collection referencing pre-existing DB entry (omitted from backup entries) MUST SUCCEED.
+    let merge_col_backup = sign_v2(json!({
+        "settings": {},
+        "library": {
+            "version": 1,
+            "exported_at": "2026-12-07T00:00:00Z",
+            "entries": [],
+            "collections": [{
+                "id": "col-existing-ref",
+                "name": "Refs Existing DB Entry",
+                "description": null,
+                "entry_ids": [existing_entry.id.clone()],
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }],
+            "sync_states": []
+        }
+    }));
+    assert!(state.preview_app_backup(&merge_col_backup).await.is_ok());
+    let merged = state
+        .restore_app_backup(&merge_col_backup, false)
+        .await
+        .expect("merge-mode restore referencing existing DB entries must succeed");
+    assert_eq!(merged.collections_restored, 1);
+    state.shutdown().await;
+
+    // 4. Startup recovers gracefully if corrupted doh_settings exists in SQLite.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    {
+        let storage = Storage::open(corrupt_dir.path().join("streambert.db")).unwrap();
+        storage
+            .set_setting(
+                "doh_settings",
+                &DohSettings {
+                    enabled: true,
+                    provider: DohProvider::Custom,
+                    custom_url: "http://127.0.0.1/dns-query".to_owned(),
+                },
+            )
+            .unwrap();
+    }
+    let recovered_state = AppState::for_app_data_dir(corrupt_dir.path())
+        .expect("startup must fall back gracefully instead of bricking on invalid persisted doh_settings");
+    assert_eq!(recovered_state.list_library_entries(None).unwrap().len(), 0);
+    recovered_state.shutdown().await;
+}

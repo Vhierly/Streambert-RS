@@ -54,6 +54,17 @@ impl Default for DohSettings {
 }
 
 impl DohSettings {
+    /// Validates `custom_url` bounds and checks the resolved DoH endpoint URL.
+    pub fn validate(&self) -> Result<Option<Url>> {
+        let trimmed_custom = self.custom_url.trim();
+        if trimmed_custom.len() > MAX_CUSTOM_URL_LEN {
+            return Err(CoreError::InvalidConfig(format!(
+                "custom DoH URL exceeds {MAX_CUSTOM_URL_LEN} characters"
+            )));
+        }
+        self.resolve_endpoint()
+    }
+
     /// Resolves and validates the active DoH endpoint URL, or returns `Ok(None)` when disabled.
     pub fn resolve_endpoint(&self) -> Result<Option<Url>> {
         if !self.enabled {
@@ -81,14 +92,10 @@ impl DohSettings {
         Ok(storage.get_setting(DOH_SETTINGS_KEY)?.unwrap_or_default())
     }
 
-    /// Trims `custom_url`, validates its max length, and persists `doh_settings` to `storage`.
+    /// Validates, trims `custom_url`, and persists `doh_settings` to `storage`.
     pub fn save(&self, storage: &Storage) -> Result<()> {
+        self.validate()?;
         let trimmed_custom = self.custom_url.trim();
-        if trimmed_custom.len() > MAX_CUSTOM_URL_LEN {
-            return Err(CoreError::InvalidConfig(format!(
-                "custom DoH URL exceeds {MAX_CUSTOM_URL_LEN} characters"
-            )));
-        }
 
         let normalized = Self {
             enabled: self.enabled,

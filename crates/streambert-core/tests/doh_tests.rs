@@ -271,6 +271,17 @@ fn test_custom_url_validation_and_settings_storage() {
         Err(CoreError::InvalidConfig(_))
     ));
 
+    let invalid_loopback = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: "http://127.0.0.1/dns-query".into(),
+    };
+    assert!(matches!(
+        invalid_loopback.save(&storage),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert_eq!(DohSettings::load(&storage).unwrap(), DohSettings::default());
+
     let empty_custom = DohSettings {
         enabled: true,
         provider: DohProvider::Custom,
