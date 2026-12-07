@@ -523,7 +523,9 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
         .expect_err("whitespace query must reject cached mismatch and hit failing network");
     assert!(matches!(empty_err, CoreError::Network(_)));
     assert_eq!(
-        storage.get_cache_entry("anilist_v2:ANIME:tmdb_505").unwrap(),
+        storage
+            .get_cache_entry("anilist_v2:ANIME:tmdb_505")
+            .unwrap(),
         None
     );
 

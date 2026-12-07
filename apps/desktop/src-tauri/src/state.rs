@@ -1149,12 +1149,7 @@ impl AppState {
         today_ymd: &str,
         now_unix_secs: i64,
     ) -> Result<Vec<NewEpisodeAlert>> {
-        let Some(tmdb) = self
-            .tmdb
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
+        let Some(tmdb) = self.tmdb.read().unwrap_or_else(|e| e.into_inner()).clone() else {
             return Ok(Vec::new());
         };
 
@@ -1189,7 +1184,10 @@ impl AppState {
                 if entry.media_kind != MediaKind::Tv {
                     continue;
                 }
-                if !matches!(entry.status, LibraryStatus::Watching | LibraryStatus::OnHold) {
+                if !matches!(
+                    entry.status,
+                    LibraryStatus::Watching | LibraryStatus::OnHold
+                ) {
                     continue;
                 }
                 let Some(tmdb_id) = entry.tmdb_id else {
@@ -1215,7 +1213,10 @@ impl AppState {
                 if prog.media_kind != MediaKind::Tv {
                     continue;
                 }
-                let se = (prog.season.unwrap_or(1).max(1), prog.episode.unwrap_or(1).max(1));
+                let se = (
+                    prog.season.unwrap_or(1).max(1),
+                    prog.episode.unwrap_or(1).max(1),
+                );
                 tracked
                     .entry(prog.tmdb_id)
                     .and_modify(|existing| {
@@ -1267,7 +1268,10 @@ impl AppState {
             let permit = Arc::clone(&semaphore);
             join_set.spawn(async move {
                 let _acquired = permit.acquire().await.ok()?;
-                let detail = client.fetch_value(&format!("/tv/{}", show.tmdb_id)).await.ok()?;
+                let detail = client
+                    .fetch_value(&format!("/tv/{}", show.tmdb_id))
+                    .await
+                    .ok()?;
                 Some((show, detail))
             });
         }
@@ -1304,7 +1308,8 @@ impl AppState {
             let has_unwatched_new = if let Some(watched_se) = show.watched_se {
                 (last_s, last_e) > watched_se
             } else if let Some(lib_watched) = show.lib_watched {
-                let recent_air = match (today_date, NaiveDate::parse_from_str(air_date, "%Y-%m-%d")) {
+                let recent_air = match (today_date, NaiveDate::parse_from_str(air_date, "%Y-%m-%d"))
+                {
                     (Some(today_d), Ok(air_d)) => (today_d - air_d).num_days() <= 45,
                     _ => false,
                 };

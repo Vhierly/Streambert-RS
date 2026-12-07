@@ -215,11 +215,13 @@ impl FileSecretStore {
 
     fn write_map(&self, map: &HashMap<String, String>) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| CoreError::SecretStore(format!("create secret dir failed: {err}")))?;
+            fs::create_dir_all(parent).map_err(|err| {
+                CoreError::SecretStore(format!("create secret dir failed: {err}"))
+            })?;
         }
-        let payload = serde_json::to_string_pretty(map)
-            .map_err(|err| CoreError::SecretStore(format!("serialize secret file failed: {err}")))?;
+        let payload = serde_json::to_string_pretty(map).map_err(|err| {
+            CoreError::SecretStore(format!("serialize secret file failed: {err}"))
+        })?;
         fs::write(&self.path, payload)
             .map_err(|err| CoreError::SecretStore(format!("write secret file failed: {err}")))?;
         #[cfg(unix)]
