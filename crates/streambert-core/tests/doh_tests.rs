@@ -614,3 +614,122 @@ async fn test_doh_wire_id_tc_pointer_bounds_and_public_policy() {
         .expect("host must not remain wedged in in_flight after cancellation");
     assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
 }
+
+#[tokio::test]
+async fn test_disabled_doh_and_custom_doh_enforce_dns_ssrf_protection() {
+    use streambert_core::url_guard::UrlPolicy;
+
+    // 1. Even with DoH disabled (default), build_http_client attaches PolicyDnsResolver(PublicOnly),
+    //    blocking hostnames that resolve to loopback (e.g. "localhost") before any HTTP request is sent.
+    let probe_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ssrf-probe"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&probe_server)
+        .await;
+    let port = probe_server.address().port();
+    let default_client = build_http_client(&DohSettings::default(), Duration::from_secs(2)).unwrap();
+    let localhost_err = default_client
+        .get(format!("http://localhost:{port}/ssrf-probe"))
+        .send()
+        .await
+        .expect_err("PublicOnly default client must block hostname resolving to loopback");
+    assert!(
+        localhost_err.is_connect() || localhost_err.is_request(),
+        "unexpected error variant: {localhost_err:?}"
+    );
+    probe_server.verify().await;
+
+    // 2. DohResolver under AllowLoopbackForTests still rejects private/metadata IP literals.
+    let dns_server = MockServer::start().await;
+    let resolver = DohResolver::new_with_policy(
+        Url::parse(&format!("{}/dns-query", dns_server.uri())).unwrap(),
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    for bad_ip in ["169.254.169.254", "10.0.0.1", "::ffff:169.254.169.254"] {
+        assert!(
+            matches!(resolver.resolve_host(bad_ip).await, Err(CoreError::Dns(_))),
+            "expected DohResolver to reject private/metadata IP {bad_ip}"
+        );
+    }
+
+    // 3. Mixed public + metadata DNS answer is rejected by DohResolver, and PublicOnly
+    //    rejects prohibited internal/localhost hostnames before making any DoH network request.
+    let mixed_server = MockServer::start().await;
+    struct MixedDnsResponder;
+    impl Respond for MixedDnsResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut resp = build_dns_response(
+                &request.body,
+                0,
+                &[(&[0xC0, 0x0C], 1, 60, &[93, 184, 216, 34])],
+            );
+            // Append second A record (169.254.169.254) by patching ANCOUNT = 2
+            resp[7] = 2;
+            resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254]);
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/dns-message")
+                .set_body_bytes(resp)
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(MixedDnsResponder)
+        .mount(&mixed_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mixed_server)
+        .await;
+
+    let mixed_resolver = DohResolver::new_with_policy(
+        Url::parse(&format!("{}/dns-query", mixed_server.uri())).unwrap(),
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    assert!(matches!(
+        mixed_resolver.resolve_host("mixed-ssrf.example").await,
+        Err(CoreError::Dns(_))
+    ));
+
+    let public_doh = DohResolver::new_with_policy(
+        Url::parse("https://1.1.1.1/dns-query").unwrap(),
+        Duration::from_secs(2),
+        UrlPolicy::PublicOnly,
+    )
+    .unwrap();
+    for bad_host in ["localhost", "sub.localhost", "metadata.internal", "printer.local"] {
+        assert!(
+            matches!(public_doh.resolve_host(bad_host).await, Err(CoreError::Dns(_))),
+            "PublicOnly DohResolver must reject forbidden host {bad_host}"
+        );
+    }
+    assert!(matches!(
+        streambert_core::url_guard::validate_resolved_ips(
+            &[
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            ],
+            UrlPolicy::PublicOnly,
+        ),
+        Err(CoreError::Dns(_))
+    ));
+
+    // Custom DoH settings with prohibited hostname must also fail
+    let custom_local = DohSettings {
+        enabled: true,
+        provider: DohProvider::Custom,
+        custom_url: "https://metadata.internal/dns-query".to_owned(),
+    };
+    assert!(matches!(
+        custom_local.resolve_endpoint(),
+        Err(CoreError::InvalidConfig(_))
+    ));
+}

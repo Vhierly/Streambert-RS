@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use streambert_core::error::CoreError;
 use streambert_core::url_guard::{
-    is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, validate_http_url,
-    validate_resolved_ips, UrlPolicy,
+    is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, safe_redirect_policy_with_https,
+    validate_http_url, validate_resolved_ips, PolicyDnsResolver, UrlPolicy,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -137,4 +137,58 @@ async fn test_safe_redirect_policy_and_bounded_reader() {
         .unwrap();
     let too_big = read_bounded_bytes(resp, 512).await;
     assert!(matches!(too_big, Err(CoreError::Parse(_))));
+}
+
+#[tokio::test]
+async fn test_policy_dns_resolver_blocks_ssrf_and_https_downgrade_redirects() {
+    let public_dns = PolicyDnsResolver::new(UrlPolicy::PublicOnly);
+    for host in [
+        "localhost",
+        "sub.localhost",
+        "127.0.0.1",
+        "::1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "printer.local",
+        "metadata.internal",
+    ] {
+        assert!(
+            matches!(public_dns.resolve_host(host).await, Err(CoreError::Dns(_))),
+            "expected PublicOnly PolicyDnsResolver to reject {host:?}"
+        );
+    }
+
+    let test_dns = PolicyDnsResolver::new(UrlPolicy::AllowLoopbackForTests);
+    let loopback_ips = test_dns
+        .resolve_host("127.0.0.1")
+        .await
+        .expect("AllowLoopbackForTests allows 127.0.0.1");
+    assert_eq!(loopback_ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]);
+    assert!(
+        matches!(
+            test_dns.resolve_host("169.254.169.254").await,
+            Err(CoreError::Dns(_))
+        ),
+        "AllowLoopbackForTests must still reject metadata/private IPs"
+    );
+
+    // safe_redirect_policy_with_https blocks redirects downgrading to plain http://
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/downgrade"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "http://example.com/dns-query"),
+        )
+        .mount(&server)
+        .await;
+    let https_client = reqwest::Client::builder()
+        .redirect(safe_redirect_policy_with_https(UrlPolicy::PublicOnly, 3, true))
+        .build()
+        .unwrap();
+    let err = https_client
+        .get(format!("{}/downgrade", server.uri()))
+        .send()
+        .await
+        .expect_err("HTTPS-only redirect policy must block downgrade to http://");
+    assert!(err.is_redirect());
 }
