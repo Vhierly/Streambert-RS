@@ -1458,7 +1458,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
           }
         >
           <VideoPlayerModal
-            key={playbackSession.streamUrl}
+            key={`${playbackSession.streamUrl}:${playbackSession.season ?? ""}:${playbackSession.episode ?? ""}`}
             session={playbackSession}
             externalPlayers={externalPlayers}
             hasNextEpisode={Boolean(nextEpisodeAfterActive)}

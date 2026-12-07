@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseVttCues, shiftVttClient, srtToVttClient } from "./subtitles";
+import { mergeVttTracks, parseVttCues, shiftVttClient, srtToVttClient } from "./subtitles";
 
 describe("Client Subtitle Utilities", () => {
   it("converts SRT blocks to WebVTT and strips inline HTML tags", () => {
@@ -48,5 +48,36 @@ describe("Client Subtitle Utilities", () => {
 
     const clamped = shiftVttClient(vtt, -5);
     expect(clamped).toContain("00:00:00.000 --> 00:00:00.000");
+  });
+
+  it("deduplicates overlapping cues in parseVttCues and mergeVttTracks", () => {
+    const first = [
+      "WEBVTT",
+      "",
+      "00:00:10.000 --> 00:00:12.500",
+      "Repeated overlap line",
+      "",
+      "00:00:15.000 --> 00:00:17.000",
+      "Original only",
+    ].join("\n");
+    const second = [
+      "WEBVTT",
+      "",
+      "00:00:10.015 --> 00:00:12.510",
+      "Repeated overlap line",
+      "",
+      "00:00:20.000 --> 00:00:22.000",
+      "Later seek line",
+    ].join("\n");
+
+    const merged = mergeVttTracks(first, second);
+    const cues = parseVttCues(merged);
+    expect(cues).toHaveLength(3);
+    expect(cues.filter((c) => c.text === "Repeated overlap line")).toHaveLength(1);
+    expect(cues.map((c) => c.text)).toEqual([
+      "Repeated overlap line",
+      "Original only",
+      "Later seek line",
+    ]);
   });
 });

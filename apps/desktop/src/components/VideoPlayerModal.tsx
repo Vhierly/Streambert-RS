@@ -26,10 +26,12 @@ import {
   clampSeekTarget,
   computeSafeSkipAction,
   formatSkipButtonLabel,
+  mergeCoverageRanges,
   needsEmbeddedSubRestart,
   sanitizeSkipSegments,
+  type SubtitleCoverageRange,
 } from "@/lib/skipSafety";
-import { parseVttCues, shiftVttClient } from "@/lib/subtitles";
+import { mergeVttTracks, parseVttCues, shiftVttClient } from "@/lib/subtitles";
 import { resolveMediaImageUrl } from "@/types/catalog";
 import type {
   ExternalPlayerInfo,
@@ -105,7 +107,21 @@ export function VideoPlayerModal({
   const activeEmbeddedRef = useRef<{ subIdx: number; label: string; startSecs: number } | null>(
     null,
   );
+  const embeddedStreamingRef = useRef<boolean>(false);
+  const embeddedMetaRef = useRef<
+    Map<
+      string,
+      {
+        subIdx: number;
+        label: string;
+        completed: boolean;
+        ranges: SubtitleCoverageRange[];
+      }
+    >
+  >(new Map());
+  const lastSelectedSubIdRef = useRef<string | null>(null);
   const subTracksRef = useRef<LoadedSubtitleTrack[]>([]);
+  const effectiveDurationRef = useRef<number>(session.durationHintSecs ?? 0);
   const mountedRef = useRef(true);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const isFullscreenRef = useRef(false);
@@ -170,6 +186,7 @@ export function VideoPlayerModal({
   }, [useRemux, session.remuxUrl, session.streamUrl, remuxOffsetSecs, remuxAudioIdx, forceVideoTranscode]);
 
   const effectiveDuration = Math.max(duration, session.durationHintSecs ?? 0);
+  effectiveDurationRef.current = effectiveDuration;
 
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
@@ -231,6 +248,27 @@ export function VideoPlayerModal({
   useEffect(() => {
     subTracksRef.current = subTracks;
   }, [subTracks]);
+
+  useEffect(() => {
+    if (selectedSubId !== "off") {
+      lastSelectedSubIdRef.current = selectedSubId;
+    }
+  }, [selectedSubId]);
+
+  useEffect(() => {
+    embeddedSubAbortRef.current?.abort();
+    embeddedSubAbortRef.current = null;
+    activeEmbeddedRef.current = null;
+    embeddedStreamingRef.current = false;
+    embeddedMetaRef.current.clear();
+    lastSelectedSubIdRef.current = null;
+    setEmbeddedStreaming(false);
+    setLoadingSubId(null);
+    setSubError(null);
+    setSubTracks([]);
+    setSelectedSubId("off");
+    setSubOffsetSecs(0);
+  }, [session.streamUrl, session.remuxToken, session.magnetToken]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -542,10 +580,11 @@ export function VideoPlayerModal({
         return;
       }
       const trackId = `emb-${subIdx}`;
+      const startParam = Math.max(0, Math.floor(startSecs));
       embeddedSubAbortRef.current?.abort();
       const controller = new AbortController();
       embeddedSubAbortRef.current = controller;
-      activeEmbeddedRef.current = { subIdx, label, startSecs };
+      activeEmbeddedRef.current = { subIdx, label, startSecs: startParam };
 
       setSubError(null);
       setLoadingSubId(trackId);
@@ -553,7 +592,18 @@ export function VideoPlayerModal({
 
       const priorTrack = subTracksRef.current.find((t) => t.id === trackId);
       const baseVtt =
-        priorTrack && priorTrack.vtt.trim().length > 10 ? priorTrack.vtt.trimEnd() + "\n\n" : "";
+        priorTrack && priorTrack.vtt.trim().length > 10 ? priorTrack.vtt : "";
+      const priorMeta = embeddedMetaRef.current.get(trackId);
+      const baseRanges = priorMeta?.ranges ?? [];
+      embeddedMetaRef.current.set(trackId, {
+        subIdx,
+        label,
+        completed: priorMeta?.completed ?? false,
+        ranges: mergeCoverageRanges([
+          ...baseRanges,
+          { startSecs: startParam, endSecs: startParam },
+        ]),
+      });
 
       if (!session.remuxUrl) {
         try {
@@ -564,6 +614,17 @@ export function VideoPlayerModal({
           setSubTracks((prev) => {
             const others = prev.filter((t) => t.id !== trackId);
             return [...others, { id: trackId, label, vtt }];
+          });
+          embeddedMetaRef.current.set(trackId, {
+            subIdx,
+            label,
+            completed: true,
+            ranges: [
+              {
+                startSecs: 0,
+                endSecs: Math.max(effectiveDurationRef.current, Number.MAX_SAFE_INTEGER),
+              },
+            ],
           });
         } catch (err) {
           if (!controller.signal.aborted) {
@@ -586,7 +647,6 @@ export function VideoPlayerModal({
 
       try {
         const streamOrigin = new URL(session.remuxUrl).origin;
-        const startParam = Math.max(0, Math.floor(startSecs));
         const extractUrl = `${streamOrigin}/extract-sub/${token}/${subIdx}.vtt?start=${startParam}`;
         const res = await fetch(extractUrl, { signal: controller.signal });
         if (!res.ok) {
@@ -594,16 +654,40 @@ export function VideoPlayerModal({
           throw new Error(msg || `Embedded subtitle failed (${res.status})`);
         }
         setLoadingSubId(null);
+        embeddedStreamingRef.current = true;
         setEmbeddedStreaming(true);
+
+        const updateCoverageFromVtt = (incomingRaw: string, finished: boolean) => {
+          const cues = parseVttCues(incomingRaw);
+          let maxEnd = startParam;
+          for (const cue of cues) {
+            if (cue.endSecs > maxEnd) {
+              maxEnd = cue.endSecs;
+            }
+          }
+          if (finished && effectiveDurationRef.current > maxEnd) {
+            maxEnd = effectiveDurationRef.current;
+          }
+          const completed =
+            Boolean(embeddedMetaRef.current.get(trackId)?.completed) ||
+            (finished && startParam <= 0.5);
+          embeddedMetaRef.current.set(trackId, {
+            subIdx,
+            label,
+            completed,
+            ranges: mergeCoverageRanges([
+              ...baseRanges,
+              { startSecs: startParam, endSecs: maxEnd },
+            ]),
+          });
+        };
 
         const reader = res.body?.getReader();
         if (!reader) {
           const fullText = await res.text();
           if (!controller.signal.aborted && fullText.trim()) {
-            const stripped = baseVtt
-              ? fullText.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "")
-              : fullText;
-            const merged = baseVtt ? `${baseVtt}${stripped}` : fullText;
+            const merged = mergeVttTracks(baseVtt, fullText);
+            updateCoverageFromVtt(fullText, true);
             setSubTracks((prev) => {
               const others = prev.filter((t) => t.id !== trackId);
               return [...others, { id: trackId, label, vtt: merged }];
@@ -625,10 +709,8 @@ export function VideoPlayerModal({
             accumulated += decoder.decode();
           }
           if ((value && value.length > 0) || done) {
-            const stripped = baseVtt
-              ? accumulated.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "")
-              : accumulated;
-            const nextVtt = baseVtt ? `${baseVtt}${stripped}` : accumulated;
+            const nextVtt = mergeVttTracks(baseVtt, accumulated);
+            updateCoverageFromVtt(accumulated, done);
             if (nextVtt.trim().length > 0) {
               setSubTracks((prev) => {
                 const idx = prev.findIndex((t) => t.id === trackId);
@@ -652,11 +734,53 @@ export function VideoPlayerModal({
       } finally {
         if (embeddedSubAbortRef.current === controller) {
           setLoadingSubId(null);
+          embeddedStreamingRef.current = false;
           setEmbeddedStreaming(false);
         }
       }
     },
     [session.remuxToken, session.magnetToken, session.remuxUrl],
+  );
+
+  const activateEmbeddedSub = useCallback(
+    async (subIdx: number, label: string, targetTimeSecs: number) => {
+      const trackId = `emb-${subIdx}`;
+      const meta = embeddedMetaRef.current.get(trackId);
+      const track = subTracksRef.current.find((t) => t.id === trackId);
+      const parsedCues = track
+        ? parseVttCues(shiftVttClient(track.vtt, subOffsetSecs))
+        : [];
+      const isActivelyStreamingThis =
+        activeEmbeddedRef.current?.subIdx === subIdx && embeddedStreamingRef.current;
+
+      if (activeEmbeddedRef.current && activeEmbeddedRef.current.subIdx !== subIdx) {
+        embeddedSubAbortRef.current?.abort();
+        activeEmbeddedRef.current = null;
+        embeddedStreamingRef.current = false;
+        setEmbeddedStreaming(false);
+      }
+
+      setSelectedSubId(trackId);
+
+      if (meta?.completed) {
+        return;
+      }
+
+      const activeStart = activeEmbeddedRef.current?.startSecs ?? 0;
+      const needsRestart =
+        !isActivelyStreamingThis ||
+        needsEmbeddedSubRestart(
+          targetTimeSecs,
+          activeStart,
+          parsedCues,
+          meta?.ranges,
+          meta?.completed,
+        );
+      if (needsRestart) {
+        await startEmbeddedSubStream(subIdx, label, Math.max(0, targetTimeSecs - 5));
+      }
+    },
+    [startEmbeddedSubStream, subOffsetSecs],
   );
 
   const seekTo = useCallback(
@@ -687,11 +811,21 @@ export function VideoPlayerModal({
         session.remuxUrl &&
         selectedSubId === `emb-${emb.subIdx}`
       ) {
-        const track = subTracksRef.current.find((t) => t.id === `emb-${emb.subIdx}`);
+        const trackId = `emb-${emb.subIdx}`;
+        const track = subTracksRef.current.find((t) => t.id === trackId);
         const parsedCues = track
           ? parseVttCues(shiftVttClient(track.vtt, subOffsetSecs))
           : [];
-        if (needsEmbeddedSubRestart(clamped, emb.startSecs, parsedCues)) {
+        const meta = embeddedMetaRef.current.get(trackId);
+        if (
+          needsEmbeddedSubRestart(
+            clamped,
+            emb.startSecs,
+            parsedCues,
+            meta?.ranges,
+            meta?.completed,
+          )
+        ) {
           void startEmbeddedSubStream(emb.subIdx, emb.label, Math.max(0, clamped - 5));
         }
       }
@@ -917,6 +1051,8 @@ export function VideoPlayerModal({
     togglePip,
     selectedSubId,
     subTracks,
+    currentTime,
+    activateEmbeddedSub,
   });
   keyStateRef.current = {
     openMenu,
@@ -930,6 +1066,8 @@ export function VideoPlayerModal({
     togglePip,
     selectedSubId,
     subTracks,
+    currentTime,
+    activateEmbeddedSub,
   };
 
   useEffect(() => {
@@ -1031,10 +1169,25 @@ export function VideoPlayerModal({
         if (st.selectedSubId !== "off") {
           embeddedSubAbortRef.current?.abort();
           activeEmbeddedRef.current = null;
+          embeddedStreamingRef.current = false;
           setEmbeddedStreaming(false);
           setSelectedSubId("off");
         } else if (st.subTracks.length > 0) {
-          setSelectedSubId(st.subTracks[0].id);
+          const preferredId =
+            lastSelectedSubIdRef.current &&
+            st.subTracks.some((t) => t.id === lastSelectedSubIdRef.current)
+              ? lastSelectedSubIdRef.current
+              : st.subTracks[0].id;
+          const targetTrack =
+            st.subTracks.find((t) => t.id === preferredId) ?? st.subTracks[0];
+          if (targetTrack.id.startsWith("emb-")) {
+            const subIdx = Number.parseInt(targetTrack.id.slice(4), 10);
+            if (Number.isFinite(subIdx)) {
+              void st.activateEmbeddedSub(subIdx, targetTrack.label, st.currentTime);
+              return;
+            }
+          }
+          setSelectedSubId(targetTrack.id);
         } else {
           setOpenMenu("cc");
         }
@@ -1131,6 +1284,7 @@ export function VideoPlayerModal({
     }
     embeddedSubAbortRef.current?.abort();
     activeEmbeddedRef.current = null;
+    embeddedStreamingRef.current = false;
     setEmbeddedStreaming(false);
     setSubError(null);
     try {
@@ -1150,6 +1304,7 @@ export function VideoPlayerModal({
   async function handleSelectOnlineSub(sub: OnlineSubtitleItem) {
     embeddedSubAbortRef.current?.abort();
     activeEmbeddedRef.current = null;
+    embeddedStreamingRef.current = false;
     setEmbeddedStreaming(false);
     const existing = subTracks.find((t) => t.id === `online-${sub.id}`);
     if (existing) {
@@ -1174,13 +1329,7 @@ export function VideoPlayerModal({
   }
 
   async function handleSelectEmbeddedSub(subIdx: number, label: string) {
-    const trackId = `emb-${subIdx}`;
-    const existing = subTracks.find((t) => t.id === trackId && t.vtt.trim().length > 20);
-    if (existing && activeEmbeddedRef.current?.subIdx !== subIdx) {
-      setSelectedSubId(existing.id);
-      return;
-    }
-    await startEmbeddedSubStream(subIdx, label, Math.max(0, currentTime - 5));
+    await activateEmbeddedSub(subIdx, label, currentTime);
   }
 
   function handleScrubClick(event: React.MouseEvent<HTMLDivElement>) {
@@ -1763,6 +1912,7 @@ export function VideoPlayerModal({
                   onClick={() => {
                     embeddedSubAbortRef.current?.abort();
                     activeEmbeddedRef.current = null;
+                    embeddedStreamingRef.current = false;
                     setEmbeddedStreaming(false);
                     setSelectedSubId("off");
                   }}
@@ -1779,11 +1929,17 @@ export function VideoPlayerModal({
                     key={track.id}
                     type="button"
                     onClick={() => {
-                      if (!track.id.startsWith("emb-")) {
-                        embeddedSubAbortRef.current?.abort();
-                        activeEmbeddedRef.current = null;
-                        setEmbeddedStreaming(false);
+                      if (track.id.startsWith("emb-")) {
+                        const subIdx = Number.parseInt(track.id.slice(4), 10);
+                        if (Number.isFinite(subIdx)) {
+                          void activateEmbeddedSub(subIdx, track.label, currentTime);
+                          return;
+                        }
                       }
+                      embeddedSubAbortRef.current?.abort();
+                      activeEmbeddedRef.current = null;
+                      embeddedStreamingRef.current = false;
+                      setEmbeddedStreaming(false);
                       setSelectedSubId(track.id);
                     }}
                     className={`block w-full truncate rounded-[4px] px-2.5 py-1.5 text-left ${
