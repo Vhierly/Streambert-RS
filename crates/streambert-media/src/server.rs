@@ -31,6 +31,8 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const FFMPEG_REMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const FFMPEG_SUBTITLE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const REMUX_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -252,6 +254,11 @@ impl LocalMediaServer {
     /// Returns the base origin URL (`http://127.0.0.1:<port>`).
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// Returns the number of currently available FFmpeg process semaphore permits.
+    pub fn available_ffmpeg_permits(&self) -> usize {
+        self.registry.ffmpeg_sem.available_permits()
     }
 
     /// Configures the host FFmpeg executable path used for live AAC audio remuxing.
@@ -1002,6 +1009,7 @@ async fn serve_remux(
         child,
         &headers,
         REMUX_CHUNK_BYTES,
+        FFMPEG_REMUX_IDLE_TIMEOUT,
         allowed_origin,
         shutdown_rx,
     )
@@ -1117,7 +1125,47 @@ async fn serve_extracted_subtitle(
     let headers = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
     );
-    stream_ffmpeg_chunked_response(stream, child, &headers, 4096, allowed_origin, shutdown_rx).await
+    stream_ffmpeg_chunked_response(
+        stream,
+        child,
+        &headers,
+        4096,
+        FFMPEG_SUBTITLE_IDLE_TIMEOUT,
+        allowed_origin,
+        shutdown_rx,
+    )
+    .await
+}
+
+async fn terminate_ffmpeg_child(
+    child: &mut tokio::process::Child,
+    stderr_handle: Option<JoinHandle<String>>,
+) {
+    let _ = child.kill().await;
+    if let Some(h) = stderr_handle {
+        let abort = h.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(250), h)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
+}
+
+async fn wait_for_client_disconnect(stream: &TcpStream) {
+    let mut discard = [0u8; 64];
+    loop {
+        if stream.readable().await.is_err() {
+            return;
+        }
+        match stream.try_read(&mut discard) {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 async fn stream_ffmpeg_chunked_response(
@@ -1125,6 +1173,7 @@ async fn stream_ffmpeg_chunked_response(
     mut child: tokio::process::Child,
     ok_headers: &str,
     chunk_size: usize,
+    idle_timeout: Duration,
     allowed_origin: Option<&str>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
@@ -1163,11 +1212,12 @@ async fn stream_ffmpeg_chunked_response(
     let mut buf = vec![0u8; chunk_size];
     let first_read = tokio::select! {
         _ = wait_for_shutdown(shutdown_rx) => {
-            let _ = child.kill().await;
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
-            }
+            terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(stream, 503, "Service Unavailable", b"Server shutting down", allowed_origin).await?;
+            return Ok(());
+        }
+        _ = wait_for_client_disconnect(stream) => {
+            terminate_ffmpeg_child(&mut child, stderr_handle).await;
             return Ok(());
         }
         res = tokio::time::timeout(FFMPEG_STARTUP_TIMEOUT, stdout.read(&mut buf)) => res,
@@ -1197,10 +1247,7 @@ async fn stream_ffmpeg_chunked_response(
             return Ok(());
         }
         Ok(Err(err)) => {
-            let _ = child.kill().await;
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
-            }
+            terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(
                 stream,
                 500,
@@ -1212,10 +1259,7 @@ async fn stream_ffmpeg_chunked_response(
             return Ok(());
         }
         Err(_) => {
-            let _ = child.kill().await;
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
-            }
+            terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(
                 stream,
                 504,
@@ -1240,32 +1284,27 @@ async fn stream_ffmpeg_chunked_response(
             .await
             .is_err()
     {
-        let _ = child.kill().await;
-        if let Some(h) = stderr_handle {
-            let _ = h.await;
-        }
+        terminate_ffmpeg_child(&mut child, stderr_handle).await;
         return Ok(());
     }
 
     loop {
         let read_res = tokio::select! {
             _ = wait_for_shutdown(shutdown_rx) => {
-                let _ = child.kill().await;
-                if let Some(h) = stderr_handle {
-                    let _ = h.await;
-                }
+                terminate_ffmpeg_child(&mut child, stderr_handle).await;
                 return Ok(());
             }
-            res = stdout.read(&mut buf) => res,
+            _ = wait_for_client_disconnect(stream) => {
+                terminate_ffmpeg_child(&mut child, stderr_handle).await;
+                return Ok(());
+            }
+            res = tokio::time::timeout(idle_timeout, stdout.read(&mut buf)) => res,
         };
         let read = match read_res {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => {
-                let _ = child.kill().await;
-                if let Some(h) = stderr_handle {
-                    let _ = h.await;
-                }
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => {
+                terminate_ffmpeg_child(&mut child, stderr_handle).await;
                 return Ok(());
             }
         };
@@ -1273,10 +1312,7 @@ async fn stream_ffmpeg_chunked_response(
             .await
             .is_err()
         {
-            let _ = child.kill().await;
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
-            }
+            terminate_ffmpeg_child(&mut child, stderr_handle).await;
             return Ok(());
         }
     }
@@ -1284,7 +1320,13 @@ async fn stream_ffmpeg_chunked_response(
     let _ = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(b"0\r\n\r\n")).await;
     let _ = child.wait().await;
     if let Some(h) = stderr_handle {
-        let _ = h.await;
+        let abort = h.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(250), h)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
     }
     Ok(())
 }

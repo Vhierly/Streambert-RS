@@ -1380,3 +1380,138 @@ async fn test_remux_and_subtitle_endpoints_pass_seekable_1_when_seeking() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_disconnect() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("stalled.mkv");
+    std::fs::write(&video_path, b"dummy-mkv").unwrap();
+
+    // Fake ffmpeg that writes an initial chunk then stalls sleeping for 30s.
+    let stalled_after_first = if cfg!(target_os = "windows") {
+        let p = dir.path().join("stalled_ffmpeg.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\necho ftyp\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.path().join("stalled_ffmpeg.sh");
+        std::fs::write(&p, "#!/bin/sh\necho ftyp\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    // Fake ffmpeg that stalls before emitting its very first byte (startup phase).
+    let stalled_startup = if cfg!(target_os = "windows") {
+        let p = dir.path().join("stalled_startup.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        p
+    } else {
+        let p = dir.path().join("stalled_startup.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&video_path).unwrap();
+    let addr = server.base_url().replace("http://", "");
+    assert_eq!(server.available_ffmpeg_permits(), 6);
+
+    async fn wait_permits_restored(server: &LocalMediaServer) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if server.available_ffmpeg_permits() == 6 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "FFmpeg semaphore permit leaked; remaining permits: {}",
+            server.available_ffmpeg_permits()
+        );
+    }
+
+    // 1. 8 consecutive stalled remux client disconnects (>6 permit limit) never exhaust permits.
+    server.set_ffmpeg_bin(stalled_after_first.clone());
+    for idx in 0..8 {
+        let mut raw = TcpStream::connect(&addr).await.unwrap();
+        let req = format!(
+            "GET /remux/{}?audio={idx} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+            media.token
+        );
+        raw.write_all(req.as_bytes()).await.unwrap();
+
+        let mut initial = Vec::new();
+        let mut tmp = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            initial.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&initial);
+            if text.contains("HTTP/1.1 200 OK") && text.contains("ftyp") {
+                break;
+            }
+        }
+        drop(raw);
+        wait_permits_restored(&server).await;
+    }
+
+    // 2. Stalled /extract-sub disconnect also releases permit promptly.
+    for sub_idx in 0..3 {
+        let mut raw = TcpStream::connect(&addr).await.unwrap();
+        let req = format!(
+            "GET /extract-sub/{}/{sub_idx}.vtt HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+            media.token
+        );
+        raw.write_all(req.as_bytes()).await.unwrap();
+        let mut initial = Vec::new();
+        let mut tmp = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            initial.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&initial);
+            if text.contains("HTTP/1.1 200 OK") && text.contains("ftyp") {
+                break;
+            }
+        }
+        drop(raw);
+        wait_permits_restored(&server).await;
+    }
+
+    // 3. Startup-phase disconnect releases permit immediately without waiting 20s startup timeout.
+    server.set_ffmpeg_bin(stalled_startup);
+    {
+        let mut raw = TcpStream::connect(&addr).await.unwrap();
+        let req = format!("GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n", media.token);
+        raw.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(raw);
+    }
+    wait_permits_restored(&server).await;
+
+    server.shutdown().await;
+}
