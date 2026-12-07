@@ -1,5 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 
 use crate::error::{CoreError, Result};
@@ -101,7 +102,7 @@ pub fn validate_http_url(
     Ok(parsed)
 }
 
-fn is_forbidden_hostname(normalized_host: &str) -> bool {
+pub(crate) fn is_forbidden_hostname(normalized_host: &str) -> bool {
     normalized_host == "localhost"
         || normalized_host.ends_with(".localhost")
         || normalized_host.ends_with(".local")
@@ -211,11 +212,20 @@ pub fn validate_resolved_ips(ips: &[IpAddr], policy: UrlPolicy) -> Result<()> {
 
 /// Builds a `reqwest` redirect policy that caps hop count and validates every redirect target.
 pub fn safe_redirect_policy(policy: UrlPolicy, max_hops: usize) -> Policy {
+    safe_redirect_policy_with_https(policy, max_hops, false)
+}
+
+/// Builds a `reqwest` redirect policy that optionally requires HTTPS on every redirect target.
+pub fn safe_redirect_policy_with_https(
+    policy: UrlPolicy,
+    max_hops: usize,
+    require_https: bool,
+) -> Policy {
     Policy::custom(move |attempt| {
         if attempt.previous().len() >= max_hops {
             return attempt.error(std::io::Error::other("too many HTTP redirects"));
         }
-        if let Err(err) = validate_http_url(attempt.url().as_str(), false, policy) {
+        if let Err(err) = validate_http_url(attempt.url().as_str(), require_https, policy) {
             return attempt.error(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 err.to_string(),
@@ -223,6 +233,72 @@ pub fn safe_redirect_policy(policy: UrlPolicy, max_hops: usize) -> Policy {
         }
         attempt.follow()
     })
+}
+
+/// DNS resolver enforcing [`UrlPolicy`] via [`validate_resolved_ips`] on system lookups.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyDnsResolver {
+    policy: UrlPolicy,
+}
+
+impl PolicyDnsResolver {
+    /// Creates a DNS policy resolver enforcing `policy`.
+    pub fn new(policy: UrlPolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Resolves `host` via the OS resolver and rejects any non-permitted IP ranges.
+    pub async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>> {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Dns("DNS host must not be empty".to_owned()));
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if is_forbidden_ip(ip, self.policy.allows_loopback()) {
+                return Err(CoreError::Dns(format!(
+                    "IP address '{ip}' is not permitted by URL policy"
+                )));
+            }
+            return Ok(vec![ip]);
+        }
+
+        let normalized = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if !self.policy.allows_loopback() && is_forbidden_hostname(&normalized) {
+            return Err(CoreError::Dns(format!(
+                "hostname '{normalized}' is not permitted by URL policy"
+            )));
+        }
+
+        let resolved = tokio::net::lookup_host((trimmed, 0)).await.map_err(|err| {
+            CoreError::Dns(format!("system DNS lookup failed for {trimmed}: {err}"))
+        })?;
+        let mut ips = Vec::new();
+        for addr in resolved {
+            let ip = addr.ip();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        if ips.is_empty() {
+            return Err(CoreError::Dns(format!(
+                "no DNS records found for {trimmed}"
+            )));
+        }
+        validate_resolved_ips(&ips, self.policy)?;
+        Ok(ips)
+    }
+}
+
+impl Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolver = *self;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let ips = resolver.resolve_host(&host).await?;
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
 }
 
 /// Reads a `reqwest::Response` body up to `max_bytes`, failing fast if exceeded.

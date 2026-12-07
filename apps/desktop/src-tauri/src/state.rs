@@ -231,6 +231,7 @@ pub struct AppState {
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
     new_episodes_cache: NewEpisodesCache,
     client_rebuild_lock: Arc<Mutex<()>>,
+    backup_restore_lock: Arc<Mutex<()>>,
     url_policy: UrlPolicy,
     data_dir: PathBuf,
     tmdb_base_url: String,
@@ -296,9 +297,28 @@ impl AppState {
         let anilist_url = anilist_url.into();
         let probe_url = probe_url.into();
 
-        let doh = DohSettings::load(&storage)?;
         let language = read_tmdb_language(&storage)?;
-        let http = build_http_client_with_policy(&doh, HTTP_TIMEOUT, url_policy)?;
+        let http = match DohSettings::load(&storage) {
+            Ok(loaded) => match build_http_client_with_policy(&loaded, HTTP_TIMEOUT, url_policy) {
+                Ok(client) => client,
+                Err(err) => {
+                    eprintln!(
+                        "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
+                    );
+                    build_http_client_with_policy(
+                        &DohSettings::default(),
+                        HTTP_TIMEOUT,
+                        url_policy,
+                    )?
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "[doh] failed reading persisted DoH config on startup, falling back to default: {err}"
+                );
+                build_http_client_with_policy(&DohSettings::default(), HTTP_TIMEOUT, url_policy)?
+            }
+        };
         let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
             Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
                 TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
@@ -336,6 +356,7 @@ impl AppState {
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             new_episodes_cache: Arc::new(RwLock::new(None)),
             client_rebuild_lock: Arc::new(Mutex::new(())),
+            backup_restore_lock: Arc::new(Mutex::new(())),
             url_policy,
             data_dir,
             tmdb_base_url,
@@ -1935,10 +1956,33 @@ impl AppState {
         replace_existing: bool,
     ) -> Result<AppBackupRestoreResult> {
         let parsed = parse_and_validate_app_backup(backup_json)?;
+        let _restore_guard = self
+            .backup_restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let pre_restore_settings = self.storage.export_settings_snapshot()?;
+        let pre_restore_library = self
+            .library
+            .export_snapshot()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let pre_restore_dl_settings = self
+            .downloads
+            .snapshot()
+            .map(|s| s.settings)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let pre_restore_doh = DohSettings::load(&self.storage).unwrap_or_default();
+
+        let target_doh = match parsed.settings.get("doh_settings") {
+            Some(v) if !v.is_null() => serde_json::from_value::<DohSettings>(v.clone())?,
+            _ if replace_existing => DohSettings::default(),
+            _ => pre_restore_doh.clone(),
+        };
+        target_doh.validate()?;
+        build_http_client_with_policy(&target_doh, HTTP_TIMEOUT, self.url_policy)?;
 
         let backups_dir = self.backups_dir();
         let now = Utc::now();
-        let pre_restore_settings = self.storage.export_settings_snapshot()?;
         let (safety_json, _, _, _, _) = self.build_full_backup_payload(now)?;
         let safety_path =
             write_backup_file_atomic(&backups_dir, SAFETY_BACKUP_PREFIX, &safety_json, now)?;
@@ -1949,6 +1993,13 @@ impl AppState {
         let settings_restored = self
             .storage
             .restore_settings_snapshot_with_mode(&parsed.settings, replace_existing)?;
+
+        let rollback_storage_and_library = || {
+            let _ = self
+                .storage
+                .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+            let _ = self.library.restore_snapshot(&pre_restore_library, true);
+        };
 
         let (library_entries_restored, collections_restored) =
             if let Some(ref library_snapshot) = parsed.library {
@@ -1972,26 +2023,30 @@ impl AppState {
 
         if let Some(dl_settings) = parsed.download_settings {
             if self.downloads.update_settings(dl_settings.clone()).is_err() {
-                let current_dir = self
-                    .downloads
-                    .snapshot()
-                    .map(|s| s.settings.download_dir)
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
                 let fallback_settings = DownloadSettings {
-                    download_dir: current_dir,
+                    download_dir: pre_restore_dl_settings.download_dir.clone(),
                     max_concurrent: dl_settings.max_concurrent,
                     disk_quota_mb: dl_settings.disk_quota_mb,
                 };
-                self.downloads
-                    .update_settings(fallback_settings)
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                if let Err(err) = self.downloads.update_settings(fallback_settings) {
+                    rollback_storage_and_library();
+                    return Err(CoreError::Storage(format!(
+                        "download settings restore failed (state rolled back): {err}"
+                    )));
+                }
             }
         }
 
-        // Reload persisted runtime configurations into live clients.
-        let doh = DohSettings::load(&self.storage).unwrap_or_default();
-        if let Err(err) = self.set_doh_settings(doh) {
-            eprintln!("[backup] failed to reload DoH settings after restore: {err}");
+        // Reload persisted runtime configurations into live clients, rolling back all DBs on error.
+        if let Err(err) = self.set_doh_settings(target_doh) {
+            rollback_storage_and_library();
+            let _ = self
+                .downloads
+                .update_settings(pre_restore_dl_settings.clone());
+            let _ = self.set_doh_settings(pre_restore_doh);
+            return Err(CoreError::Storage(format!(
+                "DoH settings restore failed (state rolled back): {err}"
+            )));
         }
         let discord = DiscordRpcSettings::load(&self.storage).unwrap_or_default();
         let _ = self.discord_rpc.apply_settings(discord);
@@ -2428,6 +2483,24 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         return Err(CoreError::Parse(
             "backup settings contains an empty key".to_owned(),
         ));
+    }
+    if let Some(raw_doh) = settings_obj.get("doh_settings") {
+        if !raw_doh.is_null() {
+            let doh: DohSettings = serde_json::from_value(raw_doh.clone()).map_err(|err| {
+                CoreError::Parse(format!("backup contains malformed doh_settings: {err}"))
+            })?;
+            doh.validate()?;
+        }
+    }
+    if let Some(raw_discord) = settings_obj.get("discord_rpc_settings") {
+        if !raw_discord.is_null() {
+            let _: DiscordRpcSettings =
+                serde_json::from_value(raw_discord.clone()).map_err(|err| {
+                    CoreError::Parse(format!(
+                        "backup contains malformed discord_rpc_settings: {err}"
+                    ))
+                })?;
+        }
     }
 
     let library: Option<LibraryBackupSnapshot> = match data.get("library") {

@@ -1,12 +1,21 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::error::{CoreError, Result};
+
+const SECRET_ENVELOPE_VERSION: u8 = 2;
+const SECRET_ENVELOPE_ALG: &str = "aes-256-gcm";
+const SECRET_ENVELOPE_AAD: &[u8] = b"streambert-rs:file-secret-store:v2";
 
 /// Default OS keyring service identifier for `streambert-rs`.
 pub const DEFAULT_SERVICE_NAME: &str = "streambert-rs";
@@ -180,7 +189,15 @@ fn map_keyring_error(action: &str, key: &str, err: keyring::Error) -> CoreError 
     CoreError::SecretStore(format!("keyring {action} failed for key '{key}': {detail}"))
 }
 
-/// Local JSON file-backed [`SecretStore`] used when the OS keyring is unavailable.
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedSecretEnvelope {
+    version: u8,
+    alg: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// Local encrypted JSON file-backed [`SecretStore`] used when the OS keyring is unavailable.
 pub struct FileSecretStore {
     path: PathBuf,
     lock: Mutex<()>,
@@ -200,38 +217,276 @@ impl FileSecretStore {
         &self.path
     }
 
-    fn read_map(&self) -> Result<HashMap<String, String>> {
-        if !self.path.exists() {
-            return Ok(HashMap::new());
+    fn key_path(&self) -> PathBuf {
+        let mut os = self.path.as_os_str().to_owned();
+        os.push(".key");
+        PathBuf::from(os)
+    }
+
+    fn load_key(&self) -> Result<Option<[u8; 32]>> {
+        let kp = self.key_path();
+        reject_if_symlink(&kp)?;
+        if !kp.exists() {
+            return Ok(None);
         }
-        let raw = fs::read_to_string(&self.path)
+        let mut raw = fs::read_to_string(&kp)
+            .map_err(|err| CoreError::SecretStore(format!("read secret key failed: {err}")))?;
+        let decode_res = BASE64_STANDARD.decode(raw.trim());
+        raw.zeroize();
+        let mut decoded = decode_res
+            .map_err(|err| CoreError::SecretStore(format!("decode secret key failed: {err}")))?;
+        if decoded.len() != 32 {
+            decoded.zeroize();
+            return Err(CoreError::SecretStore(
+                "invalid secret store key length".to_owned(),
+            ));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&decoded);
+        decoded.zeroize();
+        Ok(Some(key))
+    }
+
+    fn load_or_create_key(&self) -> Result<[u8; 32]> {
+        if let Some(key) = self.load_key()? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| CoreError::SecretStore("failed generating secret store key".to_owned()))?;
+        let mut encoded = BASE64_STANDARD.encode(key);
+        let write_res = write_bytes_atomic_private(&self.key_path(), encoded.as_bytes());
+        encoded.zeroize();
+        if let Err(err) = write_res {
+            key.zeroize();
+            return Err(err);
+        }
+        Ok(key)
+    }
+
+    fn decrypt_envelope(&self, env: &EncryptedSecretEnvelope) -> Result<HashMap<String, String>> {
+        if env.version != SECRET_ENVELOPE_VERSION || env.alg != SECRET_ENVELOPE_ALG {
+            return Err(CoreError::SecretStore(
+                "unsupported encrypted secret envelope format".to_owned(),
+            ));
+        }
+        let mut nonce_bytes = BASE64_STANDARD
+            .decode(env.nonce.trim())
+            .map_err(|err| CoreError::SecretStore(format!("invalid secret nonce: {err}")))?;
+        if nonce_bytes.len() != 12 {
+            nonce_bytes.zeroize();
+            return Err(CoreError::SecretStore(
+                "invalid encrypted secret nonce length".to_owned(),
+            ));
+        }
+        let mut nonce_arr = [0u8; 12];
+        nonce_arr.copy_from_slice(&nonce_bytes);
+        nonce_bytes.zeroize();
+
+        let mut buf = BASE64_STANDARD
+            .decode(env.ciphertext.trim())
+            .map_err(|err| CoreError::SecretStore(format!("invalid secret ciphertext: {err}")))?;
+        let mut key_bytes = self.load_key()?.ok_or_else(|| {
+            CoreError::SecretStore("missing secret store encryption key".to_owned())
+        })?;
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned()));
+        key_bytes.zeroize();
+        let key = LessSafeKey::new(unbound?);
+
+        let open_res = key.open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(SECRET_ENVELOPE_AAD),
+            &mut buf,
+        );
+        nonce_arr.zeroize();
+        let plaintext = match open_res {
+            Ok(pt) => pt,
+            Err(_) => {
+                buf.zeroize();
+                return Err(CoreError::SecretStore(
+                    "failed decrypting local secret store".to_owned(),
+                ));
+            }
+        };
+        let parsed = serde_json::from_slice::<HashMap<String, String>>(plaintext).map_err(|err| {
+            CoreError::SecretStore(format!("parse decrypted secrets failed: {err}"))
+        });
+        buf.zeroize();
+        parsed
+    }
+
+    fn encrypt_map(&self, map: &HashMap<String, String>) -> Result<Vec<u8>> {
+        let mut key_bytes = self.load_or_create_key()?;
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned()));
+        key_bytes.zeroize();
+        let key = LessSafeKey::new(unbound?);
+
+        let mut nonce_arr = [0u8; 12];
+        SystemRandom::new()
+            .fill(&mut nonce_arr)
+            .map_err(|_| CoreError::SecretStore("failed generating secret nonce".to_owned()))?;
+        let mut plaintext = serde_json::to_vec(map).map_err(|err| {
+            CoreError::SecretStore(format!("serialize secret file failed: {err}"))
+        })?;
+
+        if key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_arr),
+                Aad::from(SECRET_ENVELOPE_AAD),
+                &mut plaintext,
+            )
+            .is_err()
+        {
+            nonce_arr.zeroize();
+            plaintext.zeroize();
+            return Err(CoreError::SecretStore(
+                "failed encrypting local secret store".to_owned(),
+            ));
+        }
+
+        let envelope = EncryptedSecretEnvelope {
+            version: SECRET_ENVELOPE_VERSION,
+            alg: SECRET_ENVELOPE_ALG.to_owned(),
+            nonce: BASE64_STANDARD.encode(nonce_arr),
+            ciphertext: BASE64_STANDARD.encode(&plaintext),
+        };
+        nonce_arr.zeroize();
+        plaintext.zeroize();
+
+        serde_json::to_vec_pretty(&envelope).map_err(|err| {
+            CoreError::SecretStore(format!("serialize encrypted secret envelope failed: {err}"))
+        })
+    }
+
+    fn read_map(&self) -> Result<(HashMap<String, String>, bool)> {
+        reject_if_symlink(&self.path)?;
+        if !self.path.exists() {
+            return Ok((HashMap::new(), false));
+        }
+        let mut raw = fs::read_to_string(&self.path)
             .map_err(|err| CoreError::SecretStore(format!("read secret file failed: {err}")))?;
         if raw.trim().is_empty() {
-            return Ok(HashMap::new());
+            raw.zeroize();
+            return Ok((HashMap::new(), false));
         }
-        serde_json::from_str(&raw)
-            .map_err(|err| CoreError::SecretStore(format!("parse secret file failed: {err}")))
+        if let Ok(env) = serde_json::from_str::<EncryptedSecretEnvelope>(&raw) {
+            raw.zeroize();
+            let map = self.decrypt_envelope(&env)?;
+            return Ok((map, false));
+        }
+        let legacy = serde_json::from_str::<HashMap<String, String>>(&raw)
+            .map_err(|err| CoreError::SecretStore(format!("parse secret file failed: {err}")));
+        raw.zeroize();
+        Ok((legacy?, true))
     }
 
     fn write_map(&self, map: &HashMap<String, String>) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                CoreError::SecretStore(format!("create secret dir failed: {err}"))
-            })?;
+        if map.is_empty() {
+            for target in [self.path.clone(), self.key_path()] {
+                match fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(CoreError::SecretStore(format!(
+                            "remove empty secret file failed: {err}"
+                        )));
+                    }
+                }
+            }
+            return Ok(());
         }
-        let payload = serde_json::to_string_pretty(map).map_err(|err| {
-            CoreError::SecretStore(format!("serialize secret file failed: {err}"))
-        })?;
-        fs::write(&self.path, payload)
-            .map_err(|err| CoreError::SecretStore(format!("write secret file failed: {err}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            let _ = fs::set_permissions(&self.path, perms);
-        }
-        Ok(())
+        let mut payload = self.encrypt_map(map)?;
+        let res = write_bytes_atomic_private(&self.path, &payload);
+        payload.zeroize();
+        res
     }
+}
+
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::SecretStore(format!(
+                "refusing symlink at secret path '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_private_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(path, perms)
+        .map_err(|err| CoreError::SecretStore(format!("set secret file permissions failed: {err}")))
+}
+
+fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    reject_if_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| CoreError::SecretStore(format!("create secret dir failed: {err}")))?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut rnd = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut rnd)
+        .map_err(|_| CoreError::SecretStore("failed generating temp file entropy".to_owned()))?;
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secrets");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{suffix}"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| CoreError::SecretStore(format!("create temp secret file failed: {err}")))?;
+
+    let write_res = (|| -> Result<()> {
+        file.write_all(bytes)
+            .map_err(|err| CoreError::SecretStore(format!("write secret file failed: {err}")))?;
+        file.sync_all()
+            .map_err(|err| CoreError::SecretStore(format!("sync secret file failed: {err}")))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Err(err) = enforce_private_permissions(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::SecretStore(format!(
+            "rename secret file failed: {err}"
+        )));
+    }
+
+    #[cfg(unix)]
+    enforce_private_permissions(path)?;
+
+    Ok(())
 }
 
 impl fmt::Debug for FileSecretStore {
@@ -248,7 +503,10 @@ impl SecretStore for FileSecretStore {
             .lock
             .lock()
             .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
-        let map = self.read_map()?;
+        let (map, is_legacy_plaintext) = self.read_map()?;
+        if is_legacy_plaintext && !map.is_empty() {
+            self.write_map(&map)?;
+        }
         Ok(map.get(key).cloned().map(SecretString::from))
     }
 
@@ -260,7 +518,7 @@ impl SecretStore for FileSecretStore {
             .lock
             .lock()
             .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
-        let mut map = self.read_map()?;
+        let (mut map, _) = self.read_map()?;
         map.insert(key.to_owned(), value.to_owned());
         self.write_map(&map)
     }
@@ -273,15 +531,17 @@ impl SecretStore for FileSecretStore {
         if !self.path.exists() {
             return Ok(());
         }
-        let mut map = self.read_map()?;
-        if map.remove(key).is_some() {
+        let (mut map, is_legacy_plaintext) = self.read_map()?;
+        let removed = map.remove(key).is_some();
+        if removed || is_legacy_plaintext {
             self.write_map(&map)?;
         }
         Ok(())
     }
 }
 
-/// Composite [`SecretStore`] that tries a primary OS keyring first and falls back locally.
+/// Composite [`SecretStore`] that prefers the primary OS keyring and falls back locally
+/// only when the primary keyring is unavailable or already holds a legacy fallback secret.
 #[derive(Debug)]
 pub struct FallbackSecretStore<P, F> {
     primary: P,
@@ -297,32 +557,50 @@ impl<P, F> FallbackSecretStore<P, F> {
 
 impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
     fn get(&self, key: &str) -> Result<Option<SecretString>> {
-        if let Ok(Some(secret)) = self.primary.get(key) {
-            return Ok(Some(secret));
+        match self.primary.get(key) {
+            Ok(Some(secret)) => Ok(Some(secret)),
+            Ok(None) => match self.fallback.get(key)? {
+                Some(secret) => {
+                    if self.primary.set(key, secret.expose()).is_ok() {
+                        let _ = self.fallback.delete(key);
+                    }
+                    Ok(Some(secret))
+                }
+                None => Ok(None),
+            },
+            Err(_) => self.fallback.get(key),
         }
-        self.fallback.get(key)
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
         if value.trim().is_empty() {
             return self.delete(key);
         }
-        let primary_res = self.primary.set(key, value);
-        // Mirror locally as well so restarts never lose the token if the OS keyring
-        // backend cannot be unlocked or drops credentials across updates.
-        let fallback_res = self.fallback.set(key, value);
-        match (primary_res, fallback_res) {
-            (Ok(()), _) | (_, Ok(())) => Ok(()),
-            (Err(err), Err(_)) => Err(err),
+        match self.primary.set(key, value) {
+            Ok(()) => {
+                // Clean up any stale fallback copy without hiding primary storage guarantees.
+                let _ = self.fallback.delete(key);
+                Ok(())
+            }
+            Err(primary_err) => self.fallback.set(key, value).map_err(|_| primary_err),
         }
     }
 
     fn delete(&self, key: &str) -> Result<()> {
+        let had_fallback = matches!(self.fallback.get(key), Ok(Some(_)));
         let primary_res = self.primary.delete(key);
         let fallback_res = self.fallback.delete(key);
         match (primary_res, fallback_res) {
-            (Ok(()), _) | (_, Ok(())) => Ok(()),
-            (Err(err), Err(_)) => Err(err),
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(fallback_err)) => {
+                if had_fallback {
+                    Err(fallback_err)
+                } else {
+                    Ok(())
+                }
+            }
+            (Err(_), Ok(())) if had_fallback => Ok(()),
+            (Err(primary_err), _) => Err(primary_err),
         }
     }
 }

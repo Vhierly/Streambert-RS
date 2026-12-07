@@ -12,8 +12,9 @@ use crate::doh::wire::{decode_response_for_id, encode_query, DnsAnswer, RecordTy
 use crate::doh::DohSettings;
 use crate::error::{CoreError, Result};
 use crate::url_guard::{
-    is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, validate_http_url,
-    validate_resolved_ips, UrlPolicy,
+    is_forbidden_hostname, is_forbidden_ip, read_bounded_bytes, safe_redirect_policy,
+    safe_redirect_policy_with_https, validate_http_url, validate_resolved_ips, PolicyDnsResolver,
+    UrlPolicy,
 };
 
 /// Default endpoint used to verify connectivity through the configured HTTP client.
@@ -56,10 +57,16 @@ impl DohResolver {
         let validated =
             validate_http_url(endpoint.as_str(), policy == UrlPolicy::PublicOnly, policy)?;
 
-        // Internal client uses system/IP-literal transport without a recursive custom resolver.
+        // Internal client uses system transport protected by PolicyDnsResolver without recursive DoH.
+        let require_https_redirects = policy == UrlPolicy::PublicOnly;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
-            .redirect(safe_redirect_policy(policy, 3))
+            .dns_resolver(Arc::new(PolicyDnsResolver::new(policy)))
+            .redirect(safe_redirect_policy_with_https(
+                policy,
+                3,
+                require_https_redirects,
+            ))
             .timeout(timeout)
             .build()
             .map_err(|e| CoreError::Network(format!("failed to build DoH HTTP client: {e}")))?;
@@ -78,7 +85,7 @@ impl DohResolver {
     pub async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>> {
         let trimmed = host.trim();
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            if !self.policy.allows_loopback() && is_forbidden_ip(ip, false) {
+            if is_forbidden_ip(ip, self.policy.allows_loopback()) {
                 return Err(CoreError::Dns(format!(
                     "IP address '{ip}' is not permitted by URL policy"
                 )));
@@ -87,6 +94,12 @@ impl DohResolver {
         }
 
         let key = trimmed.to_ascii_lowercase();
+        let clean_host = key.trim_end_matches('.');
+        if !self.policy.allows_loopback() && is_forbidden_hostname(clean_host) {
+            return Err(CoreError::Dns(format!(
+                "hostname '{clean_host}' is not permitted by URL policy"
+            )));
+        }
         if let Some(cached) = self.get_cached(&key) {
             return Ok(cached);
         }
@@ -288,6 +301,9 @@ pub fn build_http_client_with_policy(
 
     if let Some(endpoint) = settings.resolve_endpoint()? {
         let resolver = Arc::new(DohResolver::new_with_policy(endpoint, timeout, policy)?);
+        builder = builder.dns_resolver(resolver);
+    } else {
+        let resolver = Arc::new(PolicyDnsResolver::new(policy));
         builder = builder.dns_resolver(resolver);
     }
 

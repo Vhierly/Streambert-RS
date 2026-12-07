@@ -76,13 +76,63 @@ export function computeSafeSkipAction(
   };
 }
 
+export interface SubtitleCoverageRange {
+  startSecs: number;
+  endSecs: number;
+}
+
+export function mergeCoverageRanges(ranges: SubtitleCoverageRange[]): SubtitleCoverageRange[] {
+  const clean = ranges
+    .filter((r) => Number.isFinite(r.startSecs) && Number.isFinite(r.endSecs))
+    .map((r) => ({
+      startSecs: Math.max(0, Math.min(r.startSecs, r.endSecs)),
+      endSecs: Math.max(0, Math.max(r.startSecs, r.endSecs)),
+    }))
+    .sort((a, b) => a.startSecs - b.startSecs || a.endSecs - b.endSecs);
+  if (clean.length === 0) {
+    return [];
+  }
+  const merged: SubtitleCoverageRange[] = [{ ...clean[0] }];
+  for (let i = 1; i < clean.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = clean[i];
+    if (cur.startSecs <= prev.endSecs + 2) {
+      prev.endSecs = Math.max(prev.endSecs, cur.endSecs);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
+export function isTimeCoveredByRanges(
+  targetSecs: number,
+  ranges: SubtitleCoverageRange[],
+): boolean {
+  if (!Number.isFinite(targetSecs) || ranges.length === 0) {
+    return false;
+  }
+  return ranges.some((r) => {
+    const effectiveEnd = r.endSecs > r.startSecs ? r.endSecs + 1 : r.startSecs + 15;
+    return targetSecs >= r.startSecs - 1 && targetSecs <= effectiveEnd;
+  });
+}
+
 export function needsEmbeddedSubRestart(
   targetSecs: number,
   extractStartSecs: number,
   cues: SubtitleCue[],
+  coverageRanges?: SubtitleCoverageRange[],
+  isComplete?: boolean,
 ): boolean {
   if (!Number.isFinite(targetSecs)) {
     return false;
+  }
+  if (isComplete) {
+    return false;
+  }
+  if (coverageRanges && coverageRanges.length > 0) {
+    return !isTimeCoveredByRanges(targetSecs, mergeCoverageRanges(coverageRanges));
   }
   if (targetSecs < extractStartSecs - 2) {
     return true;

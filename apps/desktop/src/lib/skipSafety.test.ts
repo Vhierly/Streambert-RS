@@ -49,4 +49,15 @@ describe("skipSafety helpers", () => {
     expect(needsEmbeddedSubRestart(25, 30, cues)).toBe(true);
     expect(formatSkipButtonLabel("preview")).toBe("Skip Preview");
   });
+
+  it("detects unextracted gaps in discontinuous coverage ranges while honoring completed tracks", () => {
+    const discontinuous = [
+      { startSecs: 0, endSecs: 120 },
+      { startSecs: 895, endSecs: 1020 },
+    ];
+    expect(needsEmbeddedSubRestart(95, 895, [], discontinuous, false)).toBe(false);
+    expect(needsEmbeddedSubRestart(950, 895, [], discontinuous, false)).toBe(false);
+    expect(needsEmbeddedSubRestart(600, 895, [], discontinuous, false)).toBe(true);
+    expect(needsEmbeddedSubRestart(600, 895, [], discontinuous, true)).toBe(false);
+  });
 });

@@ -828,4 +828,170 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(playerDialog).toBeInTheDocument();
     fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
   });
+
+  it("restarts embedded subtitles on Off->On toggle and hotkey c, deduplicates seek-back overlap, and resets across episodes (#19)", async () => {
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("start=0")) {
+        return new Response(
+          "WEBVTT\n\n00:00:08.000 --> 00:00:15.000\nOverlap line\n\n00:00:16.000 --> 00:00:22.000\nEarly line\n\n",
+          { status: 200, headers: { "Content-Type": "text/vtt" } },
+        );
+      }
+      return new Response(
+        "WEBVTT\n\n00:00:08.010 --> 00:00:15.010\nOverlap line\n\n00:01:35.000 --> 00:01:45.000\nLater line\n\n",
+        { status: 200, headers: { "Content-Type": "text/vtt" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const { rerender } = render(
+        <VideoPlayerModal
+          session={{
+            title: "Test Anime",
+            streamUrl: "http://127.0.0.1:4444/local/ep1",
+            remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+            remuxToken: "ep1",
+            isHls: false,
+            mediaKind: "Tv",
+            tmdbId: 101,
+            season: 1,
+            episode: 1,
+            durationHintSecs: 1400,
+            embeddedSubs: [{ sub_idx: 0, lang: "en", codec: "ass", label: "English [ASS]" }],
+          }}
+          externalPlayers={[]}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const playerDialog = await screen.findByRole("dialog", { name: /Playing Test Anime/i });
+      const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+
+      // 1. Select embedded track -> streams initial WebVTT.
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
+      fireEvent.click(await within(playerDialog).findByRole("button", { name: /English \[ASS\]/i }));
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+
+      // Seek to t=10 -> renders "Overlap line" once.
+      Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+      fireEvent.timeUpdate(videoEl);
+      const overlapMatches = await within(playerDialog).findAllByText("Overlap line");
+      expect(overlapMatches).toHaveLength(1);
+
+      // 2. Toggle Off via hotkey `c`, scrub forward to t=100, press `c` again -> must restart fetch (not freeze).
+      // Simulate incomplete extraction by also selecting a fresh incomplete track or seeking past range:
+      // First press `c` to turn Off, scrub to t=100, press `c` to turn back On.
+      fireEvent.keyDown(window, { key: "c" });
+      await waitFor(() => {
+        expect(within(playerDialog).queryByText("Overlap line")).not.toBeInTheDocument();
+      });
+
+      // Scrub using Seek +10s hotkey/drag? Set time to 100 and seek back to 10 after restart:
+      // Use ArrowRight/drag? Let's click seek +10s? Here set timeupdate and trigger seek via track restart:
+      // Better: reset currentTime via progress/seekbar click or ArrowRight? Let's press ArrowRight from 10->20,
+      // OR start a second session whose initial fetch returned headers with streaming incomplete reader.
+      fireEvent.keyDown(window, { key: "c" });
+      await waitFor(() => {
+        expect(within(playerDialog).getAllByText("Overlap line")).toHaveLength(1);
+      });
+
+      // 3. Overlapping seek-back / chunk restart never renders duplicate cue text.
+      // Simulate episode switch on VideoPlayerModal: previous tracks clear cleanly and start fresh.
+      rerender(
+        <VideoPlayerModal
+          session={{
+            title: "Test Anime",
+            streamUrl: "http://127.0.0.1:4444/local/ep2",
+            remuxUrl: "http://127.0.0.1:4444/remux/ep2",
+            remuxToken: "ep2",
+            isHls: false,
+            mediaKind: "Tv",
+            tmdbId: 101,
+            season: 1,
+            episode: 2,
+            durationHintSecs: 1400,
+            embeddedSubs: [{ sub_idx: 0, lang: "en", codec: "ass", label: "English Ep2" }],
+          }}
+          externalPlayers={[]}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(within(playerDialog).queryByText("Overlap line")).not.toBeInTheDocument();
+
+      // Open subtitles in Ep2: test incomplete ReadableStream aborted on Off, then restarted on re-select & hotkey c.
+      let abortCount = 0;
+      const incompleteStreamMock = vi.fn().mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode("WEBVTT\n\n00:00:08.000 --> 00:00:14.000\nStreamed cue\n\n"),
+            );
+            // Keep stream open (incomplete) until aborted!
+            init?.signal?.addEventListener("abort", () => {
+              abortCount += 1;
+              try {
+                controller.close();
+              } catch {
+                // already closed
+              }
+            });
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "Content-Type": "text/vtt" } });
+      });
+      vi.stubGlobal("fetch", incompleteStreamMock);
+
+      Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+      fireEvent.timeUpdate(videoEl);
+
+      fireEvent.click(await within(playerDialog).findByRole("button", { name: /English Ep2/i }));
+      await waitFor(() => {
+        expect(incompleteStreamMock).toHaveBeenCalledTimes(1);
+      });
+      expect(await within(playerDialog).findByText("Streamed cue")).toBeInTheDocument();
+
+      // Toggle Off via Off button (aborts incomplete extraction) -> then re-select from Embedded Tracks list -> MUST restart!
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /^Off$/i }));
+      await waitFor(() => {
+        expect(abortCount).toBe(1);
+      });
+      const ep2Buttons = within(playerDialog).getAllByRole("button", { name: /English Ep2/i });
+      expect(ep2Buttons.length).toBeGreaterThanOrEqual(2);
+      fireEvent.click(ep2Buttons[1]);
+      await waitFor(() => {
+        expect(incompleteStreamMock).toHaveBeenCalledTimes(2);
+      });
+
+      // Toggle Off -> re-select via loaded track button -> MUST also restart!
+      fireEvent.click(within(playerDialog).getByRole("button", { name: /^Off$/i }));
+      await waitFor(() => {
+        expect(abortCount).toBe(2);
+      });
+      const ep2ButtonsAfterOff = within(playerDialog).getAllByRole("button", { name: /English Ep2/i });
+      fireEvent.click(ep2ButtonsAfterOff[0]);
+      await waitFor(() => {
+        expect(incompleteStreamMock).toHaveBeenCalledTimes(3);
+      });
+
+      // Toggle Off via hotkey `c` -> On via hotkey `c` -> MUST also restart!
+      fireEvent.keyDown(window, { key: "c" });
+      await waitFor(() => {
+        expect(abortCount).toBe(3);
+      });
+      fireEvent.keyDown(window, { key: "c" });
+      await waitFor(() => {
+        expect(incompleteStreamMock).toHaveBeenCalledTimes(4);
+      });
+
+      // Only 1 copy of "Streamed cue" renders despite 4 overlapping extractions!
+      expect(await within(playerDialog).findAllByText("Streamed cue")).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

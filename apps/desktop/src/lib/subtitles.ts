@@ -109,8 +109,45 @@ export function parseVttCues(vtt: string): SubtitleCue[] {
     cues.push({ startSecs, endSecs, text });
   }
 
-  cues.sort((a, b) => a.startSecs - b.startSecs);
-  return cues;
+  cues.sort(
+    (a, b) => a.startSecs - b.startSecs || a.endSecs - b.endSecs || a.text.localeCompare(b.text),
+  );
+  const deduped: SubtitleCue[] = [];
+  for (const cue of cues) {
+    let isDuplicate = false;
+    for (let i = deduped.length - 1; i >= 0; i--) {
+      const prev = deduped[i];
+      if (cue.startSecs - prev.startSecs >= 0.05) {
+        break;
+      }
+      if (Math.abs(cue.endSecs - prev.endSecs) < 0.05 && prev.text === cue.text) {
+        isDuplicate = true;
+        break;
+      }
+    }
+    if (!isDuplicate) {
+      deduped.push(cue);
+    }
+  }
+  return deduped;
+}
+
+export function mergeVttTracks(existingVtt: string, incomingVtt: string): string {
+  const cleanedIncoming = incomingVtt.replace(/^WEBVTT[^\n]*\r?\n(?:\r?\n)*/i, "");
+  const combined = existingVtt.trim()
+    ? `${existingVtt.trimEnd()}\n\n${cleanedIncoming}`
+    : incomingVtt;
+  const cues = parseVttCues(combined);
+  if (cues.length === 0) {
+    return "WEBVTT\n\n";
+  }
+  const lines: string[] = ["WEBVTT", ""];
+  for (const cue of cues) {
+    lines.push(`${formatVttTimestamp(cue.startSecs)} --> ${formatVttTimestamp(cue.endSecs)}`);
+    lines.push(cue.text);
+    lines.push("");
+  }
+  return lines.join("\n");
 }
 
 export function shiftVttClient(vtt: string, offsetSecs: number): string {
