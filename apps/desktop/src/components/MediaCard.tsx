@@ -1,3 +1,5 @@
+import { Clock } from "lucide-react";
+import { getReleaseCountdown } from "@/lib/releaseCountdown";
 import { resolveMediaImageUrl, type MediaItem } from "@/types/catalog";
 
 interface MediaCardProps {
@@ -41,6 +43,16 @@ export function MediaCard({ item, onSelect }: MediaCardProps) {
     "w500",
   );
   const { year, rating } = getSubtitleParts(item);
+  const countdown =
+    item.media_type === "person"
+      ? null
+      : getReleaseCountdown(item.release_date ?? item.first_air_date, {
+          kind:
+            item.media_type === "tv" || (!item.media_type && !item.title && Boolean(item.name || item.first_air_date))
+              ? "tv"
+              : "movie",
+          status: typeof item.status === "string" ? item.status : null,
+        });
 
   return (
     <button
@@ -50,6 +62,12 @@ export function MediaCard({ item, onSelect }: MediaCardProps) {
       className="group flex w-full flex-col gap-2.5 bg-transparent p-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px]"
     >
       <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[4px] bg-surface">
+        {countdown?.isUnreleased ? (
+          <span className="pointer-events-none absolute top-2 left-2 z-10 inline-flex items-center gap-1 rounded-[4px] border border-brass/50 bg-void/85 px-2 py-0.5 text-[11px] font-semibold text-brass backdrop-blur-sm tabular-nums">
+            <Clock size={11} aria-hidden="true" />
+            <span>{countdown.shortBadge}</span>
+          </span>
+        ) : null}
         {imageUrl ? (
           <img
             src={imageUrl}

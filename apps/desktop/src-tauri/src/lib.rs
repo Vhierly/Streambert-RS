@@ -10,7 +10,12 @@ pub mod state;
 pub fn run() {
     let app = match tauri::Builder::default()
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir()?;
+            let base_app_data_dir = app.path().app_data_dir()?;
+            let app_data_dir = if cfg!(debug_assertions) {
+                base_app_data_dir.join("dev")
+            } else {
+                base_app_data_dir
+            };
             let state = state::AppState::for_app_data_dir(&app_data_dir)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
             app.manage(state);
@@ -45,6 +50,8 @@ pub fn run() {
             commands::save_watch_progress,
             commands::list_watch_progress,
             commands::remove_watch_progress,
+            commands::clear_watch_progress,
+            commands::check_new_episodes,
             commands::get_ffmpeg_status,
             commands::ensure_ffmpeg,
             commands::search_online_subtitles,

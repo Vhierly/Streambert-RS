@@ -25,7 +25,7 @@ use tauri::State;
 use crate::state::{
     AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, BootstrapStatus,
     DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse, LocalBackupEntry,
-    SmartSearchResponse,
+    NewEpisodeAlert, SmartSearchResponse,
 };
 
 const MAX_ID_LEN: usize = 256;
@@ -471,8 +471,9 @@ pub async fn fetch_stremio_streams(
         .map_err(sanitize_ipc_error)
 }
 
-/// Fetches Intro/Outro/Recap timestamps from AniSkip or TheIntroDB.
+/// Fetches Intro/Outro/Recap/Preview timestamps from SkipDB, AniSkip, or TheIntroDB.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_skip_segments(
     state: State<'_, AppState>,
     tmdb_id: u64,
@@ -480,9 +481,19 @@ pub async fn fetch_skip_segments(
     episode: u32,
     mal_id: Option<u64>,
     episode_length_secs: Option<u32>,
+    imdb_id: Option<String>,
+    is_anime: Option<bool>,
 ) -> Result<Vec<SkipSegment>, String> {
     Ok(state
-        .fetch_skip_segments(tmdb_id, season, episode, mal_id, episode_length_secs)
+        .fetch_skip_segments(
+            tmdb_id,
+            season,
+            episode,
+            mal_id,
+            episode_length_secs,
+            imdb_id.as_deref(),
+            is_anime,
+        )
         .await)
 }
 
@@ -612,6 +623,24 @@ pub async fn remove_watch_progress(
 ) -> Result<Vec<WatchProgress>, String> {
     validate_non_empty_bounded(&key, "watch progress key", MAX_ID_LEN)?;
     run_blocking_result(&state, move |s| s.remove_watch_progress(&key)).await
+}
+
+/// Clears all Continue Watching watch history entries.
+#[tauri::command]
+pub fn clear_watch_progress(state: State<'_, AppState>) -> Result<Vec<WatchProgress>, String> {
+    state.clear_watch_progress().map_err(|e| e.to_string())
+}
+
+/// Checks tracked TV/anime shows for newly aired episodes.
+#[tauri::command]
+pub async fn check_new_episodes(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<NewEpisodeAlert>, String> {
+    state
+        .check_new_episodes(force.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Checks whether FFmpeg is installed on PATH or in local app bin storage.

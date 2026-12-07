@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
-import type { MediaItem } from "@/types/catalog";
+import type { MediaItem, NewEpisodeAlert } from "@/types/catalog";
 import type {
   AiringCalendarItem,
   CustomCollection,
@@ -36,10 +36,18 @@ const STATUS_OPTIONS: Array<{ value: LibraryStatus; label: string }> = [
 ];
 
 interface LibraryPageProps {
+  checkingNewEpisodes?: boolean;
+  newEpisodes?: NewEpisodeAlert[];
+  onRefreshNewEpisodes?: () => void;
   onOpenDetail?: (item: MediaItem) => void;
 }
 
-export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
+export function LibraryPage({
+  checkingNewEpisodes = false,
+  newEpisodes = [],
+  onRefreshNewEpisodes,
+  onOpenDetail,
+}: LibraryPageProps = {}) {
   const [tab, setTab] = useState<LibraryTab>("shelf");
   const [statusFilter, setStatusFilter] = useState<LibraryStatus | "all">("all");
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
@@ -334,6 +342,24 @@ export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {checkingNewEpisodes ? (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1.5 rounded-[4px] border border-brass/30 bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink"
+            >
+              <RefreshCw size={12} aria-hidden="true" className="animate-spin text-brass" />
+              <span>Checking for new episodes…</span>
+            </span>
+          ) : onRefreshNewEpisodes ? (
+            <button
+              type="button"
+              onClick={onRefreshNewEpisodes}
+              className="inline-flex items-center gap-1.5 rounded-[4px] border border-white/10 bg-surface px-2.5 py-1.5 text-[12px] font-medium text-ink-muted transition-colors hover:border-white/25 hover:text-ink"
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              <span>Check new episodes</span>
+            </button>
+          ) : null}
           {(
             [
               { id: "shelf", label: "Shelf", icon: Library },
@@ -421,7 +447,11 @@ export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
             </div>
           ) : (
             <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
-              {filteredEntries.map((entry) => (
+              {filteredEntries.map((entry) => {
+                const newAlert = entry.tmdb_id
+                  ? newEpisodes.find((alert) => alert.tmdb_id === entry.tmdb_id)
+                  : undefined;
+                return (
                 <div
                   key={entry.id}
                   data-library-row={entry.id}
@@ -451,6 +481,11 @@ export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
                           {entry.title}
                         </span>
                       )}
+                      {newAlert ? (
+                        <span className="rounded-[4px] bg-brass px-1.5 py-0.5 text-[11px] font-bold text-void tabular-nums">
+                          New S{newAlert.season_number} E{newAlert.episode_number}
+                        </span>
+                      ) : null}
                       <span className="rounded-[4px] border border-white/10 bg-surface px-1.5 py-0.5 text-[11px] uppercase text-ink-muted">
                         {entry.media_kind}
                       </span>
@@ -549,7 +584,8 @@ export function LibraryPage({ onOpenDetail }: LibraryPageProps = {}) {
                     </Button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

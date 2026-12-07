@@ -645,6 +645,74 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("skips intro via SkipDB/AniSkip without dropping active subtitles or breaking direct playback", async () => {
+    const fetchSkipSpy = vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+      { kind: "outro", start_secs: 1320, end_secs: 1410 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "en-sub",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/en.srt",
+        source: "OpenSubtitles v3",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockResolvedValue(
+        "WEBVTT\n\n00:01:28.000 --> 00:01:36.000\nPost-intro line stays intact\n",
+      );
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Breaking Bad",
+          subtitleLabel: "S1 E1 - Pilot",
+          streamUrl: "https://cdn.example.invalid/bb-s1e1.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 1396,
+          season: 1,
+          episode: 1,
+          imdbId: "tt0903747",
+          isAnime: false,
+          durationHintSecs: 1400,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchSkipSpy).toHaveBeenCalledWith(1396, 1, 1, null, 1400, "tt0903747", false);
+    });
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Breaking Bad/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    const initialSrc = videoEl.src;
+
+    // Activate English online subtitle track before skipping.
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(playerDialog).findByRole("button", { name: /English/i }));
+    await waitFor(() => {
+      expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/en.srt");
+    });
+
+    // Advance playback into intro window -> Skip Intro CTA appears.
+    Object.defineProperty(videoEl, "currentTime", { value: 12, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    const skipBtn = await within(playerDialog).findByRole("button", { name: /Skip Intro/i });
+    fireEvent.click(skipBtn);
+
+    expect(videoEl.src).toBe(initialSrc);
+    expect(videoEl.currentTime).toBe(90);
+    // Loaded subtitle cue at 88..96s renders immediately without re-loading or clearing track.
+    expect(await within(playerDialog).findByText("Post-intro line stays intact")).toBeInTheDocument();
+  });
+
   it("revokes local blob object URLs on player unmount and resumes multi-audio remux streams", async () => {
     const prevCreate = URL.createObjectURL;
     const prevRevoke = URL.revokeObjectURL;

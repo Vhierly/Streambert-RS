@@ -43,6 +43,9 @@
       "webviewInstallMode": {
         "type": "downloadBootstrapper",
         "silent": true
+      },
+      "nsis": {
+        "installerHooks": "./windows/installer-hooks.nsh"
       }
     },
     "macOS": {

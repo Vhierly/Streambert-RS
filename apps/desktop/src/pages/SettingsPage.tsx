@@ -28,6 +28,8 @@ interface SettingsPageProps {
   onBootstrapUpdated: (next: BootstrapStatus) => void;
   onDohUpdated: (next: DohSettings) => void;
   onOpenTokenModal: () => void;
+  watchHistoryCount?: number;
+  onWatchHistoryCleared?: () => void;
 }
 
 const LANGUAGE_OPTIONS = [
@@ -72,6 +74,8 @@ export function SettingsPage({
   onBootstrapUpdated,
   onDohUpdated,
   onOpenTokenModal,
+  watchHistoryCount = 0,
+  onWatchHistoryCleared,
 }: SettingsPageProps) {
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
   const [customUrlInput, setCustomUrlInput] = useState(bootstrap?.doh.custom_url ?? "");
@@ -135,6 +139,8 @@ export function SettingsPage({
   const [connectedGamepads, setConnectedGamepads] = useState<string[]>(() =>
     getConnectedGamepadNames(),
   );
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyMessage, setHistoryMessage] = useState<string | null>(null);
 
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupError, setBackupError] = useState<string | null>(null);
@@ -398,6 +404,21 @@ export function SettingsPage({
       setPrivacyError(err instanceof Error ? err.message : String(err));
     } finally {
       setPrivacyBusy(false);
+    }
+  }
+
+  async function handleClearWatchHistory() {
+    setHistoryBusy(true);
+    setPrivacyError(null);
+    setHistoryMessage(null);
+    try {
+      await api.clearWatchProgress();
+      onWatchHistoryCleared?.();
+      setHistoryMessage("Watch history cleared.");
+    } catch (err) {
+      setPrivacyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHistoryBusy(false);
     }
   }
 
@@ -1247,6 +1268,27 @@ export function SettingsPage({
               checked={gamepadEnabled}
               onCheckedChange={handleToggleGamepad}
             />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-6">
+            <div>
+              <div className="text-[15px] font-medium text-ink">Local Watch History</div>
+              <div className="text-[13px] text-ink-muted">
+                {historyMessage ??
+                  (watchHistoryCount > 0
+                    ? `${watchHistoryCount} saved resume ${watchHistoryCount === 1 ? "entry" : "entries"} in Continue watching.`
+                    : "No saved watch history on this device.")}
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={historyBusy || watchHistoryCount === 0}
+              onClick={() => void handleClearWatchHistory()}
+            >
+              {historyBusy ? "Clearing..." : "Clear watch history"}
+            </Button>
           </div>
         </section>
 

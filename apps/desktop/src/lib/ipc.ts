@@ -11,6 +11,7 @@ import type {
   HomeTrendingResponse,
   MediaItem,
   MediaKind,
+  NewEpisodeAlert,
   SearchTab,
   SmartSearchResponse,
   TvSeasonDetail,
@@ -1225,6 +1226,8 @@ export const api = {
     episode: number,
     malId?: number | null,
     episodeLengthSecs?: number | null,
+    imdbId?: string | null,
+    isAnime?: boolean | null,
   ): Promise<SkipSegment[]> {
     if (!isDemoMode()) {
       return invoke<SkipSegment[]>("fetch_skip_segments", {
@@ -1233,6 +1236,8 @@ export const api = {
         episode,
         malId: malId ?? null,
         episodeLengthSecs: episodeLengthSecs ?? null,
+        imdbId: imdbId ?? null,
+        isAnime: isAnime ?? null,
       });
     }
     if (isLiveProxyMode()) {
@@ -1445,6 +1450,36 @@ export const api = {
     }
     delete demoState.watchProgress[key];
     return Object.values(demoState.watchProgress).sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async clearWatchProgress(): Promise<WatchProgress[]> {
+    if (!isDemoMode()) {
+      return invoke<WatchProgress[]>("clear_watch_progress", {});
+    }
+    demoState.watchProgress = {};
+    return [];
+  },
+
+  async checkNewEpisodes(force = false): Promise<NewEpisodeAlert[]> {
+    if (!isDemoMode()) {
+      return invoke<NewEpisodeAlert[]>("check_new_episodes", { force });
+    }
+    if (hasDemoQueryFlag()) {
+      return [
+        {
+          tmdb_id: 209867,
+          title: "Frieren: Beyond Journey's End",
+          poster_path: "/demo-art/poster-frieren.jpg",
+          backdrop_path: "/demo-art/backdrop-frieren.jpg",
+          season_number: 1,
+          episode_number: 2,
+          episode_name: "It Didn't Have to Be Magic",
+          air_date: "2026-12-06",
+          next_air_date: "2026-12-13",
+        },
+      ];
+    }
+    return [];
   },
 
   async saveWatchProgress(

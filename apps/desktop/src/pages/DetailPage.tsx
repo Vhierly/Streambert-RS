@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   Film,
   Play,
@@ -21,6 +22,10 @@ const VideoPlayerModal = lazy(() =>
 );
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/ipc";
+import {
+  getEpisodeReleaseCountdown,
+  getReleaseCountdown,
+} from "@/lib/releaseCountdown";
 import {
   resolveMediaImageUrl,
   type MediaItem,
@@ -132,6 +137,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const [batchDownloadOpen, setBatchDownloadOpen] = useState(false);
   const [libraryEntry, setLibraryEntry] = useState<LibraryEntry | null>(null);
   const [libraryStatus, setLibraryStatus] = useState<LibraryStatus | "">("");
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   const detailReqRef = useRef(0);
   const seasonReqRef = useRef(0);
@@ -413,8 +419,30 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const backdropUrl = resolveMediaImageUrl(active.backdrop_path ?? active.poster_path, "w1280");
   const dateStr = active.release_date ?? active.first_air_date ?? "";
   const year = dateStr.slice(0, 4);
+  const nowDate = useMemo(() => new Date(nowTick), [nowTick]);
+  const titleCountdown = useMemo(
+    () =>
+      isPerson
+        ? null
+        : getReleaseCountdown(dateStr, {
+            now: nowDate,
+            kind: mediaKind === "Tv" ? "tv" : "movie",
+            status: typeof active.status === "string" ? active.status : null,
+          }),
+    [isPerson, dateStr, nowDate, mediaKind, active.status],
+  );
   const seasons = extractSeasons(detail);
-  const anilistSeasons = Array.isArray(active.anilist_seasons) ? active.anilist_seasons : [];
+  const anilistSeasons = useMemo(
+    () => (Array.isArray(active.anilist_seasons) ? active.anilist_seasons : []),
+    [active.anilist_seasons],
+  );
+  const activeAniListSeason = useMemo(
+    () =>
+      anilistSeasons.find((s) => s.season_num === selectedSeason) ??
+      (selectedSeason === 1 ? anilistSeasons[0] ?? null : null),
+    [anilistSeasons, selectedSeason],
+  );
+  const lastEpisodeToAir = active.last_episode_to_air ?? null;
 
   const creditsObj = (active.credits ?? {}) as { cast?: CastMember[] };
   const cast = Array.isArray(creditsObj.cast) ? creditsObj.cast.slice(0, 10) : [];
@@ -438,6 +466,11 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
 
   const externalIds = (active.external_ids ?? {}) as { imdb_id?: string | null };
   const imdbId = externalIds.imdb_id ?? (active as { imdb_id?: string | null }).imdb_id ?? null;
+  const pickerSeasonNum = sourcePickerTarget?.season ?? selectedSeason;
+  const activeMalId =
+    anilistSeasons.find((s) => s.season_num === pickerSeasonNum)?.mal_id ??
+    anilistSeasons[0]?.mal_id ??
+    null;
 
   const videosObj = (active.videos ?? {}) as {
     results?: Array<{ key?: string; site?: string; type?: string; official?: boolean }>;
@@ -462,6 +495,34 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     () => seasonDetail?.episodes ?? [],
     [seasonDetail?.episodes],
   );
+  const hasAnyUnreleased = useMemo(
+    () =>
+      Boolean(titleCountdown?.isUnreleased) ||
+      allSeasonEpisodes.some((ep) => {
+        const epProgress = tvProgressMap[`${ep.season_number}:${ep.episode_number}`];
+        const hasProgress = Boolean(epProgress && epProgress.duration_secs > 0);
+        return Boolean(
+          getEpisodeReleaseCountdown({
+            episodeNumber: ep.episode_number,
+            seasonNumber: ep.season_number,
+            airDate: ep.air_date,
+            hasProgress,
+            now: nowDate,
+            anilistSeason: activeAniListSeason,
+            lastEpisodeToAir,
+          })?.isUnreleased,
+        );
+      }),
+    [titleCountdown, allSeasonEpisodes, tvProgressMap, nowDate, activeAniListSeason, lastEpisodeToAir],
+  );
+
+  useEffect(() => {
+    if (!hasAnyUnreleased) {
+      return;
+    }
+    const timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyUnreleased]);
   const episodePageSize = getEpisodePageSize(allSeasonEpisodes.length);
   const allowShowAll = allSeasonEpisodes.length <= 60;
   const episodeChunks = useMemo(() => {
@@ -611,6 +672,21 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
               {title}
             </h1>
 
+            {titleCountdown?.isUnreleased ? (
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-[4px] border border-brass/50 bg-void/80 px-3 py-1.5 text-[12.5px] font-semibold text-brass backdrop-blur-sm tabular-nums">
+                <Clock size={14} aria-hidden="true" />
+                <span>Unreleased</span>
+                <span aria-hidden="true" className="text-brass/50">•</span>
+                <span>{titleCountdown.countdownText}</span>
+                {titleCountdown.formattedDate ? (
+                  <>
+                    <span aria-hidden="true" className="text-brass/50">•</span>
+                    <span className="text-ink/85">{titleCountdown.formattedDate}</span>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
             <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-[13px] text-ink-muted tabular-nums">
               {metaFacts.map((fact) => (
                 <span key={fact}>{fact}</span>
@@ -658,6 +734,11 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                       : `Watch S${selectedSeason} E${firstEpisode?.episode_number ?? 1}`}
                 </span>
               </Button>
+              {titleCountdown?.isUnreleased ? (
+                <span className="text-[12px] font-medium text-ink-muted">
+                  Not released yet
+                </span>
+              ) : null}
 
               {mediaKind === "Tv" && seasons.length > 0 ? (
                 <Button
@@ -990,6 +1071,15 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                         )
                       : 0;
                   const epCode = String(ep.episode_number).padStart(2, "0");
+                  const epCountdown = getEpisodeReleaseCountdown({
+                    episodeNumber: ep.episode_number,
+                    seasonNumber: ep.season_number,
+                    airDate: ep.air_date,
+                    hasProgress: pct > 0,
+                    now: nowDate,
+                    anilistSeason: activeAniListSeason,
+                    lastEpisodeToAir,
+                  });
 
                   return (
                     <button
@@ -1003,7 +1093,11 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                         {ep.episode_number}
                       </span>
 
-                      <div className="relative aspect-video w-full overflow-hidden rounded-[4px] bg-surface">
+                      <div
+                        className={`relative aspect-video w-full overflow-hidden rounded-[4px] bg-surface ${
+                          epCountdown?.isUnreleased ? "opacity-75" : ""
+                        }`}
+                      >
                         {stillUrl ? (
                           <img
                             src={stillUrl}
@@ -1033,12 +1127,30 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                             {ep.name}
                           </h3>
                           <div className="flex shrink-0 items-center gap-3 text-[13px] text-ink-muted tabular-nums">
+                            {epCountdown?.isUnreleased ? (
+                              <span
+                                title={
+                                  epCountdown.formattedDate
+                                    ? `${epCountdown.countdownText} (${epCountdown.formattedDate})`
+                                    : epCountdown.countdownText
+                                }
+                                className="inline-flex items-center gap-1 rounded-[4px] border border-brass/40 bg-brass/10 px-2 py-0.5 text-[11px] font-semibold text-brass"
+                              >
+                                <Clock size={11} aria-hidden="true" />
+                                <span>Unreleased • {epCountdown.shortBadge}</span>
+                              </span>
+                            ) : null}
                             {pct > 0 ? (
                               <span className="font-medium text-brass">
                                 {epProgress.position_secs > 10 ? `Resume • ${pct}%` : `${pct}%`}
                               </span>
                             ) : null}
-                            {ep.runtime ? <span>{ep.runtime}m</span> : ep.air_date ? <span>{ep.air_date}</span> : null}
+                            {ep.runtime ? <span>{ep.runtime}m</span> : null}
+                            {epCountdown?.isUnreleased && epCountdown.formattedDate ? (
+                              <span>{epCountdown.formattedDate}</span>
+                            ) : !ep.runtime && ep.air_date ? (
+                              <span>{ep.air_date}</span>
+                            ) : null}
                           </div>
                         </div>
                         {ep.overview ? (
@@ -1310,6 +1422,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
         episode={sourcePickerTarget?.episode}
         isAnime={Boolean(active.is_anime)}
         imdbId={imdbId}
+        malId={activeMalId}
         posterPath={active.poster_path ?? null}
         backdropPath={active.backdrop_path ?? null}
         episodeName={sourcePickerTarget?.episodeName ?? null}

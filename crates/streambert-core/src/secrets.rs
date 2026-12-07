@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
 
 use zeroize::Zeroize;
 
@@ -176,4 +178,151 @@ fn map_keyring_error(action: &str, key: &str, err: keyring::Error) -> CoreError 
         other => other.to_string(),
     };
     CoreError::SecretStore(format!("keyring {action} failed for key '{key}': {detail}"))
+}
+
+/// Local JSON file-backed [`SecretStore`] used when the OS keyring is unavailable.
+pub struct FileSecretStore {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileSecretStore {
+    /// Creates a local file-backed secret store at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns the filesystem path where secrets are persisted.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_map(&self) -> Result<HashMap<String, String>> {
+        if !self.path.exists() {
+            return Ok(HashMap::new());
+        }
+        let raw = fs::read_to_string(&self.path)
+            .map_err(|err| CoreError::SecretStore(format!("read secret file failed: {err}")))?;
+        if raw.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        serde_json::from_str(&raw)
+            .map_err(|err| CoreError::SecretStore(format!("parse secret file failed: {err}")))
+    }
+
+    fn write_map(&self, map: &HashMap<String, String>) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                CoreError::SecretStore(format!("create secret dir failed: {err}"))
+            })?;
+        }
+        let payload = serde_json::to_string_pretty(map).map_err(|err| {
+            CoreError::SecretStore(format!("serialize secret file failed: {err}"))
+        })?;
+        fs::write(&self.path, payload)
+            .map_err(|err| CoreError::SecretStore(format!("write secret file failed: {err}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o600);
+            let _ = fs::set_permissions(&self.path, perms);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for FileSecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSecretStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecretStore for FileSecretStore {
+    fn get(&self, key: &str) -> Result<Option<SecretString>> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
+        let map = self.read_map()?;
+        Ok(map.get(key).cloned().map(SecretString::from))
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return self.delete(key);
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
+        let mut map = self.read_map()?;
+        map.insert(key.to_owned(), value.to_owned());
+        self.write_map(&map)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let mut map = self.read_map()?;
+        if map.remove(key).is_some() {
+            self.write_map(&map)?;
+        }
+        Ok(())
+    }
+}
+
+/// Composite [`SecretStore`] that tries a primary OS keyring first and falls back locally.
+#[derive(Debug)]
+pub struct FallbackSecretStore<P, F> {
+    primary: P,
+    fallback: F,
+}
+
+impl<P, F> FallbackSecretStore<P, F> {
+    /// Creates a composite secret store using `primary` with `fallback` backup.
+    pub fn new(primary: P, fallback: F) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
+    fn get(&self, key: &str) -> Result<Option<SecretString>> {
+        if let Ok(Some(secret)) = self.primary.get(key) {
+            return Ok(Some(secret));
+        }
+        self.fallback.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() {
+            return self.delete(key);
+        }
+        let primary_res = self.primary.set(key, value);
+        // Mirror locally as well so restarts never lose the token if the OS keyring
+        // backend cannot be unlocked or drops credentials across updates.
+        let fallback_res = self.fallback.set(key, value);
+        match (primary_res, fallback_res) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(err), Err(_)) => Err(err),
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let primary_res = self.primary.delete(key);
+        let fallback_res = self.fallback.delete(key);
+        match (primary_res, fallback_res) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(err), Err(_)) => Err(err),
+        }
+    }
 }

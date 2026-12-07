@@ -155,6 +155,125 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     );
   });
 
+  it("displays unreleased hero countdown and unreleased episode badge in DetailPage", async () => {
+    const futureMovieDate = new Date(Date.now() + 12 * 86_400_000).toISOString().slice(0, 10);
+    const futureEpDate = new Date(Date.now() + 6 * 86_400_000).toISOString().slice(0, 10);
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue({
+      id: 777001,
+      media_type: "tv",
+      name: "Future Chronicle",
+      first_air_date: futureMovieDate,
+      seasons: [{ id: 1, name: "Season 1", season_number: 1, episode_count: 1 }],
+    });
+    vi.spyOn(api, "fetchTvSeason").mockResolvedValue({
+      id: 1,
+      name: "Season 1",
+      season_number: 1,
+      episodes: [
+        {
+          id: 90001,
+          name: "Premiere Episode",
+          episode_number: 1,
+          season_number: 1,
+          air_date: futureEpDate,
+        },
+      ],
+    });
+
+    render(
+      <DetailPage
+        item={{
+          id: 777001,
+          media_type: "tv",
+          name: "Future Chronicle",
+          first_air_date: futureMovieDate,
+        }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Not released yet/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Unreleased/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Airs in/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Unreleased • In \d+d/i)).toBeInTheDocument();
+  });
+
+  it("clears false unreleased badges for aired anime episodes via AniList next_airing_episode", async () => {
+    const laggedTmdbEp11Date = new Date(Date.now() + 4 * 86_400_000).toISOString().slice(0, 10);
+    const laggedTmdbEp12Date = new Date(Date.now() + 11 * 86_400_000).toISOString().slice(0, 10);
+    const nextAiringAt = Math.floor((Date.now() + 6 * 86_400_000) / 1000);
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue({
+      id: 777002,
+      media_type: "tv",
+      name: "Overgeared",
+      first_air_date: "2026-10-01",
+      is_anime: true,
+      anilist_seasons: [
+        {
+          season_num: 1,
+          id: 212888,
+          mal_id: 64340,
+          status: "RELEASING",
+          next_airing_episode: 12,
+          next_airing_at: nextAiringAt,
+          title: "Overgeared",
+          episodes: 12,
+          year: 2026,
+          month: 10,
+        },
+      ],
+      seasons: [{ id: 1, name: "Season 1", season_number: 1, episode_count: 12 }],
+    });
+    vi.spyOn(api, "fetchTvSeason").mockResolvedValue({
+      id: 1,
+      name: "Season 1",
+      season_number: 1,
+      episodes: [
+        {
+          id: 91011,
+          name: "Episode Eleven",
+          episode_number: 11,
+          season_number: 1,
+          air_date: laggedTmdbEp11Date,
+          runtime: 24,
+        },
+        {
+          id: 91012,
+          name: "Episode Twelve",
+          episode_number: 12,
+          season_number: 1,
+          air_date: laggedTmdbEp12Date,
+          runtime: 24,
+        },
+      ],
+    });
+
+    render(
+      <DetailPage
+        item={{
+          id: 777002,
+          media_type: "tv",
+          name: "Overgeared",
+          first_air_date: "2026-10-01",
+        }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Episode Eleven")).toBeInTheDocument();
+    expect(screen.getByText("Episode Twelve")).toBeInTheDocument();
+    const badges = screen.getAllByText(/Unreleased • In \d+d/i);
+    expect(badges).toHaveLength(1);
+    const ep11Row = screen.getByRole("button", { name: /Play episode 11: Episode Eleven/i });
+    const ep12Row = screen.getByRole("button", { name: /Play episode 12: Episode Twelve/i });
+    expect(ep11Row.textContent).not.toMatch(/Unreleased/i);
+    expect(ep12Row.textContent).toMatch(/Unreleased • In \d+d/i);
+  });
+
   it("configures DoH live, probes latency, rejects invalid http:// custom URL, updates language, clears token, and shows credits in SettingsPage", async () => {
     const setDohSpy = vi.spyOn(api, "setDohSettings");
     const probeSpy = vi.spyOn(api, "testDohConnection");
@@ -468,6 +587,8 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     };
     const setPrivacySpy = vi.spyOn(api, "setPrivacySettings");
     const setDiscordSpy = vi.spyOn(api, "setDiscordRpcSettings");
+    const clearHistorySpy = vi.spyOn(api, "clearWatchProgress");
+    const onWatchHistoryCleared = vi.fn();
 
     render(
       <SettingsPage
@@ -475,6 +596,8 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
         onBootstrapUpdated={vi.fn()}
         onDohUpdated={vi.fn()}
         onOpenTokenModal={vi.fn()}
+        watchHistoryCount={2}
+        onWatchHistoryCleared={onWatchHistoryCleared}
       />,
     );
 
@@ -510,6 +633,13 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     fireEvent.click(gamepadToggle);
     expect(gamepadToggle).toHaveAttribute("aria-checked", "false");
     expect(isGamepadEnabled()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Clear watch history/i }));
+    await waitFor(() => {
+      expect(clearHistorySpy).toHaveBeenCalledTimes(1);
+      expect(onWatchHistoryCleared).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText(/Watch history cleared\./i)).toBeInTheDocument();
   });
 
   it("tests URLs against the privacy filter, displays recent_blocked, and preserves Discord disabled state during Test Discord", async () => {

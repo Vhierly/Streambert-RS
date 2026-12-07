@@ -14,6 +14,7 @@ import type {
   DohSettings,
   HomeTrendingResponse,
   MediaItem,
+  NewEpisodeAlert,
 } from "@/types/catalog";
 import type { WatchProgress } from "@/types/player";
 
@@ -51,6 +52,24 @@ export function App() {
   const [scrolled, setScrolled] = useState(false);
   const [activeDownloadCount, setActiveDownloadCount] = useState(0);
   const [gamepadEnabled, setGamepadEnabled] = useState<boolean>(() => isGamepadEnabled());
+  const [checkingNewEpisodes, setCheckingNewEpisodes] = useState(false);
+  const [newEpisodes, setNewEpisodes] = useState<NewEpisodeAlert[]>([]);
+  const [dismissedNewEpisodeIds, setDismissedNewEpisodeIds] = useState<number[]>([]);
+
+  const runCheckNewEpisodes = useCallback(async (force = false) => {
+    setCheckingNewEpisodes(true);
+    try {
+      const alerts = await api.checkNewEpisodes(force);
+      setNewEpisodes(alerts);
+      if (force) {
+        setDismissedNewEpisodeIds([]);
+      }
+    } catch {
+      // Keep episode checks non-blocking on transient network issues.
+    } finally {
+      setCheckingNewEpisodes(false);
+    }
+  }, []);
 
   const loadHome = useCallback(async () => {
     setHomeLoading(true);
@@ -110,6 +129,8 @@ export function App() {
         }
         if (!boot.has_tmdb_token) {
           setShowTokenModal(true);
+        } else {
+          void runCheckNewEpisodes(false);
         }
       } catch (err) {
         if (!active) {
@@ -126,7 +147,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [runCheckNewEpisodes]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -163,6 +184,7 @@ export function App() {
     const updated = await api.setTmdbToken(token);
     setBootstrap(updated);
     setShowTokenModal(false);
+    void runCheckNewEpisodes(true);
     try {
       await loadHome();
     } catch (err) {
@@ -302,6 +324,13 @@ export function App() {
     (route.page === "home" && Boolean(homeData?.hero)) ||
     (route.page === "detail" && route.item.media_type !== "person");
   const headerSolid = !isHeroRoute || scrolled;
+  const visibleNewEpisodes = newEpisodes.filter(
+    (alert) => !dismissedNewEpisodeIds.includes(alert.tmdb_id),
+  );
+
+  function handleDismissNewEpisode(tmdbId: number) {
+    setDismissedNewEpisodeIds((prev) => (prev.includes(tmdbId) ? prev : [...prev, tmdbId]));
+  }
 
   return (
     <div className="min-h-screen bg-void text-ink">
@@ -425,6 +454,10 @@ export function App() {
             data={homeData}
             loading={homeLoading}
             continueWatching={continueWatching}
+            checkingNewEpisodes={checkingNewEpisodes}
+            newEpisodes={visibleNewEpisodes}
+            onRefreshNewEpisodes={() => void runCheckNewEpisodes(true)}
+            onDismissNewEpisode={handleDismissNewEpisode}
             onRemoveContinueWatching={handleRemoveContinueWatching}
             onOpenDetail={handleOpenDetail}
             onOpenExplore={() => setRoute({ page: "explore" })}
@@ -440,7 +473,14 @@ export function App() {
         >
           {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
 
-          {route.page === "library" ? <LibraryPage onOpenDetail={handleOpenDetail} /> : null}
+          {route.page === "library" ? (
+            <LibraryPage
+              checkingNewEpisodes={checkingNewEpisodes}
+              newEpisodes={visibleNewEpisodes}
+              onRefreshNewEpisodes={() => void runCheckNewEpisodes(true)}
+              onOpenDetail={handleOpenDetail}
+            />
+          ) : null}
 
           {route.page === "downloads" ? (
             <DownloadsPage
@@ -472,6 +512,8 @@ export function App() {
               }}
               onDohUpdated={handleDohUpdated}
               onOpenTokenModal={() => setShowTokenModal(true)}
+              watchHistoryCount={continueWatching.length}
+              onWatchHistoryCleared={() => setContinueWatching([])}
             />
           ) : null}
         </Suspense>
