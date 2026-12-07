@@ -1054,3 +1054,39 @@ async fn test_round2_backup_restore_and_app_state_clone_concurrency() {
     state_a.shutdown().await;
     state_b.shutdown().await;
 }
+
+#[test]
+fn test_nsis_postuninstall_hook_preserves_user_data_dir() {
+    let hook = include_str!("../windows/installer-hooks.nsh");
+    let active_lines: Vec<&str> = hook
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(';'))
+        .collect();
+    let active = active_lines.join("\n");
+    assert!(
+        active.contains("!macro NSIS_HOOK_POSTUNINSTALL"),
+        "NSIS post-uninstall macro must remain defined"
+    );
+    assert!(
+        active.contains("$UpdateMode <> 1"),
+        "upgrade guard must remain intact"
+    );
+    assert!(
+        active.contains(r#"RmDir /r "$TEMP\streambert-rs-p2p""#),
+        "only disposable P2P temp cache should be cleaned up"
+    );
+    for forbidden in [
+        "$APPDATA",
+        "$LOCALAPPDATA",
+        "com.streambert.rs",
+        "downloads",
+        "backups",
+        ".db",
+    ] {
+        assert!(
+            !active.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
+            "NSIS post-uninstall hook must not reference or delete {forbidden:?}"
+        );
+    }
+}
