@@ -1231,13 +1231,19 @@ fn test_ffmpeg_protocol_format_whitelists_and_p2p_mkv_seek_args() {
 
     // 1. Local file paths restrict protocols to "file,pipe" and restrict demuxers via -format_whitelist.
     let local_probe = build_probe_args(r"C:\Videos\sample.mkv", false).unwrap();
-    assert_eq!(flag_val(&local_probe, "-protocol_whitelist"), Some("file,pipe"));
+    assert_eq!(
+        flag_val(&local_probe, "-protocol_whitelist"),
+        Some("file,pipe")
+    );
     let fmt = flag_val(&local_probe, "-format_whitelist").unwrap();
     assert!(fmt.contains("matroska"));
     assert!(!fmt.contains("hls"));
 
     let local_remux = build_remux_args("/tmp/sample.mkv", 0.0, 0, false, false, false).unwrap();
-    assert_eq!(flag_val(&local_remux, "-protocol_whitelist"), Some("file,pipe"));
+    assert_eq!(
+        flag_val(&local_remux, "-protocol_whitelist"),
+        Some("file,pipe")
+    );
     assert_eq!(flag_val(&local_remux, "-format_whitelist"), Some(fmt));
 
     // 2. Loopback HTTP torrent URL restricts protocols to "http,tcp,pipe" (no file:) + -format_whitelist.
@@ -1335,7 +1341,11 @@ async fn test_remux_and_subtitle_endpoints_pass_seekable_1_when_seeking() {
     let client = reqwest::Client::new();
 
     let remux_resp = client
-        .get(format!("{}/remux/{}?start=120", server.base_url(), media.token))
+        .get(format!(
+            "{}/remux/{}?start=120",
+            server.base_url(),
+            media.token
+        ))
         .send()
         .await
         .unwrap();
@@ -1506,7 +1516,10 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
     server.set_ffmpeg_bin(stalled_startup);
     {
         let mut raw = TcpStream::connect(&addr).await.unwrap();
-        let req = format!("GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n", media.token);
+        let req = format!(
+            "GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+            media.token
+        );
         raw.write_all(req.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
         drop(raw);

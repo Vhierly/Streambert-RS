@@ -1085,7 +1085,9 @@ fn test_nsis_postuninstall_hook_preserves_user_data_dir() {
         ".db",
     ] {
         assert!(
-            !active.to_ascii_lowercase().contains(&forbidden.to_ascii_lowercase()),
+            !active
+                .to_ascii_lowercase()
+                .contains(&forbidden.to_ascii_lowercase()),
             "NSIS post-uninstall hook must not reference or delete {forbidden:?}"
         );
     }
@@ -1144,7 +1146,10 @@ async fn test_backup_restore_validates_doh_preserves_merge_mode_and_survives_cor
         }
     }));
     assert!(state.preview_app_backup(&bad_doh_backup).await.is_err());
-    assert!(state.restore_app_backup(&bad_doh_backup, true).await.is_err());
+    assert!(state
+        .restore_app_backup(&bad_doh_backup, true)
+        .await
+        .is_err());
     assert_eq!(state.bootstrap().unwrap().tmdb_language, "en-US");
 
     // 2. Library failure rolls back settings cleanly (dangling entry_id in replace_existing=true).
@@ -1215,8 +1220,9 @@ async fn test_backup_restore_validates_doh_preserves_merge_mode_and_survives_cor
             )
             .unwrap();
     }
-    let recovered_state = AppState::for_app_data_dir(corrupt_dir.path())
-        .expect("startup must fall back gracefully instead of bricking on invalid persisted doh_settings");
+    let recovered_state = AppState::for_app_data_dir(corrupt_dir.path()).expect(
+        "startup must fall back gracefully instead of bricking on invalid persisted doh_settings",
+    );
     assert_eq!(recovered_state.list_library_entries(None).unwrap().len(), 0);
     recovered_state.shutdown().await;
 }

@@ -290,9 +290,8 @@ impl FileSecretStore {
         let mut key_bytes = self.load_key()?.ok_or_else(|| {
             CoreError::SecretStore("missing secret store encryption key".to_owned())
         })?;
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
-            CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned())
-        });
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned()));
         key_bytes.zeroize();
         let key = LessSafeKey::new(unbound?);
 
@@ -311,17 +310,17 @@ impl FileSecretStore {
                 ));
             }
         };
-        let parsed = serde_json::from_slice::<HashMap<String, String>>(plaintext)
-            .map_err(|err| CoreError::SecretStore(format!("parse decrypted secrets failed: {err}")));
+        let parsed = serde_json::from_slice::<HashMap<String, String>>(plaintext).map_err(|err| {
+            CoreError::SecretStore(format!("parse decrypted secrets failed: {err}"))
+        });
         buf.zeroize();
         parsed
     }
 
     fn encrypt_map(&self, map: &HashMap<String, String>) -> Result<Vec<u8>> {
         let mut key_bytes = self.load_or_create_key()?;
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
-            CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned())
-        });
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+            .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned()));
         key_bytes.zeroize();
         let key = LessSafeKey::new(unbound?);
 
@@ -429,9 +428,8 @@ fn enforce_private_permissions(path: &Path) -> Result<()> {
 fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     reject_if_symlink(path)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            CoreError::SecretStore(format!("create secret dir failed: {err}"))
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|err| CoreError::SecretStore(format!("create secret dir failed: {err}")))?;
     }
     let parent = path
         .parent()
@@ -455,17 +453,15 @@ fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        CoreError::SecretStore(format!("create temp secret file failed: {err}"))
-    })?;
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| CoreError::SecretStore(format!("create temp secret file failed: {err}")))?;
 
     let write_res = (|| -> Result<()> {
-        file.write_all(bytes).map_err(|err| {
-            CoreError::SecretStore(format!("write secret file failed: {err}"))
-        })?;
-        file.sync_all().map_err(|err| {
-            CoreError::SecretStore(format!("sync secret file failed: {err}"))
-        })?;
+        file.write_all(bytes)
+            .map_err(|err| CoreError::SecretStore(format!("write secret file failed: {err}")))?;
+        file.sync_all()
+            .map_err(|err| CoreError::SecretStore(format!("sync secret file failed: {err}")))?;
         Ok(())
     })();
     drop(file);

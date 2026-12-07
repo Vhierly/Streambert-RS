@@ -212,8 +212,10 @@ fn test_file_secret_store_encrypts_at_rest_and_migrates_legacy_plaintext() {
         r#"{"tmdb_read_token":"legacy-v050-plaintext-token"}"#,
     )
     .unwrap();
-    let migrated_store =
-        FallbackSecretStore::new(MemorySecretStore::new(), FileSecretStore::new(&secrets_path));
+    let migrated_store = FallbackSecretStore::new(
+        MemorySecretStore::new(),
+        FileSecretStore::new(&secrets_path),
+    );
     let migrated = migrated_store
         .get(TMDB_TOKEN_KEY)
         .unwrap()

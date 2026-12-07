@@ -182,7 +182,11 @@ async fn test_policy_dns_resolver_blocks_ssrf_and_https_downgrade_redirects() {
         .mount(&server)
         .await;
     let https_client = reqwest::Client::builder()
-        .redirect(safe_redirect_policy_with_https(UrlPolicy::PublicOnly, 3, true))
+        .redirect(safe_redirect_policy_with_https(
+            UrlPolicy::PublicOnly,
+            3,
+            true,
+        ))
         .build()
         .unwrap();
     let err = https_client

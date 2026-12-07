@@ -280,7 +280,9 @@ impl PolicyDnsResolver {
             }
         }
         if ips.is_empty() {
-            return Err(CoreError::Dns(format!("no DNS records found for {trimmed}")));
+            return Err(CoreError::Dns(format!(
+                "no DNS records found for {trimmed}"
+            )));
         }
         validate_resolved_ips(&ips, self.policy)?;
         Ok(ips)

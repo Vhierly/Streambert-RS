@@ -640,7 +640,8 @@ async fn test_disabled_doh_and_custom_doh_enforce_dns_ssrf_protection() {
         .mount(&probe_server)
         .await;
     let port = probe_server.address().port();
-    let default_client = build_http_client(&DohSettings::default(), Duration::from_secs(2)).unwrap();
+    let default_client =
+        build_http_client(&DohSettings::default(), Duration::from_secs(2)).unwrap();
     let localhost_err = default_client
         .get(format!("http://localhost:{port}/ssrf-probe"))
         .send()
@@ -680,7 +681,9 @@ async fn test_disabled_doh_and_custom_doh_enforce_dns_ssrf_protection() {
             );
             // Append second A record (169.254.169.254) by patching ANCOUNT = 2
             resp[7] = 2;
-            resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254]);
+            resp.extend_from_slice(&[
+                0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 169, 254, 169, 254,
+            ]);
             ResponseTemplate::new(200)
                 .insert_header("content-type", "application/dns-message")
                 .set_body_bytes(resp)
@@ -716,9 +719,17 @@ async fn test_disabled_doh_and_custom_doh_enforce_dns_ssrf_protection() {
         UrlPolicy::PublicOnly,
     )
     .unwrap();
-    for bad_host in ["localhost", "sub.localhost", "metadata.internal", "printer.local"] {
+    for bad_host in [
+        "localhost",
+        "sub.localhost",
+        "metadata.internal",
+        "printer.local",
+    ] {
         assert!(
-            matches!(public_doh.resolve_host(bad_host).await, Err(CoreError::Dns(_))),
+            matches!(
+                public_doh.resolve_host(bad_host).await,
+                Err(CoreError::Dns(_))
+            ),
             "PublicOnly DohResolver must reject forbidden host {bad_host}"
         );
     }

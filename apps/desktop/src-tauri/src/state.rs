@@ -305,7 +305,11 @@ impl AppState {
                     eprintln!(
                         "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
                     );
-                    build_http_client_with_policy(&DohSettings::default(), HTTP_TIMEOUT, url_policy)?
+                    build_http_client_with_policy(
+                        &DohSettings::default(),
+                        HTTP_TIMEOUT,
+                        url_policy,
+                    )?
                 }
             },
             Err(err) => {
