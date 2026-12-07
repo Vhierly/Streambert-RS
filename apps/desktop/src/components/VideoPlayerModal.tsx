@@ -126,6 +126,10 @@ export function VideoPlayerModal({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const isFullscreenRef = useRef(false);
   const isPipRef = useRef(false);
+  const resumeHydratedRef = useRef<boolean>(session.tmdbId <= 0);
+  const pendingHydratedRemuxOffsetRef = useRef<number | null>(null);
+  const useRemuxRef = useRef<boolean>(false);
+  const remuxOffsetSecsRef = useRef<number>(0);
 
   const [remuxEnabled, setRemuxEnabled] = useState<boolean>(
     Boolean(session.remuxUrl && (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1)),
@@ -139,7 +143,7 @@ export function VideoPlayerModal({
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(session.durationHintSecs ?? 0);
+  const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
@@ -175,6 +179,8 @@ export function VideoPlayerModal({
   const [subSizePx, setSubSizePx] = useState(21);
 
   const useRemux = Boolean(session.remuxUrl && remuxEnabled);
+  useRemuxRef.current = useRemux;
+  remuxOffsetSecsRef.current = remuxOffsetSecs;
   const activeStreamUrl = useMemo(() => {
     if (!useRemux || !session.remuxUrl) {
       return session.streamUrl;
@@ -185,14 +191,22 @@ export function VideoPlayerModal({
     }`;
   }, [useRemux, session.remuxUrl, session.streamUrl, remuxOffsetSecs, remuxAudioIdx, forceVideoTranscode]);
 
-  const effectiveDuration = Math.max(duration, session.durationHintSecs ?? 0);
+  const effectiveDuration =
+    Number.isFinite(duration) && duration > 0 ? duration : (session.durationHintSecs ?? 0);
   effectiveDurationRef.current = effectiveDuration;
 
   const persistProgress = useCallback(
     (pos: number, dur: number) => {
-      if (!session.tmdbId || session.tmdbId <= 0 || !Number.isFinite(pos) || pos < 1) {
+      if (
+        !resumeHydratedRef.current ||
+        !session.tmdbId ||
+        session.tmdbId <= 0 ||
+        !Number.isFinite(pos) ||
+        pos < 1
+      ) {
         return;
       }
+      const safeDur = Number.isFinite(dur) && dur > 0 ? dur : (session.durationHintSecs ?? 0);
       void api
         .saveWatchProgress(
           session.mediaKind,
@@ -200,7 +214,7 @@ export function VideoPlayerModal({
           session.season,
           session.episode,
           pos,
-          Math.max(dur, session.durationHintSecs ?? 0),
+          safeDur,
           {
             title: session.title,
             posterPath: session.posterPath ?? null,
@@ -268,6 +282,7 @@ export function VideoPlayerModal({
     setSubTracks([]);
     setSelectedSubId("off");
     setSubOffsetSecs(0);
+    setDuration(0);
   }, [session.streamUrl, session.remuxToken, session.magnetToken]);
 
   useEffect(() => {
@@ -346,36 +361,52 @@ export function VideoPlayerModal({
   useEffect(() => {
     let active = true;
     resumeTargetRef.current = null;
+    pendingHydratedRemuxOffsetRef.current = null;
     setOnlineSubs([]);
     setSubError(null);
 
     if (session.tmdbId > 0) {
+      resumeHydratedRef.current = false;
       api
         .getWatchProgress(session.mediaKind, session.tmdbId, session.season, session.episode)
         .then((saved) => {
-          if (!active || !saved) {
+          if (!active) {
             return;
           }
-          const safeCeiling = saved.duration_secs > 30 ? saved.duration_secs - 15 : saved.duration_secs;
-          if (saved.position_secs > 5 && saved.position_secs < safeCeiling) {
-            const willUseRemux = Boolean(
-              session.remuxUrl &&
-                (session.needsAudioRemux || (session.audioTracks?.length ?? 0) > 1),
-            );
-            if (willUseRemux) {
-              setRemuxOffsetSecs(Math.floor(saved.position_secs));
-              setCurrentTime(saved.position_secs);
-            } else {
-              resumeTargetRef.current = saved.position_secs;
-              const video = videoRef.current;
-              if (video && video.readyState >= 1) {
-                video.currentTime = saved.position_secs;
-                resumeTargetRef.current = null;
+          let awaitingRemuxRestart = false;
+          if (saved) {
+            const safeCeiling = saved.duration_secs > 30 ? saved.duration_secs - 15 : saved.duration_secs;
+            if (saved.position_secs > 5 && saved.position_secs < safeCeiling) {
+              if (useRemuxRef.current) {
+                const targetOffset = Math.floor(saved.position_secs);
+                if (targetOffset > 0 && targetOffset !== remuxOffsetSecsRef.current) {
+                  pendingHydratedRemuxOffsetRef.current = targetOffset;
+                  awaitingRemuxRestart = true;
+                }
+                setRemuxOffsetSecs(targetOffset);
+                setCurrentTime(saved.position_secs);
+              } else {
+                resumeTargetRef.current = saved.position_secs;
+                const video = videoRef.current;
+                if (video && video.readyState >= 1) {
+                  video.currentTime = saved.position_secs;
+                  setCurrentTime(saved.position_secs);
+                  resumeTargetRef.current = null;
+                }
               }
             }
           }
+          if (!awaitingRemuxRestart) {
+            resumeHydratedRef.current = true;
+          }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (active) {
+            resumeHydratedRef.current = true;
+          }
+        });
+    } else {
+      resumeHydratedRef.current = true;
     }
 
     if (session.imdbId) {
@@ -411,7 +442,7 @@ export function VideoPlayerModal({
         )
         .then((segments) => {
           if (active) {
-            setSkipSegments(sanitizeSkipSegments(segments, session.durationHintSecs ?? 0));
+            setSkipSegments(segments);
             setDismissedSkipKey(null);
           }
         })
@@ -472,6 +503,14 @@ export function VideoPlayerModal({
     const video = videoRef.current;
     if (!video || !activeStreamUrl) {
       return;
+    }
+
+    if (
+      pendingHydratedRemuxOffsetRef.current !== null &&
+      (!useRemux || remuxOffsetSecs === pendingHydratedRemuxOffsetRef.current)
+    ) {
+      pendingHydratedRemuxOffsetRef.current = null;
+      resumeHydratedRef.current = true;
     }
 
     setError(null);
@@ -559,7 +598,14 @@ export function VideoPlayerModal({
       const pos = useRemux
         ? remuxOffsetSecs + (video.currentTime || 0)
         : video.currentTime || 0;
-      const totalDur = Math.max(video.duration || 0, session.durationHintSecs ?? 0);
+      const measuredDur =
+        !useRemux && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : effectiveDurationRef.current;
+      const totalDur =
+        Number.isFinite(measuredDur) && measuredDur > 0
+          ? measuredDur
+          : (session.durationHintSecs ?? 0);
       persistProgress(pos, totalDur);
       if (hls) {
         hls.destroy();
@@ -572,6 +618,27 @@ export function VideoPlayerModal({
       }
     };
   }, [activeStreamUrl, useRemux, session.isHls, session.durationHintSecs, remuxOffsetSecs, persistProgress]);
+
+  const switchRemuxMode = useCallback(
+    (nextEnabled: boolean) => {
+      const vid = videoRef.current;
+      const livePos = vid
+        ? useRemux
+          ? remuxOffsetSecs + (vid.currentTime || 0)
+          : vid.currentTime || 0
+        : currentTime;
+      const resumePos = livePos > 0 ? livePos : currentTime;
+      if (nextEnabled) {
+        resumeTargetRef.current = null;
+        setRemuxOffsetSecs(Math.floor(resumePos));
+      } else {
+        resumeTargetRef.current = resumePos > 0 ? resumePos : null;
+      }
+      setError(null);
+      setRemuxEnabled(nextEnabled);
+    },
+    [useRemux, remuxOffsetSecs, currentTime],
+  );
 
   const startEmbeddedSubStream = useCallback(
     async (subIdx: number, label: string, startSecs: number) => {
@@ -1445,6 +1512,7 @@ export function VideoPlayerModal({
           }
           if (!useRemux && resumeTargetRef.current !== null) {
             vid.currentTime = resumeTargetRef.current;
+            setCurrentTime(resumeTargetRef.current);
             resumeTargetRef.current = null;
           }
           syncNativeAudioTracks(vid, currentNativeAudio);
@@ -1608,10 +1676,7 @@ export function VideoPlayerModal({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => {
-                    setError(null);
-                    setRemuxEnabled(false);
-                  }}
+                  onClick={() => switchRemuxMode(false)}
                 >
                   Try direct stream
                 </Button>
@@ -1619,10 +1684,7 @@ export function VideoPlayerModal({
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => {
-                    setError(null);
-                    setRemuxEnabled(true);
-                  }}
+                  onClick={() => switchRemuxMode(true)}
                 >
                   Try AAC remux
                 </Button>
@@ -2138,10 +2200,7 @@ export function VideoPlayerModal({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      setRemuxOffsetSecs(Math.floor(currentTime));
-                      setRemuxEnabled((prev) => !prev);
-                    }}
+                    onClick={() => switchRemuxMode(!remuxEnabled)}
                     className={`rounded-[4px] px-2.5 py-1.5 text-left ${
                       remuxEnabled
                         ? "bg-brass text-void font-medium"
@@ -2180,6 +2239,7 @@ export function VideoPlayerModal({
                         key={tr.audio_idx}
                         type="button"
                         onClick={() => {
+                          resumeTargetRef.current = null;
                           setRemuxEnabled(true);
                           setRemuxOffsetSecs(Math.floor(currentTime));
                           setRemuxAudioIdx(tr.audio_idx);

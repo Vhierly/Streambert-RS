@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -5,6 +6,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::catalog::parse_retry_after;
+use crate::discover::MediaKind;
 use crate::error::{CoreError, Result};
 use crate::storage::Storage;
 use crate::url_guard::read_bounded_bytes;
@@ -22,6 +24,10 @@ const ANILIST_MAX_INFLIGHT: usize = 4;
 const MAX_ANILIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_RETRY_ATTEMPTS: usize = 2;
+const MAX_SEQUEL_HOPS: usize = 6;
+const MAX_SEQUEL_BATCH_IDS: usize = 25;
+const MAX_TOTAL_SEQUELS: usize = 32;
+const PARTIAL_EXPANSION_CACHE_TTL_SECS: i64 = 5 * 60;
 
 const ANILIST_MEDIA_QUERY: &str = r#"
 query ($search: String, $type: MediaType) {
@@ -68,6 +74,43 @@ query ($search: String, $type: MediaType) {
             month
           }
           seasonYear
+        }
+      }
+    }
+  }
+}
+"#;
+
+const ANILIST_SEQUEL_BATCH_QUERY: &str = r#"
+query ($ids: [Int], $type: MediaType) {
+  Page(page: 1, perPage: 25) {
+    media(id_in: $ids, type: $type) {
+      id
+      relations {
+        edges {
+          relationType
+          node {
+            id
+            idMal
+            type
+            format
+            status
+            nextAiringEpisode {
+              episode
+              airingAt
+            }
+            title {
+              romaji
+              english
+              native
+            }
+            episodes
+            startDate {
+              year
+              month
+            }
+            seasonYear
+          }
         }
       }
     }
@@ -205,8 +248,20 @@ fn resolve_year_month(start_date: Option<&AniListDate>, season_year: Option<i32>
     (year, month)
 }
 
-fn has_title_mismatch(media_title: &AniListTitle, query: &str) -> bool {
-    let search_title = query.trim().to_lowercase();
+#[derive(Debug, Deserialize)]
+struct AniListSequelPageItem {
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_relations")]
+    relations: Vec<AniListRelationEdge>,
+}
+
+fn is_tv_anime_sequel(edge: &AniListRelationEdge) -> bool {
+    edge.relation_type == "SEQUEL"
+        && edge.node.media_type == "ANIME"
+        && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
+}
+
+fn has_title_mismatch_any(media_title: &AniListTitle, queries: &[String]) -> bool {
     let candidates: Vec<String> = [
         media_title.romaji.as_deref(),
         media_title.english.as_deref(),
@@ -221,17 +276,28 @@ fn has_title_mismatch(media_title: &AniListTitle, query: &str) -> bool {
     if candidates.is_empty() {
         return false;
     }
-    if search_title.is_empty() {
+
+    let normalized_queries: Vec<String> = queries
+        .iter()
+        .map(|q| q.trim().to_lowercase())
+        .filter(|q| !q.is_empty())
+        .collect();
+
+    if normalized_queries.is_empty() {
         return true;
     }
-    !candidates
-        .iter()
-        .any(|t_lower| t_lower.contains(&search_title) || search_title.contains(t_lower.as_str()))
+
+    !normalized_queries.iter().any(|q| {
+        candidates
+            .iter()
+            .any(|t_lower| t_lower.contains(q.as_str()) || q.contains(t_lower.as_str()))
+    })
 }
 
 /// Builds chronologically sorted 1-based [`AniListSeason`] items from `media` and its TV/TV_SHORT anime sequels.
 pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
     let (main_year, main_month) = resolve_year_month(media.start_date.as_ref(), media.season_year);
+    let mut seen_ids = HashSet::from([media.id]);
     let mut seasons = vec![AniListSeason {
         season_num: 0,
         id: media.id,
@@ -246,10 +312,7 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
     }];
 
     for edge in &media.relations {
-        if edge.relation_type == "SEQUEL"
-            && edge.node.media_type == "ANIME"
-            && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
-        {
+        if is_tv_anime_sequel(edge) && seen_ids.insert(edge.node.id) {
             let (year, month) =
                 resolve_year_month(edge.node.start_date.as_ref(), edge.node.season_year);
             seasons.push(AniListSeason {
@@ -278,9 +341,7 @@ fn compute_anilist_cache_expires_at(media: &AniListMedia, now_unix_secs: i64) ->
     let is_releasing_or_airing = media.status.as_deref() == Some("RELEASING")
         || media.next_airing_episode.is_some()
         || media.relations.iter().any(|edge| {
-            edge.relation_type == "SEQUEL"
-                && edge.node.media_type == "ANIME"
-                && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
+            is_tv_anime_sequel(edge)
                 && (edge.node.status.as_deref() == Some("RELEASING")
                     || edge.node.next_airing_episode.is_some())
         });
@@ -298,11 +359,7 @@ fn compute_anilist_cache_expires_at(media: &AniListMedia, now_unix_secs: i64) ->
             media
                 .relations
                 .iter()
-                .filter(|edge| {
-                    edge.relation_type == "SEQUEL"
-                        && edge.node.media_type == "ANIME"
-                        && matches!(edge.node.format.as_deref(), Some("TV") | Some("TV_SHORT"))
-                })
+                .filter(|edge| is_tv_anime_sequel(edge))
                 .filter_map(|edge| {
                     edge.node
                         .next_airing_episode
@@ -336,6 +393,133 @@ impl AniListClient {
         }
     }
 
+    async fn post_graphql(&self, payload: &serde_json::Value) -> Result<serde_json::Value> {
+        let mut attempt = 0_usize;
+        let response = loop {
+            let permit = self.semaphore.acquire().await.map_err(|_| {
+                CoreError::Network("AniList concurrency semaphore closed".to_owned())
+            })?;
+
+            let resp = match self
+                .http
+                .post(&self.endpoint)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    drop(permit);
+                    resp
+                }
+                Err(err) => {
+                    drop(permit);
+                    return Err(CoreError::Network(err.to_string()));
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let retryable = status == 429 || matches!(status, 502..=504);
+            if retryable && attempt < MAX_RETRY_ATTEMPTS {
+                let delay = parse_retry_after(resp.headers(), attempt);
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            break resp;
+        };
+
+        let status = response.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(CoreError::Unauthorized(status));
+        }
+        if !response.status().is_success() {
+            let raw = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw).into_owned();
+            return Err(CoreError::HttpStatus { status, body });
+        }
+
+        let bytes = read_bounded_bytes(response, MAX_ANILIST_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|err| CoreError::Parse(err.to_string()))
+    }
+
+    async fn expand_sequel_chain(&self, media: &mut AniListMedia, media_type: &str) -> bool {
+        let mut visited_ids: HashSet<u64> = HashSet::from([media.id]);
+        let mut seen_sequel_ids: HashSet<u64> = HashSet::from([media.id]);
+        let mut frontier: Vec<u64> = Vec::new();
+
+        for edge in &media.relations {
+            if is_tv_anime_sequel(edge)
+                && seen_sequel_ids.len() < MAX_TOTAL_SEQUELS
+                && seen_sequel_ids.insert(edge.node.id)
+            {
+                frontier.push(edge.node.id);
+            }
+        }
+
+        for _ in 0..MAX_SEQUEL_HOPS {
+            if frontier.is_empty() || seen_sequel_ids.len() >= MAX_TOTAL_SEQUELS {
+                break;
+            }
+            let batch: Vec<u64> = frontier
+                .iter()
+                .copied()
+                .filter(|id| visited_ids.insert(*id))
+                .take(MAX_SEQUEL_BATCH_IDS)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+
+            let payload = json!({
+                "query": ANILIST_SEQUEL_BATCH_QUERY,
+                "variables": {
+                    "ids": batch,
+                    "type": media_type,
+                }
+            });
+            let json = match self.post_graphql(&payload).await {
+                Ok(val) => val,
+                Err(_) => return false,
+            };
+
+            let Some(items) = json
+                .pointer("/data/Page/media")
+                .and_then(serde_json::Value::as_array)
+            else {
+                break;
+            };
+
+            let mut next_frontier = Vec::new();
+            for raw_item in items {
+                let Ok(item) = serde_json::from_value::<AniListSequelPageItem>(raw_item.clone())
+                else {
+                    continue;
+                };
+                if !visited_ids.contains(&item.id) {
+                    continue;
+                }
+                for edge in item.relations {
+                    if is_tv_anime_sequel(&edge)
+                        && seen_sequel_ids.len() < MAX_TOTAL_SEQUELS
+                        && seen_sequel_ids.insert(edge.node.id)
+                    {
+                        let next_id = edge.node.id;
+                        media.relations.push(edge);
+                        if !visited_ids.contains(&next_id) {
+                            next_frontier.push(next_id);
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        true
+    }
+
     /// Searches AniList for `title` and `media_type`, using SQLite cache with title-mismatch eviction.
     pub async fn fetch_media(
         &self,
@@ -345,9 +529,56 @@ impl AniListClient {
         storage: &Storage,
         now_unix_secs: i64,
     ) -> Result<Option<AniListMedia>> {
+        self.fetch_media_for_kind(
+            title,
+            &[],
+            media_type,
+            None,
+            tmdb_id,
+            storage,
+            now_unix_secs,
+        )
+        .await
+    }
+
+    /// Searches AniList for `title` (plus optional `fallback_titles` such as original Japanese titles)
+    /// and caches results scoped by `tmdb_media_kind` (`movie` vs `tv`) when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_media_for_kind(
+        &self,
+        title: &str,
+        fallback_titles: &[&str],
+        media_type: &str,
+        tmdb_media_kind: Option<MediaKind>,
+        tmdb_id: Option<u64>,
+        storage: &Storage,
+        now_unix_secs: i64,
+    ) -> Result<Option<AniListMedia>> {
+        let kind_prefix = match tmdb_media_kind {
+            Some(MediaKind::Movie) => "movie:",
+            Some(MediaKind::Tv) => "tv:",
+            None => "",
+        };
         let cache_key = tmdb_id
-            .map(|id| format!("anilist_v2:{media_type}:tmdb_{id}"))
-            .unwrap_or_else(|| format!("anilist_v2:{media_type}:{}", title.trim().to_lowercase()));
+            .map(|id| format!("anilist_v2:{media_type}:{kind_prefix}tmdb_{id}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "anilist_v2:{media_type}:{kind_prefix}{}",
+                    title.trim().to_lowercase()
+                )
+            });
+
+        let mut search_attempts = vec![title.to_owned()];
+        for fb in fallback_titles {
+            let trimmed = fb.trim();
+            if !trimmed.is_empty()
+                && !search_attempts
+                    .iter()
+                    .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
+            {
+                search_attempts.push(trimmed.to_owned());
+            }
+        }
 
         enum CacheLookup {
             Fresh(AniListMedia),
@@ -357,11 +588,11 @@ impl AniListClient {
 
         let storage_read = storage.clone();
         let key_read = cache_key.clone();
-        let title_owned = title.to_owned();
+        let validation_titles = search_attempts.clone();
         let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup> {
             if let Some((raw, expires_at)) = storage_read.get_cache_entry(&key_read)? {
                 match serde_json::from_str::<AniListMedia>(&raw) {
-                    Ok(cached) if !has_title_mismatch(&cached.title, &title_owned) => {
+                    Ok(cached) if !has_title_mismatch_any(&cached.title, &validation_titles) => {
                         if cached.status.is_some() && expires_at > now_unix_secs {
                             return Ok(CacheLookup::Fresh(cached));
                         }
@@ -383,109 +614,71 @@ impl AniListClient {
             CacheLookup::Miss => None,
         };
 
-        let payload = json!({
-            "query": ANILIST_MEDIA_QUERY,
-            "variables": {
-                "search": title,
-                "type": media_type,
-            }
-        });
+        let mut matched_media: Option<AniListMedia> = None;
+        let mut saw_mismatch = false;
 
-        let mut attempt = 0_usize;
-        let response = loop {
-            let permit = self.semaphore.acquire().await.map_err(|_| {
-                CoreError::Network("AniList concurrency semaphore closed".to_owned())
-            })?;
+        for search_query in &search_attempts {
+            let payload = json!({
+                "query": ANILIST_MEDIA_QUERY,
+                "variables": {
+                    "search": search_query,
+                    "type": media_type,
+                }
+            });
 
-            let resp = match self
-                .http
-                .post(&self.endpoint)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    drop(permit);
-                    resp
+            let json = match self.post_graphql(&payload).await {
+                Ok(val) => val,
+                Err(CoreError::Unauthorized(status)) => {
+                    return Err(CoreError::Unauthorized(status))
                 }
                 Err(err) => {
-                    drop(permit);
                     if let Some(stale) = stale_fallback {
                         return Ok(Some(stale));
                     }
-                    return Err(CoreError::Network(err.to_string()));
+                    return Err(err);
                 }
             };
 
-            let status = resp.status().as_u16();
-            let retryable = status == 429 || matches!(status, 502..=504);
-            if retryable && attempt < MAX_RETRY_ATTEMPTS {
-                let delay = parse_retry_after(resp.headers(), attempt);
-                attempt += 1;
-                tokio::time::sleep(delay).await;
+            let media_val = match json.get("data").and_then(|d| d.get("Media")) {
+                Some(val) if !val.is_null() => val,
+                _ => {
+                    if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+                        if !errors.is_empty() {
+                            if let Some(stale) = stale_fallback {
+                                return Ok(Some(stale));
+                            }
+                            let msg = errors[0]
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("AniList GraphQL query failed");
+                            return Err(CoreError::Parse(format!("AniList GraphQL error: {msg}")));
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            let media: AniListMedia = serde_json::from_value(media_val.clone())?;
+            if has_title_mismatch_any(&media.title, &search_attempts) {
+                saw_mismatch = true;
                 continue;
             }
-            break resp;
-        };
-
-        let status = response.status().as_u16();
-        if status == 401 || status == 403 {
-            return Err(CoreError::Unauthorized(status));
-        }
-        if !response.status().is_success() {
-            if let Some(stale) = stale_fallback {
-                return Ok(Some(stale));
-            }
-            let raw = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            let body = String::from_utf8_lossy(&raw).into_owned();
-            return Err(CoreError::HttpStatus { status, body });
+            matched_media = Some(media);
+            break;
         }
 
-        let bytes = match read_bounded_bytes(response, MAX_ANILIST_RESPONSE_BYTES).await {
-            Ok(b) => b,
-            Err(err) => {
-                if let Some(stale) = stale_fallback {
-                    return Ok(Some(stale));
-                }
-                return Err(err);
-            }
-        };
-        let json: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(val) => val,
-            Err(err) => {
-                if let Some(stale) = stale_fallback {
-                    return Ok(Some(stale));
-                }
-                return Err(CoreError::Parse(err.to_string()));
-            }
+        let Some(mut media) = matched_media else {
+            return Ok(if saw_mismatch { stale_fallback } else { None });
         };
 
-        let media_val = match json.get("data").and_then(|d| d.get("Media")) {
-            Some(val) if !val.is_null() => val,
-            _ => {
-                if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
-                    if !errors.is_empty() {
-                        if let Some(stale) = stale_fallback {
-                            return Ok(Some(stale));
-                        }
-                        let msg = errors[0]
-                            .get("message")
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("AniList GraphQL query failed");
-                        return Err(CoreError::Parse(format!("AniList GraphQL error: {msg}")));
-                    }
-                }
-                return Ok(None);
-            }
-        };
-
-        let media: AniListMedia = serde_json::from_value(media_val.clone())?;
+        let expanded_ok = self.expand_sequel_chain(&mut media, media_type).await;
         let serialized = serde_json::to_string(&media)?;
         let storage_write = storage.clone();
-        let expires_at = compute_anilist_cache_expires_at(&media, now_unix_secs);
+        let mut expires_at = compute_anilist_cache_expires_at(&media, now_unix_secs);
+        if !expanded_ok {
+            expires_at =
+                expires_at.min(now_unix_secs.saturating_add(PARTIAL_EXPANSION_CACHE_TTL_SECS));
+        }
         tokio::task::spawn_blocking(move || {
             storage_write.set_cache(&cache_key, &serialized, expires_at)
         })

@@ -7,7 +7,7 @@ use streambert_core::error::CoreError;
 use streambert_core::secrets::MemorySecretStore;
 use streambert_core::storage::Storage;
 use streambert_desktop_lib::state::AppState;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -1225,4 +1225,140 @@ async fn test_backup_restore_validates_doh_preserves_merge_mode_and_survives_cor
     );
     assert_eq!(recovered_state.list_library_entries(None).unwrap().len(), 0);
     recovered_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_detail_localized_anime_fallback_and_movie_tv_cache_separation() {
+    let tmdb_server = MockServer::start().await;
+    let anilist_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/1429"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1429,
+            "name": "Ataque a los Titanes",
+            "original_name": "進撃の巨人",
+            "genres": [{ "id": 16, "name": "Animación" }],
+            "original_language": "ja",
+            "origin_country": ["JP"],
+            "seasons": [{ "season_number": 1, "episode_count": 25 }]
+        })))
+        .mount(&tmdb_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/1429"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1429,
+            "title": "Suzume Movie",
+            "original_title": "すずめの戸締まり",
+            "genres": [{ "id": 16, "name": "Animation" }],
+            "original_language": "ja",
+            "production_countries": [{ "iso_3166_1": "JP" }]
+        })))
+        .mount(&tmdb_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Ataque a los Titanes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": null }
+        })))
+        .expect(1)
+        .mount(&anilist_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("進撃の巨人"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 16498,
+                    "idMal": 16498,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Shingeki no Kyojin",
+                        "english": "Attack on Titan",
+                        "native": "進撃の巨人"
+                    },
+                    "episodes": 25,
+                    "startDate": { "year": 2013, "month": 4 },
+                    "seasonYear": 2013,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&anilist_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Suzume Movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 142777,
+                    "idMal": 50594,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Suzume no Tojimari",
+                        "english": "Suzume Movie",
+                        "native": "すずめの戸締まり"
+                    },
+                    "episodes": 1,
+                    "startDate": { "year": 2022, "month": 11 },
+                    "seasonYear": 2022,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&anilist_server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        secrets,
+        tmdb_server.uri(),
+        anilist_server.uri(),
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_tmdb_token("tmdb-tok").unwrap();
+
+    let tv_detail = state
+        .fetch_media_detail(MediaKind::Tv, 1429, 1_700_000_000)
+        .await
+        .unwrap();
+    assert_eq!(tv_detail["is_anime"], true);
+    assert_eq!(tv_detail["anilist_seasons"][0]["id"], 16498);
+    assert_eq!(tv_detail["anilist_seasons"][0]["mal_id"], 16498);
+
+    // Same TMDB numeric ID for an anime Movie caches separately without clobbering the TV cache entry.
+    let movie_detail = state
+        .fetch_media_detail(MediaKind::Movie, 1429, 1_700_000_010)
+        .await
+        .unwrap();
+    assert_eq!(movie_detail["is_anime"], true);
+    assert_eq!(movie_detail["anilist_seasons"][0]["id"], 142777);
+
+    // Repeating both calls hits SQLite cache for both entries without extra AniList calls.
+    let tv_cached = state
+        .fetch_media_detail(MediaKind::Tv, 1429, 1_700_000_020)
+        .await
+        .unwrap();
+    let movie_cached = state
+        .fetch_media_detail(MediaKind::Movie, 1429, 1_700_000_030)
+        .await
+        .unwrap();
+    assert_eq!(tv_cached["anilist_seasons"][0]["id"], 16498);
+    assert_eq!(movie_cached["anilist_seasons"][0]["id"], 142777);
+
+    anilist_server.verify().await;
+    state.shutdown().await;
 }

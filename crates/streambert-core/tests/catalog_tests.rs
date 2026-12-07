@@ -9,12 +9,12 @@ use streambert_core::catalog::anilist::{
 use streambert_core::catalog::tmdb::{
     img_url, TmdbClient, EPISODE_GROUP_TTL_SECS, TMDB_IMG_BASE, TMDB_MAX_INFLIGHT,
 };
-use streambert_core::discover::{DiscoverMode, ExploreFilters};
+use streambert_core::discover::{DiscoverMode, ExploreFilters, MediaKind};
 use streambert_core::error::CoreError;
 use streambert_core::secrets::SecretString;
 use streambert_core::storage::Storage;
 use tokio::task::JoinSet;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 struct RecordingDelayedResponder {
@@ -391,7 +391,26 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(header("accept", "application/json"))
+        .and(body_string_contains("Media(search:"))
         .respond_with(ResponseTemplate::new(200).set_body_json(graphql_payload))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(header("accept", "application/json"))
+        .and(body_string_contains("id_in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Page": {
+                    "media": [
+                        { "id": 20958, "relations": { "edges": [] } },
+                        { "id": 99147, "relations": { "edges": [] } }
+                    ]
+                }
+            }
+        })))
         .expect(1)
         .mount(&server)
         .await;
@@ -719,4 +738,429 @@ async fn test_tmdb_429_retry_cache_cap_and_anilist_graphql_errors() {
         .await
         .expect_err("GraphQL errors must surface");
     assert!(matches!(gql_err, CoreError::Parse(_)));
+}
+
+#[tokio::test]
+async fn test_anilist_multihop_sequels_live_mismatch_and_movie_tv_cache_separation() {
+    // 1. 3-season chain: S1 -> S2 -> S3 (RELEASING + nextAiringEpisode), cached with S3 TTL.
+    let chain_server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+    let s3_airing_at = now + 900;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .and(body_string_contains("Chain Anime"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 1001,
+                    "idMal": 55001,
+                    "status": "FINISHED",
+                    "nextAiringEpisode": null,
+                    "title": {
+                        "romaji": "Chain Anime",
+                        "english": "Chain Anime",
+                        "native": "チェーンアニメ"
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2022, "month": 1 },
+                    "seasonYear": 2022,
+                    "relations": {
+                        "edges": [
+                            {
+                                "relationType": "SEQUEL",
+                                "node": {
+                                    "id": 1002,
+                                    "idMal": 55002,
+                                    "type": "ANIME",
+                                    "format": "TV",
+                                    "status": "FINISHED",
+                                    "nextAiringEpisode": null,
+                                    "title": {
+                                        "romaji": "Chain Anime 2nd Season",
+                                        "english": "Chain Anime Season 2",
+                                        "native": null
+                                    },
+                                    "episodes": 12,
+                                    "startDate": { "year": 2023, "month": 4 },
+                                    "seasonYear": 2023
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&chain_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .and(body_string_contains("1002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Page": {
+                    "media": [
+                        {
+                            "id": 1002,
+                            "relations": {
+                                "edges": [
+                                    {
+                                        "relationType": "SEQUEL",
+                                        "node": {
+                                            "id": 1003,
+                                            "idMal": 55003,
+                                            "type": "ANIME",
+                                            "format": "TV",
+                                            "status": "RELEASING",
+                                            "nextAiringEpisode": {
+                                                "episode": 7,
+                                                "airingAt": s3_airing_at
+                                            },
+                                            "title": {
+                                                "romaji": "Chain Anime 3rd Season",
+                                                "english": "Chain Anime Season 3",
+                                                "native": null
+                                            },
+                                            "episodes": 12,
+                                            "startDate": { "year": 2024, "month": 10 },
+                                            "seasonYear": 2024
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&chain_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .and(body_string_contains("1003"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Page": {
+                    "media": [
+                        {
+                            "id": 1003,
+                            "relations": { "edges": [] }
+                        }
+                    ]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&chain_server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), chain_server.uri());
+    let media = client
+        .fetch_media_for_kind(
+            "Chain Anime",
+            &[],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(3001),
+            &storage,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("3-season chain should resolve");
+    let seasons = build_anilist_seasons(&media);
+    assert_eq!(seasons.len(), 3);
+    assert_eq!(seasons[2].season_num, 3);
+    assert_eq!(seasons[2].id, 1003);
+    assert_eq!(seasons[2].mal_id, Some(55003));
+    assert_eq!(seasons[2].status.as_deref(), Some("RELEASING"));
+    assert_eq!(seasons[2].next_airing_episode, Some(7));
+    assert_eq!(seasons[2].next_airing_at, Some(s3_airing_at));
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tv:tmdb_3001")
+        .unwrap()
+        .expect("tv cache entry should exist");
+    assert_eq!(expires_at, s3_airing_at + 60);
+    assert!(expires_at <= now + ANILIST_RELEASING_CACHE_TTL_SECS);
+
+    // Second fetch hits SQLite cache with 0 extra network calls.
+    let cached = client
+        .fetch_media_for_kind(
+            "Chain Anime",
+            &[],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(3001),
+            &storage,
+            now + 60,
+        )
+        .await
+        .unwrap()
+        .expect("cached 3-season chain should be returned");
+    assert_eq!(build_anilist_seasons(&cached).len(), 3);
+    chain_server.verify().await;
+
+    // 2. Live title mismatch is never cached (prevents write/evict thrashing) and falls back to valid stale entry.
+    let mismatch_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 9999,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Completely Unrelated Anime",
+                        "english": "Completely Unrelated Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .mount(&mismatch_server)
+        .await;
+
+    let mismatch_client = AniListClient::new(reqwest::Client::new(), mismatch_server.uri());
+    let no_match = mismatch_client
+        .fetch_media("Frieren", "ANIME", Some(4001), &storage, now)
+        .await
+        .unwrap();
+    assert_eq!(no_match, None);
+    assert_eq!(
+        storage
+            .get_cache_entry("anilist_v2:ANIME:tmdb_4001")
+            .unwrap(),
+        None
+    );
+
+    let stale_valid = AniListMedia {
+        id: 154587,
+        id_mal: Some(52991),
+        status: Some("FINISHED".to_owned()),
+        next_airing_episode: None,
+        title: AniListTitle {
+            romaji: Some("Sousou no Frieren".to_owned()),
+            english: Some("Frieren: Beyond Journey's End".to_owned()),
+            native: Some("葬送のフリーレン".to_owned()),
+        },
+        episodes: Some(28),
+        start_date: Some(AniListDate {
+            year: Some(2023),
+            month: Some(9),
+        }),
+        season_year: Some(2023),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist_v2:ANIME:tv:tmdb_4002",
+            &serde_json::to_string(&stale_valid).unwrap(),
+            now - 10,
+        )
+        .unwrap();
+    let fallback = mismatch_client
+        .fetch_media_for_kind(
+            "Frieren",
+            &[],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(4002),
+            &storage,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("stale valid cache should be preserved when live returns mismatch");
+    assert_eq!(fallback.id, 154587);
+
+    // 3. Localized title with original_name fallback caches cleanly and avoids repeat network calls.
+    let loc_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Ataque a los Titanes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": null }
+        })))
+        .expect(1)
+        .mount(&loc_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("進撃の巨人"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 16498,
+                    "idMal": 16498,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Shingeki no Kyojin",
+                        "english": "Attack on Titan",
+                        "native": "進撃の巨人"
+                    },
+                    "episodes": 25,
+                    "startDate": { "year": 2013, "month": 4 },
+                    "seasonYear": 2013,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&loc_server)
+        .await;
+
+    let loc_client = AniListClient::new(reqwest::Client::new(), loc_server.uri());
+    let loc_first = loc_client
+        .fetch_media_for_kind(
+            "Ataque a los Titanes",
+            &["進撃の巨人"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(1429),
+            &storage,
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("fallback native title should resolve");
+    assert_eq!(loc_first.id, 16498);
+    let loc_second = loc_client
+        .fetch_media_for_kind(
+            "Ataque a los Titanes",
+            &["進撃の巨人"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(1429),
+            &storage,
+            now + 30,
+        )
+        .await
+        .unwrap()
+        .expect("second localized lookup must hit SQLite cache");
+    assert_eq!(loc_second, loc_first);
+    loc_server.verify().await;
+
+    // 4. Movie vs TV entries with identical numeric TMDB ID keep separate cache entries.
+    let split_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Shared Title Movie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 8001,
+                    "status": "FINISHED",
+                    "title": { "romaji": "Shared Title Movie", "english": "Shared Title Movie", "native": null },
+                    "episodes": 1,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&split_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Shared Title Series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 8002,
+                    "status": "FINISHED",
+                    "title": { "romaji": "Shared Title Series", "english": "Shared Title Series", "native": null },
+                    "episodes": 12,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&split_server)
+        .await;
+
+    let split_client = AniListClient::new(reqwest::Client::new(), split_server.uri());
+    let movie_entry = split_client
+        .fetch_media_for_kind(
+            "Shared Title Movie",
+            &[],
+            "ANIME",
+            Some(MediaKind::Movie),
+            Some(777),
+            &storage,
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let tv_entry = split_client
+        .fetch_media_for_kind(
+            "Shared Title Series",
+            &[],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(777),
+            &storage,
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(movie_entry.id, 8001);
+    assert_eq!(tv_entry.id, 8002);
+
+    assert!(storage
+        .get_cache_entry("anilist_v2:ANIME:movie:tmdb_777")
+        .unwrap()
+        .is_some());
+    assert!(storage
+        .get_cache_entry("anilist_v2:ANIME:tv:tmdb_777")
+        .unwrap()
+        .is_some());
+
+    // Subsequent reads hit distinct cache keys with 0 network calls.
+    assert_eq!(
+        split_client
+            .fetch_media_for_kind(
+                "Shared Title Movie",
+                &[],
+                "ANIME",
+                Some(MediaKind::Movie),
+                Some(777),
+                &storage,
+                now + 60,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        8001
+    );
+    assert_eq!(
+        split_client
+            .fetch_media_for_kind(
+                "Shared Title Series",
+                &[],
+                "ANIME",
+                Some(MediaKind::Tv),
+                Some(777),
+                &storage,
+                now + 60,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        8002
+    );
+    split_server.verify().await;
 }
