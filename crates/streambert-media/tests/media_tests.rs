@@ -1215,3 +1215,168 @@ fn test_watch_progress_atomic_concurrent_updates() {
     let all = list_watch_progress(&s1).unwrap();
     assert_eq!(all.len(), 50);
 }
+
+#[test]
+fn test_ffmpeg_protocol_format_whitelists_and_p2p_mkv_seek_args() {
+    use std::path::Path;
+    use streambert_media::ffmpeg::{
+        build_probe_args, build_remux_args, build_subtitle_extract_args,
+    };
+
+    fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+    }
+
+    // 1. Local file paths restrict protocols to "file,pipe" and restrict demuxers via -format_whitelist.
+    let local_probe = build_probe_args(r"C:\Videos\sample.mkv", false).unwrap();
+    assert_eq!(flag_val(&local_probe, "-protocol_whitelist"), Some("file,pipe"));
+    let fmt = flag_val(&local_probe, "-format_whitelist").unwrap();
+    assert!(fmt.contains("matroska"));
+    assert!(!fmt.contains("hls"));
+
+    let local_remux = build_remux_args("/tmp/sample.mkv", 0.0, 0, false, false, false).unwrap();
+    assert_eq!(flag_val(&local_remux, "-protocol_whitelist"), Some("file,pipe"));
+    assert_eq!(flag_val(&local_remux, "-format_whitelist"), Some(fmt));
+
+    // 2. Loopback HTTP torrent URL restricts protocols to "http,tcp,pipe" (no file:) + -format_whitelist.
+    let p2p_url = "http://127.0.0.1:45555/torrent/tok123";
+    let remux_start_0 = build_remux_args(p2p_url, 0.0, 0, false, false, true).unwrap();
+    assert_eq!(
+        flag_val(&remux_start_0, "-protocol_whitelist"),
+        Some("http,tcp,pipe")
+    );
+    assert_eq!(flag_val(&remux_start_0, "-format_whitelist"), Some(fmt));
+    assert_eq!(flag_val(&remux_start_0, "-seekable"), Some("0"));
+
+    // 3. Seeking / resuming P2P MKV (>0.5s) enables seekable Range requests instead of -seekable 0.
+    for start in [0.6, 125.5] {
+        let remux_seek = build_remux_args(p2p_url, start, 1, false, true, true).unwrap();
+        assert_eq!(flag_val(&remux_seek, "-seekable"), Some("1"));
+        assert_eq!(flag_val(&remux_seek, "-multiple_requests"), Some("1"));
+        assert!(flag_val(&remux_seek, "-ss").is_some());
+
+        let sub_seek = build_subtitle_extract_args(p2p_url, 2, start, true).unwrap();
+        assert_eq!(
+            flag_val(&sub_seek, "-protocol_whitelist"),
+            Some("http,tcp,pipe")
+        );
+        assert_eq!(flag_val(&sub_seek, "-format_whitelist"), Some(fmt));
+        assert_eq!(flag_val(&sub_seek, "-seekable"), Some("1"));
+        assert_eq!(flag_val(&sub_seek, "-multiple_requests"), Some("1"));
+        assert!(flag_val(&sub_seek, "-ss").is_some());
+    }
+
+    // 4. Reject non-loopback HTTP, HTTPS, file:, hls:, smb:, and option-injection inputs.
+    for bad in [
+        "https://evil.example/video.mkv",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5:8080/video.mkv",
+        "file:///etc/passwd",
+        "hls+http://127.0.0.1:8080/playlist.m3u8",
+        "smb://fileserver/share/movie.mkv",
+        "concat:a.mkv|b.mkv",
+        "-protocol_whitelist",
+    ] {
+        assert!(
+            build_remux_args(bad, 0.0, 0, false, false, false).is_err(),
+            "build_remux_args must reject {bad:?}"
+        );
+        assert!(
+            build_subtitle_extract_args(bad, 0, 0.0, false).is_err(),
+            "build_subtitle_extract_args must reject {bad:?}"
+        );
+        assert!(
+            build_probe_args(bad, false).is_err(),
+            "build_probe_args must reject {bad:?}"
+        );
+    }
+
+    // Ensure spawn_remux_process rejects remote URLs before spawning any child.
+    assert!(streambert_media::ffmpeg::spawn_remux_process(
+        Path::new("ffmpeg"),
+        "https://evil.example/stream.mkv",
+        0.0,
+        0,
+        false,
+        false
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn test_remux_and_subtitle_endpoints_pass_seekable_1_when_seeking() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("demo.mkv");
+    std::fs::write(&video_path, b"dummy-mkv").unwrap();
+
+    // Cross-platform fake ffmpeg that echoes received argv to stdout and exits 0.
+    let fake_ffmpeg = if cfg!(target_os = "windows") {
+        let p = dir.path().join("dump_args.cmd");
+        std::fs::write(&p, "@echo off\r\necho %*\r\n").unwrap();
+        p
+    } else {
+        let p = dir.path().join("dump_args.sh");
+        std::fs::write(&p, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+        }
+        p
+    };
+
+    let server = LocalMediaServer::start().await.unwrap();
+    server.set_ffmpeg_bin(fake_ffmpeg);
+    let media = server.register_media_file(&video_path).unwrap();
+    let client = reqwest::Client::new();
+
+    let remux_resp = client
+        .get(format!("{}/remux/{}?start=120", server.base_url(), media.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remux_resp.status().as_u16(), 200);
+    let remux_args = remux_resp.text().await.unwrap();
+    assert!(
+        remux_args.contains("-protocol_whitelist") && remux_args.contains("file,pipe"),
+        "unexpected remux_args: {remux_args:?}"
+    );
+    assert!(
+        remux_args.contains("-format_whitelist"),
+        "unexpected remux_args: {remux_args:?}"
+    );
+    assert!(
+        remux_args.contains("-ss") && remux_args.contains("120.000"),
+        "unexpected remux_args: {remux_args:?}"
+    );
+
+    let sub_resp = client
+        .get(format!(
+            "{}/extract-sub/{}/0.vtt?start=120",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status().as_u16(), 200);
+    let sub_args = sub_resp.text().await.unwrap();
+    assert!(
+        sub_args.contains("-protocol_whitelist") && sub_args.contains("file,pipe"),
+        "unexpected sub_args: {sub_args:?}"
+    );
+    assert!(
+        sub_args.contains("-format_whitelist"),
+        "unexpected sub_args: {sub_args:?}"
+    );
+    assert!(
+        sub_args.contains("-ss") && sub_args.contains("120.000"),
+        "unexpected sub_args: {sub_args:?}"
+    );
+
+    server.shutdown().await;
+}

@@ -969,6 +969,7 @@ async fn serve_remux(
         .unwrap_or_else(|e| e.into_inner())
         .get(token)
         .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
+    let prefer_sequential = is_torrent_mkv && !(start_secs.is_finite() && start_secs > 0.5);
 
     let child = match spawn_remux_process_with_hint(
         &ffmpeg_bin,
@@ -977,7 +978,7 @@ async fn serve_remux(
         audio_idx,
         vtranscode,
         is_hevc,
-        is_torrent_mkv,
+        prefer_sequential,
     ) {
         Ok(c) => c,
         Err(err) => {
@@ -1090,13 +1091,14 @@ async fn serve_extracted_subtitle(
         .unwrap_or_else(|e| e.into_inner())
         .get(token)
         .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
+    let prefer_sequential = is_torrent_mkv && !(start_secs.is_finite() && start_secs > 0.5);
 
     let child = match spawn_subtitle_extract_process_with_hint(
         &ffmpeg_bin,
         &source_input,
         sub_idx,
         start_secs,
-        is_torrent_mkv,
+        prefer_sequential,
     ) {
         Ok(c) => c,
         Err(err) => {

@@ -18,7 +18,10 @@ pub const FFMPEG_STATIC_WIN64_URL: &str =
 pub const FFMPEG_STATIC_WIN64_SHA256: &str =
     "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00";
 
-const FFMPEG_PROTOCOL_WHITELIST: &str = "file,http,tcp,pipe";
+const FFMPEG_LOCAL_PROTOCOL_WHITELIST: &str = "file,pipe";
+const FFMPEG_LOOPBACK_PROTOCOL_WHITELIST: &str = "http,tcp,pipe";
+const FFMPEG_FORMAT_WHITELIST: &str =
+    "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,ogg,flv,asf,mpeg";
 const BROWSER_SAFE_AUDIO: &[&str] = &["aac", "mp3", "vorbis", "opus"];
 const ATTACHED_IMAGE_CODECS: &[&str] = &["mjpeg", "png", "webp", "bmp", "gif", "tiff"];
 const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
@@ -260,28 +263,17 @@ pub fn filename_suggests_hevc(file_name: &str) -> bool {
         .any(|pat| lower.contains(pat))
 }
 
-/// Probes duration, video codec, audio tracks, and embedded text subtitles from `ffmpeg -i` stderr.
-pub async fn probe_media(ffmpeg_bin: &Path, input_url: &str) -> MediaProbeResult {
-    probe_media_with_hint(ffmpeg_bin, input_url, false).await
-}
-
-/// Probes stream metadata with an optional sequential-read hint for uncached P2P MKV streams.
-pub async fn probe_media_with_hint(
-    ffmpeg_bin: &Path,
-    input_url: &str,
-    prefer_sequential: bool,
-) -> MediaProbeResult {
-    if validate_ffmpeg_input(input_url).is_err() {
-        return MediaProbeResult::default();
-    }
-    let mut cmd = Command::new(ffmpeg_bin);
-    configure_hidden_window(&mut cmd);
+/// Builds FFmpeg probe arguments with scoped protocol and format whitelists.
+pub fn build_probe_args(input_url: &str, prefer_sequential: bool) -> Result<Vec<String>> {
+    let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-protocol_whitelist".to_owned(),
-        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
+        protocol_whitelist.to_owned(),
+        "-format_whitelist".to_owned(),
+        FFMPEG_FORMAT_WHITELIST.to_owned(),
     ];
-    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+    if is_http_input(input_url) {
         if prefer_sequential {
             args.extend(["-seekable".to_owned(), "0".to_owned()]);
         } else {
@@ -301,6 +293,25 @@ pub async fn probe_media_with_hint(
         "-i".to_owned(),
         input_url.to_owned(),
     ]);
+    Ok(args)
+}
+
+/// Probes duration, video codec, audio tracks, and embedded text subtitles from `ffmpeg -i` stderr.
+pub async fn probe_media(ffmpeg_bin: &Path, input_url: &str) -> MediaProbeResult {
+    probe_media_with_hint(ffmpeg_bin, input_url, false).await
+}
+
+/// Probes stream metadata with an optional sequential-read hint for uncached P2P MKV streams.
+pub async fn probe_media_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    prefer_sequential: bool,
+) -> MediaProbeResult {
+    let Ok(args) = build_probe_args(input_url, prefer_sequential) else {
+        return MediaProbeResult::default();
+    };
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -522,7 +533,7 @@ pub async fn extract_embedded_subtitle_vtt(
     input_url: &str,
     sub_idx: usize,
 ) -> Result<String> {
-    validate_ffmpeg_input(input_url)?;
+    let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
     let mut args = vec![
@@ -530,9 +541,11 @@ pub async fn extract_embedded_subtitle_vtt(
         "-loglevel".to_owned(),
         "error".to_owned(),
         "-protocol_whitelist".to_owned(),
-        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
+        protocol_whitelist.to_owned(),
+        "-format_whitelist".to_owned(),
+        FFMPEG_FORMAT_WHITELIST.to_owned(),
     ];
-    if input_url.starts_with("http://") || input_url.starts_with("https://") {
+    if is_http_input(input_url) {
         args.extend([
             "-seekable".to_owned(),
             "1".to_owned(),
@@ -611,42 +624,32 @@ pub async fn extract_embedded_subtitle_vtt(
     Ok(vtt)
 }
 
-/// Spawns FFmpeg writing an embedded subtitle track incrementally as WebVTT to `stdout`.
-pub fn spawn_subtitle_extract_process(
-    ffmpeg_bin: &Path,
-    input_url: &str,
-    sub_idx: usize,
-    start_secs: f64,
-) -> Result<Child> {
-    spawn_subtitle_extract_process_with_hint(ffmpeg_bin, input_url, sub_idx, start_secs, false)
-}
-
-/// Spawns FFmpeg writing an embedded subtitle track as WebVTT with optional sequential HTTP hint.
-pub fn spawn_subtitle_extract_process_with_hint(
-    ffmpeg_bin: &Path,
+/// Builds FFmpeg arguments for incremental WebVTT subtitle extraction.
+pub fn build_subtitle_extract_args(
     input_url: &str,
     sub_idx: usize,
     start_secs: f64,
     prefer_sequential: bool,
-) -> Result<Child> {
-    validate_ffmpeg_input(input_url)?;
-    let mut cmd = Command::new(ffmpeg_bin);
-    configure_hidden_window(&mut cmd);
+) -> Result<Vec<String>> {
+    let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
     let has_seek = start_secs.is_finite() && start_secs > 0.5;
+    let use_sequential = prefer_sequential && !has_seek;
 
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
         "-protocol_whitelist".to_owned(),
-        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
+        protocol_whitelist.to_owned(),
+        "-format_whitelist".to_owned(),
+        FFMPEG_FORMAT_WHITELIST.to_owned(),
     ];
     if has_seek {
         args.push("-ss".to_owned());
         args.push(format!("{start_secs:.3}"));
     }
-    if input_url.starts_with("http://") || input_url.starts_with("https://") {
-        if prefer_sequential {
+    if is_http_input(input_url) {
+        if use_sequential {
             args.extend(["-seekable".to_owned(), "0".to_owned()]);
         } else {
             args.extend([
@@ -675,7 +678,30 @@ pub fn spawn_subtitle_extract_process_with_hint(
         "1".to_owned(),
         "pipe:1".to_owned(),
     ]);
+    Ok(args)
+}
 
+/// Spawns FFmpeg writing an embedded subtitle track incrementally as WebVTT to `stdout`.
+pub fn spawn_subtitle_extract_process(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+    start_secs: f64,
+) -> Result<Child> {
+    spawn_subtitle_extract_process_with_hint(ffmpeg_bin, input_url, sub_idx, start_secs, false)
+}
+
+/// Spawns FFmpeg writing an embedded subtitle track as WebVTT with optional sequential HTTP hint.
+pub fn spawn_subtitle_extract_process_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+    start_secs: f64,
+    prefer_sequential: bool,
+) -> Result<Child> {
+    let args = build_subtitle_extract_args(input_url, sub_idx, start_secs, prefer_sequential)?;
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -686,49 +712,36 @@ pub fn spawn_subtitle_extract_process_with_hint(
         .map_err(|err| MediaError::Process(err.to_string()))
 }
 
-/// Spawns FFmpeg writing fragmented MP4 with Stereo AAC audio cleanly to `stdout`.
-pub fn spawn_remux_process(
-    ffmpeg_bin: &Path,
-    input_url: &str,
-    start_secs: f64,
-    audio_idx: usize,
-    vtranscode: bool,
-    is_hevc: bool,
-) -> Result<Child> {
-    spawn_remux_process_with_hint(
-        ffmpeg_bin, input_url, start_secs, audio_idx, vtranscode, is_hevc, false,
-    )
-}
-
-/// Spawns FFmpeg writing fragmented MP4 with an optional sequential-read hint for P2P MKV streams.
-pub fn spawn_remux_process_with_hint(
-    ffmpeg_bin: &Path,
+/// Builds FFmpeg arguments for fragmented MP4 remuxing with scoped whitelists and seek policy.
+pub fn build_remux_args(
     input_url: &str,
     start_secs: f64,
     audio_idx: usize,
     vtranscode: bool,
     is_hevc: bool,
     prefer_sequential: bool,
-) -> Result<Child> {
-    validate_ffmpeg_input(input_url)?;
-    let mut cmd = Command::new(ffmpeg_bin);
-    configure_hidden_window(&mut cmd);
+) -> Result<Vec<String>> {
+    let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
+    let has_seek = start_secs.is_finite() && start_secs > 0.5;
+    let use_sequential = prefer_sequential && !has_seek;
 
     let mut args = vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
         "-protocol_whitelist".to_owned(),
-        FFMPEG_PROTOCOL_WHITELIST.to_owned(),
+        protocol_whitelist.to_owned(),
+        "-format_whitelist".to_owned(),
+        FFMPEG_FORMAT_WHITELIST.to_owned(),
         "-fflags".to_owned(),
         "+genpts".to_owned(),
     ];
-    if start_secs.is_finite() && start_secs > 0.5 {
+    if has_seek {
         args.push("-ss".to_owned());
         args.push(format!("{start_secs:.3}"));
     }
-    if input_url.starts_with("http://") || input_url.starts_with("https://") {
-        if prefer_sequential {
+    if is_http_input(input_url) {
+        if use_sequential {
             args.extend(["-seekable".to_owned(), "0".to_owned()]);
         } else {
             args.extend([
@@ -786,6 +799,43 @@ pub fn spawn_remux_process_with_hint(
         "pipe:1".to_owned(),
     ]);
 
+    Ok(args)
+}
+
+/// Spawns FFmpeg writing fragmented MP4 with Stereo AAC audio cleanly to `stdout`.
+pub fn spawn_remux_process(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+    is_hevc: bool,
+) -> Result<Child> {
+    spawn_remux_process_with_hint(
+        ffmpeg_bin, input_url, start_secs, audio_idx, vtranscode, is_hevc, false,
+    )
+}
+
+/// Spawns FFmpeg writing fragmented MP4 with an optional sequential-read hint for P2P MKV streams.
+pub fn spawn_remux_process_with_hint(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+    is_hevc: bool,
+    prefer_sequential: bool,
+) -> Result<Child> {
+    let args = build_remux_args(
+        input_url,
+        start_secs,
+        audio_idx,
+        vtranscode,
+        is_hevc,
+        prefer_sequential,
+    )?;
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -796,7 +846,12 @@ pub fn spawn_remux_process_with_hint(
         .map_err(|err| MediaError::Process(err.to_string()))
 }
 
-fn validate_ffmpeg_input(input_url: &str) -> Result<()> {
+fn is_http_input(input_url: &str) -> bool {
+    let lower = input_url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn resolve_ffmpeg_protocol_whitelist(input_url: &str) -> Result<&'static str> {
     let trimmed = input_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(MediaError::InvalidUrl(
@@ -810,8 +865,26 @@ fn validate_ffmpeg_input(input_url: &str) -> Result<()> {
     }
     let lower = trimmed.to_ascii_lowercase();
     for forbidden in [
-        "concat:", "subfile:", "crypto:", "data:", "pipe:", "gopher:", "ftp:", "rtmp:", "rtsp:",
+        "concat:",
+        "subfile:",
+        "crypto:",
+        "data:",
+        "pipe:",
+        "gopher:",
+        "ftp:",
+        "rtmp:",
+        "rtsp:",
         "file:",
+        "hls:",
+        "mmsh:",
+        "mmst:",
+        "tcp:",
+        "udp:",
+        "tls:",
+        "httpproxy:",
+        "async:",
+        "cache:",
+        "tee:",
     ] {
         if lower.starts_with(forbidden) {
             return Err(MediaError::InvalidUrl(format!(
@@ -819,7 +892,47 @@ fn validate_ffmpeg_input(input_url: &str) -> Result<()> {
             )));
         }
     }
-    Ok(())
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).map_err(|err| {
+            MediaError::InvalidUrl(format!("Invalid FFmpeg HTTP input URL: {err}"))
+        })?;
+        if parsed.scheme() != "http" {
+            return Err(MediaError::InvalidUrl(
+                "FFmpeg only permits loopback http:// inputs".to_owned(),
+            ));
+        }
+        let is_loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        if !is_loopback {
+            return Err(MediaError::InvalidUrl(
+                "FFmpeg HTTP input must target loopback 127.0.0.1/localhost".to_owned(),
+            ));
+        }
+        return Ok(FFMPEG_LOOPBACK_PROTOCOL_WHITELIST);
+    }
+
+    if trimmed.contains("://") {
+        return Err(MediaError::InvalidUrl(
+            "Disallowed URL scheme in local FFmpeg input".to_owned(),
+        ));
+    }
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = &trimmed[..colon_idx];
+        let has_sep_before = prefix.contains('/') || prefix.contains('\\');
+        let is_win_drive = prefix.len() == 1 && prefix.chars().all(|c| c.is_ascii_alphabetic());
+        if !has_sep_before && !is_win_drive {
+            return Err(MediaError::InvalidUrl(format!(
+                "Disallowed FFmpeg input protocol: {prefix}:"
+            )));
+        }
+    }
+
+    Ok(FFMPEG_LOCAL_PROTOCOL_WHITELIST)
 }
 
 fn configure_hidden_window(cmd: &mut Command) {
