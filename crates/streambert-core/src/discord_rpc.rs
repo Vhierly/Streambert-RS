@@ -382,10 +382,13 @@ fn connect_windows_pipes_with_timeout(
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     PipeCmd::Write(data, reply) => {
-                        let timed = rt.block_on(tokio::time::timeout(timeout, async {
-                            pipe.write_all(&data).await?;
-                            pipe.flush().await
-                        }));
+                        let timed = rt.block_on(async {
+                            tokio::time::timeout(timeout, async {
+                                pipe.write_all(&data).await?;
+                                pipe.flush().await
+                            })
+                            .await
+                        });
                         match timed {
                             Ok(res) => {
                                 let is_err = res.is_err();
@@ -404,10 +407,9 @@ fn connect_windows_pipes_with_timeout(
                         }
                     }
                     PipeCmd::ReadFrame(reply) => {
-                        let timed = rt.block_on(tokio::time::timeout(
-                            timeout,
-                            read_async_ipc_frame(&mut pipe),
-                        ));
+                        let timed = rt.block_on(async {
+                            tokio::time::timeout(timeout, read_async_ipc_frame(&mut pipe)).await
+                        });
                         match timed {
                             Ok(res) => {
                                 let is_err = res.is_err();
@@ -872,6 +874,8 @@ mod windows_pipe_tests {
             let reply = encode_ipc_frame(OP_FRAME, &json!({ "evt": "READY" })).unwrap();
             server.write_all(&reply).await.expect("write reply");
             server.flush().await.expect("flush reply");
+            let mut eof = [0_u8; 1];
+            let _ = server.read(&mut eof).await;
         });
 
         let name_for_client = pipe_name.clone();
