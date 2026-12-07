@@ -1804,3 +1804,651 @@ async fn test_http_206_wildcard_total_truncation_fails_and_preserves_part() {
     assert!(!dl_dir.join("wild.mp4").exists());
     assert!(part_path.exists());
 }
+
+#[tokio::test]
+async fn test_hls_bounded_streaming_rejects_truncated_206_and_oversized_playlist() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    // 1. Truncated HTTP 206 byte-range segment (expected 8 bytes, server returns 4 bytes) must fail.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/trunc206.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXT-X-BYTERANGE:8@0\nseg.m4s\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg.m4s"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"PART".to_vec()))
+        .mount(&server)
+        .await;
+
+    let j1 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "HLS Trunc 206".to_owned(),
+            url: format!("{}/trunc206.m3u8", server.uri()),
+            referer: None,
+            filename: Some("trunc206.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue trunc206");
+    let settled1 = wait_for_status(
+        &manager,
+        &j1.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled1.status, DownloadStatus::Failed);
+    assert!(
+        settled1
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("truncated"),
+        "expected truncated 206 error, got {:?}",
+        settled1.error_message
+    );
+    assert!(!std::path::Path::new(&settled1.output_path).exists());
+
+    // 2. Oversized playlist Content-Length (exceeds MAX_HLS_PLAYLIST_BYTES) must fail promptly without buffering.
+    let huge_pl = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let huge_addr = huge_pl.local_addr().expect("addr");
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = huge_pl.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n#EXTM3U\n")
+                .await;
+            let _ = hold_rx.await;
+        }
+    });
+
+    let j2 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Huge Playlist".to_owned(),
+            url: format!("http://{huge_addr}/huge.m3u8"),
+            referer: None,
+            filename: Some("huge.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue huge");
+    let settled2 = wait_for_status(
+        &manager,
+        &j2.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled2.status, DownloadStatus::Failed);
+    assert!(settled2
+        .error_message
+        .unwrap_or_default()
+        .contains("maximum size"));
+
+    // 3. 200 OK fallback on #EXT-X-BYTERANGE stops as soon as target range ends instead of waiting for rest of stream.
+    let range200_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let range200_addr = range200_listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = range200_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n0123ABCD")
+                    .await;
+                let _ = sock.flush().await;
+                // Keep socket open briefly to prove client stops once bytes 4..8 are received.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+        }
+    });
+    Mock::given(method("GET"))
+        .and(path("/range200.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "#EXTM3U\n#EXT-X-BYTERANGE:4@4\nhttp://{range200_addr}/full.m4s\n#EXT-X-ENDLIST\n"
+        )))
+        .mount(&server)
+        .await;
+
+    let j3 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Range 200 Early Stop".to_owned(),
+            url: format!("{}/range200.m3u8", server.uri()),
+            referer: None,
+            filename: Some("range200.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue range200");
+    let settled3 = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for_status(
+            &manager,
+            &j3.id,
+            &[DownloadStatus::Completed, DownloadStatus::Failed],
+        ),
+    )
+    .await
+    .expect("must finish without waiting for remainder of 5MB body");
+    assert_eq!(
+        settled3.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        settled3.error_message
+    );
+    assert_eq!(std::fs::read(&settled3.output_path).unwrap(), b"ABCD");
+}
+
+#[tokio::test]
+async fn test_hls_init_map_not_duplicated_on_segment_failure_or_pause_resume() {
+    // Subcase 1: segment fails after init.mp4 fetch -> retrying job must produce INITSEG0, not INITINITSEG0.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/retry-map.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg0.m4s\n#EXT-X-ENDLIST\n",
+            ),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/init.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"INIT".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg0.m4s"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg0.m4s"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SEG0".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let j1 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Map Failure Retry".to_owned(),
+            url: format!("{}/retry-map.m3u8", server.uri()),
+            referer: None,
+            filename: Some("map_retry.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let failed = wait_for_status(
+        &manager,
+        &j1.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(failed.status, DownloadStatus::Failed);
+    let part1 = dl_dir.join("map_retry.ts.part");
+    assert_eq!(std::fs::metadata(&part1).unwrap().len(), 0);
+
+    manager.retry(&j1.id).expect("retry");
+    let completed1 = wait_for_status(
+        &manager,
+        &j1.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        completed1.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed1.error_message
+    );
+    assert_eq!(std::fs::read(&completed1.output_path).unwrap(), b"INITSEG0");
+
+    // Subcase 2: pause while seg1 (after #EXT-X-DISCONTINUITY) is fetching -> .part has no stranded init.mp4.
+    let seg1_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let seg1_addr = seg1_listener.local_addr().expect("addr");
+    let (seg1_entered_tx, seg1_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let seg1_calls = Arc::new(AtomicUsize::new(0));
+    let seg1_calls_srv = Arc::clone(&seg1_calls);
+
+    tokio::spawn(async move {
+        let mut entered_tx = Some(seg1_entered_tx);
+        loop {
+            let Ok((mut sock, _)) = seg1_listener.accept().await else {
+                break;
+            };
+            let call = seg1_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let tx_first = if call == 0 { entered_tx.take() } else { None };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = tx_first {
+                    let _ = tx.send(());
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nSEG1")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/disc-map.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "#EXTM3U\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n\
+             seg0.m4s\n\
+             #EXT-X-DISCONTINUITY\n\
+             http://{seg1_addr}/seg1.m4s\n\
+             #EXT-X-ENDLIST\n"
+        )))
+        .mount(&server)
+        .await;
+
+    let j2 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Map Pause Resume".to_owned(),
+            url: format!("{}/disc-map.m3u8", server.uri()),
+            referer: None,
+            filename: Some("map_pause.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    tokio::time::timeout(Duration::from_secs(3), seg1_entered_rx)
+        .await
+        .expect("seg1 request started")
+        .expect("seg1 sender alive");
+    manager.pause(&j2.id).expect("pause");
+    let paused2 = wait_for_status(&manager, &j2.id, &[DownloadStatus::Paused]).await;
+    assert_eq!(paused2.segments_done, 1);
+    let part2 = dl_dir.join("map_pause.ts.part");
+    assert_eq!(std::fs::read(&part2).unwrap(), b"INITSEG0");
+
+    manager.resume(&j2.id).expect("resume");
+    let completed2 = wait_for_status(
+        &manager,
+        &j2.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        completed2.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed2.error_message
+    );
+    assert_eq!(
+        std::fs::read(&completed2.output_path).unwrap(),
+        b"INITSEG0INITSEG1"
+    );
+}
+
+#[tokio::test]
+async fn test_http_200_fallback_quota_does_not_double_count_part_and_clears_stale_validators() {
+    let server = MockServer::start().await;
+    let fresh_body = vec![b'Z'; 900 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/fallback200.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fresh_body.clone()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    // 600 KiB old .part + 900 KiB 200 OK body = 1500 KiB > 1024 KiB if double-counted.
+    std::fs::write(dl_dir.join("fallback200.mp4.part"), vec![b'A'; 600 * 1024])
+        .expect("seed 600KiB part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 1,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "fb200-1".to_owned(),
+        title: "Fallback 200".to_owned(),
+        url: format!("{}/fallback200.mp4", server.uri()),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir
+            .join("fallback200.mp4")
+            .to_string_lossy()
+            .into_owned(),
+        bytes_downloaded: 600 * 1024,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: Some("\"old-v1\"".to_owned()),
+        last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".to_owned()),
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("fb200-1").expect("resume");
+
+    let done = wait_for_status(
+        &manager,
+        "fb200-1",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(std::fs::read(&done.output_path).unwrap().len(), 900 * 1024);
+    assert_eq!(done.etag, None);
+    assert_eq!(done.last_modified, None);
+}
+
+#[tokio::test]
+async fn test_magnet_concurrent_alignment_and_active_worker_path_sync() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let make_mag = |id: &str, name: &str| DownloadJob {
+        id: id.to_owned(),
+        title: "Movie".to_owned(),
+        url: format!("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef012345{id}"),
+        referer: None,
+        kind: DownloadKind::Magnet,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join(name).to_string_lossy().into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&make_mag("01", "Movie.mkv")).expect("m1");
+    store
+        .insert_job(&make_mag("02", "Movie_2.mkv"))
+        .expect("m2");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/movie.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"HTTP-MOVIE".to_vec()))
+        .mount(&server)
+        .await;
+
+    let mgr_a = Arc::clone(&manager);
+    let mgr_b = Arc::clone(&manager);
+    let mgr_c = Arc::clone(&manager);
+    let url_c = format!("{}/movie.mp4", server.uri());
+
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let (p1, p2, j3) = std::thread::scope(|s| {
+        let h1 = s.spawn(move || {
+            mgr_a
+                .align_job_output_path("01", std::path::Path::new("Release/Movie.mp4"))
+                .expect("align 1")
+        });
+        let h2 = s.spawn(move || {
+            mgr_b
+                .align_job_output_path("02", std::path::Path::new("Release/Movie.mp4"))
+                .expect("align 2")
+        });
+        let rt_c = rt_handle.clone();
+        let h3 = s.spawn(move || {
+            let _enter = rt_c.enter();
+            mgr_c
+                .enqueue(EnqueueDownloadRequest {
+                    title: "Movie".to_owned(),
+                    url: url_c,
+                    referer: None,
+                    filename: Some("Movie.mp4".to_owned()),
+                    media_kind: None,
+                    tmdb_id: None,
+                    season: None,
+                    episode: None,
+                    file_idx: None,
+                    poster_path: None,
+                })
+                .expect("enqueue http")
+        });
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+    });
+
+    let p3 = std::path::PathBuf::from(&j3.output_path);
+    let unique: std::collections::HashSet<_> = [&p1, &p2, &p3].into_iter().collect();
+    assert_eq!(
+        unique.len(),
+        3,
+        "paths must all be distinct: {p1:?}, {p2:?}, {p3:?}"
+    );
+
+    let done3 = wait_for_status(&manager, &j3.id, &[DownloadStatus::Completed]).await;
+    assert_eq!(std::fs::read(&done3.output_path).unwrap(), b"HTTP-MOVIE");
+}
+
+#[tokio::test]
+async fn test_remove_active_job_and_immediate_reenqueue_does_not_clobber_new_file() {
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let slow_addr = slow_listener.local_addr().expect("addr");
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = slow_listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\nOLD_")
+                .await;
+            let _ = sock.flush().await;
+            let _ = release_rx.await;
+        }
+    });
+
+    let fast_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/fast.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NEW_DATA".to_vec()))
+        .mount(&fast_server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job1 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Race File".to_owned(),
+            url: format!("http://{slow_addr}/slow.mp4"),
+            referer: None,
+            filename: Some("race.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue job1");
+
+    let part1 = dl_dir.join("race.mp4.part");
+    for _ in 0..80 {
+        if std::fs::metadata(&part1).map(|m| m.len()).unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Remove job1 while active and immediately enqueue job2 targeting the same filename.
+    manager.remove(&job1.id, true).expect("remove active job1");
+    let job2 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Race File".to_owned(),
+            url: format!("{}/fast.mp4", fast_server.uri()),
+            referer: None,
+            filename: Some("race.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue job2");
+
+    assert_ne!(
+        job2.output_path, job1.output_path,
+        "new job must not reuse path of active removing worker"
+    );
+
+    let done2 = wait_for_status(
+        &manager,
+        &job2.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(done2.status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&done2.output_path).unwrap(), b"NEW_DATA");
+
+    // Allow old worker to finish exiting and verify job2's output remains untouched.
+    let _ = release_tx.send(());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(std::fs::read(&done2.output_path).unwrap(), b"NEW_DATA");
+}

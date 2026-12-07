@@ -9,6 +9,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, Session, SessionPersistenceConfig, TorrentStatsState,
 };
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, OnceCell};
 
 use crate::error::{DownloadError, Result};
@@ -22,6 +23,8 @@ use streambert_media::torrent::{
 
 const MAGNET_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
 const MAGNET_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+pub(crate) type OutputPathAligner = Arc<dyn Fn(PathBuf) -> Result<PathBuf> + Send + Sync>;
 
 /// Returns the shared BitTorrent DoH privacy boundary notice from `streambert-media`.
 pub fn p2p_doh_privacy_note() -> &'static str {
@@ -79,6 +82,29 @@ async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
 
 /// Downloads or resumes the main video file from a BitTorrent magnet URI permanently.
 pub async fn download_magnet_job(
+    session_cell: &Arc<OnceCell<Arc<Session>>>,
+    data_dir: &Path,
+    store: &Arc<DownloadStore>,
+    job: DownloadJob,
+    download_dir: &Path,
+    quota_bytes: Option<u64>,
+    signal_rx: watch::Receiver<ControlSignal>,
+) -> Result<DownloadStatus> {
+    download_magnet_job_with_aligner(
+        session_cell,
+        data_dir,
+        store,
+        job,
+        download_dir,
+        quota_bytes,
+        signal_rx,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_magnet_job_with_aligner(
     _session_cell: &Arc<OnceCell<Arc<Session>>>,
     _data_dir: &Path,
     store: &Arc<DownloadStore>,
@@ -86,6 +112,7 @@ pub async fn download_magnet_job(
     download_dir: &Path,
     quota_bytes: Option<u64>,
     mut signal_rx: watch::Receiver<ControlSignal>,
+    aligner: Option<OutputPathAligner>,
 ) -> Result<DownloadStatus> {
     let enriched =
         enrich_magnet_uri(&job.url).map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
@@ -336,7 +363,8 @@ pub async fn download_magnet_job(
             .map_err(|e| DownloadError::Http(format!("failed to start torrent: {e}")))?;
     }
 
-    let final_output = resolve_unique_aligned_output_async(
+    let mut final_output = align_output_for_job(
+        aligner.as_ref(),
         PathBuf::from(&job.output_path),
         PathBuf::from(&rel_file_name),
         store.clone(),
@@ -450,7 +478,25 @@ pub async fn download_magnet_job(
         fs::create_dir_all(parent).await?;
     }
 
-    move_completed_file(&src_file, &final_output).await?;
+    match move_completed_file(&src_file, &final_output).await {
+        Ok(()) => {}
+        Err(DownloadError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            final_output = align_output_for_job(
+                aligner.as_ref(),
+                final_output,
+                PathBuf::from(&rel_file_name),
+                store.clone(),
+                job.id.clone(),
+            )
+            .await?;
+            if let Some(parent) = final_output.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            job.output_path = final_output.to_string_lossy().into_owned();
+            move_completed_file(&src_file, &final_output).await?;
+        }
+        Err(err) => return Err(err),
+    }
     let _ = fs::remove_dir_all(&work_dir).await;
 
     let final_len = fs::metadata(&final_output)
@@ -469,6 +515,23 @@ pub async fn download_magnet_job(
     Ok(DownloadStatus::Completed)
 }
 
+async fn align_output_for_job(
+    aligner: Option<&OutputPathAligner>,
+    target: PathBuf,
+    actual_rel: PathBuf,
+    store: Arc<DownloadStore>,
+    job_id: String,
+) -> Result<PathBuf> {
+    if let Some(align_fn) = aligner {
+        let align_fn = Arc::clone(align_fn);
+        tokio::task::spawn_blocking(move || align_fn(actual_rel))
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking align task failed: {e}")))?
+    } else {
+        resolve_unique_aligned_output_async(target, actual_rel, store, job_id).await
+    }
+}
+
 async fn resolve_unique_aligned_output_async(
     target: PathBuf,
     actual_rel: PathBuf,
@@ -484,14 +547,35 @@ async fn resolve_unique_aligned_output_async(
 
 async fn move_completed_file(src: &Path, dst: &Path) -> Result<()> {
     for attempt in 0..5 {
-        if fs::rename(src, dst).await.is_ok() {
-            return Ok(());
-        }
-        if attempt < 4 {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        match fs::hard_link(src, dst).await {
+            Ok(()) => {
+                let _ = fs::remove_file(src).await;
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(err.into());
+            }
+            Err(_) if attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            Err(_) => break,
         }
     }
-    fs::copy(src, dst).await?;
+
+    let mut src_file = fs::File::open(src).await?;
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .await?;
+    if let Err(err) = tokio::io::copy(&mut src_file, &mut dst_file).await {
+        drop(dst_file);
+        let _ = fs::remove_file(dst).await;
+        return Err(err.into());
+    }
+    dst_file.flush().await?;
+    drop(src_file);
+    drop(dst_file);
     let _ = fs::remove_file(src).await;
     Ok(())
 }
@@ -534,17 +618,24 @@ pub fn resolve_unique_aligned_output(
     store: &DownloadStore,
     job_id: &str,
 ) -> Result<PathBuf> {
-    let aligned = align_output_extension(target, actual_rel);
-    if aligned == target {
-        return Ok(aligned);
-    }
+    resolve_unique_aligned_output_with_reserved(target, actual_rel, store, job_id, &HashSet::new())
+}
 
-    let existing_paths: HashSet<String> = store
+pub(crate) fn resolve_unique_aligned_output_with_reserved(
+    target: &Path,
+    actual_rel: &Path,
+    store: &DownloadStore,
+    job_id: &str,
+    extra_reserved: &HashSet<String>,
+) -> Result<PathBuf> {
+    let aligned = align_output_extension(target, actual_rel);
+    let mut existing_paths: HashSet<String> = store
         .list_jobs()?
         .into_iter()
         .filter(|j| j.id != job_id)
         .map(|j| j.output_path)
         .collect();
+    existing_paths.extend(extra_reserved.iter().cloned());
 
     let aligned_str = aligned.to_string_lossy().into_owned();
     if !existing_paths.contains(&aligned_str)
@@ -587,4 +678,36 @@ fn align_output_extension(target: &Path, actual_rel: &Path) -> PathBuf {
         return target.to_path_buf();
     }
     target.with_extension(clean_ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_completed_file;
+    use crate::error::DownloadError;
+
+    #[tokio::test]
+    async fn test_move_completed_file_refuses_to_overwrite_existing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("staged.mp4");
+        let dst = dir.path().join("Movie.mp4");
+        std::fs::write(&src, b"NEW-VIDEO").expect("write src");
+        std::fs::write(&dst, b"EXISTING-VIDEO").expect("write dst");
+
+        let err = move_completed_file(&src, &dst)
+            .await
+            .expect_err("must refuse overwriting existing dst");
+        assert!(matches!(
+            err,
+            DownloadError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING-VIDEO");
+        assert_eq!(std::fs::read(&src).unwrap(), b"NEW-VIDEO");
+
+        let fresh_dst = dir.path().join("Movie_2.mp4");
+        move_completed_file(&src, &fresh_dst)
+            .await
+            .expect("move to free path");
+        assert_eq!(std::fs::read(&fresh_dst).unwrap(), b"NEW-VIDEO");
+        assert!(!src.exists());
+    }
 }

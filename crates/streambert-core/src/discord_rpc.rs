@@ -1,6 +1,6 @@
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,6 @@ pub const OP_FRAME: u32 = 1;
 pub const OP_CLOSE: u32 = 2;
 
 const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(unix)]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_show_timestamps() -> bool {
@@ -209,10 +208,12 @@ pub trait DiscordIpcTransport: Send {
     fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)>;
 }
 
+#[cfg(unix)]
 struct StreamTransport<S> {
     stream: S,
 }
 
+#[cfg(unix)]
 impl<S: Read + Write + Send> DiscordIpcTransport for StreamTransport<S> {
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(buf)?;
@@ -238,25 +239,223 @@ impl<S: Read + Write + Send> DiscordIpcTransport for StreamTransport<S> {
     }
 }
 
+#[cfg(windows)]
+enum PipeCmd {
+    Write(Vec<u8>, std::sync::mpsc::Sender<std::io::Result<()>>),
+    ReadFrame(std::sync::mpsc::Sender<std::io::Result<(u32, serde_json::Value)>>),
+}
+
+#[cfg(windows)]
+struct WindowsPipeTransport {
+    cmd_tx: Option<std::sync::mpsc::Sender<PipeCmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for WindowsPipeTransport {
+    fn drop(&mut self) {
+        self.cmd_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl DiscordIpcTransport for WindowsPipeTransport {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        let Some(ref tx) = self.cmd_tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Discord IPC pipe closed",
+            ));
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(PipeCmd::Write(buf.to_vec(), reply_tx))
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Discord IPC worker stopped")
+            })?;
+        reply_rx.recv().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Discord IPC worker stopped")
+        })?
+    }
+
+    fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+        let Some(ref tx) = self.cmd_tx else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Discord IPC pipe closed",
+            ));
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        tx.send(PipeCmd::ReadFrame(reply_tx)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Discord IPC worker stopped")
+        })?;
+        reply_rx.recv().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Discord IPC worker stopped")
+        })?
+    }
+}
+
+#[cfg(windows)]
+async fn read_async_ipc_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(u32, serde_json::Value)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut header = [0_u8; 8];
+    reader.read_exact(&mut header).await?;
+    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > MAX_IPC_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Discord IPC response exceeds maximum size",
+        ));
+    }
+    let mut body = vec![0_u8; len];
+    reader.read_exact(&mut body).await?;
+    let payload = serde_json::from_slice(&body)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok((opcode, payload))
+}
+
+#[cfg(windows)]
+fn connect_windows_pipes_with_timeout(
+    paths: Vec<String>,
+    timeout: Duration,
+) -> std::io::Result<Box<dyn DiscordIpcTransport>> {
+    use std::sync::mpsc;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let (init_tx, init_rx) = mpsc::channel::<std::io::Result<mpsc::Sender<PipeCmd>>>();
+    let worker = std::thread::Builder::new()
+        .name("discord-ipc-win".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = init_tx.send(Err(std::io::Error::other(err)));
+                    return;
+                }
+            };
+            let opened = {
+                let _enter = rt.enter();
+                let mut last_err = None;
+                let mut opened = None;
+                for path in paths {
+                    match ClientOptions::new().open(&path) {
+                        Ok(pipe) => {
+                            opened = Some(pipe);
+                            break;
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                opened.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "Discord IPC pipe not found",
+                        )
+                    })
+                })
+            };
+            let mut pipe = match opened {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            let (cmd_tx, cmd_rx) = mpsc::channel::<PipeCmd>();
+            if init_tx.send(Ok(cmd_tx)).is_err() {
+                return;
+            }
+
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    PipeCmd::Write(data, reply) => {
+                        let timed = rt.block_on(tokio::time::timeout(timeout, async {
+                            pipe.write_all(&data).await?;
+                            pipe.flush().await
+                        }));
+                        match timed {
+                            Ok(res) => {
+                                let is_err = res.is_err();
+                                let _ = reply.send(res);
+                                if is_err {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "Discord IPC pipe write timed out",
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                    PipeCmd::ReadFrame(reply) => {
+                        let timed = rt.block_on(tokio::time::timeout(
+                            timeout,
+                            read_async_ipc_frame(&mut pipe),
+                        ));
+                        match timed {
+                            Ok(res) => {
+                                let is_err = res.is_err();
+                                let _ = reply.send(res);
+                                if is_err {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = reply.send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "Discord IPC pipe read timed out",
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })?;
+
+    match init_rx.recv() {
+        Ok(Ok(cmd_tx)) => Ok(Box::new(WindowsPipeTransport {
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+        })),
+        Ok(Err(err)) => {
+            let _ = worker.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Discord IPC worker terminated during connect",
+            ))
+        }
+    }
+}
+
 /// Connects to Discord's local IPC endpoint across slots `0..=9` (`\\.\pipe\discord-ipc-*` on Windows).
 pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
     #[cfg(windows)]
     {
-        let mut last_err = None;
-        for slot in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{slot}");
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(file) => return Ok(Box::new(StreamTransport { stream: file })),
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "Discord IPC pipe not found")
-        }))
+        let paths: Vec<String> = (0..10)
+            .map(|slot| format!(r"\\.\pipe\discord-ipc-{slot}"))
+            .collect();
+        connect_windows_pipes_with_timeout(paths, IPC_IO_TIMEOUT)
     }
 
     #[cfg(unix)]
@@ -415,9 +614,8 @@ impl DiscordRpcManager {
             &nonce,
         );
 
+        let mut io_guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
         let io_result: std::result::Result<(), String> = {
-            let mut io_guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
-
             if io_guard.is_none() {
                 match connect_and_handshake(connector, &client_id) {
                     Ok(tx) => {
@@ -453,48 +651,41 @@ impl DiscordRpcManager {
             }
         };
 
-        let (stale_or_disabled, stale_show_ts) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.generation != gen || !guard.settings.enabled,
-                guard.settings.show_timestamps,
-            )
-        };
-        if stale_or_disabled {
-            // Settings were disabled or activity cleared while I/O was in flight.
-            if let Ok(mut io_guard) = self.io.try_lock() {
-                if let Some(mut tx) = io_guard.take() {
-                    let _ = send_clear_transport(&mut *tx, stale_show_ts, "streambert-stale");
-                    if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
-                        let _ = tx.write_all(&frame);
+        let stale_action = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != gen || !guard.settings.enabled {
+                guard.connected = false;
+                Some(guard.settings.show_timestamps)
+            } else {
+                if io_result.is_err() {
+                    *io_guard = None;
+                }
+                match io_result {
+                    Ok(()) => {
+                        guard.connected = true;
+                        guard.current_activity = Some(activity);
+                        guard.last_error = None;
+                    }
+                    Err(err) => {
+                        guard.connected = false;
+                        guard.last_error = Some(err);
                     }
                 }
+                return snapshot_state(&guard);
             }
-            return self.status();
-        }
+        };
 
-        if io_result.is_err() {
-            if let Ok(mut io_guard) = self.io.try_lock() {
-                *io_guard = None;
+        if let Some(stale_show_ts) = stale_action {
+            // Settings were disabled or activity cleared while I/O was in flight.
+            if let Some(mut tx) = io_guard.take() {
+                let _ = send_clear_transport(&mut *tx, stale_show_ts, "streambert-stale");
+                if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
+                    let _ = tx.write_all(&frame);
+                }
             }
         }
-
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation != gen || !guard.settings.enabled {
-            return snapshot_state(&guard);
-        }
-        match io_result {
-            Ok(()) => {
-                guard.connected = true;
-                guard.current_activity = Some(activity);
-                guard.last_error = None;
-            }
-            Err(err) => {
-                guard.connected = false;
-                guard.last_error = Some(err);
-            }
-        }
-        snapshot_state(&guard)
+        drop(io_guard);
+        self.status()
     }
 
     /// Clears any active Discord Rich Presence status.
@@ -616,5 +807,86 @@ fn snapshot_state(guard: &DiscordRpcState) -> DiscordRpcStatus {
         show_timestamps: guard.settings.show_timestamps,
         current_activity: guard.current_activity.clone(),
         last_error: guard.last_error.clone(),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_pipe_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    fn test_pipe_name(suffix: &str) -> String {
+        format!(
+            r"\\.\pipe\streambert-test-discord-ipc-{}-{suffix}",
+            std::process::id()
+        )
+    }
+
+    #[tokio::test]
+    async fn test_windows_named_pipe_read_timeout_enforced() {
+        let pipe_name = test_pipe_name("timeout");
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .expect("create named pipe server");
+
+        let server_task = tokio::spawn(async move {
+            server.connect().await.expect("accept client");
+            let mut buf = [0_u8; 256];
+            let _ = server.read(&mut buf).await;
+            // Hold pipe open without replying so client read_frame hits timeout.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let name_for_client = pipe_name.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut tx = connect_windows_pipes_with_timeout(
+                vec![name_for_client],
+                Duration::from_millis(200),
+            )
+            .expect("connect pipe");
+            let frame = encode_ipc_frame(OP_HANDSHAKE, &build_handshake_payload("123")).unwrap();
+            tx.write_all(&frame).expect("write handshake");
+            tx.read_frame()
+        })
+        .await
+        .expect("join blocking");
+
+        let err = res.expect_err("stalled server must trigger read timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_windows_named_pipe_roundtrip_succeeds() {
+        let pipe_name = test_pipe_name("roundtrip");
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .expect("create named pipe server");
+
+        let server_task = tokio::spawn(async move {
+            server.connect().await.expect("accept client");
+            let (_op, _req) = read_async_ipc_frame(&mut server).await.expect("read req");
+            let reply = encode_ipc_frame(OP_FRAME, &json!({ "evt": "READY" })).unwrap();
+            server.write_all(&reply).await.expect("write reply");
+            server.flush().await.expect("flush reply");
+        });
+
+        let name_for_client = pipe_name.clone();
+        let (op, payload) = tokio::task::spawn_blocking(move || {
+            let mut tx = connect_windows_pipes_with_timeout(vec![name_for_client], IPC_IO_TIMEOUT)
+                .expect("connect pipe");
+            let frame = encode_ipc_frame(OP_HANDSHAKE, &build_handshake_payload("123")).unwrap();
+            tx.write_all(&frame).expect("write handshake");
+            tx.read_frame().expect("read reply")
+        })
+        .await
+        .expect("join blocking");
+
+        assert_eq!(op, OP_FRAME);
+        assert_eq!(payload["evt"], "READY");
+        let _ = server_task.await;
     }
 }

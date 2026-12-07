@@ -328,3 +328,144 @@ fn test_discord_rpc_nonblocking_status_op_close_and_shutdown() {
         .unwrap_or_default()
         .contains("closed"));
 }
+
+#[test]
+fn test_discord_rpc_clear_and_disable_race_sets_connected_false() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use streambert_core::discord_rpc::OP_CLOSE;
+
+    struct RaceState {
+        sent_frames: Mutex<Vec<(u32, serde_json::Value)>>,
+        block_next_read: AtomicBool,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    struct RaceTransport {
+        state: Arc<RaceState>,
+    }
+
+    impl DiscordIpcTransport for RaceTransport {
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let (op, payload) = decode_ipc_frame(buf).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            })?;
+            self.state.sent_frames.lock().unwrap().push((op, payload));
+            Ok(())
+        }
+
+        fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+            if self.state.block_next_read.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.state.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.state.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+            }
+            Ok((1, json!({ "evt": "READY" })))
+        }
+    }
+
+    let make_activity = |title: &str| DiscordActivity {
+        details: title.to_owned(),
+        state: None,
+        large_text: None,
+        large_image: None,
+        small_image: None,
+        small_text: None,
+        start_timestamp: None,
+        end_timestamp: None,
+    };
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let race_state = Arc::new(RaceState {
+        sent_frames: Mutex::new(Vec::new()),
+        block_next_read: AtomicBool::new(false),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+
+    let mgr = Arc::new(DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    }));
+
+    // Establish an active connection first.
+    let rs1 = Arc::clone(&race_state);
+    let initial = mgr.update_activity_with_connector(make_activity("First Show"), move || {
+        Ok(Box::new(RaceTransport { state: rs1 }))
+    });
+    assert!(initial.connected);
+
+    // Next update blocks in IPC read_frame while clear_activity() races in.
+    race_state.block_next_read.store(true, Ordering::SeqCst);
+    let mgr_bg = Arc::clone(&mgr);
+    let rs2 = Arc::clone(&race_state);
+    let handle = std::thread::spawn(move || {
+        mgr_bg.update_activity_with_connector(make_activity("In Flight Show"), move || {
+            Ok(Box::new(RaceTransport { state: rs2 }))
+        })
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let cleared = mgr.clear_activity();
+    assert!(cleared.current_activity.is_none());
+
+    let _ = release_tx.send(());
+    let bg_res = handle.join().unwrap();
+    assert!(!bg_res.connected);
+    assert!(bg_res.current_activity.is_none());
+
+    let after_clear = mgr.status();
+    assert!(!after_clear.connected);
+    assert!(after_clear.current_activity.is_none());
+    assert!(race_state
+        .sent_frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(op, _)| *op == OP_CLOSE));
+
+    // Reconnects cleanly on the following activity update.
+    let rs3 = Arc::clone(&race_state);
+    let reconnected = mgr
+        .update_activity_with_connector(make_activity("Recovered Show"), move || {
+            Ok(Box::new(RaceTransport { state: rs3 }))
+        });
+    assert!(reconnected.connected);
+
+    // Repeat race with apply_settings(disabled) while IPC I/O is blocked.
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    *race_state.entered_tx.lock().unwrap() = Some(entered2_tx);
+    *race_state.release_rx.lock().unwrap() = Some(release2_rx);
+    race_state.block_next_read.store(true, Ordering::SeqCst);
+
+    let mgr_bg2 = Arc::clone(&mgr);
+    let rs4 = Arc::clone(&race_state);
+    let handle2 = std::thread::spawn(move || {
+        mgr_bg2.update_activity_with_connector(make_activity("Disabling Show"), move || {
+            Ok(Box::new(RaceTransport { state: rs4 }))
+        })
+    });
+
+    entered2_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let disabled = mgr.apply_settings(DiscordRpcSettings {
+        enabled: false,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    });
+    assert!(!disabled.enabled);
+    assert!(!disabled.connected);
+
+    let _ = release2_tx.send(());
+    let bg2_res = handle2.join().unwrap();
+    assert!(!bg2_res.enabled);
+    assert!(!bg2_res.connected);
+    assert!(bg2_res.current_activity.is_none());
+}

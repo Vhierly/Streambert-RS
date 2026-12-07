@@ -82,7 +82,6 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
-      checks: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,11 +96,11 @@ jobs:
       - name: Audit production npm dependencies
         run: npm --prefix apps/desktop audit --omit=dev --audit-level=high
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Audit Rust dependencies (Cargo.lock)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
-          # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
-          # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
-          ignore: RUSTSEC-2026-0293
+        # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
+        # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
+        # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
+        run: cargo-audit audit --ignore RUSTSEC-2026-0293

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use reqwest::header::{RANGE, REFERER};
+use reqwest::header::{CONTENT_RANGE, RANGE, REFERER};
 use reqwest::StatusCode;
 use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use tokio::fs::{self, OpenOptions};
@@ -12,13 +12,16 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::error::{DownloadError, Result};
-use crate::http_dl::{part_path_for, ControlSignal};
+use crate::http_dl::{parse_content_range, part_path_for, ControlSignal};
 use crate::quota::{calculate_dir_usage_async, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
 
 const MAX_HLS_ATTEMPTS: usize = 3;
 const QUOTA_RECHECK_BYTES: u64 = 512 * 1024;
+const MAX_HLS_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HLS_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_HLS_FULL_FALLBACK_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Byte range (`offset..offset + length`) within an HLS resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,41 +357,84 @@ pub async fn download_hls_job_with_policy(
             return finish_signal(sig, file, &part_path, store, &mut job, written).await;
         }
 
-        // Write #EXT-X-MAP init segment when entering a new map or after a discontinuity with a map.
+        let remaining_quota = if let Some(limit) = quota_bytes {
+            let current_used = if bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
+                calculate_dir_usage_async(download_dir.to_path_buf()).await
+            } else {
+                baseline_other_bytes.saturating_add(written)
+            };
+            Some(limit.saturating_sub(current_used))
+        } else {
+            None
+        };
+
+        // Fetch optional #EXT-X-MAP init segment and media segment first so an interrupted
+        // or failed segment fetch never leaves a duplicate init block stranded in .part.
         let need_init_map = match (&seg.init_map, &written_map) {
             (Some(curr), Some(prev)) => curr != prev || seg.discontinuity_before,
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if need_init_map {
+        let pending_init_bytes = if need_init_map {
             if let Some(init_map) = &seg.init_map {
-                let init_bytes = match fetch_bytes_with_retry(
+                match fetch_bytes_with_retry(
                     http,
                     &init_map.url,
                     referer.as_deref(),
                     init_map.byte_range,
+                    remaining_quota,
                     &mut signal_rx,
                     url_policy,
                 )
-                .await?
+                .await
                 {
-                    FetchOutcome::Data(b) => b,
-                    FetchOutcome::Signal(sig) => {
+                    Ok(FetchOutcome::Data(b)) => Some(b),
+                    Ok(FetchOutcome::Signal(sig)) => {
                         return finish_signal(sig, file, &part_path, store, &mut job, written)
                             .await;
                     }
-                };
+                    Err(err) => {
+                        if matches!(err, DownloadError::QuotaExceeded { .. }) {
+                            file.flush().await?;
+                            drop(file);
+                            if written == 0 {
+                                let _ = fs::remove_file(&part_path).await;
+                            }
+                            job.bytes_downloaded = written;
+                            job.speed_bps = 0;
+                            job.updated_at = Utc::now().timestamp();
+                            let _ = store.update_job_async(job.clone()).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-                if let Err(err) = check_hls_quota(
-                    download_dir,
-                    baseline_other_bytes,
-                    written,
-                    init_bytes.len() as u64,
-                    quota_bytes,
-                    &mut bytes_since_quota_check,
-                )
-                .await
-                {
+        let init_len = pending_init_bytes.as_ref().map_or(0u64, |b| b.len() as u64);
+        let seg_remaining_quota = remaining_quota.map(|avail| avail.saturating_sub(init_len));
+
+        let bytes = match fetch_bytes_with_retry(
+            http,
+            &seg.url,
+            referer.as_deref(),
+            seg.byte_range,
+            seg_remaining_quota,
+            &mut signal_rx,
+            url_policy,
+        )
+        .await
+        {
+            Ok(FetchOutcome::Data(b)) => b,
+            Ok(FetchOutcome::Signal(sig)) => {
+                return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+            }
+            Err(err) => {
+                if matches!(err, DownloadError::QuotaExceeded { .. }) {
                     file.flush().await?;
                     drop(file);
                     if written == 0 {
@@ -398,41 +444,17 @@ pub async fn download_hls_job_with_policy(
                     job.speed_bps = 0;
                     job.updated_at = Utc::now().timestamp();
                     let _ = store.update_job_async(job.clone()).await;
-                    return Err(err);
                 }
-
-                file.write_all(&init_bytes).await?;
-                let len = init_bytes.len() as u64;
-                written = written.saturating_add(len);
-                bytes_since_quota_check = bytes_since_quota_check.saturating_add(len);
-                speed_window_bytes = speed_window_bytes.saturating_add(len);
-                written_map = Some(init_map.clone());
-            }
-        } else if seg.init_map.is_none() {
-            written_map = None;
-        }
-
-        let bytes = match fetch_bytes_with_retry(
-            http,
-            &seg.url,
-            referer.as_deref(),
-            seg.byte_range,
-            &mut signal_rx,
-            url_policy,
-        )
-        .await?
-        {
-            FetchOutcome::Data(b) => b,
-            FetchOutcome::Signal(sig) => {
-                return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                return Err(err);
             }
         };
 
+        let combined_len = init_len.saturating_add(bytes.len() as u64);
         if let Err(err) = check_hls_quota(
             download_dir,
             baseline_other_bytes,
             written,
-            bytes.len() as u64,
+            combined_len,
             quota_bytes,
             &mut bytes_since_quota_check,
         )
@@ -450,11 +472,25 @@ pub async fn download_hls_job_with_policy(
             return Err(err);
         }
 
-        file.write_all(&bytes).await?;
-        let seg_len = bytes.len() as u64;
-        written = written.saturating_add(seg_len);
-        bytes_since_quota_check = bytes_since_quota_check.saturating_add(seg_len);
-        speed_window_bytes = speed_window_bytes.saturating_add(seg_len);
+        let prev_written = written;
+        if let Some(init_bytes) = pending_init_bytes.as_deref() {
+            file.write_all(init_bytes).await?;
+        }
+        if let Err(err) = file.write_all(&bytes).await {
+            if pending_init_bytes.is_some() {
+                let _ = file.set_len(prev_written).await;
+            }
+            return Err(err.into());
+        }
+        if need_init_map {
+            written_map = seg.init_map.clone();
+        } else if seg.init_map.is_none() {
+            written_map = None;
+        }
+
+        written = written.saturating_add(combined_len);
+        bytes_since_quota_check = bytes_since_quota_check.saturating_add(combined_len);
+        speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
 
         let elapsed = speed_window_start.elapsed().as_secs_f64();
         if elapsed >= 0.05 {
@@ -606,7 +642,7 @@ async fn fetch_text_with_retry(
     url_policy: UrlPolicy,
 ) -> Result<FetchOutcome<(Url, String)>> {
     validate_http_url(url.as_str(), false, url_policy)?;
-    for attempt in 0..MAX_HLS_ATTEMPTS {
+    'attempts: for attempt in 0..MAX_HLS_ATTEMPTS {
         if let Some(sig) = check_signal_nonblocking(signal_rx) {
             return Ok(FetchOutcome::Signal(sig));
         }
@@ -626,7 +662,7 @@ async fn fetch_text_with_retry(
             res = req.send() => res,
         };
 
-        let resp = match resp_res {
+        let mut resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
@@ -652,29 +688,73 @@ async fn fetch_text_with_retry(
             return Err(DownloadError::Http(format!("HTTP {status} for {url}")));
         }
 
-        let final_url = resp.url().clone();
-        let text_res = tokio::select! {
-            _ = signal_rx.changed() => {
-                if let Some(sig) = check_signal_nonblocking(signal_rx) {
-                    return Ok(FetchOutcome::Signal(sig));
-                }
-                continue;
+        let expected_len = resp.content_length();
+        if let Some(cl) = expected_len {
+            if cl > MAX_HLS_PLAYLIST_BYTES as u64 {
+                return Err(DownloadError::Http(format!(
+                    "HLS playlist exceeds maximum size ({cl} bytes > {MAX_HLS_PLAYLIST_BYTES}) for {url}"
+                )));
             }
-            res = resp.text() => res,
-        };
+        }
 
-        match text_res {
-            Ok(text) => return Ok(FetchOutcome::Data((final_url, text))),
-            Err(e) => {
-                if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+        let final_url = resp.url().clone();
+        let capacity = expected_len
+            .and_then(|cl| usize::try_from(cl).ok())
+            .unwrap_or(0)
+            .min(MAX_HLS_PLAYLIST_BYTES);
+        let mut buf = Vec::with_capacity(capacity);
+
+        loop {
+            let chunk_res = tokio::select! {
+                _ = signal_rx.changed() => {
+                    if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                        return Ok(FetchOutcome::Signal(sig));
+                    }
+                    continue;
+                }
+                res = resp.chunk() => res,
+            };
+
+            match chunk_res {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_HLS_PLAYLIST_BYTES {
+                        return Err(DownloadError::Http(format!(
+                            "HLS playlist exceeds maximum size ({MAX_HLS_PLAYLIST_BYTES} bytes) for {url}"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                        if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
+                            return Ok(FetchOutcome::Signal(sig));
+                        }
+                        continue 'attempts;
+                    }
+                    return Err(DownloadError::from_reqwest(&e));
+                }
+            }
+        }
+
+        if let Some(expected) = expected_len {
+            if (buf.len() as u64) != expected {
+                if attempt + 1 < MAX_HLS_ATTEMPTS {
                     if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                         return Ok(FetchOutcome::Signal(sig));
                     }
                     continue;
                 }
-                return Err(DownloadError::from_reqwest(&e));
+                return Err(DownloadError::Http(format!(
+                    "HLS playlist truncated: received {} of {expected} bytes for {url}",
+                    buf.len()
+                )));
             }
         }
+
+        let text = String::from_utf8(buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+        return Ok(FetchOutcome::Data((final_url, text)));
     }
 
     Err(DownloadError::Http(format!(
@@ -687,11 +767,31 @@ async fn fetch_bytes_with_retry(
     url: &Url,
     referer: Option<&str>,
     byte_range: Option<HlsByteRange>,
+    remaining_quota: Option<u64>,
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
 ) -> Result<FetchOutcome<Vec<u8>>> {
     validate_http_url(url.as_str(), false, url_policy)?;
-    for attempt in 0..MAX_HLS_ATTEMPTS {
+    if let Some(br) = byte_range {
+        if br.length == 0 {
+            return Ok(FetchOutcome::Data(Vec::new()));
+        }
+        if br.length > MAX_HLS_SEGMENT_BYTES as u64 || br.offset.checked_add(br.length).is_none() {
+            return Err(DownloadError::Http(format!(
+                "HLS byte-range {br:?} exceeds maximum segment limit for {url}"
+            )));
+        }
+        if let Some(avail) = remaining_quota {
+            if br.length > avail {
+                return Err(DownloadError::QuotaExceeded {
+                    required_bytes: br.length,
+                    available_bytes: avail,
+                });
+            }
+        }
+    }
+
+    'attempts: for attempt in 0..MAX_HLS_ATTEMPTS {
         if let Some(sig) = check_signal_nonblocking(signal_rx) {
             return Ok(FetchOutcome::Signal(sig));
         }
@@ -701,10 +801,7 @@ async fn fetch_bytes_with_retry(
             req = req.header(REFERER, ref_url);
         }
         if let Some(br) = byte_range {
-            if br.length == 0 {
-                return Ok(FetchOutcome::Data(Vec::new()));
-            }
-            let end = br.offset.saturating_add(br.length).saturating_sub(1);
+            let end = br.offset + br.length - 1;
             req = req.header(RANGE, format!("bytes={}-{end}", br.offset));
         }
 
@@ -718,7 +815,7 @@ async fn fetch_bytes_with_retry(
             res = req.send() => res,
         };
 
-        let resp = match resp_res {
+        let mut resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
                 if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
@@ -744,41 +841,272 @@ async fn fetch_bytes_with_retry(
             return Err(DownloadError::Http(format!("HTTP {status} for {url}")));
         }
 
-        let bytes_res = tokio::select! {
-            _ = signal_rx.changed() => {
-                if let Some(sig) = check_signal_nonblocking(signal_rx) {
-                    return Ok(FetchOutcome::Signal(sig));
-                }
-                continue;
-            }
-            res = resp.bytes() => res,
-        };
+        let resp_content_length = resp.content_length();
+        let content_range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range);
 
-        match bytes_res {
-            Ok(bytes) => {
-                let mut vec = bytes.to_vec();
-                if let Some(br) = byte_range {
-                    if status == StatusCode::OK {
-                        let start = usize::try_from(br.offset).unwrap_or(usize::MAX);
-                        let len = usize::try_from(br.length).unwrap_or(usize::MAX);
-                        if start >= vec.len() || start.saturating_add(len) > vec.len() {
+        match byte_range {
+            Some(br) if status == StatusCode::PARTIAL_CONTENT => {
+                if let Some(cr) = content_range {
+                    if cr.start != Some(br.offset) {
+                        return Err(DownloadError::Http(format!(
+                            "HLS byte-range Content-Range start {:?} does not match requested offset {} for {url}",
+                            cr.start, br.offset
+                        )));
+                    }
+                    if let Some(end) = cr.end {
+                        let cr_len = end.saturating_sub(br.offset).saturating_add(1);
+                        if cr_len != br.length {
                             return Err(DownloadError::Http(format!(
-                                "HLS byte-range {br:?} out of bounds for {url}"
+                                "HLS byte-range Content-Range length {cr_len} does not match requested {} for {url}",
+                                br.length
                             )));
                         }
-                        vec = vec[start..start + len].to_vec();
                     }
                 }
-                return Ok(FetchOutcome::Data(vec));
+                if let Some(cl) = resp_content_length {
+                    if cl > br.length {
+                        return Err(DownloadError::Http(format!(
+                            "HLS byte-range 206 Content-Length {cl} exceeds requested {} bytes for {url}",
+                            br.length
+                        )));
+                    }
+                    if cl < br.length {
+                        if attempt + 1 < MAX_HLS_ATTEMPTS {
+                            if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await
+                            {
+                                return Ok(FetchOutcome::Signal(sig));
+                            }
+                            continue;
+                        }
+                        return Err(DownloadError::Http(format!(
+                            "HLS byte-range 206 truncated: expected {} bytes, got {cl} for {url}",
+                            br.length
+                        )));
+                    }
+                }
+
+                let cap = usize::try_from(br.length)
+                    .unwrap_or(0)
+                    .min(MAX_HLS_SEGMENT_BYTES);
+                let mut buf = Vec::with_capacity(cap);
+                loop {
+                    let chunk_res = tokio::select! {
+                        _ = signal_rx.changed() => {
+                            if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                                return Ok(FetchOutcome::Signal(sig));
+                            }
+                            continue;
+                        }
+                        res = resp.chunk() => res,
+                    };
+
+                    match chunk_res {
+                        Ok(Some(chunk)) => {
+                            if (buf.len() as u64).saturating_add(chunk.len() as u64) > br.length {
+                                return Err(DownloadError::Http(format!(
+                                    "HLS byte-range 206 exceeded requested {} bytes for {url}",
+                                    br.length
+                                )));
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                                if let Some(sig) =
+                                    wait_backoff_or_signal(attempt + 1, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                                continue 'attempts;
+                            }
+                            return Err(DownloadError::from_reqwest(&e));
+                        }
+                    }
+                }
+
+                if (buf.len() as u64) != br.length {
+                    if attempt + 1 < MAX_HLS_ATTEMPTS {
+                        if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
+                            return Ok(FetchOutcome::Signal(sig));
+                        }
+                        continue;
+                    }
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range 206 truncated: expected {} bytes, got {} for {url}",
+                        br.length,
+                        buf.len()
+                    )));
+                }
+                return Ok(FetchOutcome::Data(buf));
             }
-            Err(e) => {
-                if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
-                    if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
-                        return Ok(FetchOutcome::Signal(sig));
-                    }
-                    continue;
+            Some(br) if status == StatusCode::OK => {
+                let range_end = br.offset + br.length;
+                if range_end > MAX_HLS_FULL_FALLBACK_BYTES {
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range {br:?} exceeds bounded 200 OK fallback limit ({MAX_HLS_FULL_FALLBACK_BYTES} bytes) for {url}"
+                    )));
                 }
-                return Err(DownloadError::from_reqwest(&e));
+                if resp_content_length.is_some_and(|cl| cl < range_end) {
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range {br:?} out of bounds for {url}"
+                    )));
+                }
+
+                let cap = usize::try_from(br.length)
+                    .unwrap_or(0)
+                    .min(MAX_HLS_SEGMENT_BYTES);
+                let mut buf = Vec::with_capacity(cap);
+                let mut stream_pos = 0u64;
+
+                loop {
+                    let chunk_res = tokio::select! {
+                        _ = signal_rx.changed() => {
+                            if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                                return Ok(FetchOutcome::Signal(sig));
+                            }
+                            continue;
+                        }
+                        res = resp.chunk() => res,
+                    };
+
+                    match chunk_res {
+                        Ok(Some(chunk)) => {
+                            let chunk_end = stream_pos.saturating_add(chunk.len() as u64);
+                            let overlap_start = br.offset.max(stream_pos);
+                            let overlap_end = range_end.min(chunk_end);
+                            if overlap_start < overlap_end {
+                                let s = (overlap_start - stream_pos) as usize;
+                                let e = (overlap_end - stream_pos) as usize;
+                                buf.extend_from_slice(&chunk[s..e]);
+                            }
+                            stream_pos = chunk_end;
+                            if stream_pos >= range_end {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                                if let Some(sig) =
+                                    wait_backoff_or_signal(attempt + 1, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                                continue 'attempts;
+                            }
+                            return Err(DownloadError::from_reqwest(&e));
+                        }
+                    }
+                }
+
+                if (buf.len() as u64) != br.length {
+                    if resp_content_length.is_some_and(|cl| cl >= range_end)
+                        && attempt + 1 < MAX_HLS_ATTEMPTS
+                    {
+                        if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
+                            return Ok(FetchOutcome::Signal(sig));
+                        }
+                        continue;
+                    }
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range {br:?} out of bounds for {url}"
+                    )));
+                }
+                return Ok(FetchOutcome::Data(buf));
+            }
+            Some(_) => {
+                return Err(DownloadError::Http(format!(
+                    "unexpected HTTP {status} for byte-range {url}"
+                )));
+            }
+            None => {
+                if let Some(cl) = resp_content_length {
+                    if cl > MAX_HLS_SEGMENT_BYTES as u64 {
+                        return Err(DownloadError::Http(format!(
+                            "HLS segment exceeds maximum size ({cl} bytes > {MAX_HLS_SEGMENT_BYTES}) for {url}"
+                        )));
+                    }
+                    if let Some(avail) = remaining_quota {
+                        if cl > avail {
+                            return Err(DownloadError::QuotaExceeded {
+                                required_bytes: cl,
+                                available_bytes: avail,
+                            });
+                        }
+                    }
+                }
+
+                let cap = resp_content_length
+                    .and_then(|cl| usize::try_from(cl).ok())
+                    .unwrap_or(0)
+                    .min(MAX_HLS_SEGMENT_BYTES);
+                let mut buf = Vec::with_capacity(cap);
+
+                loop {
+                    let chunk_res = tokio::select! {
+                        _ = signal_rx.changed() => {
+                            if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                                return Ok(FetchOutcome::Signal(sig));
+                            }
+                            continue;
+                        }
+                        res = resp.chunk() => res,
+                    };
+
+                    match chunk_res {
+                        Ok(Some(chunk)) => {
+                            let next_len = buf.len().saturating_add(chunk.len());
+                            if next_len > MAX_HLS_SEGMENT_BYTES {
+                                return Err(DownloadError::Http(format!(
+                                    "HLS segment exceeds maximum size ({MAX_HLS_SEGMENT_BYTES} bytes) for {url}"
+                                )));
+                            }
+                            if let Some(avail) = remaining_quota {
+                                if (next_len as u64) > avail {
+                                    return Err(DownloadError::QuotaExceeded {
+                                        required_bytes: next_len as u64,
+                                        available_bytes: avail,
+                                    });
+                                }
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                                if let Some(sig) =
+                                    wait_backoff_or_signal(attempt + 1, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                                continue 'attempts;
+                            }
+                            return Err(DownloadError::from_reqwest(&e));
+                        }
+                    }
+                }
+
+                if let Some(expected) = resp_content_length {
+                    if (buf.len() as u64) != expected {
+                        if attempt + 1 < MAX_HLS_ATTEMPTS {
+                            if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await
+                            {
+                                return Ok(FetchOutcome::Signal(sig));
+                            }
+                            continue;
+                        }
+                        return Err(DownloadError::Http(format!(
+                            "HLS segment truncated: received {} of {expected} bytes for {url}",
+                            buf.len()
+                        )));
+                    }
+                }
+                return Ok(FetchOutcome::Data(buf));
             }
         }
     }

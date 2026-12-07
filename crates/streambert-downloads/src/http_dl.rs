@@ -34,10 +34,10 @@ pub fn part_path_for(output_path: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedContentRange {
-    start: Option<u64>,
-    end: Option<u64>,
-    total: Option<u64>,
+pub(crate) struct ParsedContentRange {
+    pub(crate) start: Option<u64>,
+    pub(crate) end: Option<u64>,
+    pub(crate) total: Option<u64>,
 }
 
 /// Executes or resumes a single HTTP Range-capable download job.
@@ -272,11 +272,7 @@ pub async fn download_http_job_with_policy(
         });
 
         let disk_used_at_start = calculate_dir_usage_async(download_dir.to_path_buf()).await;
-        let baseline_other_bytes = if append_mode {
-            disk_used_at_start.saturating_sub(existing_len)
-        } else {
-            disk_used_at_start
-        };
+        let baseline_other_bytes = disk_used_at_start.saturating_sub(existing_len);
 
         if let Some(total) = total_bytes {
             let needed_total = baseline_other_bytes.saturating_add(total);
@@ -291,7 +287,8 @@ pub async fn download_http_job_with_policy(
                     let _ = store.update_job_async(job.clone()).await;
                     return Err(DownloadError::QuotaExceeded {
                         required_bytes: total.saturating_sub(written),
-                        available_bytes: limit.saturating_sub(disk_used_at_start),
+                        available_bytes: limit
+                            .saturating_sub(baseline_other_bytes.saturating_add(written)),
                     });
                 }
             }
@@ -312,11 +309,16 @@ pub async fn download_http_job_with_policy(
                 .await?
         };
 
-        if let Some(etag) = resp_etag {
-            job.etag = Some(etag);
-        }
-        if let Some(lm) = resp_last_modified {
-            job.last_modified = Some(lm);
+        if append_mode {
+            if let Some(etag) = resp_etag {
+                job.etag = Some(etag);
+            }
+            if let Some(lm) = resp_last_modified {
+                job.last_modified = Some(lm);
+            }
+        } else {
+            job.etag = resp_etag;
+            job.last_modified = resp_last_modified;
         }
         job.bytes_downloaded = written;
         job.total_bytes = total_bytes;
@@ -576,7 +578,7 @@ fn header_str(
         .map(ToOwned::to_owned)
 }
 
-fn parse_content_range(header_value: &str) -> Option<ParsedContentRange> {
+pub(crate) fn parse_content_range(header_value: &str) -> Option<ParsedContentRange> {
     let trimmed = header_value.trim();
     let rest = trimmed
         .strip_prefix("bytes ")

@@ -251,3 +251,59 @@ fn test_filter_search_results_tabs() {
     assert!(!is_anime_content(&[16], Some("en"), &["US".to_string()]));
     assert!(!is_anime_content(&[28], Some("ja"), &["JP".to_string()]));
 }
+
+#[test]
+fn test_release_date_desc_clamps_year_and_decade_presets_to_today() {
+    // Current year preset + ReleaseDateDesc must cap at today instead of YYYY-12-31.
+    let current_year = ExploreFilters {
+        mode: DiscoverMode::Movie,
+        year_preset: "2026".into(),
+        sort_by: DiscoverSort::ReleaseDateDesc,
+        ..Default::default()
+    };
+    let cy_q = build_discover_path(&current_year, 1, "US", "2026-06-15");
+    assert!(cy_q.path.contains("primary_release_date.gte=2026-01-01"));
+    assert!(cy_q.path.contains("primary_release_date.lte=2026-06-15"));
+    assert!(!cy_q.path.contains("primary_release_date.lte=2026-12-31"));
+
+    // Ongoing decade preset (2020s) + ReleaseDateDesc must cap at today instead of 2029-12-31.
+    let decade_tv = ExploreFilters {
+        mode: DiscoverMode::Tv,
+        year_preset: "2020s".into(),
+        sort_by: DiscoverSort::ReleaseDateDesc,
+        ..Default::default()
+    };
+    let dt_q = build_discover_path(&decade_tv, 1, "US", "2026-12-06");
+    assert!(dt_q.path.contains("first_air_date.gte=2020-01-01"));
+    assert!(dt_q.path.contains("first_air_date.lte=2026-12-06"));
+    assert!(!dt_q.path.contains("first_air_date.lte=2029-12-31"));
+
+    // Past decade/classic presets remain clamped at their upper end when < today.
+    let past_decade = ExploreFilters {
+        mode: DiscoverMode::Movie,
+        year_preset: "2010s".into(),
+        sort_by: DiscoverSort::ReleaseDateDesc,
+        ..Default::default()
+    };
+    let pd_q = build_discover_path(&past_decade, 1, "US", "2026-12-06");
+    assert!(pd_q.path.contains("primary_release_date.lte=2019-12-31"));
+
+    let classic = ExploreFilters {
+        mode: DiscoverMode::Movie,
+        year_preset: "classic".into(),
+        sort_by: DiscoverSort::ReleaseDateDesc,
+        ..Default::default()
+    };
+    let cl_q = build_discover_path(&classic, 1, "US", "2026-12-06");
+    assert!(cl_q.path.contains("primary_release_date.lte=1989-12-31"));
+
+    // Other sorts preserve the full preset upper bound.
+    let popularity = ExploreFilters {
+        mode: DiscoverMode::Movie,
+        year_preset: "2020s".into(),
+        sort_by: DiscoverSort::PopularityDesc,
+        ..Default::default()
+    };
+    let pop_q = build_discover_path(&popularity, 1, "US", "2026-12-06");
+    assert!(pop_q.path.contains("primary_release_date.lte=2029-12-31"));
+}

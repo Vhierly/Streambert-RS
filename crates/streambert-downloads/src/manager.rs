@@ -14,7 +14,10 @@ use uuid::Uuid;
 use crate::error::{DownloadError, Result};
 use crate::hls::download_hls_job_with_policy;
 use crate::http_dl::{download_http_job_with_policy, part_path_for, ControlSignal};
-use crate::magnet_dl::{download_magnet_job, magnet_work_dir};
+use crate::magnet_dl::{
+    download_magnet_job_with_aligner, magnet_work_dir, resolve_unique_aligned_output_with_reserved,
+    OutputPathAligner,
+};
 use crate::quota::{calculate_dir_usage, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
@@ -47,11 +50,13 @@ struct ActiveWorker {
 
 struct CoordinatorState {
     active: HashMap<String, ActiveWorker>,
+    cleaning_paths: HashMap<String, usize>,
     next_generation: u64,
     shutting_down: bool,
 }
 
 /// Coordinates persistent offline downloads with bounded concurrency (`1x`–`4x`).
+/// Lock ordering invariant: always acquire `enqueue_lock` before `coordinator`, never the reverse.
 pub struct DownloadManager {
     store: Arc<DownloadStore>,
     http: RwLock<reqwest::Client>,
@@ -88,6 +93,7 @@ impl DownloadManager {
             p2p_session: Arc::new(OnceCell::new()),
             coordinator: Mutex::new(CoordinatorState {
                 active: HashMap::new(),
+                cleaning_paths: HashMap::new(),
                 next_generation: 1,
                 shutting_down: false,
             }),
@@ -194,6 +200,12 @@ impl DownloadManager {
             .iter()
             .map(|j| j.output_path.clone())
             .collect();
+        {
+            let coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+            collect_reserved_paths(&coord, None, &mut reserved);
+        }
         let mut active_keys: HashSet<(String, Option<usize>)> = existing_jobs
             .iter()
             .filter(|j| {
@@ -401,7 +413,7 @@ impl DownloadManager {
 
     /// Cancels a non-completed download job and deletes any partial `.part` or P2P staging files.
     pub fn cancel(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>)> = None;
+        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>, String)> = None;
 
         {
             let mut coord = self.coordinator.lock().map_err(|_| {
@@ -434,11 +446,17 @@ impl DownloadManager {
                 } else {
                     None
                 };
-                need_sync_cleanup = Some((PathBuf::from(&job.output_path), p2p_dir));
+                let out_path = PathBuf::from(&job.output_path);
+                let cleaning_key = mark_cleaning(&mut coord, &out_path);
+                need_sync_cleanup = Some((out_path, p2p_dir, cleaning_key));
             }
         }
 
-        if let Some((output_path, p2p_dir)) = need_sync_cleanup {
+        if let Some((output_path, p2p_dir, cleaning_key)) = need_sync_cleanup {
+            let _cleaning_guard = CleaningPathGuard {
+                coordinator: &self.coordinator,
+                key: cleaning_key,
+            };
             cleanup_partial_files(&output_path, p2p_dir.as_deref());
         }
 
@@ -450,7 +468,7 @@ impl DownloadManager {
 
     /// Removes a download job from SQLite and optionally deletes downloaded files.
     pub fn remove(self: &Arc<Self>, id: &str, delete_file: bool) -> Result<()> {
-        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>)> = None;
+        let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>, String)> = None;
 
         {
             let mut coord = self.coordinator.lock().map_err(|_| {
@@ -476,11 +494,17 @@ impl DownloadManager {
                 } else {
                     None
                 };
-                need_sync_cleanup = Some((PathBuf::from(&job.output_path), p2p_dir));
+                let out_path = PathBuf::from(&job.output_path);
+                let cleaning_key = mark_cleaning(&mut coord, &out_path);
+                need_sync_cleanup = Some((out_path, p2p_dir, cleaning_key));
             }
         }
 
-        if let Some((output_path, p2p_dir)) = need_sync_cleanup {
+        if let Some((output_path, p2p_dir, cleaning_key)) = need_sync_cleanup {
+            let _cleaning_guard = CleaningPathGuard {
+                coordinator: &self.coordinator,
+                key: cleaning_key,
+            };
             cleanup_partial_files(&output_path, p2p_dir.as_deref());
             if delete_file && output_path.exists() {
                 let _ = std::fs::remove_file(&output_path);
@@ -489,6 +513,54 @@ impl DownloadManager {
 
         self.schedule_next()?;
         Ok(())
+    }
+
+    /// Synchronizes extension alignment for a queued/active/paused job without colliding with active paths.
+    pub fn align_job_output_path(&self, job_id: &str, actual_rel: &Path) -> Result<PathBuf> {
+        self.align_active_job_output_path(job_id, None, actual_rel)
+    }
+
+    fn align_active_job_output_path(
+        &self,
+        job_id: &str,
+        expected_generation: Option<u64>,
+        actual_rel: &Path,
+    ) -> Result<PathBuf> {
+        let _enqueue_guard = self
+            .enqueue_lock
+            .lock()
+            .map_err(|_| DownloadError::InvalidInput("enqueue mutex poisoned".to_owned()))?;
+        let mut coord = self
+            .coordinator
+            .lock()
+            .map_err(|_| DownloadError::InvalidInput("coordinator mutex poisoned".to_owned()))?;
+
+        let mut job = self
+            .store
+            .get_job(job_id)?
+            .ok_or_else(|| DownloadError::JobNotFound(job_id.to_owned()))?;
+
+        let mut extra_reserved = HashSet::new();
+        collect_reserved_paths(&coord, Some(job_id), &mut extra_reserved);
+
+        let aligned = resolve_unique_aligned_output_with_reserved(
+            &PathBuf::from(&job.output_path),
+            actual_rel,
+            &self.store,
+            job_id,
+            &extra_reserved,
+        )?;
+        job.output_path = aligned.to_string_lossy().into_owned();
+        job.updated_at = Utc::now().timestamp();
+        self.store.update_job(&job)?;
+
+        if let Some(worker) = coord.active.get_mut(job_id) {
+            if expected_generation.is_none_or(|g| worker.generation == g) {
+                worker.output_path = aligned.clone();
+            }
+        }
+
+        Ok(aligned)
     }
 
     /// Removes all completed and cancelled jobs from the queue history.
@@ -616,7 +688,16 @@ impl DownloadManager {
                         .await
                     }
                     DownloadKind::Magnet => {
-                        download_magnet_job(
+                        let align_mgr = Arc::clone(&manager);
+                        let align_id = job.id.clone();
+                        let aligner: OutputPathAligner = Arc::new(move |rel| {
+                            align_mgr.align_active_job_output_path(
+                                &align_id,
+                                Some(generation),
+                                &rel,
+                            )
+                        });
+                        download_magnet_job_with_aligner(
                             &p2p_session,
                             &data_dir_for_job,
                             &store,
@@ -624,6 +705,7 @@ impl DownloadManager {
                             &dir_for_job,
                             quota_bytes,
                             rx,
+                            Some(aligner),
                         )
                         .await
                     }
@@ -767,7 +849,7 @@ impl DownloadManager {
         generation: u64,
         outcome: Option<Result<DownloadStatus>>,
     ) {
-        let mut cleanup_target: Option<(PathBuf, Option<PathBuf>, bool)> = None;
+        let mut cleanup_target: Option<(PathBuf, Option<PathBuf>, bool, String)> = None;
         let mut should_reschedule = false;
 
         if let Ok(mut coord) = self.coordinator.lock() {
@@ -833,15 +915,27 @@ impl DownloadManager {
                     let _ = self
                         .store
                         .update_job_status(job_id, DownloadStatus::Cancelled, None);
-                    cleanup_target = Some((worker.output_path, worker.p2p_dir, false));
+                    let cleaning_key = mark_cleaning(&mut coord, &worker.output_path);
+                    cleanup_target =
+                        Some((worker.output_path, worker.p2p_dir, false, cleaning_key));
                 }
                 WorkerIntent::Remove { delete_file } => {
-                    cleanup_target = Some((worker.output_path, worker.p2p_dir, delete_file));
+                    let cleaning_key = mark_cleaning(&mut coord, &worker.output_path);
+                    cleanup_target = Some((
+                        worker.output_path,
+                        worker.p2p_dir,
+                        delete_file,
+                        cleaning_key,
+                    ));
                 }
             }
         }
 
-        if let Some((output_path, p2p_dir, delete_output)) = cleanup_target {
+        if let Some((output_path, p2p_dir, delete_output, cleaning_key)) = cleanup_target {
+            let _cleaning_guard = CleaningPathGuard {
+                coordinator: &self.coordinator,
+                key: cleaning_key,
+            };
             cleanup_partial_files(&output_path, p2p_dir.as_deref());
             if delete_output && output_path.exists() {
                 let _ = std::fs::remove_file(&output_path);
@@ -850,6 +944,51 @@ impl DownloadManager {
 
         if should_reschedule {
             let _ = self.schedule_next();
+        }
+    }
+}
+
+fn collect_reserved_paths(
+    coord: &CoordinatorState,
+    exclude_job_id: Option<&str>,
+    out: &mut HashSet<String>,
+) {
+    for (id, worker) in &coord.active {
+        if exclude_job_id == Some(id.as_str()) {
+            continue;
+        }
+        out.insert(worker.output_path.to_string_lossy().into_owned());
+    }
+    for path in coord.cleaning_paths.keys() {
+        out.insert(path.clone());
+    }
+}
+
+fn mark_cleaning(coord: &mut CoordinatorState, path: &Path) -> String {
+    let key = path.to_string_lossy().into_owned();
+    *coord.cleaning_paths.entry(key.clone()).or_insert(0) += 1;
+    key
+}
+
+fn unmark_cleaning(coord: &mut CoordinatorState, key: &str) {
+    if let Some(count) = coord.cleaning_paths.get_mut(key) {
+        if *count <= 1 {
+            coord.cleaning_paths.remove(key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+struct CleaningPathGuard<'a> {
+    coordinator: &'a Mutex<CoordinatorState>,
+    key: String,
+}
+
+impl Drop for CleaningPathGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut coord) = self.coordinator.lock() {
+            unmark_cleaning(&mut coord, &self.key);
         }
     }
 }

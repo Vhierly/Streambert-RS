@@ -21,16 +21,19 @@ jobs:
         include:
           - platform: windows-latest
             os_slug: windows-x64
+            bundles: nsis,msi
             artifact_name: Streambert-RS-Windows-x64-Installers
             bundle_glob: |
               target/release/bundle/nsis/*.exe
               target/release/bundle/msi/*.msi
           - platform: macos-latest
             os_slug: macos-arm64
+            bundles: dmg
             artifact_name: Streambert-RS-macOS-arm64-Installers
             bundle_glob: target/release/bundle/dmg/*.dmg
           - platform: ubuntu-22.04
             os_slug: linux-x64
+            bundles: appimage,deb
             artifact_name: Streambert-RS-Linux-x64-Installers
             bundle_glob: |
               target/release/bundle/appimage/*.AppImage
@@ -69,30 +72,38 @@ jobs:
         working-directory: apps/desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npm run tauri build
+        run: npm run tauri -- build --bundles ${{ matrix.bundles }}
 
       - name: Verify built installer artifacts
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          files=(
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/msi/*.msi
-            target/release/bundle/dmg/*.dmg
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/deb/*.deb
-          )
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No installer bundles were produced for ${{ matrix.os_slug }}" >&2
-            exit 1
-          fi
-          for f in "${files[@]}"; do
-            if [ ! -s "$f" ]; then
-              echo "Installer bundle is empty: $f" >&2
+          checked=0
+          while IFS= read -r pattern; do
+            pattern="${pattern%$'\r'}"
+            [ -z "$pattern" ] && continue
+            checked=$((checked + 1))
+            # shellcheck disable=SC2206
+            matches=( $pattern )
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "Missing expected installer bundle matching '$pattern' for ${{ matrix.os_slug }}" >&2
               exit 1
             fi
-            ls -lh "$f"
-          done
+            for f in "${matches[@]}"; do
+              if [ ! -s "$f" ]; then
+                echo "Installer bundle is empty: $f" >&2
+                exit 1
+              fi
+              ls -lh "$f"
+            done
+          done <<'EOF'
+          ${{ matrix.bundle_glob }}
+          EOF
+          if [ "$checked" -eq 0 ]; then
+            echo "No bundle patterns configured for ${{ matrix.os_slug }}" >&2
+            exit 1
+          fi
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4

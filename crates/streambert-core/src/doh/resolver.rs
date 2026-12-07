@@ -17,8 +17,8 @@ use crate::url_guard::{
     UrlPolicy,
 };
 
-/// Default endpoint used to verify connectivity through the configured HTTP client.
-pub const DEFAULT_PROBE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
+/// Default endpoint used to verify connectivity through the configured HTTP client and DoH resolver.
+pub const DEFAULT_PROBE_URL: &str = "https://one.one.one.one/cdn-cgi/trace";
 
 const MIN_CACHE_TTL_SECS: u64 = 30;
 const MAX_CACHE_TTL_SECS: u64 = 300;
