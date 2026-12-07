@@ -259,6 +259,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
     // Seed SQLite cache with a mismatched title under the tmdb_42 key.
     let wrong_media = AniListMedia {
         id: 999,
+        id_mal: None,
         title: AniListTitle {
             romaji: Some("Totally Wrong Anime".to_owned()),
             english: Some("Wrong Show".to_owned()),
@@ -274,7 +275,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
     };
     storage
         .set_cache(
-            "anilist:ANIME:tmdb_42",
+            "anilist_v2:ANIME:tmdb_42",
             &serde_json::to_string(&wrong_media).unwrap(),
             now + ANILIST_CACHE_TTL_SECS,
         )
@@ -285,6 +286,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
         "data": {
             "Media": {
                 "id": 16498,
+                "idMal": 16498,
                 "title": {
                     "romaji": "Shingeki no Kyojin",
                     "english": "Attack on Titan",
@@ -299,6 +301,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
                             "relationType": "SEQUEL",
                             "node": {
                                 "id": 20958,
+                                "idMal": 25777,
                                 "type": "ANIME",
                                 "format": "TV",
                                 "title": {
@@ -413,6 +416,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
 
     assert_eq!(seasons[0].season_num, 1);
     assert_eq!(seasons[0].id, 16498);
+    assert_eq!(seasons[0].mal_id, Some(16498));
     assert_eq!(seasons[0].title, "Attack on Titan");
     assert_eq!(seasons[0].episodes, Some(25));
     assert_eq!(seasons[0].year, 2013);
@@ -420,12 +424,14 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
 
     assert_eq!(seasons[1].season_num, 2);
     assert_eq!(seasons[1].id, 20958);
+    assert_eq!(seasons[1].mal_id, Some(25777));
     assert_eq!(seasons[1].title, "Attack on Titan Season 2");
     assert_eq!(seasons[1].year, 2017);
     assert_eq!(seasons[1].month, 4);
 
     assert_eq!(seasons[2].season_num, 3);
     assert_eq!(seasons[2].id, 99147);
+    assert_eq!(seasons[2].mal_id, None);
     assert_eq!(seasons[2].title, "Shingeki no Kyojin Season 3");
     assert_eq!(seasons[2].year, 2018);
     assert_eq!(seasons[2].month, 0);
@@ -450,7 +456,7 @@ async fn test_anilist_mismatch_eviction_and_sequel_seasons() {
     assert_eq!(missing, None);
     assert_eq!(
         storage
-            .get_cache("anilist:ANIME:no such anime", now)
+            .get_cache("anilist_v2:ANIME:no such anime", now)
             .unwrap(),
         None
     );
@@ -474,6 +480,7 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     // 1. Seed a valid stale entry (expires_at <= now) for "Frieren".
     let frieren_media = AniListMedia {
         id: 154587,
+        id_mal: Some(52991),
         title: AniListTitle {
             romaji: Some("Sousou no Frieren".to_owned()),
             english: Some("Frieren: Beyond Journey's End".to_owned()),
@@ -489,7 +496,7 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     };
     storage
         .set_cache(
-            "anilist:ANIME:frieren",
+            "anilist_v2:ANIME:frieren",
             &serde_json::to_string(&frieren_media).unwrap(),
             now - 60,
         )
@@ -505,7 +512,7 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     // Empty/whitespace search_title must not spuriously match cached title.
     storage
         .set_cache(
-            "anilist:ANIME:tmdb_505",
+            "anilist_v2:ANIME:tmdb_505",
             &serde_json::to_string(&frieren_media).unwrap(),
             now + 600,
         )
@@ -516,13 +523,14 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
         .expect_err("whitespace query must reject cached mismatch and hit failing network");
     assert!(matches!(empty_err, CoreError::Network(_)));
     assert_eq!(
-        storage.get_cache_entry("anilist:ANIME:tmdb_505").unwrap(),
+        storage.get_cache_entry("anilist_v2:ANIME:tmdb_505").unwrap(),
         None
     );
 
     // 2. Seed a mismatched stale entry ("Wrong Show" with expires_at <= now) for "Frieren".
     let wrong_media = AniListMedia {
         id: 999,
+        id_mal: None,
         title: AniListTitle {
             romaji: Some("Wrong Show".to_owned()),
             english: Some("Wrong Show".to_owned()),
@@ -538,7 +546,7 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
     };
     storage
         .set_cache(
-            "anilist:ANIME:frieren",
+            "anilist_v2:ANIME:frieren",
             &serde_json::to_string(&wrong_media).unwrap(),
             now - 10,
         )
@@ -550,7 +558,7 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
         .expect_err("mismatched stale entry must be deleted and network error returned");
     assert!(matches!(err, CoreError::Network(_)));
     assert_eq!(
-        storage.get_cache_entry("anilist:ANIME:frieren").unwrap(),
+        storage.get_cache_entry("anilist_v2:ANIME:frieren").unwrap(),
         None
     );
 }

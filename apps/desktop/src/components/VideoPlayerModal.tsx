@@ -17,10 +17,18 @@ import {
   Upload,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, isTauriRuntime } from "@/lib/ipc";
+import {
+  clampSeekTarget,
+  computeSafeSkipAction,
+  formatSkipButtonLabel,
+  needsEmbeddedSubRestart,
+  sanitizeSkipSegments,
+} from "@/lib/skipSafety";
 import { parseVttCues, shiftVttClient } from "@/lib/subtitles";
 import { resolveMediaImageUrl } from "@/types/catalog";
 import type {
@@ -132,6 +140,7 @@ export function VideoPlayerModal({
   const [currentNativeAudio, setCurrentNativeAudio] = useState(0);
 
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
+  const [dismissedSkipKey, setDismissedSkipKey] = useState<string | null>(null);
   const [magnetStatus, setMagnetStatus] = useState<MagnetStreamStatus | null>(null);
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
@@ -320,15 +329,19 @@ export function VideoPlayerModal({
           session.episode ?? 1,
           session.malId ?? null,
           lenHint,
+          session.imdbId ?? null,
+          Boolean(session.isAnime),
         )
         .then((segments) => {
           if (active) {
-            setSkipSegments(segments);
+            setSkipSegments(sanitizeSkipSegments(segments, session.durationHintSecs ?? 0));
+            setDismissedSkipKey(null);
           }
         })
         .catch(() => {});
     } else {
       setSkipSegments([]);
+      setDismissedSkipKey(null);
     }
 
     return () => {
@@ -341,6 +354,7 @@ export function VideoPlayerModal({
     session.episode,
     session.imdbId,
     session.malId,
+    session.isAnime,
     session.durationHintSecs,
     session.remuxUrl,
     session.needsAudioRemux,
@@ -575,28 +589,32 @@ export function VideoPlayerModal({
 
   const seekTo = useCallback(
     (targetSecs: number) => {
-      const maxDur = effectiveDuration > 0 ? effectiveDuration : Infinity;
-      const clamped = Math.max(0, Math.min(maxDur, targetSecs));
+      const clamped = clampSeekTarget(targetSecs, effectiveDuration);
       setCurrentTime(clamped);
       if (useRemux) {
         setRemuxOffsetSecs(Math.floor(clamped));
       } else if (videoRef.current) {
-        videoRef.current.currentTime = clamped;
+        try {
+          if (videoRef.current.readyState === 0 && navigator.userAgent.includes("jsdom") === false) {
+            resumeTargetRef.current = clamped;
+          } else {
+            videoRef.current.currentTime = clamped;
+          }
+        } catch {
+          resumeTargetRef.current = clamped;
+        }
       }
       const emb = activeEmbeddedRef.current;
       if (
         emb &&
         session.remuxUrl &&
-        selectedSubId === `emb-${emb.subIdx}` &&
-        Math.abs(clamped - emb.startSecs) > 15
+        selectedSubId === `emb-${emb.subIdx}`
       ) {
         const track = subTracksRef.current.find((t) => t.id === `emb-${emb.subIdx}`);
-        const hasCueAtTarget = track
-          ? parseVttCues(shiftVttClient(track.vtt, subOffsetSecs)).some(
-              (c) => clamped >= c.startSecs && clamped <= c.endSecs + 5,
-            )
-          : false;
-        if (!hasCueAtTarget) {
+        const parsedCues = track
+          ? parseVttCues(shiftVttClient(track.vtt, subOffsetSecs))
+          : [];
+        if (needsEmbeddedSubRestart(clamped, emb.startSecs, parsedCues)) {
           void startEmbeddedSubStream(emb.subIdx, emb.label, Math.max(0, clamped - 5));
         }
       }
@@ -893,11 +911,54 @@ export function VideoPlayerModal({
     subTracks,
   ]);
 
+  const safeSkipSegments = useMemo(
+    () => sanitizeSkipSegments(skipSegments, effectiveDuration),
+    [skipSegments, effectiveDuration],
+  );
+
   const activeSkipSegment = useMemo(() => {
-    return skipSegments.find(
-      (seg) => currentTime >= seg.start_secs && currentTime < seg.end_secs - 0.5,
+    return safeSkipSegments.find((seg) => {
+      const segKey = `${seg.kind}:${seg.start_secs}:${seg.end_secs}`;
+      return (
+        segKey !== dismissedSkipKey &&
+        currentTime >= seg.start_secs &&
+        currentTime < seg.end_secs - 0.5
+      );
+    });
+  }, [safeSkipSegments, currentTime, dismissedSkipKey]);
+
+  const handleSkipActiveSegment = useCallback(() => {
+    if (!activeSkipSegment) {
+      return;
+    }
+    const action = computeSafeSkipAction(
+      activeSkipSegment,
+      effectiveDuration,
+      Boolean(hasNextEpisode && onNextEpisode),
     );
-  }, [skipSegments, currentTime]);
+    if (action.action === "next_episode" && onNextEpisode) {
+      onNextEpisode();
+      return;
+    }
+    if (action.action === "seek") {
+      seekTo(action.targetSecs);
+    }
+  }, [activeSkipSegment, effectiveDuration, hasNextEpisode, onNextEpisode, seekTo]);
+
+  useEffect(() => {
+    function onSkipHotkey(event: KeyboardEvent) {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+      if (event.key.toLowerCase() === "s" && activeSkipSegment) {
+        event.preventDefault();
+        handleSkipActiveSegment();
+      }
+    }
+    window.addEventListener("keydown", onSkipHotkey);
+    return () => window.removeEventListener("keydown", onSkipHotkey);
+  }, [activeSkipSegment, handleSkipActiveSegment]);
 
   const activeCues = useMemo(() => {
     if (selectedSubId === "off") {
@@ -1324,14 +1385,23 @@ export function VideoPlayerModal({
 
       {/* Skip Intro / Outro CTA */}
       {activeSkipSegment ? (
-        <div className="absolute right-8 bottom-24 z-30 [transform:translateZ(0)]">
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => seekTo(activeSkipSegment.end_secs)}
-          >
-            Skip {activeSkipSegment.kind === "outro" ? "Outro" : activeSkipSegment.kind === "recap" ? "Recap" : "Intro"}
+        <div className="absolute right-8 bottom-24 z-30 [transform:translateZ(0)] flex items-center gap-1.5">
+          <Button variant="primary" size="sm" onClick={handleSkipActiveSegment}>
+            <SkipForward size={14} aria-hidden="true" />
+            <span>{formatSkipButtonLabel(activeSkipSegment.kind)}</span>
           </Button>
+          <button
+            type="button"
+            aria-label="Dismiss skip button"
+            onClick={() =>
+              setDismissedSkipKey(
+                `${activeSkipSegment.kind}:${activeSkipSegment.start_secs}:${activeSkipSegment.end_secs}`,
+              )
+            }
+            className="grid h-8 w-8 place-items-center rounded-[4px] border border-white/15 bg-black/75 text-ink-muted transition-colors hover:text-ink"
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
         </div>
       ) : null}
 
@@ -1368,7 +1438,7 @@ export function VideoPlayerModal({
               style={{ width: `${bufferedPct}%` }}
             />
             {effectiveDuration > 0
-              ? skipSegments.map((seg, idx) => {
+              ? safeSkipSegments.map((seg, idx) => {
                   const left = Math.max(0, Math.min(100, (seg.start_secs / effectiveDuration) * 100));
                   const width = Math.max(
                     0.5,

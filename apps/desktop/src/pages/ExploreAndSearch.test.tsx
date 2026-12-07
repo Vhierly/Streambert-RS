@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
+import { MediaCard } from "../components/MediaCard";
 import { api, resetDemoState } from "../lib/ipc";
 import type { MediaItem, SmartSearchResponse } from "../types/catalog";
 import { HomePage } from "./HomePage";
@@ -230,5 +231,64 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /View Details/i }));
     expect(onOpenDetail).toHaveBeenCalledWith(data.hero);
+  });
+
+  it("shows Checking for new episodes indicator, New episodes shelf, and unreleased MediaCard badge", async () => {
+    const data = await api.fetchHomeTrending();
+    const onOpenDetail = vi.fn();
+    const onRefresh = vi.fn();
+
+    const { rerender } = render(
+      <HomePage
+        data={data}
+        loading={false}
+        checkingNewEpisodes={true}
+        newEpisodes={[]}
+        onOpenDetail={onOpenDetail}
+        onOpenExplore={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(/Checking for new episodes…/i);
+
+    rerender(
+      <HomePage
+        data={data}
+        loading={false}
+        checkingNewEpisodes={false}
+        newEpisodes={[
+          {
+            tmdb_id: 95396,
+            title: "Severance",
+            season_number: 2,
+            episode_number: 4,
+            episode_name: "Woe's Hollow",
+            air_date: "2026-12-05",
+            next_air_date: "2026-12-12",
+          },
+        ]}
+        onRefreshNewEpisodes={onRefresh}
+        onOpenDetail={onOpenDetail}
+        onOpenExplore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("New episodes")).toBeInTheDocument();
+    expect(screen.getByText(/New • S2 E4/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check again/i }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    const futureDate = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
+    render(
+      <MediaCard
+        item={{
+          id: 9001,
+          media_type: "movie",
+          title: "Future Odyssey",
+          release_date: futureDate,
+        }}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/In \d+d/i)).toBeInTheDocument();
   });
 });

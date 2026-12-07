@@ -10,6 +10,9 @@ pub const DEFAULT_ANISKIP_BASE: &str = "https://api.aniskip.com/v2";
 /// Default TheIntroDB API v1 base URL.
 pub const DEFAULT_INTRODB_BASE: &str = "https://api.theintrodb.org/v1";
 
+/// Default SkipDB API base URL.
+pub const DEFAULT_SKIPDB_BASE: &str = "https://api.skipdb.tv/api";
+
 const SKIP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Classification of a skippable episode timestamp segment.
@@ -19,6 +22,7 @@ pub enum SkipKind {
     Intro,
     Outro,
     Recap,
+    Preview,
 }
 
 /// Start/end interval in seconds for skipping an episode intro or outro.
@@ -29,31 +33,87 @@ pub struct SkipSegment {
     pub end_secs: f64,
 }
 
-/// Async client fetching non-blocking intro/outro timestamps from AniSkip and TheIntroDB.
+/// Async client fetching non-blocking intro/outro timestamps from SkipDB, AniSkip, and TheIntroDB.
 #[derive(Clone)]
 pub struct SkipClient {
     http: Client,
     aniskip_base: String,
     introdb_base: String,
+    skipdb_base: String,
 }
 
 impl SkipClient {
-    /// Creates a [`SkipClient`] using the default public AniSkip and TheIntroDB endpoints.
+    /// Creates a [`SkipClient`] using default public AniSkip, TheIntroDB, and SkipDB endpoints.
     pub fn new(http: Client) -> Self {
-        Self::with_bases(http, DEFAULT_ANISKIP_BASE, DEFAULT_INTRODB_BASE)
+        Self::with_all_bases(
+            http,
+            DEFAULT_ANISKIP_BASE,
+            DEFAULT_INTRODB_BASE,
+            DEFAULT_SKIPDB_BASE,
+        )
     }
 
-    /// Creates a [`SkipClient`] with explicit base URLs (useful for offline `wiremock` tests).
+    /// Creates a [`SkipClient`] with explicit AniSkip and TheIntroDB base URLs.
     pub fn with_bases(
         http: Client,
         aniskip_base: impl Into<String>,
         introdb_base: impl Into<String>,
     ) -> Self {
+        Self::with_all_bases(http, aniskip_base, introdb_base, DEFAULT_SKIPDB_BASE)
+    }
+
+    /// Creates a [`SkipClient`] with explicit base URLs for all providers (for offline `wiremock` tests).
+    pub fn with_all_bases(
+        http: Client,
+        aniskip_base: impl Into<String>,
+        introdb_base: impl Into<String>,
+        skipdb_base: impl Into<String>,
+    ) -> Self {
         Self {
             http,
             aniskip_base: aniskip_base.into().trim_end_matches('/').to_owned(),
             introdb_base: introdb_base.into().trim_end_matches('/').to_owned(),
+            skipdb_base: skipdb_base.into().trim_end_matches('/').to_owned(),
         }
+    }
+
+    /// Fetches TV intro/recap/outro/preview timestamps from SkipDB for an IMDb TV episode.
+    pub async fn fetch_skipdb(
+        &self,
+        imdb_id: &str,
+        season: u32,
+        episode: u32,
+        duration_secs: Option<u32>,
+    ) -> Vec<SkipSegment> {
+        let trimmed = imdb_id.trim();
+        if trimmed.is_empty() || !trimmed.starts_with("tt") {
+            return Vec::new();
+        }
+
+        let mut url = format!(
+            "{}/segments?imdb_id={}&season={season}&episode={episode}",
+            self.skipdb_base, trimmed
+        );
+        if let Some(dur) = duration_secs.filter(|d| *d > 0) {
+            url.push_str(&format!("&duration={dur}"));
+        }
+
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(SKIP_REQUEST_TIMEOUT)
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        normalize_skipdb_response(&json)
     }
 
     /// Fetches TV intro/outro timestamps from TheIntroDB for a TMDB TV episode.
@@ -175,6 +235,49 @@ fn normalize_aniskip_response(json: &Value) -> Vec<SkipSegment> {
         }
     }
 
+    out.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    out
+}
+
+fn normalize_skipdb_response(json: &Value) -> Vec<SkipSegment> {
+    let Some(segments) = json.get("segments").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (field, kind) in [
+        ("intro", SkipKind::Intro),
+        ("recap", SkipKind::Recap),
+        ("outro", SkipKind::Outro),
+        ("preview", SkipKind::Preview),
+    ] {
+        let Some(entry) = segments.get(field) else {
+            continue;
+        };
+        if entry.is_null() {
+            continue;
+        }
+        let start = entry
+            .get("start_ms")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0);
+        let end = entry
+            .get("end_ms")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0);
+        if let (Some(start_secs), Some(end_secs)) = (start, end) {
+            if start_secs.is_finite()
+                && end_secs.is_finite()
+                && start_secs >= 0.0
+                && end_secs > start_secs
+            {
+                out.push(SkipSegment {
+                    kind,
+                    start_secs,
+                    end_secs,
+                });
+            }
+        }
+    }
     out.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     out
 }

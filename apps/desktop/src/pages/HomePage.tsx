@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { Info, Play, X } from "lucide-react";
+import { Clock, Info, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { Button } from "@/components/ui/button";
+import { getReleaseCountdown } from "@/lib/releaseCountdown";
 import {
   resolveMediaImageUrl,
   type HomeTrendingResponse,
   type MediaItem,
+  type NewEpisodeAlert,
 } from "@/types/catalog";
 import type { WatchProgress } from "@/types/player";
 
@@ -13,6 +15,10 @@ interface HomePageProps {
   data: HomeTrendingResponse | null;
   loading: boolean;
   continueWatching?: WatchProgress[];
+  checkingNewEpisodes?: boolean;
+  newEpisodes?: NewEpisodeAlert[];
+  onRefreshNewEpisodes?: () => void;
+  onDismissNewEpisode?: (tmdbId: number) => void;
   onRemoveContinueWatching?: (key: string) => void;
   onOpenDetail: (item: MediaItem) => void;
   onOpenExplore: () => void;
@@ -68,6 +74,10 @@ export function HomePage({
   data,
   loading,
   continueWatching = [],
+  checkingNewEpisodes = false,
+  newEpisodes = [],
+  onRefreshNewEpisodes,
+  onDismissNewEpisode,
   onRemoveContinueWatching,
   onOpenDetail,
   onOpenExplore,
@@ -96,6 +106,12 @@ export function HomePage({
     : hero?.media_type === "tv"
       ? "Series"
       : "Film";
+  const heroCountdown = hero
+    ? getReleaseCountdown(hero.release_date ?? hero.first_air_date, {
+        kind: hero.media_type === "tv" ? "tv" : "movie",
+        status: typeof hero.status === "string" ? hero.status : null,
+      })
+    : null;
 
   const trendingAll = data?.trending_all ?? [];
   const trendingMovies = data?.trending_movies ?? [];
@@ -140,6 +156,12 @@ export function HomePage({
                   {heroKindLabel}
                 </span>
                 {heroYear ? <span>{heroYear}</span> : null}
+                {heroCountdown?.isUnreleased ? (
+                  <span className="inline-flex items-center gap-1 rounded-[4px] border border-brass/50 bg-void/80 px-2 py-0.5 text-[11px] font-semibold normal-case tracking-normal text-brass">
+                    <Clock size={11} aria-hidden="true" />
+                    <span>Unreleased • {heroCountdown.countdownText}</span>
+                  </span>
+                ) : null}
                 {typeof hero.vote_average === "number" && hero.vote_average > 0 ? (
                   <span className="text-ink">{hero.vote_average.toFixed(1)} rating</span>
                 ) : null}
@@ -174,6 +196,98 @@ export function HomePage({
       ) : null}
 
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-12 px-6 pt-8 sm:px-10">
+        {checkingNewEpisodes ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2.5 rounded-[4px] border border-brass/30 bg-surface/80 px-4 py-2.5 text-[13px] text-ink"
+          >
+            <RefreshCw size={14} aria-hidden="true" className="animate-spin text-brass" />
+            <span>Checking for new episodes…</span>
+          </div>
+        ) : null}
+
+        {!checkingNewEpisodes && newEpisodes.length > 0 ? (
+          <HomeGridSection
+            title="New episodes"
+            action={
+              onRefreshNewEpisodes ? (
+                <button
+                  type="button"
+                  onClick={onRefreshNewEpisodes}
+                  className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
+                >
+                  Check again
+                </button>
+              ) : null
+            }
+          >
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {newEpisodes.map((alert) => {
+                const artUrl = resolveMediaImageUrl(
+                  alert.backdrop_path ?? alert.poster_path,
+                  "w500",
+                );
+                const epTag = `S${alert.season_number} E${alert.episode_number}`;
+                const alertItem: MediaItem = {
+                  id: alert.tmdb_id,
+                  media_type: "tv",
+                  name: alert.title,
+                  poster_path: alert.poster_path ?? null,
+                  backdrop_path: alert.backdrop_path ?? null,
+                };
+                return (
+                  <article key={`new-ep-${alert.tmdb_id}`} className="group relative flex flex-col gap-2">
+                    <div className="relative aspect-video w-full overflow-hidden rounded-[4px] border border-brass/30 bg-surface">
+                      <button
+                        type="button"
+                        aria-label={`Open ${alert.title} ${epTag}`}
+                        onClick={() => onOpenDetail(alertItem)}
+                        className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                      >
+                        {artUrl ? (
+                          <img
+                            src={artUrl}
+                            alt={alert.title}
+                            className="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.04]"
+                          />
+                        ) : (
+                          <div className="grid h-full w-full place-items-center bg-elevated font-display text-[22px] font-semibold text-ink-muted">
+                            {alert.title.slice(0, 2)}
+                          </div>
+                        )}
+                      </button>
+
+                      <span className="pointer-events-none absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-[4px] bg-brass px-2 py-0.5 text-[11px] font-bold text-void tabular-nums">
+                        <Sparkles size={11} aria-hidden="true" />
+                        <span>New • {epTag}</span>
+                      </span>
+
+                      {onDismissNewEpisode ? (
+                        <button
+                          type="button"
+                          aria-label={`Dismiss new episode alert for ${alert.title}`}
+                          onClick={() => onDismissNewEpisode(alert.tmdb_id)}
+                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100"
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
+
+                    <div>
+                      <div className="truncate text-[14px] font-medium text-ink">{alert.title}</div>
+                      <div className="truncate text-[12px] text-ink-muted tabular-nums">
+                        {alert.episode_name} • {alert.air_date}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </HomeGridSection>
+        ) : null}
+
         {continueWatching.length > 0 ? (
           <HomeGridSection
             title="Continue watching"

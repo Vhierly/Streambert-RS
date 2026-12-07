@@ -51,6 +51,7 @@ export interface ExploreFilters {
 export interface AniListSeason {
   season_num: number;
   id: number;
+  mal_id?: number | null;
   title: string;
   episodes: number | null;
   year: number;
@@ -131,6 +132,18 @@ export interface SmartSearchResponse {
   page: number;
   total_pages: number;
   results: MediaItem[];
+}
+
+export interface NewEpisodeAlert {
+  tmdb_id: number;
+  title: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  season_number: number;
+  episode_number: number;
+  episode_name: string;
+  air_date: string;
+  next_air_date?: string | null;
 }
 
 export function resolveMediaImageUrl(

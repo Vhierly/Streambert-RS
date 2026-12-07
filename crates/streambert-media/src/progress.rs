@@ -86,3 +86,10 @@ pub fn remove_watch_progress(storage: &Storage, key: &str) -> Result<Vec<WatchPr
     storage.set_setting(WATCH_PROGRESS_KEY, &entries)?;
     Ok(entries)
 }
+
+/// Clears all persisted watch progress entries.
+pub fn clear_watch_progress(storage: &Storage) -> Result<()> {
+    let empty: Vec<WatchProgress> = Vec::new();
+    storage.set_setting(WATCH_PROGRESS_KEY, &empty)?;
+    Ok(())
+}

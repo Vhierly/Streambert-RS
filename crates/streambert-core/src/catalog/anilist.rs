@@ -14,6 +14,7 @@ const ANILIST_MEDIA_QUERY: &str = r#"
 query ($search: String, $type: MediaType) {
   Media(search: $search, type: $type) {
     id
+    idMal
     title {
       romaji
       english
@@ -30,6 +31,7 @@ query ($search: String, $type: MediaType) {
         relationType
         node {
           id
+          idMal
           type
           format
           title {
@@ -69,6 +71,8 @@ pub struct AniListDate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AniListRelationNode {
     pub id: u64,
+    #[serde(default, rename = "idMal")]
+    pub id_mal: Option<u64>,
     #[serde(rename = "type")]
     pub media_type: String,
     pub format: Option<String>,
@@ -92,6 +96,8 @@ pub struct AniListRelationEdge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AniListMedia {
     pub id: u64,
+    #[serde(default, rename = "idMal")]
+    pub id_mal: Option<u64>,
     pub title: AniListTitle,
     pub episodes: Option<u32>,
     #[serde(rename = "startDate")]
@@ -107,6 +113,7 @@ pub struct AniListMedia {
 pub struct AniListSeason {
     pub season_num: usize,
     pub id: u64,
+    pub mal_id: Option<u64>,
     pub title: String,
     pub episodes: Option<u32>,
     pub year: i32,
@@ -186,6 +193,7 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
     let mut seasons = vec![AniListSeason {
         season_num: 0,
         id: media.id,
+        mal_id: media.id_mal,
         title: preferred_title(&media.title),
         episodes: media.episodes,
         year: main_year,
@@ -202,6 +210,7 @@ pub fn build_anilist_seasons(media: &AniListMedia) -> Vec<AniListSeason> {
             seasons.push(AniListSeason {
                 season_num: 0,
                 id: edge.node.id,
+                mal_id: edge.node.id_mal,
                 title: preferred_title(&edge.node.title),
                 episodes: edge.node.episodes,
                 year,
@@ -243,8 +252,8 @@ impl AniListClient {
         now_unix_secs: i64,
     ) -> Result<Option<AniListMedia>> {
         let cache_key = tmdb_id
-            .map(|id| format!("anilist:{media_type}:tmdb_{id}"))
-            .unwrap_or_else(|| format!("anilist:{media_type}:{}", title.trim().to_lowercase()));
+            .map(|id| format!("anilist_v2:{media_type}:tmdb_{id}"))
+            .unwrap_or_else(|| format!("anilist_v2:{media_type}:{}", title.trim().to_lowercase()));
 
         let mut stale_fallback: Option<AniListMedia> = None;
         if let Some((raw, expires_at)) = storage.get_cache_entry(&cache_key)? {

@@ -37,7 +37,7 @@ export interface AddonHealthResult {
   error: string | null;
 }
 
-export type SkipKind = "intro" | "outro" | "recap";
+export type SkipKind = "intro" | "outro" | "recap" | "preview";
 
 export interface SkipSegment {
   kind: SkipKind;

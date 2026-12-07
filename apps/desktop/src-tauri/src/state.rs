@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use streambert_core::catalog::anilist::{
@@ -28,7 +28,10 @@ use streambert_core::privacy::{
     check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision,
     PrivacyBlockStats, PrivacyFilterSettings,
 };
-use streambert_core::secrets::{KeyringSecretStore, SecretStore, SecretString, TMDB_TOKEN_KEY};
+use streambert_core::secrets::{
+    FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
+    TMDB_TOKEN_KEY,
+};
 use streambert_core::storage::Storage;
 use streambert_downloads::{
     DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot, DownloadSettings,
@@ -52,9 +55,10 @@ use streambert_media::ffmpeg::{
     filename_suggests_audio_remux, probe_media, resolve_ffmpeg_path, FfmpegStatus,
 };
 use streambert_media::progress::{
-    get_watch_progress as read_watch_progress, list_watch_progress as read_all_watch_progress,
-    progress_key, remove_watch_progress as delete_watch_progress,
-    save_watch_progress as write_watch_progress, WatchProgress,
+    clear_watch_progress as wipe_watch_progress, get_watch_progress as read_watch_progress,
+    list_watch_progress as read_all_watch_progress, progress_key,
+    remove_watch_progress as delete_watch_progress, save_watch_progress as write_watch_progress,
+    WatchProgress,
 };
 use streambert_media::server::{LocalMediaServer, RegisteredMedia};
 use streambert_media::skip::{SkipClient, SkipSegment};
@@ -125,6 +129,21 @@ pub struct HomeTrendingResponse {
     pub trending_tv: Vec<Value>,
 }
 
+/// Newly aired TV/anime episode detected for a tracked show in Library or Continue Watching.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NewEpisodeAlert {
+    pub tmdb_id: u64,
+    pub title: String,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub season_number: u32,
+    pub episode_number: u32,
+    pub episode_name: String,
+    pub air_date: String,
+    pub next_air_date: Option<String>,
+}
+
+const NEW_EPISODES_CACHE_TTL_SECS: i64 = 900;
 /// Filtered multi-search response returned by Smart Search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartSearchResponse {
@@ -149,6 +168,7 @@ pub struct AppState {
     library: Arc<LibraryStore>,
     discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, PendingOAuthSession>>>,
+    new_episodes_cache: RwLock<Option<(i64, Vec<NewEpisodeAlert>)>>,
     data_dir: PathBuf,
     tmdb_base_url: String,
     anilist_url: String,
@@ -214,13 +234,12 @@ impl AppState {
         let doh = DohSettings::load(&storage)?;
         let language = read_tmdb_language(&storage)?;
         let http = build_http_client(&doh, HTTP_TIMEOUT)?;
-        let tmdb_client =
-            match secrets.get(TMDB_TOKEN_KEY)? {
-                Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(
-                    TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
-                )),
-                _ => None,
-            };
+        let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
+            Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
+                TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
+            )),
+            Ok(_) | Err(_) => None,
+        };
         let anilist_client = AniListClient::new(http.clone(), anilist_url.clone());
         let stremio_client = StremioClient::new(http.clone());
         let skip_client = SkipClient::new(http.clone());
@@ -245,6 +264,7 @@ impl AppState {
             library: Arc::new(library_store),
             discord_rpc,
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
+            new_episodes_cache: RwLock::new(None),
             data_dir,
             tmdb_base_url,
             anilist_url,
@@ -259,7 +279,10 @@ impl AppState {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let library_store = LibraryStore::open(dir.join("library.db"))
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::default());
+        let secrets: Arc<dyn SecretStore> = Arc::new(FallbackSecretStore::new(
+            KeyringSecretStore::default(),
+            FileSecretStore::new(dir.join(".secrets.json")),
+        ));
         Self::init_with_data_dir(
             storage,
             secrets,
@@ -524,6 +547,7 @@ impl AppState {
                             json!({
                                 "season_num": s.season_num,
                                 "id": s.id,
+                                "mal_id": s.mal_id,
                                 "title": s.title,
                                 "episodes": s.episodes,
                                 "year": s.year,
@@ -651,7 +675,8 @@ impl AppState {
         Ok(streams)
     }
 
-    /// Fetches Intro/Outro/Recap skip segments from TheIntroDB or AniSkip.
+    /// Fetches Intro/Outro/Recap/Preview skip segments via AniSkip, SkipDB, and TheIntroDB.
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_skip_segments(
         &self,
         tmdb_id: u64,
@@ -659,15 +684,46 @@ impl AppState {
         episode: u32,
         mal_id: Option<u64>,
         episode_length_secs: Option<u32>,
+        imdb_id: Option<&str>,
+        is_anime: Option<bool>,
     ) -> Vec<SkipSegment> {
         let skip = self.skip.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(mal) = mal_id {
-            let anime_skips = skip.fetch_aniskip(mal, episode, episode_length_secs).await;
-            if !anime_skips.is_empty() {
-                return anime_skips;
+        let anime_mode = is_anime.unwrap_or(false) || mal_id.is_some();
+
+        if anime_mode {
+            if let Some(mal) = mal_id {
+                let anime_skips = skip.fetch_aniskip(mal, episode, episode_length_secs).await;
+                if !anime_skips.is_empty() {
+                    return anime_skips;
+                }
+            }
+            if let Some(imdb) = imdb_id {
+                let skipdb_skips = skip
+                    .fetch_skipdb(imdb, season, episode, episode_length_secs)
+                    .await;
+                if !skipdb_skips.is_empty() {
+                    return skipdb_skips;
+                }
+            }
+            return skip.fetch_introdb(tmdb_id, season, episode).await;
+        }
+
+        if let Some(imdb) = imdb_id {
+            let skipdb_skips = skip
+                .fetch_skipdb(imdb, season, episode, episode_length_secs)
+                .await;
+            if !skipdb_skips.is_empty() {
+                return skipdb_skips;
             }
         }
-        skip.fetch_introdb(tmdb_id, season, episode).await
+        let introdb_skips = skip.fetch_introdb(tmdb_id, season, episode).await;
+        if !introdb_skips.is_empty() {
+            return introdb_skips;
+        }
+        if let Some(mal) = mal_id {
+            return skip.fetch_aniskip(mal, episode, episode_length_secs).await;
+        }
+        Vec::new()
     }
 
     /// Lazily starts the loopback HTTP 206 media server and registers a local video file.
@@ -833,6 +889,254 @@ impl AppState {
         key: &str,
     ) -> std::result::Result<Vec<WatchProgress>, MediaError> {
         delete_watch_progress(&self.storage, key)
+    }
+
+    /// Clears all persisted watch progress entries.
+    pub fn clear_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        wipe_watch_progress(&self.storage)?;
+        Ok(Vec::new())
+    }
+
+    /// Checks Library Watching/On-Hold series and Continue Watching shows for newly aired episodes.
+    pub async fn check_new_episodes(&self, force: bool) -> Result<Vec<NewEpisodeAlert>> {
+        let now = Utc::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        self.check_new_episodes_on_date(force, &today, now.timestamp())
+            .await
+    }
+
+    /// Date-parameterized implementation of [`AppState::check_new_episodes`] for deterministic tests.
+    pub async fn check_new_episodes_on_date(
+        &self,
+        force: bool,
+        today_ymd: &str,
+        now_unix_secs: i64,
+    ) -> Result<Vec<NewEpisodeAlert>> {
+        let Some(tmdb) = self
+            .tmdb
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(Vec::new());
+        };
+
+        if !force {
+            if let Some((cached_at, cached)) = self
+                .new_episodes_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if now_unix_secs - *cached_at < NEW_EPISODES_CACHE_TTL_SECS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct TrackedShow {
+            tmdb_id: u64,
+            watched_se: Option<(u32, u32)>,
+            lib_watched: Option<u32>,
+            updated_at: i64,
+            fallback_title: String,
+            fallback_poster: Option<String>,
+            fallback_backdrop: Option<String>,
+        }
+
+        let mut tracked: HashMap<u64, TrackedShow> = HashMap::new();
+
+        if let Ok(entries) = self.library.list_entries(None) {
+            for entry in entries {
+                if entry.media_kind != MediaKind::Tv {
+                    continue;
+                }
+                if !matches!(entry.status, LibraryStatus::Watching | LibraryStatus::OnHold) {
+                    continue;
+                }
+                let Some(tmdb_id) = entry.tmdb_id else {
+                    continue;
+                };
+                tracked.insert(
+                    tmdb_id,
+                    TrackedShow {
+                        tmdb_id,
+                        watched_se: None,
+                        lib_watched: Some(entry.episodes_watched),
+                        updated_at: entry.updated_at,
+                        fallback_title: entry.title,
+                        fallback_poster: entry.poster_path,
+                        fallback_backdrop: entry.backdrop_path,
+                    },
+                );
+            }
+        }
+
+        if let Ok(progress_list) = read_all_watch_progress(&self.storage) {
+            for prog in progress_list {
+                if prog.media_kind != MediaKind::Tv {
+                    continue;
+                }
+                let se = (prog.season.unwrap_or(1).max(1), prog.episode.unwrap_or(1).max(1));
+                tracked
+                    .entry(prog.tmdb_id)
+                    .and_modify(|existing| {
+                        existing.watched_se = Some(match existing.watched_se {
+                            Some(prev) if prev >= se => prev,
+                            _ => se,
+                        });
+                        if prog.updated_at > existing.updated_at {
+                            existing.updated_at = prog.updated_at;
+                        }
+                        if existing.fallback_title.is_empty() && !prog.title.is_empty() {
+                            existing.fallback_title = prog.title.clone();
+                        }
+                        if existing.fallback_poster.is_none() {
+                            existing.fallback_poster = prog.poster_path.clone();
+                        }
+                        if existing.fallback_backdrop.is_none() {
+                            existing.fallback_backdrop = prog.backdrop_path.clone();
+                        }
+                    })
+                    .or_insert_with(|| TrackedShow {
+                        tmdb_id: prog.tmdb_id,
+                        watched_se: Some(se),
+                        lib_watched: None,
+                        updated_at: prog.updated_at,
+                        fallback_title: prog.title,
+                        fallback_poster: prog.poster_path,
+                        fallback_backdrop: prog.backdrop_path,
+                    });
+            }
+        }
+
+        if tracked.is_empty() {
+            *self
+                .new_episodes_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some((now_unix_secs, Vec::new()));
+            return Ok(Vec::new());
+        }
+
+        let mut candidates: Vec<TrackedShow> = tracked.into_values().collect();
+        candidates.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        candidates.truncate(20);
+
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut join_set = tokio::task::JoinSet::new();
+        for show in candidates {
+            let client = Arc::clone(&tmdb);
+            let permit = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _acquired = permit.acquire().await.ok()?;
+                let detail = client.fetch_value(&format!("/tv/{}", show.tmdb_id)).await.ok()?;
+                Some((show, detail))
+            });
+        }
+
+        let today_date = NaiveDate::parse_from_str(today_ymd, "%Y-%m-%d").ok();
+        let mut alerts = Vec::new();
+
+        while let Some(res) = join_set.join_next().await {
+            let Ok(Some((show, detail))) = res else {
+                continue;
+            };
+            let Some(last_ep) = detail.get("last_episode_to_air").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let Some(air_date) = last_ep
+                .get("air_date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if air_date > today_ymd {
+                continue;
+            }
+
+            let last_s = extract_u32(last_ep, "season_number", 1);
+            let last_e = extract_u32(last_ep, "episode_number", 1);
+            let total_episodes = detail
+                .get("number_of_episodes")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+
+            let has_unwatched_new = if let Some(watched_se) = show.watched_se {
+                (last_s, last_e) > watched_se
+            } else if let Some(lib_watched) = show.lib_watched {
+                let recent_air = match (today_date, NaiveDate::parse_from_str(air_date, "%Y-%m-%d")) {
+                    (Some(today_d), Ok(air_d)) => (today_d - air_d).num_days() <= 45,
+                    _ => false,
+                };
+                let behind_total = total_episodes.map(|tot| lib_watched < tot).unwrap_or(true);
+                recent_air && behind_total
+            } else {
+                false
+            };
+
+            if !has_unwatched_new {
+                continue;
+            }
+
+            let title = detail
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&show.fallback_title)
+                .to_owned();
+            let episode_name = last_ep
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("New Episode")
+                .to_owned();
+            let poster_path = detail
+                .get("poster_path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or(show.fallback_poster);
+            let backdrop_path = detail
+                .get("backdrop_path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or(show.fallback_backdrop);
+            let next_air_date = detail
+                .get("next_episode_to_air")
+                .and_then(|v| v.get("air_date"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            alerts.push(NewEpisodeAlert {
+                tmdb_id: show.tmdb_id,
+                title,
+                poster_path,
+                backdrop_path,
+                season_number: last_s,
+                episode_number: last_e,
+                episode_name,
+                air_date: air_date.to_owned(),
+                next_air_date,
+            });
+        }
+
+        alerts.sort_by(|a, b| {
+            b.air_date
+                .cmp(&a.air_date)
+                .then_with(|| a.tmdb_id.cmp(&b.tmdb_id))
+        });
+
+        *self
+            .new_episodes_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((now_unix_secs, alerts.clone()));
+        Ok(alerts)
     }
 
     /// Reads saved watch progress for a movie or episode.
@@ -1319,4 +1623,179 @@ fn extract_detail_title(detail: &Value) -> Option<&str> {
         .filter_map(|key| detail.get(key).and_then(Value::as_str))
         .map(str::trim)
         .find(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use streambert_core::secrets::FileSecretStore;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_tmdb_token_persists_locally_across_app_state_restarts_and_history_clears() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("streambert.db");
+        let secrets_path = dir.path().join(".secrets.json");
+
+        {
+            let storage = Storage::open(&db_path).unwrap();
+            let secrets: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(&secrets_path));
+            let state = AppState::new(
+                storage,
+                secrets,
+                DEFAULT_TMDB_BASE,
+                DEFAULT_ANILIST_URL,
+                DEFAULT_PROBE_URL,
+            )
+            .unwrap();
+            assert!(!state.bootstrap().unwrap().has_tmdb_token);
+            let updated = state.set_tmdb_token("local-persist-token").unwrap();
+            assert!(updated.has_tmdb_token);
+
+            state
+                .save_watch_progress(
+                    MediaKind::Movie,
+                    693134,
+                    None,
+                    None,
+                    120.0,
+                    3600.0,
+                    Some("Dune: Part Two".to_owned()),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(state.list_watch_progress().unwrap().len(), 1);
+            assert!(state.clear_watch_progress().unwrap().is_empty());
+        }
+
+        let reopened_storage = Storage::open(&db_path).unwrap();
+        let reopened_secrets: Arc<dyn SecretStore> = Arc::new(FileSecretStore::new(&secrets_path));
+        let reopened = AppState::new(
+            reopened_storage,
+            reopened_secrets,
+            DEFAULT_TMDB_BASE,
+            DEFAULT_ANILIST_URL,
+            DEFAULT_PROBE_URL,
+        )
+        .unwrap();
+        assert!(
+            reopened.bootstrap().unwrap().has_tmdb_token,
+            "TMDB token should persist after AppState restart"
+        );
+        assert!(
+            reopened.list_watch_progress().unwrap().is_empty(),
+            "cleared watch history should stay empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_check_new_episodes_detects_only_newly_aired_unwatched_episodes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Show 101: user watched S1 E1; last_episode_to_air is S1 E2 on 2026-12-01 (aired!) -> alerted.
+        Mock::given(method("GET"))
+            .and(path("/tv/101"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 101,
+                "name": "Severance",
+                "poster_path": "/sev.jpg",
+                "backdrop_path": "/sev-bg.jpg",
+                "number_of_episodes": 10,
+                "last_episode_to_air": {
+                    "season_number": 1,
+                    "episode_number": 2,
+                    "name": "Half Loop",
+                    "air_date": "2026-12-01"
+                },
+                "next_episode_to_air": {
+                    "air_date": "2026-12-10"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Show 102: user already watched S2 E5 == last_episode_to_air -> not alerted.
+        Mock::given(method("GET"))
+            .and(path("/tv/102"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 102,
+                "name": "Caught Up Show",
+                "number_of_episodes": 15,
+                "last_episode_to_air": {
+                    "season_number": 2,
+                    "episode_number": 5,
+                    "name": "Finale",
+                    "air_date": "2026-11-20"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path().join("streambert.db")).unwrap();
+        let secrets: Arc<dyn SecretStore> =
+            Arc::new(FileSecretStore::new(dir.path().join(".secrets.json")));
+        let state = AppState::new(
+            storage,
+            secrets,
+            server.uri(),
+            DEFAULT_ANILIST_URL,
+            DEFAULT_PROBE_URL,
+        )
+        .unwrap();
+        state.set_tmdb_token("test-token").unwrap();
+
+        state
+            .save_watch_progress(
+                MediaKind::Tv,
+                101,
+                Some(1),
+                Some(1),
+                600.0,
+                3000.0,
+                Some("Severance".to_owned()),
+                None,
+                None,
+                Some("Good News About Hell".to_owned()),
+            )
+            .unwrap();
+        state
+            .save_watch_progress(
+                MediaKind::Tv,
+                102,
+                Some(2),
+                Some(5),
+                1000.0,
+                2500.0,
+                Some("Caught Up Show".to_owned()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let alerts = state
+            .check_new_episodes_on_date(true, "2026-12-07", 1_796_550_000)
+            .await
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].tmdb_id, 101);
+        assert_eq!(alerts[0].season_number, 1);
+        assert_eq!(alerts[0].episode_number, 2);
+        assert_eq!(alerts[0].episode_name, "Half Loop");
+        assert_eq!(alerts[0].next_air_date.as_deref(), Some("2026-12-10"));
+
+        // Second call within TTL hits in-memory cache (expect(1) on mocks).
+        let cached = state
+            .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_060)
+            .await
+            .unwrap();
+        assert_eq!(cached, alerts);
+    }
 }

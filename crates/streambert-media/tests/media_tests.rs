@@ -8,8 +8,8 @@ use streambert_media::ffmpeg::{
     filename_suggests_audio_remux, filename_suggests_hevc, parse_ffmpeg_probe_output,
 };
 use streambert_media::progress::{
-    get_watch_progress, list_watch_progress, progress_key, remove_watch_progress,
-    save_watch_progress, WatchProgress,
+    clear_watch_progress, get_watch_progress, list_watch_progress, progress_key,
+    remove_watch_progress, save_watch_progress, WatchProgress,
 };
 use streambert_media::server::LocalMediaServer;
 use streambert_media::skip::{SkipClient, SkipKind};
@@ -185,11 +185,44 @@ async fn test_skip_client_introdb_and_aniskip() {
         .mount(&server)
         .await;
 
-    let skip = SkipClient::with_bases(
+    Mock::given(method("GET"))
+        .and(path("/api/segments"))
+        .and(query_param("imdb_id", "tt0903747"))
+        .and(query_param("season", "1"))
+        .and(query_param("episode", "2"))
+        .and(query_param("duration", "2880"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "imdb_id": "tt0903747",
+            "season": 1,
+            "episode": 2,
+            "segments": {
+                "intro": { "start_ms": 61000, "end_ms": 91000, "confidence": 0.93 },
+                "recap": null,
+                "outro": { "start_ms": 2760000, "end_ms": 2820000, "confidence": 0.88 },
+                "preview": { "start_ms": 2830000, "end_ms": 2870000 }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let skip = SkipClient::with_all_bases(
         reqwest::Client::new(),
         format!("{}/v2", server.uri()),
         format!("{}/v1", server.uri()),
+        format!("{}/api", server.uri()),
     );
+
+    let skipdb_segs = skip.fetch_skipdb("tt0903747", 1, 2, Some(2880)).await;
+    assert_eq!(skipdb_segs.len(), 3);
+    assert_eq!(skipdb_segs[0].kind, SkipKind::Intro);
+    assert!((skipdb_segs[0].start_secs - 61.0).abs() < 0.01);
+    assert!((skipdb_segs[0].end_secs - 91.0).abs() < 0.01);
+    assert_eq!(skipdb_segs[1].kind, SkipKind::Outro);
+    assert_eq!(skipdb_segs[2].kind, SkipKind::Preview);
+
+    // Invalid IMDb ID or 404 yields empty gracefully without errors.
+    assert!(skip.fetch_skipdb("", 1, 2, None).await.is_empty());
+    assert!(skip.fetch_skipdb("tt9999999", 1, 1, None).await.is_empty());
 
     let tv_skips = skip.fetch_introdb(209867, 1, 2).await;
     assert_eq!(tv_skips.len(), 2);
@@ -357,6 +390,28 @@ fn test_external_player_args_sanitization_and_watch_progress() {
     assert_eq!(loaded.title, "Frieren: Beyond Journey's End");
     assert_eq!(list_watch_progress(&storage).unwrap().len(), 1);
     assert!(remove_watch_progress(&storage, &key).unwrap().is_empty());
+
+    save_watch_progress(
+        &storage,
+        WatchProgress {
+            key: key.clone(),
+            media_kind: MediaKind::Tv,
+            tmdb_id: 209867,
+            season: Some(1),
+            episode: Some(4),
+            position_secs: 120.0,
+            duration_secs: 1440.0,
+            updated_at: 1_700_000_200,
+            title: "Frieren: Beyond Journey's End".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            episode_name: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(list_watch_progress(&storage).unwrap().len(), 1);
+    clear_watch_progress(&storage).unwrap();
+    assert!(list_watch_progress(&storage).unwrap().is_empty());
 }
 
 #[test]
