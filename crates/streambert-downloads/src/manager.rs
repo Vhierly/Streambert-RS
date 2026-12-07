@@ -34,6 +34,7 @@ enum WorkerIntent {
     Run,
     Pause,
     Requeue,
+    CancelAndRequeue,
     Cancel,
     Remove { delete_file: bool },
 }
@@ -111,14 +112,16 @@ impl DownloadManager {
         if let Ok(mut coord) = self.coordinator.lock() {
             coord.shutting_down = true;
             for (job_id, worker) in coord.active.iter_mut() {
-                if !matches!(
-                    worker.intent,
-                    WorkerIntent::Cancel | WorkerIntent::Remove { .. }
-                ) {
-                    worker.intent = WorkerIntent::Pause;
-                    let _ = worker.signal_tx.send(ControlSignal::Pause);
-                } else {
-                    let _ = worker.signal_tx.send(ControlSignal::Cancel);
+                match worker.intent {
+                    WorkerIntent::Cancel
+                    | WorkerIntent::CancelAndRequeue
+                    | WorkerIntent::Remove { .. } => {
+                        let _ = worker.signal_tx.send(ControlSignal::Cancel);
+                    }
+                    WorkerIntent::Run | WorkerIntent::Pause | WorkerIntent::Requeue => {
+                        worker.intent = WorkerIntent::Pause;
+                        let _ = worker.signal_tx.send(ControlSignal::Pause);
+                    }
                 }
                 if let Some(jh) = worker.join_handle.take() {
                     handles.push((job_id.clone(), worker.abort_handle.clone(), jh));
@@ -375,8 +378,8 @@ impl DownloadManager {
 
     /// Increments the retry counter and re-queues a failed or cancelled download job.
     pub fn retry(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        {
-            let coord = self.coordinator.lock().map_err(|_| {
+        let should_schedule = {
+            let mut coord = self.coordinator.lock().map_err(|_| {
                 DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
             })?;
 
@@ -388,14 +391,21 @@ impl DownloadManager {
             if !matches!(
                 job.status,
                 DownloadStatus::Failed | DownloadStatus::Cancelled
-            ) || coord.active.contains_key(id)
-            {
+            ) || matches!(
+                coord.active.get(id).map(|w| w.intent),
+                Some(
+                    WorkerIntent::Requeue
+                        | WorkerIntent::CancelAndRequeue
+                        | WorkerIntent::Remove { .. }
+                )
+            ) {
                 return Err(DownloadError::InvalidInput(format!(
                     "cannot retry job in '{}' state",
                     job.status.as_str()
                 )));
             }
 
+            let prev_status = job.status;
             job.retries = job.retries.saturating_add(1);
             job.status = DownloadStatus::Queued;
             job.error_message = None;
@@ -403,9 +413,26 @@ impl DownloadManager {
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
             self.store.update_job(&job)?;
-        }
 
-        self.schedule_next()?;
+            if let Some(worker) = coord.active.get_mut(id) {
+                worker.intent = if prev_status == DownloadStatus::Cancelled
+                    || matches!(
+                        worker.intent,
+                        WorkerIntent::Cancel | WorkerIntent::CancelAndRequeue
+                    ) {
+                    WorkerIntent::CancelAndRequeue
+                } else {
+                    WorkerIntent::Requeue
+                };
+                false
+            } else {
+                true
+            }
+        };
+
+        if should_schedule {
+            self.schedule_next()?;
+        }
         self.store
             .get_job(id)?
             .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
@@ -469,6 +496,7 @@ impl DownloadManager {
     /// Removes a download job from SQLite and optionally deletes downloaded files.
     pub fn remove(self: &Arc<Self>, id: &str, delete_file: bool) -> Result<()> {
         let mut need_sync_cleanup: Option<(PathBuf, Option<PathBuf>, String)> = None;
+        let mut sync_delete_completed: Option<PathBuf> = None;
 
         {
             let mut coord = self.coordinator.lock().map_err(|_| {
@@ -485,6 +513,9 @@ impl DownloadManager {
             if let Some(worker) = coord.active.get_mut(id) {
                 worker.intent = WorkerIntent::Remove { delete_file };
                 let _ = worker.signal_tx.send(ControlSignal::Cancel);
+                if delete_file && job.status == DownloadStatus::Completed {
+                    sync_delete_completed = Some(PathBuf::from(&job.output_path));
+                }
             } else {
                 let p2p_dir = if job.kind == DownloadKind::Magnet {
                     self.store
@@ -497,6 +528,12 @@ impl DownloadManager {
                 let out_path = PathBuf::from(&job.output_path);
                 let cleaning_key = mark_cleaning(&mut coord, &out_path);
                 need_sync_cleanup = Some((out_path, p2p_dir, cleaning_key));
+            }
+        }
+
+        if let Some(path) = sync_delete_completed {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
             }
         }
 
@@ -802,6 +839,13 @@ impl DownloadManager {
                         .update_job_status_async(job_id.to_owned(), DownloadStatus::Queued, None)
                         .await;
                 }
+                WorkerIntent::CancelAndRequeue => {
+                    cleanup_partial_files_async(&output_path, p2p_dir.as_deref()).await;
+                    let _ = self
+                        .store
+                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Queued, None)
+                        .await;
+                }
                 WorkerIntent::Cancel => {
                     let _ = self
                         .store
@@ -910,6 +954,14 @@ impl DownloadManager {
                     let _ = self
                         .store
                         .update_job_status(job_id, DownloadStatus::Queued, None);
+                }
+                WorkerIntent::CancelAndRequeue => {
+                    let _ = self
+                        .store
+                        .update_job_status(job_id, DownloadStatus::Queued, None);
+                    let cleaning_key = mark_cleaning(&mut coord, &worker.output_path);
+                    cleanup_target =
+                        Some((worker.output_path, worker.p2p_dir, false, cleaning_key));
                 }
                 WorkerIntent::Cancel => {
                     let _ = self
@@ -1155,5 +1207,138 @@ fn allocate_unique_output_path(
             return alt_str;
         }
         suffix = suffix.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn test_retry_succeeds_while_failed_worker_still_exiting() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/recovered.mp4"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"RECOVERED".to_vec()))
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dl_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).expect("mkdir");
+        let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: dl_dir.to_string_lossy().into_owned(),
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+            })
+            .expect("settings");
+
+        let output_path = dl_dir.join("recovered.mp4");
+        let job = DownloadJob {
+            id: "failed-exiting-1".to_owned(),
+            title: "Recovered Item".to_owned(),
+            url: format!("{}/recovered.mp4", server.uri()),
+            referer: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Failed,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: output_path.to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: None,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: Some("upstream 500".to_owned()),
+            etag: None,
+            last_modified: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.insert_job(&job).expect("insert failed job");
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(streambert_core::url_guard::safe_redirect_policy(
+                UrlPolicy::AllowLoopbackForTests,
+                10,
+            ))
+            .build()
+            .expect("client");
+
+        let manager = DownloadManager::new_with_policy(
+            store,
+            client,
+            temp.path().to_path_buf(),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .expect("manager");
+
+        let (signal_tx, _signal_rx) = watch::channel(ControlSignal::Run);
+        let dummy = tokio::spawn(async {});
+        let abort_handle = dummy.abort_handle();
+        {
+            let mut coord = manager.coordinator.lock().expect("coord lock");
+            coord.active.insert(
+                "failed-exiting-1".to_owned(),
+                ActiveWorker {
+                    generation: 1,
+                    signal_tx,
+                    abort_handle,
+                    join_handle: None,
+                    intent: WorkerIntent::Run,
+                    output_path: output_path.clone(),
+                    p2p_dir: None,
+                },
+            );
+        }
+
+        let retried = manager
+            .retry("failed-exiting-1")
+            .expect("retry while failed worker exits");
+        assert_eq!(retried.status, DownloadStatus::Queued);
+        assert_eq!(retried.retries, 1);
+        {
+            let coord = manager.coordinator.lock().expect("coord lock");
+            assert_eq!(
+                coord.active.get("failed-exiting-1").map(|w| w.intent),
+                Some(WorkerIntent::Requeue)
+            );
+        }
+
+        manager
+            .complete_worker_async(
+                "failed-exiting-1",
+                1,
+                Some(Err(DownloadError::Http("stale".to_owned()))),
+            )
+            .await;
+
+        let mut completed = None;
+        for _ in 0..200 {
+            let snap = manager.snapshot().expect("snapshot");
+            if let Some(found) = snap
+                .jobs
+                .into_iter()
+                .find(|j| j.id == "failed-exiting-1" && j.status == DownloadStatus::Completed)
+            {
+                completed = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let completed = completed.expect("job must complete after exiting worker finishes");
+        assert_eq!(completed.retries, 1);
+        assert_eq!(std::fs::read(&output_path).unwrap(), b"RECOVERED");
     }
 }

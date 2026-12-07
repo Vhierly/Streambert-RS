@@ -2452,3 +2452,98 @@ async fn test_remove_active_job_and_immediate_reenqueue_does_not_clobber_new_fil
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(std::fs::read(&done2.output_path).unwrap(), b"NEW_DATA");
 }
+
+#[tokio::test]
+async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_srv = Arc::clone(&call_count);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let call = call_count_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if call == 0 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\nOLD_")
+                        .await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nRETRIED_OK")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Cancel Retry".to_owned(),
+            url: format!("http://{addr}/cancel_retry.mp4"),
+            referer: None,
+            filename: Some("cancel_retry.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let part_path = dl_dir.join("cancel_retry.mp4.part");
+    for _ in 0..80 {
+        if std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    manager.cancel(&job.id).expect("cancel active");
+    manager
+        .retry(&job.id)
+        .expect("retry immediately after cancel");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(done.retries, 1);
+    assert_eq!(std::fs::read(&done.output_path).unwrap(), b"RETRIED_OK");
+}
