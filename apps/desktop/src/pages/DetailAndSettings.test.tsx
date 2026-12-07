@@ -810,4 +810,94 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       await screen.findByRole("heading", { level: 1, name: "Dune: Part Two" }),
     ).toBeInTheDocument();
   });
+
+  it("syncs selectedSeason and advances to S2 E4 rather than S1 E4 when resuming from Season 2 (#25)", async () => {
+    const multiSeasonShow = {
+      id: 888001,
+      media_type: "tv" as const,
+      name: "Multi-Season Saga",
+      overview: "Two seasons of testing.",
+      seasons: [
+        { id: 1, season_number: 1, name: "Season 1", episode_count: 4 },
+        { id: 2, season_number: 2, name: "Season 2", episode_count: 4 },
+      ],
+    };
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue(multiSeasonShow);
+    const fetchSeasonSpy = vi
+      .spyOn(api, "fetchTvSeason")
+      .mockImplementation(async (_id, seasonNumber) => ({
+        id: seasonNumber,
+        season_number: seasonNumber,
+        name: `Season ${seasonNumber}`,
+        episodes: [1, 2, 3, 4].map((epNum) => ({
+          id: seasonNumber * 100 + epNum,
+          season_number: seasonNumber,
+          episode_number: epNum,
+          name: `S${seasonNumber} Episode ${epNum}`,
+          overview: "",
+          still_path: null,
+          air_date: "2024-01-01",
+          runtime: 24,
+        })),
+      }));
+    vi.spyOn(api, "listWatchProgress").mockResolvedValue([
+      {
+        key: "tv:888001:s2e3",
+        media_kind: "Tv",
+        tmdb_id: 888001,
+        season: 2,
+        episode: 3,
+        position_secs: 600,
+        duration_secs: 1440,
+        updated_at: 1_700_000_500,
+        title: "Multi-Season Saga",
+        episode_name: "S2 Episode 3",
+      },
+    ]);
+
+    render(
+      <DetailPage
+        item={multiSeasonShow}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    // Initially loads Season 1 while hero CTA advertises resuming S2 E3.
+    await waitFor(() => {
+      expect(fetchSeasonSpy).toHaveBeenCalledWith(888001, 1);
+    });
+    const resumeBtn = await screen.findByRole("button", { name: /Resume S2 E3/i });
+    fireEvent.click(resumeBtn);
+
+    // Resuming from S2 E3 switches selectedSeason to 2 and loads Season 2 episodes.
+    await waitFor(() => {
+      expect(fetchSeasonSpy).toHaveBeenCalledWith(888001, 2);
+    });
+    expect(await screen.findByText("S2 Episode 4")).toBeInTheDocument();
+
+    // Play S2 E3 via Direct URL.
+    const sourceDialog = await screen.findByRole("dialog");
+    expect(within(sourceDialog).getByText(/S2 E3/i)).toBeInTheDocument();
+    const directTab = within(sourceDialog).getByRole("tab", { name: /Direct URL/i });
+    fireEvent.mouseDown(directTab);
+    fireEvent.click(directTab);
+    const urlInput = await within(sourceDialog).findByLabelText(/Direct stream URL/i);
+    fireEvent.change(urlInput, {
+      target: { value: "https://cdn.example.invalid/s2e3.mp4" },
+    });
+    fireEvent.submit(urlInput.closest("form")!);
+
+    const playerDialog = await screen.findByRole("dialog", { name: /Playing Multi-Season Saga/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+
+    // Finishing S2 E3 must advance to S2 E4 (NOT S1 E4).
+    fireEvent.ended(videoEl);
+
+    const nextSourceDialog = await screen.findByRole("dialog");
+    expect(within(nextSourceDialog).getByText(/S2 E4 — S2 Episode 4/i)).toBeInTheDocument();
+    expect(within(nextSourceDialog).queryByText(/S1 E4/i)).not.toBeInTheDocument();
+  });
 });
+

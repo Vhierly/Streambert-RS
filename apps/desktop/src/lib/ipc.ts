@@ -304,7 +304,7 @@ function cloneBootstrapStatus(): BootstrapStatus {
     has_tmdb_token: demoState.hasTmdbToken,
     tmdb_language: demoState.tmdbLanguage,
     doh: { ...demoState.doh },
-    app_version: "0.5.1-demo",
+    app_version: "0.5.2-demo",
   };
 }
 

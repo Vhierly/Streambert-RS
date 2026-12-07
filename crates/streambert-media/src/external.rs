@@ -216,7 +216,31 @@ fn validate_playback_target(raw: &str, allowed_local_origin: Option<&str>) -> Re
         )));
     }
     let _ = mime_for_media_path(&canonical)?;
-    Ok(canonical.to_string_lossy().into_owned())
+    Ok(normalize_local_player_path(&canonical))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if let Some(unc_tail) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            return format!(r"\\{unc_tail}");
+        }
+        return rest.to_owned();
+    }
+    raw.to_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_local_player_path(path: &Path) -> String {
+    strip_windows_verbatim_prefix_str(&path.to_string_lossy())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn normalize_local_player_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn strip_control_chars(raw: &str) -> String {
@@ -292,5 +316,34 @@ fn platform_fallback_paths(kind: ExternalPlayerKind) -> Vec<PathBuf> {
                 PathBuf::from("/usr/local/bin/vlc"),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_windows_verbatim_prefix_str;
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\C:\Videos\episode 01.mkv"),
+            r"C:\Videos\episode 01.mkv"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\nas\media\episode 01.mkv"),
+            r"\\nas\media\episode 01.mkv"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\unc\nas\media\episode 01.mkv"),
+            r"\\nas\media\episode 01.mkv"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"C:\Videos\episode 01.mkv"),
+            r"C:\Videos\episode 01.mkv"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str("/tmp/episode.mkv"),
+            "/tmp/episode.mkv"
+        );
     }
 }

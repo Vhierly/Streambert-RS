@@ -598,9 +598,17 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     setEpisodePageIdx(chunkIdx);
     setEpisodeJump("");
   }
+  const activePlaybackSeason = playbackSession?.season ?? selectedSeason;
   const nextEpisodeAfterActive: TvEpisode | undefined =
-    mediaKind === "Tv" && playbackSession?.episode && seasonDetail?.episodes
-      ? seasonDetail.episodes.find((ep) => ep.episode_number === playbackSession.episode! + 1)
+    mediaKind === "Tv" &&
+    playbackSession?.episode &&
+    seasonDetail?.episodes &&
+    seasonDetail.season_number === activePlaybackSeason
+      ? seasonDetail.episodes.find(
+          (ep) =>
+            (ep.season_number ?? seasonDetail.season_number) === activePlaybackSeason &&
+            ep.episode_number === playbackSession.episode! + 1,
+        )
       : undefined;
 
   function openWatchPicker(ep?: TvEpisode) {
@@ -719,9 +727,13 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                 variant="primary"
                 onClick={() => {
                   if (resumeTvEntry) {
+                    const resumeSeason = resumeTvEntry.season ?? selectedSeason;
+                    if (resumeTvEntry.season != null && resumeTvEntry.season !== selectedSeason) {
+                      selectSeason(resumeTvEntry.season);
+                    }
                     openWatchPicker({
                       id: 0,
-                      season_number: resumeTvEntry.season ?? selectedSeason,
+                      season_number: resumeSeason,
                       episode_number: resumeTvEntry.episode ?? 1,
                       name: resumeTvEntry.episode_name ?? `Episode ${resumeTvEntry.episode ?? 1}`,
                       runtime: resumeTvEntry.duration_secs

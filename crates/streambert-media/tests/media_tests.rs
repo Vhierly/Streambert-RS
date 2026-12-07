@@ -1528,3 +1528,36 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
 
     server.shutdown().await;
 }
+
+#[test]
+fn test_external_player_local_file_path_strips_windows_verbatim_prefix() {
+    let dir = tempdir().unwrap();
+    let media_path = dir.path().join("sample-episode.mkv");
+    std::fs::write(&media_path, b"matroska").unwrap();
+
+    for kind in [ExternalPlayerKind::Vlc, ExternalPlayerKind::Mpv] {
+        let args = build_launch_args_with_allowed_origin(
+            kind,
+            media_path.to_str().unwrap(),
+            Some(12.5),
+            Some("Test Episode"),
+            None,
+            None,
+        )
+        .expect("local media path should build external player args");
+
+        let sep_idx = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("args should include -- separator");
+        let target_arg = &args[sep_idx + 1];
+        assert!(
+            !target_arg.starts_with(r"\\?\"),
+            "external player target must not start with Windows verbatim prefix: {target_arg}"
+        );
+        assert!(
+            target_arg.ends_with("sample-episode.mkv"),
+            "unexpected target arg: {target_arg}"
+        );
+    }
+}

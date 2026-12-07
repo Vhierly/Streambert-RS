@@ -994,4 +994,373 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("forwards malId to VideoPlayerModal and fetchSkipSegments for P2P magnet and local-path anime playback (#23)", async () => {
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue({
+      ...DEMO_ANIME[0],
+      is_anime: true,
+      external_ids: { imdb_id: "tt22248376" },
+      anilist_seasons: [
+        {
+          season_num: 1,
+          id: 154587,
+          mal_id: 52991,
+          status: "FINISHED",
+          title: "Frieren: Beyond Journey's End",
+          episodes: 28,
+          year: 2023,
+          month: 9,
+        },
+      ],
+    });
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.anime.p2p",
+        name: "Anime Torrent",
+        version: "1.0.0",
+        description: "Anime magnet test",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["series"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue([
+      {
+        id: "org.anime.p2p:0",
+        addon_id: "org.anime.p2p",
+        addon_name: "Anime Torrent",
+        title: "Frieren S01E01 1080p",
+        description: "1080p",
+        quality: "1080p",
+        url: null,
+        external_url: null,
+        info_hash: "0123456789abcdef0123456789abcdef01234567",
+        magnet_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        file_idx: 0,
+        headers: {},
+        is_hls: false,
+        seeds: 50,
+        score: 200,
+      },
+    ]);
+    vi.spyOn(api, "startMagnetStream").mockResolvedValue({
+      token: "anime-mag-1",
+      torrent_id: 5,
+      stream_url: "http://127.0.0.1:4444/torrent/anime-mag-1",
+      remux_url: null,
+      file_name: "Frieren.01.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 500_000_000,
+      duration_secs: 1440,
+      needs_audio_remux: false,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
+      peers: 10,
+      download_speed_bps: 1_000_000,
+      downloaded_bytes: 1_000_000,
+      progress_pct: 1,
+    });
+    vi.spyOn(api, "registerLocalMedia").mockResolvedValue({
+      token: "anime-local-1",
+      url: "http://127.0.0.1:4444/media/anime-local-1",
+      file_name: "Frieren.01.mkv",
+      mime_type: "video/x-matroska",
+      size_bytes: 500_000_000,
+      duration_secs: 1440,
+      remux_url: null,
+      needs_audio_remux: false,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
+    });
+    const fetchSkipSpy = vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+
+    render(
+      <DetailPage
+        item={DEMO_ANIME[0]}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    // 1. P2P magnet playback forwards malId = 52991
+    fireEvent.click(await screen.findByRole("button", { name: /Play episode 1:/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Play P2P/i }));
+
+    await waitFor(() => {
+      expect(fetchSkipSpy).toHaveBeenCalledWith(
+        209867,
+        1,
+        1,
+        52991,
+        1440,
+        "tt22248376",
+        true,
+      );
+    });
+    const playerDialog1 = await screen.findByRole("dialog", { name: /Playing Frieren: Beyond Journey's End/i });
+    fireEvent.click(within(playerDialog1).getByRole("button", { name: /Exit Player/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /Playing Frieren: Beyond Journey's End/i })).not.toBeInTheDocument();
+    });
+
+    // 2. Local path playback forwards malId = 52991
+    fireEvent.click(await screen.findByRole("button", { name: /Play episode 1:/i }));
+    const sourceDialog2 = await screen.findByRole("dialog");
+    const localTab = within(sourceDialog2).getByRole("tab", { name: /Local File/i });
+    fireEvent.mouseDown(localTab);
+    fireEvent.click(localTab);
+
+    const pathInput = await within(sourceDialog2).findByLabelText(/Local file path/i);
+    fireEvent.change(pathInput, { target: { value: "/tmp/frieren-01.mkv" } });
+    fireEvent.submit(pathInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(fetchSkipSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSkipSpy).toHaveBeenLastCalledWith(
+        209867,
+        1,
+        1,
+        52991,
+        1440,
+        "tt22248376",
+        true,
+      );
+    });
+  });
+
+  it("preserves playback timestamp when toggling AAC Audio Remux off/on in settings and error recovery (#20)", async () => {
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Remux Toggle Movie",
+          streamUrl: "http://127.0.0.1:4444/local/toggle",
+          remuxUrl: "http://127.0.0.1:4444/remux/toggle",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 0,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Remux Toggle Movie/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    expect(videoEl.getAttribute("src")).toContain("remux/toggle?start=0");
+
+    // Advance playback to 900s (15:00)
+    Object.defineProperty(videoEl, "currentTime", {
+      value: 900,
+      writable: true,
+      configurable: true,
+    });
+    fireEvent.timeUpdate(videoEl);
+
+    // Toggle AAC Audio Remux off in Settings
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Playback settings/i }));
+    fireEvent.click(
+      within(playerDialog).getByRole("button", { name: /AAC Audio Remux: On/i }),
+    );
+
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toBe("http://127.0.0.1:4444/local/toggle");
+    });
+
+    // Simulate browser resetting video.currentTime on src switch before loadedmetadata
+    videoEl.currentTime = 0;
+    fireEvent.loadedMetadata(videoEl);
+    expect(videoEl.currentTime).toBe(900);
+
+    // Trigger error in direct mode -> "Try AAC remux" preserves 900s offset
+    fireEvent.error(videoEl);
+    fireEvent.click(await within(playerDialog).findByRole("button", { name: /Try AAC remux/i }));
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("remux/toggle?start=900");
+    });
+
+    // Simulate 0s relative chunk position on remux, trigger error -> "Try direct stream" preserves 900s
+    videoEl.currentTime = 0;
+    fireEvent.error(videoEl);
+    fireEvent.click(await within(playerDialog).findByRole("button", { name: /Try direct stream/i }));
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toBe("http://127.0.0.1:4444/local/toggle");
+    });
+    videoEl.currentTime = 0;
+    fireEvent.loadedMetadata(videoEl);
+    expect(videoEl.currentTime).toBe(900);
+  });
+
+  it("does not overwrite saved watch progress during initial remux resume hydration (#20)", async () => {
+    let resolveProgress!: (value: Awaited<ReturnType<typeof api.getWatchProgress>>) => void;
+    const deferredProgress = new Promise<Awaited<ReturnType<typeof api.getWatchProgress>>>(
+      (resolve) => {
+        resolveProgress = resolve;
+      },
+    );
+    vi.spyOn(api, "getWatchProgress").mockReturnValue(deferredProgress);
+    const saveProgressSpy = vi.spyOn(api, "saveWatchProgress").mockResolvedValue({
+      key: "movie:55501",
+      media_kind: "Movie",
+      tmdb_id: 55501,
+      season: null,
+      episode: null,
+      position_secs: 1515,
+      duration_secs: 3600,
+      updated_at: 1_700_000_001,
+      title: "Hydration Movie",
+    });
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Hydration Movie",
+          streamUrl: "http://127.0.0.1:4444/local/hyd",
+          remuxUrl: "http://127.0.0.1:4444/remux/hyd",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 55501,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Hydration Movie/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+
+    // Initial remux starts at start=0 while getWatchProgress is still pending; advance past 1s and pause.
+    Object.defineProperty(videoEl, "currentTime", {
+      value: 2.5,
+      writable: true,
+      configurable: true,
+    });
+    fireEvent.timeUpdate(videoEl);
+    fireEvent.pause(videoEl);
+    expect(saveProgressSpy).not.toHaveBeenCalled();
+
+    // Now resolve getWatchProgress with saved 1500s position -> triggers restart to start=1500.
+    resolveProgress({
+      key: "movie:55501",
+      media_kind: "Movie",
+      tmdb_id: 55501,
+      season: null,
+      episode: null,
+      position_secs: 1500,
+      duration_secs: 3600,
+      updated_at: 1_700_000_000,
+      title: "Hydration Movie",
+    });
+
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=1500");
+    });
+    // Cleanup from start=0 -> start=1500 must NOT overwrite saved progress with ~2.5s.
+    expect(saveProgressSpy).not.toHaveBeenCalled();
+
+    // After hydration completes, exiting player persists new position (1500 + 15 = 1515s).
+    videoEl.currentTime = 15;
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    await waitFor(() => {
+      expect(saveProgressSpy).toHaveBeenCalledWith(
+        "Movie",
+        55501,
+        undefined,
+        undefined,
+        1515,
+        expect.any(Number),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it("uses exact video.duration over TMDB durationHintSecs and avoids pre-clamping skip segments (#24)", async () => {
+    const fetchSkipSpy = vi
+      .spyOn(api, "fetchSkipSegments")
+      .mockResolvedValueOnce([{ kind: "outro", start_secs: 1330, end_secs: 1420 }])
+      .mockResolvedValueOnce([{ kind: "outro", start_secs: 1380, end_secs: 1468 }]);
+
+    // Case A: actual video duration (1420s) is shorter than TMDB rounded hint (1500s).
+    const onNextA = vi.fn();
+
+    const firstView = render(
+      <VideoPlayerModal
+        session={{
+          title: "Shorter Actual File",
+          subtitleLabel: "S1 E1",
+          streamUrl: "https://cdn.example.invalid/short.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1500,
+        }}
+        externalPlayers={[]}
+        hasNextEpisode={true}
+        onNextEpisode={onNextA}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialogA = screen.getByRole("dialog", { name: /Playing Shorter Actual File/i });
+    const videoA = dialogA.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoA, "duration", { value: 1420, configurable: true });
+    fireEvent.loadedMetadata(videoA);
+
+    Object.defineProperty(videoA, "currentTime", { value: 1350, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoA);
+
+    const skipOutroA = await within(dialogA).findByRole("button", { name: /Skip Outro/i });
+    fireEvent.click(skipOutroA);
+    expect(onNextA).toHaveBeenCalledTimes(1);
+    firstView.unmount();
+
+    // Case B: actual video duration (1470s) is longer than TMDB hint (1440s) and fetch resolves before loadedmetadata.
+    const onNextB = vi.fn();
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Longer Actual File",
+          subtitleLabel: "S1 E2",
+          streamUrl: "https://cdn.example.invalid/long.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 2,
+          durationHintSecs: 1440,
+        }}
+        externalPlayers={[]}
+        hasNextEpisode={true}
+        onNextEpisode={onNextB}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchSkipSpy).toHaveBeenCalledTimes(2);
+    });
+    // Flush fetchSkipSegments resolution so segments commit before loadedmetadata fires.
+    await new Promise((r) => setTimeout(r, 0));
+
+    const dialogB = screen.getByRole("dialog", { name: /Playing Longer Actual File/i });
+    const videoB = dialogB.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoB, "duration", { value: 1470, configurable: true });
+    fireEvent.loadedMetadata(videoB);
+
+    Object.defineProperty(videoB, "currentTime", { value: 1450, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoB);
+
+    const skipOutroB = await within(dialogB).findByRole("button", { name: /Skip Outro/i });
+    fireEvent.click(skipOutroB);
+    expect(onNextB).toHaveBeenCalledTimes(1);
+  });
 });
+

@@ -702,20 +702,29 @@ impl AppState {
         let is_anime = is_anime_content(&genre_ids, original_language.as_deref(), &origin_country);
 
         let anilist_seasons = if is_anime {
-            if let Some(title) = extract_detail_title(&detail) {
+            let detail_titles = extract_detail_titles(&detail);
+            if let Some((&primary_title, fallback_titles)) = detail_titles.split_first() {
                 let anilist = self
                     .anilist
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 let media_opt = match anilist
-                    .fetch_media(title, "ANIME", Some(id), &self.storage, now_unix_secs)
+                    .fetch_media_for_kind(
+                        primary_title,
+                        fallback_titles,
+                        "ANIME",
+                        Some(media_kind),
+                        Some(id),
+                        &self.storage,
+                        now_unix_secs,
+                    )
                     .await
                 {
                     Ok(opt) => opt,
                     Err(err) => {
                         eprintln!(
-                            "[anilist] metadata enrichment failed for tmdb:{id} ({title}): {err}"
+                            "[anilist] metadata enrichment failed for tmdb:{id} ({primary_title}): {err}"
                         );
                         None
                     }
@@ -2400,12 +2409,20 @@ fn extract_detail_origin_countries(detail: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn extract_detail_title(detail: &Value) -> Option<&str> {
-    ["title", "name", "original_title", "original_name"]
-        .into_iter()
-        .filter_map(|key| detail.get(key).and_then(Value::as_str))
-        .map(str::trim)
-        .find(|s| !s.is_empty())
+fn extract_detail_titles(detail: &Value) -> Vec<&str> {
+    let mut titles: Vec<&str> = Vec::new();
+    for key in ["title", "name", "original_title", "original_name"] {
+        if let Some(candidate) = detail.get(key).and_then(Value::as_str).map(str::trim) {
+            if !candidate.is_empty()
+                && !titles
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(candidate))
+            {
+                titles.push(candidate);
+            }
+        }
+    }
+    titles
 }
 
 struct ParsedAppBackup {
