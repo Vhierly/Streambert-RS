@@ -134,6 +134,9 @@ jobs:
             for pattern in "${updater_patterns[@]}"; do
               # shellcheck disable=SC2206
               matches=( $pattern )
+              if [ "${#matches[@]}" -eq 0 ]; then
+                continue
+              fi
               for f in "${matches[@]}"; do
                 if [ ! -s "$f" ]; then
                   echo "Updater artifact is empty: $f" >&2
