@@ -57,11 +57,14 @@ pub fn parse_master_playlist_with_policy(
     content: &str,
     policy: UrlPolicy,
 ) -> Option<Url> {
+    let Ok(stripped) = strip_bom_and_validate_m3u_header(content) else {
+        return None;
+    };
     let mut best_bw: u64 = 0;
     let mut best_url: Option<Url> = None;
     let mut pending_bw: Option<u64> = None;
 
-    for raw_line in content.lines() {
+    for raw_line in stripped.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -105,13 +108,14 @@ pub fn parse_media_playlist_segments_with_policy(
     content: &str,
     policy: UrlPolicy,
 ) -> Result<Vec<HlsSegment>> {
+    let stripped = strip_bom_and_validate_m3u_header(content)?;
     let mut segments = Vec::new();
     let mut current_map: Option<HlsInitMap> = None;
     let mut pending_byterange: Option<(u64, Option<u64>)> = None;
     let mut last_byterange_end: Option<(Url, u64)> = None;
     let mut pending_discontinuity = false;
 
-    for raw_line in content.lines() {
+    for raw_line in stripped.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -473,15 +477,13 @@ pub async fn download_hls_job_with_policy(
         }
 
         let prev_written = written;
-        if let Some(init_bytes) = pending_init_bytes.as_deref() {
-            file.write_all(init_bytes).await?;
-        }
-        if let Err(err) = file.write_all(&bytes).await {
-            if pending_init_bytes.is_some() {
-                let _ = file.set_len(prev_written).await;
-            }
-            return Err(err.into());
-        }
+        write_hls_segment_atomic(
+            &mut file,
+            prev_written,
+            pending_init_bytes.as_deref(),
+            &bytes,
+        )
+        .await?;
         if need_init_map {
             written_map = seg.init_map.clone();
         } else if seg.init_map.is_none() {
@@ -1127,10 +1129,69 @@ async fn wait_backoff_or_signal(
     }
 }
 
+fn strip_bom_and_validate_m3u_header(content: &str) -> Result<&str> {
+    let stripped = content.trim_start_matches('\u{feff}');
+    let first_non_empty = stripped
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    if first_non_empty != Some("#EXTM3U") {
+        return Err(DownloadError::Http(
+            "invalid HLS playlist: missing #EXTM3U header".to_owned(),
+        ));
+    }
+    Ok(stripped)
+}
+
 fn is_master_playlist(content: &str) -> bool {
-    content
+    let Ok(stripped) = strip_bom_and_validate_m3u_header(content) else {
+        return false;
+    };
+    stripped
         .lines()
         .any(|line| line.trim_start().starts_with("#EXT-X-STREAM-INF:"))
+}
+
+trait HlsPartSink {
+    async fn write_all_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    async fn truncate_len(&mut self, len: u64) -> std::io::Result<()>;
+    async fn flush_bytes(&mut self) -> std::io::Result<()>;
+}
+
+impl HlsPartSink for tokio::fs::File {
+    async fn write_all_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_all(bytes).await
+    }
+
+    async fn truncate_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len).await
+    }
+
+    async fn flush_bytes(&mut self) -> std::io::Result<()> {
+        self.flush().await
+    }
+}
+
+async fn write_hls_segment_atomic<W: HlsPartSink>(
+    file: &mut W,
+    prev_written: u64,
+    init_bytes: Option<&[u8]>,
+    segment_bytes: &[u8],
+) -> std::io::Result<()> {
+    let write_res: std::io::Result<()> = async {
+        if let Some(init) = init_bytes {
+            file.write_all_bytes(init).await?;
+        }
+        file.write_all_bytes(segment_bytes).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let _ = file.truncate_len(prev_written).await;
+        let _ = file.flush_bytes().await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn resolve_http_url_with_policy(base_url: &Url, raw: &str, policy: UrlPolicy) -> Result<Url> {
@@ -1195,4 +1256,81 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
 
 fn extract_bandwidth(attrs: &str) -> Option<u64> {
     extract_attr(attrs, "BANDWIDTH")?.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_hls_segment_atomic, HlsPartSink};
+
+    struct FailingSink {
+        data: Vec<u8>,
+        fail_after_bytes: usize,
+        flushed: bool,
+    }
+
+    impl FailingSink {
+        fn new(initial: &[u8], fail_after_bytes: usize) -> Self {
+            Self {
+                data: initial.to_vec(),
+                fail_after_bytes,
+                flushed: false,
+            }
+        }
+    }
+
+    impl HlsPartSink for FailingSink {
+        async fn write_all_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.data.len() + bytes.len() > self.fail_after_bytes {
+                let partial = self.fail_after_bytes.saturating_sub(self.data.len());
+                self.data.extend_from_slice(&bytes[..partial]);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated partial write error",
+                ));
+            }
+            self.data.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        async fn truncate_len(&mut self, len: u64) -> std::io::Result<()> {
+            self.data.truncate(len as usize);
+            Ok(())
+        }
+
+        async fn flush_bytes(&mut self) -> std::io::Result<()> {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_write_hls_segment_rolls_back_on_partial_init_or_segment_write_error() {
+        // 1. Failure mid-init_bytes truncates back to prev_written and flushes.
+        let mut init_fail = FailingSink::new(b"PREV", 7);
+        let err1 = write_hls_segment_atomic(&mut init_fail, 4, Some(b"INITMAP"), b"SEGMENT")
+            .await
+            .unwrap_err();
+        assert_eq!(err1.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(init_fail.data, b"PREV");
+        assert!(init_fail.flushed);
+
+        // 2. Failure mid-segment_bytes when init_bytes is None truncates back to prev_written and flushes.
+        let mut seg_only_fail = FailingSink::new(b"PREV", 6);
+        let err2 = write_hls_segment_atomic(&mut seg_only_fail, 4, None, b"SEGMENT")
+            .await
+            .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(seg_only_fail.data, b"PREV");
+        assert!(seg_only_fail.flushed);
+
+        // 3. Failure mid-segment_bytes when init_bytes is Some truncates back to prev_written and flushes.
+        let mut seg_after_init_fail = FailingSink::new(b"PREV", 13);
+        let err3 =
+            write_hls_segment_atomic(&mut seg_after_init_fail, 4, Some(b"INITMAP"), b"SEGMENT")
+                .await
+                .unwrap_err();
+        assert_eq!(err3.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(seg_after_init_fail.data, b"PREV");
+        assert!(seg_after_init_fail.flushed);
+    }
 }

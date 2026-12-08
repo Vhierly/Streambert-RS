@@ -26,7 +26,7 @@ impl LibraryStatus {
 
     pub fn from_str_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "watching" | "current" => Some(Self::Watching),
+            "watching" | "current" | "repeating" | "rewatching" => Some(Self::Watching),
             "plan_to_watch" | "planning" | "plan to watch" => Some(Self::PlanToWatch),
             "completed" => Some(Self::Completed),
             "on_hold" | "on-hold" | "paused" => Some(Self::OnHold),

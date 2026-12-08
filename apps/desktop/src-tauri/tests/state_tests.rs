@@ -4,6 +4,7 @@ use serde_json::json;
 use streambert_core::discover::{DiscoverMode, DiscoverSort, ExploreFilters, MediaKind, SearchTab};
 use streambert_core::doh::{DohProvider, DohSettings};
 use streambert_core::error::CoreError;
+use streambert_core::privacy::PrivacyFilterSettings;
 use streambert_core::secrets::MemorySecretStore;
 use streambert_core::storage::Storage;
 use streambert_desktop_lib::state::AppState;
@@ -1262,8 +1263,9 @@ async fn test_detail_localized_anime_fallback_and_movie_tv_cache_separation() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Ataque a los Titanes"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": { "Media": null }
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "data": { "Media": null },
+            "errors": [{ "message": "Not Found.", "status": 404 }]
         })))
         .expect(1)
         .mount(&anilist_server)
@@ -1360,5 +1362,53 @@ async fn test_detail_localized_anime_fallback_and_movie_tv_cache_separation() {
     assert_eq!(movie_cached["anilist_seasons"][0]["id"], 142777);
 
     anilist_server.verify().await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_add_stremio_addon_blocks_stremio_scheme_and_schemeless_privacy_domains() {
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        secrets,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    state
+        .set_privacy_settings(PrivacyFilterSettings {
+            enabled: true,
+            custom_blocked_domains: vec!["blocked.example".to_owned()],
+        })
+        .unwrap();
+    let initial_blocked = state.get_privacy_stats().unwrap().blocked_total;
+
+    let stremio_err = state
+        .add_stremio_addon("stremio://doubleclick.net/manifest.json")
+        .await
+        .expect_err("stremio:// link to blocked built-in domain must be rejected");
+    assert!(
+        stremio_err.to_string().to_lowercase().contains("blocked"),
+        "expected privacy-blocked error for stremio:// URL, got: {stremio_err}"
+    );
+
+    let schemeless_err = state
+        .add_stremio_addon("blocked.example/manifest.json")
+        .await
+        .expect_err("scheme-less host in custom blocklist must be rejected");
+    assert!(
+        schemeless_err
+            .to_string()
+            .to_lowercase()
+            .contains("blocked"),
+        "expected privacy-blocked error for scheme-less URL, got: {schemeless_err}"
+    );
+
+    let final_blocked = state.get_privacy_stats().unwrap().blocked_total;
+    assert_eq!(final_blocked, initial_blocked + 2);
+
     state.shutdown().await;
 }

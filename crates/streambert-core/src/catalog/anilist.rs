@@ -554,6 +554,21 @@ impl AniListClient {
         storage: &Storage,
         now_unix_secs: i64,
     ) -> Result<Option<AniListMedia>> {
+        let mut search_attempts: Vec<String> = Vec::new();
+        for candidate in std::iter::once(title).chain(fallback_titles.iter().copied()) {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty()
+                && !search_attempts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                search_attempts.push(trimmed.to_owned());
+            }
+        }
+        if search_attempts.is_empty() {
+            search_attempts.push(title.to_owned());
+        }
+
         let kind_prefix = match tmdb_media_kind {
             Some(MediaKind::Movie) => "movie:",
             Some(MediaKind::Tv) => "tv:",
@@ -564,21 +579,9 @@ impl AniListClient {
             .unwrap_or_else(|| {
                 format!(
                     "anilist_v2:{media_type}:{kind_prefix}{}",
-                    title.trim().to_lowercase()
+                    search_attempts[0].trim().to_lowercase()
                 )
             });
-
-        let mut search_attempts = vec![title.to_owned()];
-        for fb in fallback_titles {
-            let trimmed = fb.trim();
-            if !trimmed.is_empty()
-                && !search_attempts
-                    .iter()
-                    .any(|existing| existing.trim().eq_ignore_ascii_case(trimmed))
-            {
-                search_attempts.push(trimmed.to_owned());
-            }
-        }
 
         enum CacheLookup {
             Fresh(AniListMedia),
@@ -631,6 +634,7 @@ impl AniListClient {
                 Err(CoreError::Unauthorized(status)) => {
                     return Err(CoreError::Unauthorized(status))
                 }
+                Err(err) if is_anilist_http_not_found_miss(&err) => continue,
                 Err(err) => {
                     if let Some(stale) = stale_fallback {
                         return Ok(Some(stale));
@@ -643,6 +647,9 @@ impl AniListClient {
                 Some(val) if !val.is_null() => val,
                 _ => {
                     if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+                        if is_anilist_graphql_not_found(errors) {
+                            continue;
+                        }
                         if !errors.is_empty() {
                             if let Some(stale) = stale_fallback {
                                 return Ok(Some(stale));
@@ -686,4 +693,37 @@ impl AniListClient {
         .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
         Ok(Some(media))
     }
+}
+
+fn is_anilist_graphql_not_found(errors: &[serde_json::Value]) -> bool {
+    !errors.is_empty()
+        && errors.iter().all(|err| {
+            let status_is_404 = err.get("status").and_then(|s| s.as_u64()) == Some(404);
+            let msg_is_not_found = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .is_some_and(|m| {
+                    m.trim()
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case("not found")
+                });
+            status_is_404 || msg_is_not_found
+        })
+}
+
+fn is_anilist_http_not_found_miss(err: &CoreError) -> bool {
+    let CoreError::HttpStatus { status: 404, body } = err else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let media_is_absent_or_null = val
+        .pointer("/data/Media")
+        .is_none_or(serde_json::Value::is_null);
+    let has_not_found_errors = val
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| is_anilist_graphql_not_found(arr));
+    media_is_absent_or_null && (has_not_found_errors || val.get("data").is_some())
 }
