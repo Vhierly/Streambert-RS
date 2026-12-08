@@ -312,7 +312,11 @@ fn test_custom_url_validation_and_settings_storage() {
 
 #[tokio::test]
 async fn test_doh_resolver_queries_caches_and_probes() {
-    assert_eq!(DEFAULT_PROBE_URL, "https://1.1.1.1/cdn-cgi/trace");
+    assert_eq!(DEFAULT_PROBE_URL, "https://one.one.one.one/cdn-cgi/trace");
+    assert!(matches!(
+        Url::parse(DEFAULT_PROBE_URL).unwrap().host(),
+        Some(url::Host::Domain("one.one.one.one"))
+    ));
 
     let server = MockServer::start().await;
     let endpoint = Url::parse(&format!("{}/dns-query", server.uri())).unwrap();
@@ -754,4 +758,97 @@ async fn test_disabled_doh_and_custom_doh_enforce_dns_ssrf_protection() {
         custom_local.resolve_endpoint(),
         Err(CoreError::InvalidConfig(_))
     ));
+}
+
+#[tokio::test]
+async fn test_doh_probe_exercises_doh_resolver_and_fails_when_doh_broken() {
+    let probe_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/cdn-cgi/trace"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("fl=ok\n"))
+        .expect(1)
+        .mount(&probe_server)
+        .await;
+    let probe_port = Url::parse(&probe_server.uri()).unwrap().port().unwrap();
+    let domain_probe_url = format!("http://probe.example.test:{probe_port}/cdn-cgi/trace");
+
+    // 1. Broken DoH server (HTTP 500) must fail domain probe even though probe_server is healthy.
+    let broken_doh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(2..) // A + AAAA queries
+        .mount(&broken_doh)
+        .await;
+
+    let broken_resolver = Arc::new(
+        DohResolver::new(
+            Url::parse(&format!("{}/dns-query", broken_doh.uri())).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
+    let broken_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .dns_resolver(broken_resolver)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let failed = probe_doh_connection(
+        &broken_client,
+        &domain_probe_url,
+        Some(format!("{}/dns-query", broken_doh.uri())),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(!failed.ok);
+    assert!(failed.error.is_some());
+    broken_doh.verify().await;
+
+    // 2. Working DoH server resolves probe.example.test -> 127.0.0.1 and succeeds.
+    let working_doh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 60,
+            rdata: vec![127, 0, 0, 1],
+        })
+        .expect(1)
+        .mount(&working_doh)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&working_doh)
+        .await;
+
+    let working_resolver = Arc::new(
+        DohResolver::new(
+            Url::parse(&format!("{}/dns-query", working_doh.uri())).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
+    let working_client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .dns_resolver(working_resolver)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    let passed = probe_doh_connection(
+        &working_client,
+        &domain_probe_url,
+        Some(format!("{}/dns-query", working_doh.uri())),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(passed.ok, "probe unexpectedly failed: {:?}", passed.error);
+    assert_eq!(passed.error, None);
+    working_doh.verify().await;
+    probe_server.verify().await;
 }

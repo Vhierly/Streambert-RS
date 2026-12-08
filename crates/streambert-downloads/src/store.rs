@@ -178,7 +178,7 @@ impl DownloadStore {
                 total_bytes = ?4,
                 segments_done = ?5,
                 segments_total = ?6,
-                retries = ?7,
+                retries = MAX(retries, ?7),
                 error_message = ?8,
                 updated_at = ?9,
                 output_path = ?10,

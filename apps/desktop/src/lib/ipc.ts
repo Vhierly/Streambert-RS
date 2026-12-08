@@ -553,10 +553,15 @@ function buildLiveDiscoverPath(
   if (gte) {
     params.set(`${dateField}.gte`, gte);
   }
-  if (lte) {
-    params.set(`${dateField}.lte`, lte);
-  } else if (filters.sort_by === "ReleaseDateDesc" && todayYmd.trim()) {
-    params.set(`${dateField}.lte`, todayYmd.trim());
+  const today = todayYmd.trim();
+  const effectiveLte =
+    filters.sort_by === "ReleaseDateDesc" && today
+      ? lte && lte <= today
+        ? lte
+        : today
+      : lte;
+  if (effectiveLte) {
+    params.set(`${dateField}.lte`, effectiveLte);
   }
 
   if (filters.provider_id !== null) {

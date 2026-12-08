@@ -262,13 +262,15 @@ pub fn build_discover_path(
     if let Some(gte) = bounds.gte {
         params.append_pair(&format!("{date_field}.gte"), &gte);
     }
-    if let Some(lte) = bounds.lte {
+    let today = today_ymd.trim();
+    let effective_lte = match (bounds.lte, filters.sort_by == DiscoverSort::ReleaseDateDesc) {
+        (Some(lte), true) if !today.is_empty() && lte.as_str() > today => Some(today.to_owned()),
+        (Some(lte), _) => Some(lte),
+        (None, true) if !today.is_empty() => Some(today.to_owned()),
+        (None, _) => None,
+    };
+    if let Some(lte) = effective_lte {
         params.append_pair(&format!("{date_field}.lte"), &lte);
-    } else if filters.sort_by == DiscoverSort::ReleaseDateDesc {
-        let today = today_ymd.trim();
-        if !today.is_empty() {
-            params.append_pair(&format!("{date_field}.lte"), today);
-        }
     }
 
     if let Some(provider_id) = filters.provider_id {

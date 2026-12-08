@@ -540,20 +540,40 @@ impl AppState {
         })
     }
 
-    /// Probes connectivity using the active HTTP client and DoH configuration.
+    /// Probes connectivity using a fresh HTTP client built from the active DoH configuration.
     pub async fn test_doh_connection(&self) -> DohProbeDto {
-        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let storage = self.storage.clone();
-        let active_server = tokio::task::spawn_blocking(move || {
-            DohSettings::load(&storage)
-                .ok()
-                .and_then(|s| s.resolve_endpoint().ok().flatten())
-                .map(|u| u.to_string())
-        })
-        .await
-        .ok()
-        .flatten();
-        probe_doh_connection(&http, &self.probe_url, active_server, HTTP_TIMEOUT)
+        let url_policy = self.url_policy;
+        let setup =
+            tokio::task::spawn_blocking(move || -> Result<(reqwest::Client, Option<String>)> {
+                let settings = DohSettings::load(&storage)?;
+                let active_server = settings.resolve_endpoint()?.map(|u| u.to_string());
+                let client = build_http_client_with_policy(&settings, HTTP_TIMEOUT, url_policy)?;
+                Ok((client, active_server))
+            })
+            .await;
+
+        let (probe_http, active_server) = match setup {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                return DohProbeDto {
+                    ok: false,
+                    latency_ms: 0,
+                    active_server: None,
+                    error: Some(err.to_string()),
+                };
+            }
+            Err(err) => {
+                return DohProbeDto {
+                    ok: false,
+                    latency_ms: 0,
+                    active_server: None,
+                    error: Some(format!("DoH probe setup failed: {err}")),
+                };
+            }
+        };
+
+        probe_doh_connection(&probe_http, &self.probe_url, active_server, HTTP_TIMEOUT)
             .await
             .into()
     }

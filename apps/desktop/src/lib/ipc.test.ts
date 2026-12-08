@@ -311,6 +311,28 @@ describe("IPC layer and Demo Mode bridge", () => {
       expect(animeDiscover.results[0]?.is_anime).toBe(true);
       expect(animeDiscover.results[0]?.media_type).toBe("tv");
 
+      await api.discoverCatalog(
+        {
+          mode: "AnimeTv",
+          genres: [],
+          year_preset: "2020s",
+          min_rating: 0,
+          provider_id: null,
+          orig_lang: "",
+          sort_by: "ReleaseDateDesc",
+        },
+        1,
+        "US",
+        "2026-12-06",
+      );
+      const releaseUrl = fetchMock.mock.calls
+        .map(([u]) => String(u))
+        .find((u) => u.includes("sort_by=first_air_date.desc"));
+      expect(releaseUrl).toBeDefined();
+      expect(releaseUrl).toContain("first_air_date.gte=2020-01-01");
+      expect(releaseUrl).toContain("first_air_date.lte=2026-12-06");
+      expect(releaseUrl).not.toContain("2029-12-31");
+
       const searchAnime = await api.smartSearch("Frieren", 1, "Anime");
       expect(searchAnime.results).toHaveLength(1);
       expect(searchAnime.results[0]?.name).toContain("Frieren");
