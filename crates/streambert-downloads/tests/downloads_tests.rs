@@ -3210,7 +3210,10 @@ fn test_detect_yt_dlp_in_dirs_skips_non_executable_files() {
     std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-    assert_eq!(detect_yt_dlp_in_dirs(&[non_exec_dir.clone()]), None);
+    assert_eq!(
+        detect_yt_dlp_in_dirs(std::slice::from_ref(&non_exec_dir)),
+        None
+    );
 
     let exec_bin = exec_dir.join("yt-dlp");
     std::fs::write(&exec_bin, b"#!/bin/sh\nexit 0\n").unwrap();
