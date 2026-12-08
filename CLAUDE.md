@@ -55,3 +55,4 @@ Project guidelines and invariants for `Streambert-RS` (Rust workspace + Tauri v2
 - Write deterministic, offline unit and integration tests using `InMemorySecretStore`, `tempfile`, and `wiremock` rather than live external APIs or real OS keychain writes.
 - Keep `target/`, `apps/desktop/dist/`, and local analysis caches (such as `graphify-out/`, excluded via `.git/info/exclude`) out of commits.
 - Prefer focused edits on touched files; avoid unrelated refactors or formatting churn outside the active task.
+- Update `CHANGELOG.md` under `## [Unreleased]` for every user-facing feature, bug fix, security fix, or breaking change before committing or opening a PR, matching the existing Keep a Changelog entry format (issue number, affected files, and concrete behavior change).

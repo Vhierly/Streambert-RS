@@ -396,4 +396,65 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
     });
     expect(await screen.findByText("Japanese Region Film")).toBeInTheDocument();
   });
+
+  it("ignores gamepad tab cycling and search triggers while a non-player modal dialog is open (#48)", async () => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoState();
+
+    let activeButton: number | null = null;
+    const prevGetGamepads = navigator.getGamepads;
+    Object.defineProperty(navigator, "getGamepads", {
+      configurable: true,
+      value: () => [
+        {
+          id: "Test Gamepad",
+          connected: true,
+          axes: [0, 0, 0, 0],
+          buttons: Array.from({ length: 16 }, (_, idx) => ({
+            pressed: activeButton === idx,
+            touched: activeButton === idx,
+            value: activeButton === idx ? 1 : 0,
+          })),
+        },
+      ],
+    });
+
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-label", "Active Modal");
+
+    try {
+      render(<App />);
+      await screen.findByText("Trending today");
+
+      document.body.appendChild(dialog);
+      window.dispatchEvent(new Event("gamepadconnected"));
+
+      // RB (button 5) must not switch away from Home while a dialog is open.
+      activeButton = 5;
+      await new Promise((r) => setTimeout(r, 80));
+      expect(screen.getByText("Trending today")).toBeInTheDocument();
+      expect(screen.queryByRole("tab", { name: "Anime series" })).not.toBeInTheDocument();
+
+      // Y (button 3) must not stack Smart search over the open dialog.
+      activeButton = 3;
+      await new Promise((r) => setTimeout(r, 80));
+      expect(screen.queryByRole("dialog", { name: "Smart search" })).not.toBeInTheDocument();
+
+      // Remove synthetic dialog and verify RB works normally outside dialogs.
+      dialog.remove();
+      activeButton = null;
+      await new Promise((r) => setTimeout(r, 40));
+      activeButton = 5;
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: "Anime series" })).toBeInTheDocument();
+      });
+    } finally {
+      dialog.remove();
+      Object.defineProperty(navigator, "getGamepads", {
+        configurable: true,
+        value: prevGetGamepads,
+      });
+    }
+  });
 });

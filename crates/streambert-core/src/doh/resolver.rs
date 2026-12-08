@@ -312,6 +312,37 @@ pub fn build_http_client_with_policy(
         .map_err(|e| CoreError::Network(format!("failed to build HTTP client: {e}")))
 }
 
+/// Builds a streaming download `reqwest::Client` using `connect_timeout` and per-read `read_timeout`
+/// (with no short total-request deadline) while preserving the active DoH/DNS `UrlPolicy`.
+pub fn build_download_http_client_with_policy(
+    settings: &DohSettings,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    policy: UrlPolicy,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(safe_redirect_policy(policy, 10))
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+
+    if let Some(endpoint) = settings.resolve_endpoint()? {
+        let resolver = Arc::new(DohResolver::new_with_policy(
+            endpoint,
+            connect_timeout,
+            policy,
+        )?);
+        builder = builder.dns_resolver(resolver);
+    } else {
+        let resolver = Arc::new(PolicyDnsResolver::new(policy));
+        builder = builder.dns_resolver(resolver);
+    }
+
+    builder
+        .build()
+        .map_err(|e| CoreError::Network(format!("failed to build download HTTP client: {e}")))
+}
+
 /// Diagnostic result produced by [`probe_doh_connection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DohProbeResult {

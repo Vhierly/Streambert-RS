@@ -32,8 +32,11 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
       await screen.findByRole("heading", { level: 1, name: "Downloads" }),
     ).toBeInTheDocument();
 
-    // Switch concurrency from default 2x to 4x.
+    // Switch concurrency from default 2x to 4x once initial snapshot settles.
     const btn4x = screen.getByRole("button", { name: "Concurrency 4x" });
+    await waitFor(() => {
+      expect(btn4x).not.toBeDisabled();
+    });
     fireEvent.click(btn4x);
     await waitFor(() => {
       expect(btn4x).toHaveAttribute("aria-pressed", "true");
@@ -350,5 +353,40 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
 
     expect(saveProgressSpy).not.toHaveBeenCalled();
+  });
+
+  it("disables concurrency buttons until initial snapshot loads so early clicks are never dropped (#39)", async () => {
+    let resolveSnapshot!: (value: Awaited<ReturnType<typeof api.getDownloadsSnapshot>>) => void;
+    const pendingSnapshot = new Promise<Awaited<ReturnType<typeof api.getDownloadsSnapshot>>>(
+      (res) => {
+        resolveSnapshot = res;
+      },
+    );
+    const realSnapshot = await api.getDownloadsSnapshot();
+    vi.spyOn(api, "getDownloadsSnapshot")
+      .mockImplementationOnce(() => pendingSnapshot)
+      .mockResolvedValue({
+        ...realSnapshot,
+        settings: { ...realSnapshot.settings, max_concurrent: 4 },
+      });
+    const updateSpy = vi.spyOn(api, "updateDownloadSettings");
+
+    render(<DownloadsPage />);
+
+    const btn4x = screen.getByRole("button", { name: "Concurrency 4x" });
+    expect(btn4x).toBeDisabled();
+
+    resolveSnapshot(realSnapshot);
+    await waitFor(() => {
+      expect(btn4x).not.toBeDisabled();
+    });
+
+    fireEvent.click(btn4x);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ max_concurrent: 4 }),
+      );
+    });
+    expect(btn4x).toHaveAttribute("aria-pressed", "true");
   });
 });
