@@ -3194,3 +3194,30 @@ async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
     assert!(dl_dir.join("slow1.mp4.part").exists());
     assert!(dl_dir.join("slow2.mp4.part").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_detect_yt_dlp_in_dirs_skips_non_executable_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let non_exec_dir = dir.path().join("non_exec");
+    let exec_dir = dir.path().join("exec");
+    std::fs::create_dir_all(&non_exec_dir).unwrap();
+    std::fs::create_dir_all(&exec_dir).unwrap();
+
+    let non_exec = non_exec_dir.join("yt-dlp");
+    std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(detect_yt_dlp_in_dirs(&[non_exec_dir.clone()]), None);
+
+    let exec_bin = exec_dir.join("yt-dlp");
+    std::fs::write(&exec_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        detect_yt_dlp_in_dirs(&[non_exec_dir, exec_dir]).as_deref(),
+        Some(exec_bin.as_path())
+    );
+}

@@ -1522,18 +1522,36 @@ fn is_valid_loopback_host(host: &str, port: u16) -> bool {
 }
 
 fn match_allowed_origin(origin: &str, port: u16) -> Option<String> {
+    match_allowed_origin_with_dev(origin, port, cfg!(debug_assertions))
+}
+
+fn match_allowed_origin_with_dev(
+    origin: &str,
+    port: u16,
+    allow_dev_origins: bool,
+) -> Option<String> {
     let trimmed = origin.trim();
-    let allowed = [
+    let release_allowed = [
         "tauri://localhost",
         "http://tauri.localhost",
         "https://tauri.localhost",
-        "http://localhost:1420",
-        "http://127.0.0.1:1420",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
     ];
-    if allowed.iter().any(|o| trimmed.eq_ignore_ascii_case(o)) {
+    if release_allowed
+        .iter()
+        .any(|o| trimmed.eq_ignore_ascii_case(o))
+    {
         return Some(trimmed.to_owned());
+    }
+    if allow_dev_origins {
+        let dev_allowed = [
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+        ];
+        if dev_allowed.iter().any(|o| trimmed.eq_ignore_ascii_case(o)) {
+            return Some(trimmed.to_owned());
+        }
     }
     let self_ip = format!("http://127.0.0.1:{port}");
     let self_local = format!("http://localhost:{port}");
@@ -1812,5 +1830,37 @@ mod tests {
             MediaError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
         ));
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn test_match_allowed_origin_blocks_dev_origins_in_release_mode() {
+        assert_eq!(
+            match_allowed_origin_with_dev("http://localhost:1420", 48200, false),
+            None
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("http://127.0.0.1:1420", 48200, false),
+            None
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("http://localhost:4173", 48200, false),
+            None
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("http://127.0.0.1:4173", 48200, false),
+            None
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("tauri://localhost", 48200, false).as_deref(),
+            Some("tauri://localhost")
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("http://127.0.0.1:48200", 48200, false).as_deref(),
+            Some("http://127.0.0.1:48200")
+        );
+        assert_eq!(
+            match_allowed_origin_with_dev("http://localhost:1420", 48200, true).as_deref(),
+            Some("http://localhost:1420")
+        );
     }
 }

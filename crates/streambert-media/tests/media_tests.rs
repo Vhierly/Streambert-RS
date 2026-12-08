@@ -12,7 +12,7 @@ use streambert_media::external::{
 };
 use streambert_media::ffmpeg::{
     container_requires_remux, ensure_ffmpeg_from_url, filename_suggests_audio_remux,
-    filename_suggests_hevc, parse_ffmpeg_probe_output,
+    filename_suggests_hevc, parse_ffmpeg_probe_output, spawn_remux_process_with_hint,
 };
 use streambert_media::progress::{
     clear_watch_progress, get_watch_progress, list_watch_progress, progress_key,
@@ -1621,4 +1621,155 @@ fn test_container_requires_remux_flags_ts_m2ts_avi_and_mkv() {
             "{direct_name} should not force container remux"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_unix_ffmpeg_discovery_and_download_enforce_executable_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    use streambert_media::ffmpeg::resolve_ffmpeg_path;
+
+    let app_dir = tempdir().unwrap();
+    let bin_dir = app_dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let managed = bin_dir.join("ffmpeg");
+    std::fs::write(&managed, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Non-executable 0o644 binary must not be treated as a runnable managed binary.
+    let resolved_non_exec = resolve_ffmpeg_path(app_dir.path());
+    assert_ne!(resolved_non_exec.as_deref(), Some(managed.as_path()));
+
+    // Setting 0o755 must immediately make managed binary resolve first.
+    std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        resolve_ffmpeg_path(app_dir.path()).as_deref(),
+        Some(managed.as_path())
+    );
+    std::fs::remove_file(&managed).unwrap();
+
+    // ensure_ffmpeg_from_url must create the downloaded binary with mode 0o755 on Unix.
+    let server = MockServer::start().await;
+    let payload = b"#!/bin/sh\necho ok\n".to_vec();
+    let expected_sha = format!("{:x}", Sha256::digest(&payload));
+    Mock::given(method("GET"))
+        .and(path("/ffmpeg-unix"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload))
+        .mount(&server)
+        .await;
+
+    let client = reqwest::Client::new();
+    let fresh_dir = tempdir().unwrap();
+    let downloaded = ensure_ffmpeg_from_url(
+        &client,
+        fresh_dir.path(),
+        &format!("{}/ffmpeg-unix", server.uri()),
+        &expected_sha,
+    )
+    .await
+    .expect("Unix ffmpeg download should succeed");
+
+    let mode = std::fs::metadata(&downloaded).unwrap().permissions().mode();
+    assert_eq!(mode & 0o755, 0o755);
+}
+
+#[tokio::test]
+async fn test_spawn_remux_process_with_hint_rejects_disallowed_protocols() {
+    let dir = tempdir().unwrap();
+    let fake_ffmpeg = dir.path().join("ffmpeg");
+    std::fs::write(&fake_ffmpeg, b"stub").unwrap();
+
+    for unsafe_input in [
+        "",
+        "file:///C:/movie.mkv",
+        "ftp://example.com/stream.mkv",
+        "concat:part1.ts|part2.ts",
+    ] {
+        let err =
+            spawn_remux_process_with_hint(&fake_ffmpeg, unsafe_input, 0.0, 0, false, false, false)
+                .expect_err("disallowed remux input must fail before spawning");
+        assert!(
+            !err.to_string().is_empty(),
+            "unexpected empty error for {unsafe_input}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_local_media_server_extract_sub_error_status_codes() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("sample.mkv");
+    std::fs::write(&video_path, b"matroska").unwrap();
+
+    let failing_ffmpeg = if cfg!(target_os = "windows") {
+        let p = dir.path().join("fail_sub.cmd");
+        std::fs::write(&p, "@echo off\r\nexit /b 1\r\n").unwrap();
+        p
+    } else {
+        let p = dir.path().join("fail_sub.sh");
+        std::fs::write(&p, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&video_path).unwrap();
+    let client = reqwest::Client::new();
+
+    let missing_ffmpeg = client
+        .get(format!(
+            "{}/extract-sub/{}/0.vtt",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_ffmpeg.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    server.set_ffmpeg_bin(failing_ffmpeg);
+
+    let not_found = client
+        .get(format!(
+            "{}/extract-sub/missing-token/0.vtt",
+            server.base_url()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let bad_idx = client
+        .get(format!(
+            "{}/extract-sub/{}/notanumber.vtt",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_idx.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let failed_exec = client
+        .get(format!(
+            "{}/extract-sub/{}/0.vtt",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        failed_exec.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    server.shutdown().await;
 }
