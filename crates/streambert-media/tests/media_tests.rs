@@ -1651,7 +1651,10 @@ async fn test_unix_ffmpeg_discovery_and_download_enforce_executable_permissions(
     // ensure_ffmpeg_from_url must create the downloaded binary with mode 0o755 on Unix.
     let server = MockServer::start().await;
     let payload = b"#!/bin/sh\necho ok\n".to_vec();
-    let expected_sha = format!("{:x}", Sha256::digest(&payload));
+    let expected_sha = Sha256::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     Mock::given(method("GET"))
         .and(path("/ffmpeg-unix"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(payload))
