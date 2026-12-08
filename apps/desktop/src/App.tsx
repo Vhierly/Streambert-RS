@@ -1,8 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { Search, X } from "lucide-react";
+import { Download, RotateCcw, Search, X } from "lucide-react";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
 import { api, isDemoMode, setDemoPreview } from "@/lib/ipc";
+import { useAppUpdater } from "@/lib/useAppUpdater";
 import {
   GAMEPAD_EVENT_NAME,
   isGamepadEnabled,
@@ -55,6 +56,7 @@ export function App() {
   const [checkingNewEpisodes, setCheckingNewEpisodes] = useState(false);
   const [newEpisodes, setNewEpisodes] = useState<NewEpisodeAlert[]>([]);
   const [dismissedNewEpisodeIds, setDismissedNewEpisodeIds] = useState<number[]>([]);
+  const updater = useAppUpdater({ autoCheck: true });
 
   const runCheckNewEpisodes = useCallback(async (force = false) => {
     setCheckingNewEpisodes(true);
@@ -330,6 +332,16 @@ export function App() {
   });
 
   const dohEnabled = bootstrap?.doh.enabled ?? false;
+  const updateReady =
+    updater.state.status === "available" || updater.state.status === "ready-to-restart";
+  const showUpdateBanner =
+    route.page !== "settings" &&
+    updater.state.info !== null &&
+    updater.dismissedVersion !== updater.state.info.version &&
+    (updater.state.status === "available" ||
+      updater.state.status === "downloading" ||
+      updater.state.status === "installing" ||
+      updater.state.status === "ready-to-restart");
   const isHeroRoute =
     (route.page === "home" && Boolean(homeData?.hero)) ||
     (route.page === "detail" && route.item.media_type !== "person");
@@ -423,6 +435,13 @@ export function App() {
                     className="h-1.5 w-1.5 rounded-full bg-emerald-400"
                   />
                 ) : null}
+                {updateReady ? (
+                  <span
+                    aria-label="App update available"
+                    title={`Update available: v${updater.state.info?.version ?? ""}`}
+                    className="h-1.5 w-1.5 rounded-full bg-brass"
+                  />
+                ) : null}
               </button>
             </nav>
           </div>
@@ -455,6 +474,72 @@ export function App() {
               >
                 <X size={15} aria-hidden="true" />
               </button>
+            </div>
+          </div>
+        ) : null}
+
+        {showUpdateBanner && updater.state.info ? (
+          <div className="mx-auto max-w-7xl px-6 pt-20 sm:px-10">
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-brass/30 bg-brass/10 px-4 py-2.5 text-[13px] text-ink"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                {updater.state.status === "ready-to-restart" ? (
+                  <RotateCcw size={15} className="shrink-0 text-brass" aria-hidden="true" />
+                ) : (
+                  <Download size={15} className="shrink-0 text-brass" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {updater.state.status === "ready-to-restart"
+                    ? `Streambert-RS v${updater.state.info.version} is ready. Restart to finish updating.`
+                    : updater.state.status === "downloading"
+                      ? `Downloading Streambert-RS v${updater.state.info.version}${
+                          updater.state.progress?.percent !== null &&
+                          updater.state.progress?.percent !== undefined
+                            ? ` (${updater.state.progress.percent}%)`
+                            : "..."
+                        }`
+                      : updater.state.status === "installing"
+                        ? `Installing Streambert-RS v${updater.state.info.version}...`
+                        : `Update available: Streambert-RS v${updater.state.info.version}`}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {updater.state.status === "available" ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.installUpdate()}
+                    className="rounded-[4px] bg-brass px-2.5 py-1 text-[12px] font-semibold text-void transition-opacity hover:opacity-90"
+                  >
+                    Update Now
+                  </button>
+                ) : null}
+                {updater.state.status === "ready-to-restart" ? (
+                  <button
+                    type="button"
+                    onClick={() => void updater.restartNow()}
+                    className="rounded-[4px] bg-brass px-2.5 py-1 text-[12px] font-semibold text-void transition-opacity hover:opacity-90"
+                  >
+                    Restart Now
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => navigateTo("settings")}
+                  className="rounded-[4px] border border-white/15 px-2.5 py-1 text-[12px] font-medium text-ink-muted transition-colors hover:text-ink"
+                >
+                  Details
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss update notification"
+                  onClick={() => updater.dismissBanner()}
+                  className="text-ink-muted hover:text-ink"
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
         ) : null}
@@ -529,6 +614,7 @@ export function App() {
                 refreshContinueWatching();
                 refreshDownloadCount();
               }}
+              updater={updater}
             />
           ) : null}
         </Suspense>

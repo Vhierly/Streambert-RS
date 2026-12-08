@@ -13,6 +13,7 @@ import { TokenSetupModal } from "../components/TokenSetupModal";
 import { DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
 import { isGamepadEnabled, setGamepadEnabled } from "../lib/gamepad";
+import * as updaterModule from "../lib/updater";
 import type { BootstrapStatus } from "../types/catalog";
 import { DetailPage } from "./DetailPage";
 import { SettingsPage } from "./SettingsPage";
@@ -957,6 +958,128 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(await screen.findByText("Restored Addon")).toBeInTheDocument();
     expect(listAddonsSpy).toHaveBeenCalledTimes(2);
     expect(onBackupRestored).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks, downloads, and installs GitHub updates from SettingsPage Software Updates card", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.2",
+    };
+
+    const fakeHandle = {
+      version: "0.6.0",
+      currentVersion: "0.5.2",
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    vi.spyOn(updaterModule, "checkForAppUpdate").mockResolvedValueOnce({
+      supported: true,
+      update: fakeHandle as never,
+      info: {
+        version: "0.6.0",
+        currentVersion: "0.5.2",
+        date: "2026-12-08",
+        body: "- In-app GitHub Releases updater\n- Faster playback startup",
+      },
+    });
+    const downloadSpy = vi
+      .spyOn(updaterModule, "downloadAndInstallUpdate")
+      .mockImplementationOnce(async (_update, onProgress) => {
+        onProgress?.({ downloadedBytes: 512, totalBytes: 1024, percent: 50 }, "downloading");
+        onProgress?.({ downloadedBytes: 1024, totalBytes: 1024, percent: 100 }, "installing");
+      });
+    const relaunchSpy = vi
+      .spyOn(updaterModule, "relaunchApplication")
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Current version v0\.5\.2/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
+
+    expect(await screen.findByText("Update available: v0.6.0")).toBeInTheDocument();
+    expect(screen.getByText(/In-app GitHub Releases updater/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Download & Install/i }));
+
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      expect(relaunchSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      await screen.findByText(/Update v0\.6\.0 installed\. Restart to apply\./i),
+    ).toBeInTheDocument();
+  });
+
+  it("shows subtle startup update banner in App when an update is found and allows dismissing", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    vi.spyOn(api, "bootstrap").mockResolvedValue({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.2",
+    });
+    vi.spyOn(api, "fetchHomeTrending").mockResolvedValue({
+      hero: null,
+      trending_all: [],
+      trending_movies: [],
+      trending_tv: [],
+    });
+    vi.spyOn(api, "listWatchProgress").mockResolvedValue([]);
+    vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({
+      jobs: [],
+      settings: { download_dir: "/tmp", max_concurrent: 2, disk_quota_mb: 0 },
+      disk_used_bytes: 0,
+      disk_quota_bytes: null,
+      tools: {
+        ffmpeg_available: true,
+        ffmpeg_path: "/usr/bin/ffmpeg",
+        yt_dlp_available: true,
+        yt_dlp_path: "/usr/bin/yt-dlp",
+      },
+    });
+    vi.spyOn(api, "checkNewEpisodes").mockResolvedValue([]);
+
+    const fakeHandle = {
+      version: "0.6.0",
+      currentVersion: "0.5.2",
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const checkSpy = vi.spyOn(updaterModule, "checkForAppUpdate").mockResolvedValue({
+      supported: true,
+      update: fakeHandle as never,
+      info: {
+        version: "0.6.0",
+        currentVersion: "0.5.2",
+        date: "2026-12-08",
+        body: "Release notes",
+      },
+    });
+
+    render(<App />);
+
+    await waitFor(
+      () => {
+        expect(checkSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText(/Update available: Streambert-RS v0\.6\.0/i)).toBeInTheDocument();
+      },
+      { timeout: 3500 },
+    );
+
+    expect(screen.getByLabelText("App update available")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss update notification" }));
+    expect(screen.queryByText(/Update available: Streambert-RS v0\.6\.0/i)).not.toBeInTheDocument();
   });
 });
 

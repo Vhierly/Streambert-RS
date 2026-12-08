@@ -1841,3 +1841,43 @@ async fn test_validate_local_media_path_ensure_ffmpeg_and_oauth_pkce_guards() {
 
     state.shutdown().await;
 }
+
+#[test]
+fn test_tauri_conf_and_capabilities_configure_github_updater() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+        .expect("read tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(&conf_raw).expect("parse tauri.conf.json");
+
+    assert_eq!(conf["bundle"]["createUpdaterArtifacts"], true);
+    let pubkey = conf["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .expect("plugins.updater.pubkey must be a string");
+    assert!(
+        !pubkey.trim().is_empty(),
+        "plugins.updater.pubkey must contain a Minisign public key"
+    );
+    assert_eq!(
+        conf["plugins"]["updater"]["windows"]["installMode"],
+        "passive"
+    );
+    let endpoints = conf["plugins"]["updater"]["endpoints"]
+        .as_array()
+        .expect("plugins.updater.endpoints must be an array");
+    assert!(endpoints.iter().any(|ep| {
+        ep.as_str()
+            == Some("https://github.com/Vhierly/Streambert-RS/releases/latest/download/latest.json")
+    }));
+
+    let cap_raw = std::fs::read_to_string(manifest_dir.join("capabilities").join("default.json"))
+        .expect("read capabilities/default.json");
+    let cap: serde_json::Value =
+        serde_json::from_str(&cap_raw).expect("parse capabilities/default.json");
+    let perms = cap["permissions"]
+        .as_array()
+        .expect("capabilities permissions must be an array");
+    assert!(perms.iter().any(|p| p.as_str() == Some("updater:default")));
+    assert!(perms
+        .iter()
+        .any(|p| p.as_str() == Some("process:allow-restart")));
+}
