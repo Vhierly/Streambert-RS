@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
-    filename_suggests_audio_remux, probe_media_with_hint, AudioTrackInfo, EmbeddedSubtitleInfo,
+    container_requires_remux, filename_suggests_audio_remux, probe_media_with_hint, AudioTrackInfo,
+    EmbeddedSubtitleInfo,
 };
 use crate::server::{mime_for_media_path, LocalMediaServer};
 
@@ -310,6 +311,7 @@ impl MagnetStreamer {
         }
         let needs_audio_remux = probe.needs_audio_remux
             || probe.audio_tracks.len() > 1
+            || container_requires_remux(&file_name)
             || (probe.audio_tracks.is_empty() && filename_suggests_audio_remux(&file_name));
 
         let stats_snap = read_stats_snapshot(&handle, file_id, size_bytes);

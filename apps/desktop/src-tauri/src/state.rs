@@ -28,8 +28,8 @@ use streambert_core::doh::resolver::{
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
 use streambert_core::privacy::{
-    check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision,
-    PrivacyBlockStats, PrivacyFilterSettings, PRIVACY_SETTINGS_KEY,
+    check_and_record_url, check_and_record_urls, load_privacy_stats, reset_privacy_stats,
+    FilterDecision, PrivacyBlockStats, PrivacyFilterSettings, PRIVACY_SETTINGS_KEY,
 };
 use streambert_core::secrets::{
     FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
@@ -56,8 +56,9 @@ use streambert_media::external::{
     ExternalPlayerInfo, ExternalPlayerKind,
 };
 use streambert_media::ffmpeg::{
-    ensure_ffmpeg as download_or_resolve_ffmpeg, extract_embedded_subtitle_vtt,
-    filename_suggests_audio_remux, probe_media, resolve_ffmpeg_path, FfmpegStatus,
+    container_requires_remux, ensure_ffmpeg as download_or_resolve_ffmpeg,
+    extract_embedded_subtitle_vtt, filename_suggests_audio_remux, probe_media, resolve_ffmpeg_path,
+    FfmpegStatus,
 };
 use streambert_media::progress::{
     clear_watch_progress as wipe_watch_progress, get_watch_progress as read_watch_progress,
@@ -365,6 +366,15 @@ impl AppState {
             }
         };
         let discord_rpc = Arc::new(DiscordRpcManager::new(discord_settings));
+        let prune_now = Utc::now().timestamp();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let prune_storage = storage.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = prune_storage.prune_expired_cache(prune_now);
+            });
+        } else {
+            let _ = storage.prune_expired_cache(prune_now);
+        }
 
         Ok(Self {
             storage,
@@ -930,21 +940,35 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let privacy = PrivacyFilterSettings::load(&storage_privacy)?;
             let now = Utc::now().timestamp();
-            let mut filtered = Vec::with_capacity(streams.len());
-            for stream in streams {
+            let mut urls_to_check: Vec<&str> = Vec::with_capacity(streams.len() * 2);
+            for stream in &streams {
                 if let Some(ref url) = stream.url {
-                    let decision = check_and_record_url(&storage_privacy, &privacy, url, now)?;
-                    if matches!(decision, FilterDecision::Blocked { .. }) {
-                        continue;
-                    }
+                    urls_to_check.push(url.as_str());
                 }
                 if let Some(ref ext_url) = stream.external_url {
-                    let decision = check_and_record_url(&storage_privacy, &privacy, ext_url, now)?;
-                    if matches!(decision, FilterDecision::Blocked { .. }) {
-                        continue;
-                    }
+                    urls_to_check.push(ext_url.as_str());
                 }
-                filtered.push(stream);
+            }
+            let decisions = check_and_record_urls(&storage_privacy, &privacy, &urls_to_check, now)?;
+            let mut idx = 0usize;
+            let mut filtered = Vec::with_capacity(streams.len());
+            for stream in streams {
+                let mut blocked = false;
+                if stream.url.is_some() {
+                    if matches!(decisions[idx], FilterDecision::Blocked { .. }) {
+                        blocked = true;
+                    }
+                    idx += 1;
+                }
+                if stream.external_url.is_some() {
+                    if matches!(decisions[idx], FilterDecision::Blocked { .. }) {
+                        blocked = true;
+                    }
+                    idx += 1;
+                }
+                if !blocked {
+                    filtered.push(stream);
+                }
             }
             Ok(filtered)
         })
@@ -1017,6 +1041,13 @@ impl AppState {
                     CoreError::Storage(format!("local media validation task failed: {err}"))
                 })??;
         let server = self.ensure_media_server().await?;
+        if server.ffmpeg_bin().is_none() {
+            if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+                server.set_ffmpeg_bin(ffmpeg_bin);
+            } else if !self.url_policy.allows_loopback() {
+                let _ = self.ensure_ffmpeg().await;
+            }
+        }
         let server_reg = Arc::clone(server);
         let reg_path = validated_path.clone();
         let mut reg =
@@ -1034,11 +1065,14 @@ impl AppState {
             reg.duration_secs = probe.duration_secs;
             reg.needs_audio_remux = probe.needs_audio_remux
                 || probe.audio_tracks.len() > 1
+                || container_requires_remux(&reg.file_name)
                 || (probe.audio_tracks.is_empty() && filename_suggests_audio_remux(&reg.file_name));
             reg.needs_video_transcode = probe.needs_video_transcode;
             reg.audio_tracks = probe.audio_tracks;
             reg.embedded_subs = probe.embedded_subs;
-        } else if filename_suggests_audio_remux(&reg.file_name) {
+        } else if container_requires_remux(&reg.file_name)
+            || filename_suggests_audio_remux(&reg.file_name)
+        {
             reg.needs_audio_remux = true;
         }
         Ok(reg)
@@ -1188,6 +1222,8 @@ impl AppState {
             if !is_local_stream {
                 self.enforce_privacy_url_media(trimmed_target)?;
             }
+        } else {
+            let _ = self.validate_local_media_path(trimmed_target)?;
         }
         if let Some(ref_url) = referer {
             let trimmed_ref = ref_url.trim();
@@ -1267,9 +1303,19 @@ impl AppState {
             fallback_backdrop: Option<String>,
         }
 
+        let library_bg = Arc::clone(&self.library);
+        let storage_bg = self.storage.clone();
+        let (library_entries, progress_list) = tokio::task::spawn_blocking(move || {
+            let entries = library_bg.list_entries(None).ok();
+            let progress = read_all_watch_progress(&storage_bg).ok();
+            (entries, progress)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("new episodes query task failed: {err}")))?;
+
         let mut tracked: HashMap<u64, TrackedShow> = HashMap::new();
 
-        if let Ok(entries) = self.library.list_entries(None) {
+        if let Some(entries) = library_entries {
             for entry in entries {
                 if entry.media_kind != MediaKind::Tv {
                     continue;
@@ -1298,7 +1344,7 @@ impl AppState {
             }
         }
 
-        if let Ok(progress_list) = read_all_watch_progress(&self.storage) {
+        if let Some(progress_list) = progress_list {
             for prog in progress_list {
                 if prog.media_kind != MediaKind::Tv {
                     continue;

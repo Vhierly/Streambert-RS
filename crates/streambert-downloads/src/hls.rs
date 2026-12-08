@@ -19,6 +19,8 @@ use crate::types::{DownloadJob, DownloadStatus};
 
 const MAX_HLS_ATTEMPTS: usize = 3;
 const QUOTA_RECHECK_BYTES: u64 = 512 * 1024;
+const HLS_PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
+const HLS_PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_HLS_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HLS_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HLS_FULL_FALLBACK_BYTES: u64 = 128 * 1024 * 1024;
@@ -353,6 +355,8 @@ pub async fn download_hls_job_with_policy(
     };
 
     let mut bytes_since_quota_check = 0u64;
+    let mut bytes_since_flush = 0u64;
+    let mut last_flush = Instant::now();
     let mut speed_window_start = Instant::now();
     let mut speed_window_bytes = 0u64;
 
@@ -491,6 +495,7 @@ pub async fn download_hls_job_with_policy(
         }
 
         written = written.saturating_add(combined_len);
+        bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
         bytes_since_quota_check = bytes_since_quota_check.saturating_add(combined_len);
         speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
 
@@ -505,7 +510,15 @@ pub async fn download_hls_job_with_policy(
         job.bytes_downloaded = written;
         job.segments_done = u32::try_from(idx + 1).unwrap_or(total_segments);
         job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_async(job.clone()).await;
+        if idx == resume_idx
+            || bytes_since_flush >= HLS_PROGRESS_FLUSH_BYTES
+            || last_flush.elapsed() >= HLS_PROGRESS_FLUSH_INTERVAL
+            || idx + 1 == total_segments as usize
+        {
+            let _ = store.update_job_progress_async(job.clone()).await;
+            bytes_since_flush = 0;
+            last_flush = Instant::now();
+        }
     }
 
     file.flush().await?;

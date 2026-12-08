@@ -11,8 +11,8 @@ use streambert_media::external::{
     build_launch_args, build_launch_args_with_allowed_origin, ExternalPlayerKind,
 };
 use streambert_media::ffmpeg::{
-    ensure_ffmpeg_from_url, filename_suggests_audio_remux, filename_suggests_hevc,
-    parse_ffmpeg_probe_output,
+    container_requires_remux, ensure_ffmpeg_from_url, filename_suggests_audio_remux,
+    filename_suggests_hevc, parse_ffmpeg_probe_output,
 };
 use streambert_media::progress::{
     clear_watch_progress, get_watch_progress, list_watch_progress, progress_key,
@@ -1594,4 +1594,31 @@ async fn test_magnet_streamer_shutdown_cancels_in_flight_start_promptly() {
         "cancelled start_stream should return error"
     );
     server.shutdown().await;
+}
+
+#[test]
+fn test_container_requires_remux_flags_ts_m2ts_avi_and_mkv() {
+    for remux_name in [
+        "episode.ts",
+        "episode.TS",
+        "movie.m2ts",
+        "classic.avi",
+        "show.mkv",
+    ] {
+        assert!(
+            container_requires_remux(remux_name),
+            "{remux_name} should require container remux"
+        );
+        assert!(
+            filename_suggests_audio_remux(remux_name),
+            "{remux_name} should flag needs_audio_remux"
+        );
+    }
+
+    for direct_name in ["video.mp4", "stream.webm", "clip.mov"] {
+        assert!(
+            !container_requires_remux(direct_name),
+            "{direct_name} should not force container remux"
+        );
+    }
 }

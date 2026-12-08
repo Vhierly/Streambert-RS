@@ -129,13 +129,23 @@ impl DownloadManager {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE_PERIOD;
-        for (_, abort_handle, mut jh) in handles {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if tokio::time::timeout(remaining, &mut jh).await.is_err() {
-                abort_handle.abort();
+        let mut join_set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let mut abort_handles = Vec::with_capacity(handles.len());
+        for (_, abort_handle, jh) in handles {
+            abort_handles.push(abort_handle);
+            join_set.spawn(async move {
                 let _ = jh.await;
+            });
+        }
+        let drain_res = tokio::time::timeout(SHUTDOWN_GRACE_PERIOD, async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
+        if drain_res.is_err() {
+            for abort_handle in abort_handles {
+                abort_handle.abort();
             }
+            while join_set.join_next().await.is_some() {}
         }
 
         if let Some(session) = self.p2p_session.get() {
@@ -603,7 +613,8 @@ impl DownloadManager {
             ));
         }
         let mut normalized = settings.normalized(&self.data_dir);
-        let validated_dir = validate_and_prepare_download_dir(&normalized.download_dir)?;
+        let validated_dir =
+            validate_and_prepare_download_dir(&normalized.download_dir, &self.data_dir)?;
         normalized.download_dir = validated_dir.to_string_lossy().into_owned();
         self.store.save_settings(&normalized)?;
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1107,7 +1118,7 @@ fn cleanup_partial_files(output_path: &Path, p2p_dir: Option<&Path>) {
     }
 }
 
-fn validate_and_prepare_download_dir(raw: &str) -> Result<PathBuf> {
+fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(DownloadError::InvalidInput(
@@ -1129,6 +1140,16 @@ fn validate_and_prepare_download_dir(raw: &str) -> Result<PathBuf> {
             "download directory must be an absolute path".to_owned(),
         ));
     }
+    let canonical_data_dir =
+        std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if is_forbidden_system_path(candidate)
+        || is_forbidden_data_dir_path(candidate, data_dir)
+        || is_forbidden_data_dir_path(candidate, &canonical_data_dir)
+    {
+        return Err(DownloadError::InvalidInput(
+            "download directory points to a protected system or internal app directory".to_owned(),
+        ));
+    }
     if candidate.exists() && !candidate.is_dir() {
         return Err(DownloadError::InvalidInput(
             "download directory path points to an existing file".to_owned(),
@@ -1142,6 +1163,14 @@ fn validate_and_prepare_download_dir(raw: &str) -> Result<PathBuf> {
             "download directory is not a directory".to_owned(),
         ));
     }
+    if is_forbidden_system_path(&canonical)
+        || is_forbidden_data_dir_path(&canonical, data_dir)
+        || is_forbidden_data_dir_path(&canonical, &canonical_data_dir)
+    {
+        return Err(DownloadError::InvalidInput(
+            "download directory points to a protected system or internal app directory".to_owned(),
+        ));
+    }
 
     // Verify the directory is writable using an exclusive temp probe file.
     let probe_path = canonical.join(format!(".streambert_probe_{}", Uuid::new_v4()));
@@ -1153,6 +1182,93 @@ fn validate_and_prepare_download_dir(raw: &str) -> Result<PathBuf> {
     let _ = std::fs::remove_file(&probe_path);
 
     Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+fn normalize_for_prefix_cmp(path: &Path) -> PathBuf {
+    let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(
+            cleaned
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned
+    }
+}
+
+fn is_forbidden_data_dir_path(candidate: &Path, data_dir: &Path) -> bool {
+    let norm_candidate = normalize_for_prefix_cmp(candidate);
+    let norm_data = normalize_for_prefix_cmp(data_dir);
+    if norm_candidate == norm_data {
+        return true;
+    }
+    if norm_candidate.starts_with(&norm_data) {
+        let norm_downloads = norm_data.join("downloads");
+        let norm_p2p = norm_downloads.join(".p2p");
+        return !norm_candidate.starts_with(&norm_downloads)
+            || norm_candidate.starts_with(&norm_p2p);
+    }
+    false
+}
+
+fn is_forbidden_system_path(path: &Path) -> bool {
+    let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
+    let raw_str = cleaned.to_string_lossy();
+
+    #[cfg(windows)]
+    {
+        let lower = raw_str
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let mut forbidden: Vec<String> = vec![
+            r"c:\windows".to_owned(),
+            r"c:\program files".to_owned(),
+            r"c:\program files (x86)".to_owned(),
+            r"c:\programdata".to_owned(),
+            r"c:\$recycle.bin".to_owned(),
+            r"c:\system volume information".to_owned(),
+        ];
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let clean = sys_root
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !clean.is_empty() && !forbidden.contains(&clean) {
+                forbidden.push(clean);
+            }
+        }
+        forbidden
+            .iter()
+            .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}\\")))
+    }
+
+    #[cfg(not(windows))]
+    {
+        const UNIX_FORBIDDEN: &[&str] = &[
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/boot",
+            "/sbin",
+            "/usr/sbin",
+            "/bin",
+            "/usr/bin",
+            "/System",
+            "/Library",
+        ];
+        UNIX_FORBIDDEN
+            .iter()
+            .any(|prefix| raw_str == *prefix || raw_str.starts_with(&format!("{prefix}/")))
+    }
 }
 
 #[cfg(target_os = "windows")]

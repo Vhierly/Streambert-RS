@@ -249,10 +249,18 @@ pub async fn ensure_ffmpeg_from_url(
     Ok(target)
 }
 
-/// Returns true when the release filename indicates MKV, multi-audio, or non-AAC surround codecs.
+/// Returns true when the media filename uses a container HTML5 `<video>` cannot demux natively.
+pub fn container_requires_remux(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    [".mkv", ".ts", ".m2ts", ".avi"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Returns true when the release filename indicates MKV, TS/M2TS/AVI, multi-audio, or non-AAC surround codecs.
 pub fn filename_suggests_audio_remux(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower.ends_with(".mkv")
+    let lower = file_name.trim().to_ascii_lowercase();
+    container_requires_remux(&lower)
         || [
             "multi", "dual", "ddp", "dd+", "eac3", "ac3", "dts", "truehd", "atmos", "5.1", "7.1",
             "flac",

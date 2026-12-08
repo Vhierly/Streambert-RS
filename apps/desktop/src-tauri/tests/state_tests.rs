@@ -1602,3 +1602,130 @@ async fn test_concurrent_backup_export_and_restore_never_produces_torn_snapshot(
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_register_local_media_forces_remux_and_enforces_ts_and_external_player_guards() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let media_dir = app_dir.path().join("downloads");
+    let bin_dir = app_dir.path().join("bin");
+    let backups_dir = app_dir.path().join("backups");
+    let p2p_dir = media_dir.join(".p2p");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::create_dir_all(&p2p_dir).unwrap();
+
+    // Seed a managed FFmpeg binary placeholder so register_local_media finds it locally without network.
+    let ffmpeg_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    std::fs::write(bin_dir.join(ffmpeg_name), b"not-executed-placeholder").unwrap();
+
+    // Valid 188-byte MPEG-TS (.ts), 192-byte BDAV M2TS (.m2ts), and .avi files.
+    let mut ts_bytes = vec![0u8; 376];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    let ts_path = media_dir.join("offline_hls.ts");
+    std::fs::write(&ts_path, &ts_bytes).unwrap();
+
+    let mut m2ts_bytes = vec![0u8; 384];
+    m2ts_bytes[4] = 0x47;
+    m2ts_bytes[196] = 0x47;
+    let m2ts_path = media_dir.join("bluray_clip.m2ts");
+    std::fs::write(&m2ts_path, &m2ts_bytes).unwrap();
+
+    let avi_path = media_dir.join("archive.avi");
+    std::fs::write(&avi_path, b"RIFF\x00\x00\x00\x00AVI ").unwrap();
+
+    // TypeScript source disguised with .ts extension outside MPEG-TS magic bytes.
+    let typescript_path = media_dir.join("source.ts");
+    std::fs::write(&typescript_path, b"export const secretToken = 'abc';\n").unwrap();
+
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    for path in [&ts_path, &m2ts_path, &avi_path] {
+        let reg = state
+            .register_local_media(path.to_str().unwrap())
+            .await
+            .expect("valid media container should register");
+        assert!(
+            reg.needs_audio_remux,
+            "{} should force needs_audio_remux",
+            path.display()
+        );
+        assert!(
+            reg.remux_url.is_some(),
+            "{} should expose remux_url",
+            path.display()
+        );
+    }
+
+    let ts_err = state
+        .register_local_media(typescript_path.to_str().unwrap())
+        .await
+        .expect_err("TypeScript .ts source file must be rejected");
+    assert!(
+        ts_err.to_string().contains("MPEG-TS sync bytes"),
+        "unexpected error: {ts_err}"
+    );
+
+    // launch_external_player must reject local paths in protected app_data_dir locations (#27).
+    for forbidden_file in [
+        app_dir.path().join("internal.mp4"),
+        backups_dir.join("dump.mp4"),
+        p2p_dir.join("staging.mp4"),
+    ] {
+        std::fs::write(&forbidden_file, b"mp4").unwrap();
+        let err = state
+            .launch_external_player(
+                streambert_media::external::ExternalPlayerKind::Mpv,
+                forbidden_file.to_str().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .expect_err("external player must reject protected data_dir files");
+        assert!(
+            err.to_string().contains("not permitted"),
+            "unexpected external player error for {}: {err}",
+            forbidden_file.display()
+        );
+    }
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_app_state_startup_prunes_expired_cache_entries() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let db_path = app_dir.path().join("streambert.db");
+    {
+        let seed_storage = Storage::open(&db_path).unwrap();
+        seed_storage.set_cache("expired_key", "old", 100).unwrap();
+        seed_storage
+            .set_cache("live_key", "fresh", chrono::Utc::now().timestamp() + 3600)
+            .unwrap();
+    }
+
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    // Poll briefly until startup spawn_blocking cache prune finishes.
+    let check_storage = Storage::open(&db_path).unwrap();
+    let mut pruned = false;
+    for _ in 0..50 {
+        if check_storage.get_cache("expired_key", 0).unwrap().is_none() {
+            pruned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(pruned, "expired cache entry must be pruned on startup");
+    assert_eq!(
+        check_storage.get_cache("live_key", 0).unwrap().as_deref(),
+        Some("fresh")
+    );
+
+    state.shutdown().await;
+}
