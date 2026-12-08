@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -28,7 +29,7 @@ use streambert_media::subtitles::{
 };
 use streambert_media::torrent::{
     default_p2p_session_options, enrich_magnet_uri, p2p_privacy_notice, select_video_file,
-    DEFAULT_PUBLIC_TRACKERS,
+    MagnetStreamer, DEFAULT_PUBLIC_TRACKERS,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1560,4 +1561,37 @@ fn test_external_player_local_file_path_strips_windows_verbatim_prefix() {
             "unexpected target arg: {target_arg}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_magnet_streamer_shutdown_cancels_in_flight_start_promptly() {
+    let server = Arc::new(LocalMediaServer::start().await.unwrap());
+    let streamer = Arc::new(MagnetStreamer::new());
+    let streamer_bg = Arc::clone(&streamer);
+    let server_bg = Arc::clone(&server);
+
+    let start_task = tokio::spawn(async move {
+        streamer_bg
+            .start_stream(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                None,
+                &server_bg,
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(5), streamer.shutdown())
+        .await
+        .expect("MagnetStreamer::shutdown must cancel in-flight start_stream promptly");
+
+    let start_res = tokio::time::timeout(Duration::from_secs(5), start_task)
+        .await
+        .expect("in-flight start_stream task must exit promptly")
+        .expect("join should succeed");
+    assert!(
+        start_res.is_err(),
+        "cancelled start_stream should return error"
+    );
+    server.shutdown().await;
 }

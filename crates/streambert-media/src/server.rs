@@ -29,6 +29,7 @@ const MAX_FFMPEG_PROCESSES: usize = 6;
 const MAX_MULTI_RANGES: usize = 16;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const FFMPEG_REMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -1409,8 +1410,28 @@ fn resolve_source_url_for_token(registry: &ServerRegistry, token: &str) -> Optio
 async fn stream_file_range<R>(
     stream: &mut TcpStream,
     reader: &mut R,
+    remaining: u64,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    stream_file_range_with_idle_timeout(
+        stream,
+        reader,
+        remaining,
+        shutdown_rx,
+        STREAM_READ_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn stream_file_range_with_idle_timeout<R>(
+    stream: &mut TcpStream,
+    reader: &mut R,
     mut remaining: u64,
     shutdown_rx: &mut watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -1425,7 +1446,23 @@ where
                     "media server shutting down",
                 )));
             }
-            res = reader.read(&mut buf[..to_read]) => res,
+            _ = wait_for_client_disconnect(stream) => {
+                return Err(MediaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "client disconnected",
+                )));
+            }
+            res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..to_read])) => {
+                match res {
+                    Ok(io_res) => io_res,
+                    Err(_) => {
+                        return Err(MediaError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "media stream read timed out",
+                        )));
+                    }
+                }
+            }
         };
         let read = read_res?;
         if read == 0 {
@@ -1570,5 +1607,177 @@ fn parse_byte_ranges(header: &str, total_size: u64) -> Option<Vec<(u64, u64)>> {
         None
     } else {
         Some(ranges)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::sync::OwnedSemaphorePermit;
+
+    struct BlockingPermitReader {
+        _permit: OwnedSemaphorePermit,
+        payload_left: Option<Vec<u8>>,
+        pos: u64,
+        total_len: u64,
+    }
+
+    impl AsyncRead for BlockingPermitReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.payload_left.take() {
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                self.pos += n as u64;
+                if n < chunk.len() {
+                    self.payload_left = Some(chunk[n..].to_vec());
+                }
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncSeek for BlockingPermitReader {
+        fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> std::io::Result<()> {
+            let next = match position {
+                SeekFrom::Start(p) => p,
+                SeekFrom::End(delta) => (self.total_len as i64 + delta).max(0) as u64,
+                SeekFrom::Current(delta) => (self.pos as i64 + delta).max(0) as u64,
+            };
+            self.pos = next;
+            Ok(())
+        }
+
+        fn poll_complete(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<u64>> {
+            Poll::Ready(Ok(self.pos))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stream_file_range_client_disconnect_releases_reader_permits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let permits = Arc::new(Semaphore::new(8));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv_permits = Arc::clone(&permits);
+        let server_task = tokio::spawn(async move {
+            for _ in 0..17 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut rx = shutdown_rx.clone();
+                let p = Arc::clone(&srv_permits);
+                tokio::spawn(async move {
+                    let permit = p.acquire_owned().await.unwrap();
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf).await;
+                    let req = String::from_utf8_lossy(&req_buf);
+                    let want_ok = req.contains("Range: bytes=0-3");
+                    let mut reader = BlockingPermitReader {
+                        _permit: permit,
+                        payload_left: if want_ok {
+                            Some(b"data".to_vec())
+                        } else {
+                            None
+                        },
+                        pos: 0,
+                        total_len: 1024,
+                    };
+                    let _ = serve_seekable_response(
+                        &mut stream,
+                        &mut reader,
+                        1024,
+                        "video/mp4",
+                        false,
+                        Some(if want_ok {
+                            "bytes=0-3"
+                        } else {
+                            "bytes=100-200"
+                        }),
+                        None,
+                        &mut rx,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        for _ in 0..16 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(
+                    b"GET /torrent/t HTTP/1.1\r\nHost: localhost\r\nRange: bytes=100-200\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut hdr_buf = [0u8; 256];
+            let _ = client.read(&mut hdr_buf).await.unwrap();
+            drop(client);
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while permits.available_permits() < 8 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnected range requests must release all 8 permits promptly");
+
+        let mut ok_client = TcpStream::connect(addr).await.unwrap();
+        ok_client
+            .write_all(b"GET /torrent/t HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        ok_client.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("HTTP/1.1 206 Partial Content"));
+        assert!(text.ends_with("data"));
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stream_file_range_idle_timeout_cancels_stalled_reader() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let permits = Arc::new(Semaphore::new(1));
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+        let mut reader = BlockingPermitReader {
+            _permit: permit,
+            payload_left: None,
+            pos: 0,
+            total_len: 1024,
+        };
+
+        let err = stream_file_range_with_idle_timeout(
+            &mut server_stream,
+            &mut reader,
+            100,
+            &mut shutdown_rx,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("stalled reader should hit idle timeout");
+        drop(reader);
+
+        assert!(matches!(
+            err,
+            MediaError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(permits.available_permits(), 1);
     }
 }

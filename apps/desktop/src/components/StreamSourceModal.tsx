@@ -76,6 +76,8 @@ export function StreamSourceModal({
 
   useEffect(() => {
     return () => {
+      openRef.current = false;
+      reqIdRef.current += 1;
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
       }
@@ -86,6 +88,7 @@ export function StreamSourceModal({
     if (!open) {
       reqIdRef.current += 1;
       setLoadingStreams(false);
+      setResolvingMagnetId(null);
       return;
     }
     let active = true;
@@ -192,10 +195,15 @@ export function StreamSourceModal({
     if (!stream.magnet_uri) {
       return;
     }
+    const reqId = ++reqIdRef.current;
     setAddonError(null);
     setResolvingMagnetId(stream.id);
     try {
       const info = await api.startMagnetStream(stream.magnet_uri, stream.file_idx ?? null);
+      if (!openRef.current || reqId !== reqIdRef.current) {
+        void api.stopMagnetStream(info.token).catch(() => {});
+        return;
+      }
       onOpenChange(false);
       onPlayStream({
         title,
@@ -222,9 +230,13 @@ export function StreamSourceModal({
         embeddedSubs: info.embedded_subs ?? [],
       });
     } catch (err) {
-      setAddonError(err instanceof Error ? err.message : String(err));
+      if (openRef.current && reqId === reqIdRef.current) {
+        setAddonError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setResolvingMagnetId(null);
+      if (openRef.current && reqId === reqIdRef.current) {
+        setResolvingMagnetId(null);
+      }
     }
   }
 
@@ -232,15 +244,24 @@ export function StreamSourceModal({
     if (!stream.magnet_uri) {
       return;
     }
+    const reqId = ++reqIdRef.current;
     setAddonError(null);
     setResolvingMagnetId(stream.id);
     try {
       const info = await api.startMagnetStream(stream.magnet_uri, stream.file_idx ?? null);
+      if (!openRef.current || reqId !== reqIdRef.current) {
+        void api.stopMagnetStream(info.token).catch(() => {});
+        return;
+      }
       await api.launchExternalPlayer(player.kind, info.stream_url, 0, title, null);
     } catch (err) {
-      setAddonError(err instanceof Error ? err.message : String(err));
+      if (openRef.current && reqId === reqIdRef.current) {
+        setAddonError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setResolvingMagnetId(null);
+      if (openRef.current && reqId === reqIdRef.current) {
+        setResolvingMagnetId(null);
+      }
     }
   }
 

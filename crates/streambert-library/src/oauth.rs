@@ -9,11 +9,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use streambert_core::discover::MediaKind;
-use streambert_core::secrets::{SecretStore, ANILIST_TOKEN_KEY, TRAKT_TOKEN_KEY};
+use streambert_core::secrets::{SecretStore, SecretString, ANILIST_TOKEN_KEY, TRAKT_TOKEN_KEY};
 use streambert_core::url_guard::{read_bounded_text, validate_http_url, UrlPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::sync::Semaphore;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use url::Url;
 use uuid::Uuid;
 
@@ -26,6 +27,7 @@ use crate::types::{
 
 const OAUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_OAUTH_CONNS: usize = 16;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_OAUTH_TOKEN_BODY_BYTES: usize = 512 * 1024;
 const MAX_SYNC_API_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -92,7 +94,7 @@ impl StartedLoopbackOAuth {
 pub struct PendingOAuthSession {
     pub provider: SyncProvider,
     pub client_id: String,
-    pub verifier: String,
+    pub verifier: SecretString,
     pub redirect_uri: String,
     pub state: String,
     pub token_url: String,
@@ -250,7 +252,8 @@ pub async fn start_loopback_oauth_with_policy(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let (verifier, challenge) = generate_pkce_pair();
+    let (raw_verifier, challenge) = generate_pkce_pair();
+    let verifier = SecretString::from(raw_verifier);
     let state = Uuid::new_v4().simple().to_string();
 
     auth_url
@@ -286,7 +289,7 @@ pub async fn start_loopback_oauth_with_policy(
             provider,
             &client_id_owned,
             &code,
-            &verifier,
+            verifier.expose(),
             &redirect_uri,
             &token_url,
             &http,
@@ -305,137 +308,169 @@ pub async fn start_loopback_oauth_with_policy(
 
 async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) -> Result<String> {
     let deadline = tokio::time::Instant::now() + OAUTH_WAIT_TIMEOUT;
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_OAUTH_CONNS));
+    let mut tasks: JoinSet<Option<Result<String>>> = JoinSet::new();
+
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
+            tasks.abort_all();
             return Err(LibraryError::OAuth(
                 "timed out waiting for OAuth callback".to_owned(),
             ));
         }
 
-        let (mut socket, _) = tokio::time::timeout(remaining, listener.accept())
-            .await
-            .map_err(|_| {
-                LibraryError::OAuth("timed out waiting for OAuth callback".to_owned())
-            })??;
-
-        let req_bytes = match read_http_request_head(&mut socket).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => continue,
-            Err(_) => {
-                let _ = write_http_response(
-                    &mut socket,
-                    "400 Bad Request",
-                    "text/plain; charset=utf-8",
-                    "Malformed or timed-out OAuth callback request.",
-                )
-                .await;
-                continue;
+        tokio::select! {
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(Some(outcome)) = joined {
+                    tasks.abort_all();
+                    return outcome;
+                }
             }
-        };
-
-        let req_text = String::from_utf8_lossy(&req_bytes);
-        let first_line = req_text.lines().next().unwrap_or_default();
-        let mut parts = first_line.split_whitespace();
-        let method = parts.next().unwrap_or_default();
-        let target = parts.next().unwrap_or_default();
-
-        if !method.eq_ignore_ascii_case("GET") {
-            let _ = write_http_response(
-                &mut socket,
-                "405 Method Not Allowed",
-                "text/plain; charset=utf-8",
-                "Method not allowed.",
-            )
-            .await;
-            continue;
+            accepted = tokio::time::timeout(remaining, listener.accept()) => {
+                let (socket, _) = match accepted {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        tasks.abort_all();
+                        return Err(LibraryError::OAuth(
+                            "timed out waiting for OAuth callback".to_owned(),
+                        ));
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(socket);
+                    continue;
+                };
+                let state_owned = expected_state.to_owned();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    handle_oauth_callback_connection(socket, &state_owned).await
+                });
+            }
         }
-
-        if !target.starts_with('/') {
-            let _ = write_http_response(
-                &mut socket,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Malformed callback URL.",
-            )
-            .await;
-            continue;
-        }
-
-        let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-            let _ = write_http_response(
-                &mut socket,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Malformed callback URL.",
-            )
-            .await;
-            continue;
-        };
-
-        if parsed.path() != "/callback" {
-            let _ = write_http_response(
-                &mut socket,
-                "404 Not Found",
-                "text/plain; charset=utf-8",
-                "Not found.",
-            )
-            .await;
-            continue;
-        }
-
-        let params: HashMap<String, String> = parsed
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-
-        let state_ok = params
-            .get("state")
-            .map(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()))
-            .unwrap_or(false);
-        if !state_ok {
-            let _ = write_http_response(
-                &mut socket,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Invalid or missing OAuth state parameter.",
-            )
-            .await;
-            continue;
-        }
-
-        if let Some(err) = params.get("error") {
-            let safe_err = sanitize_single_line(err, 200);
-            let body = format!("OAuth authorization denied: {safe_err}");
-            let _ = write_http_response(
-                &mut socket,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                &body,
-            )
-            .await;
-            return Err(LibraryError::OAuth(body));
-        }
-
-        let Some(code) = params
-            .get("code")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        else {
-            let _ = write_http_response(
-                &mut socket,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                "Missing authorization code.",
-            )
-            .await;
-            continue;
-        };
-
-        let html = "<!doctype html><html><body style=\"background:#060709;color:#f5f5f2;font-family:sans-serif;padding:40px\"><h2>Streambert-RS</h2><p>Authorization complete. You may close this browser tab.</p></body></html>";
-        let _ = write_http_response(&mut socket, "200 OK", "text/html; charset=utf-8", html).await;
-        return Ok(code.to_owned());
     }
+}
+
+async fn handle_oauth_callback_connection(
+    mut socket: TcpStream,
+    expected_state: &str,
+) -> Option<Result<String>> {
+    let req_bytes = match read_http_request_head(&mut socket).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(_) => {
+            let _ = write_http_response(
+                &mut socket,
+                "400 Bad Request",
+                "text/plain; charset=utf-8",
+                "Malformed or timed-out OAuth callback request.",
+            )
+            .await;
+            return None;
+        }
+    };
+
+    let req_text = String::from_utf8_lossy(&req_bytes);
+    let first_line = req_text.lines().next().unwrap_or_default();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+
+    if !method.eq_ignore_ascii_case("GET") {
+        let _ = write_http_response(
+            &mut socket,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "Method not allowed.",
+        )
+        .await;
+        return None;
+    }
+
+    if !target.starts_with('/') {
+        let _ = write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Malformed callback URL.",
+        )
+        .await;
+        return None;
+    }
+
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        let _ = write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Malformed callback URL.",
+        )
+        .await;
+        return None;
+    };
+
+    if parsed.path() != "/callback" {
+        let _ = write_http_response(
+            &mut socket,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "Not found.",
+        )
+        .await;
+        return None;
+    }
+
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let state_ok = params
+        .get("state")
+        .map(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()))
+        .unwrap_or(false);
+    if !state_ok {
+        let _ = write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid or missing OAuth state parameter.",
+        )
+        .await;
+        return None;
+    }
+
+    if let Some(err) = params.get("error") {
+        let safe_err = sanitize_single_line(err, 200);
+        let body = format!("OAuth authorization denied: {safe_err}");
+        let _ = write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            &body,
+        )
+        .await;
+        return Some(Err(LibraryError::OAuth(body)));
+    }
+
+    let Some(code) = params
+        .get("code")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        let _ = write_http_response(
+            &mut socket,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Missing authorization code.",
+        )
+        .await;
+        return None;
+    };
+
+    let html = "<!doctype html><html><body style=\"background:#060709;color:#f5f5f2;font-family:sans-serif;padding:40px\"><h2>Streambert-RS</h2><p>Authorization complete. You may close this browser tab.</p></body></html>";
+    let _ = write_http_response(&mut socket, "200 OK", "text/html; charset=utf-8", html).await;
+    Some(Ok(code.to_owned()))
 }
 
 async fn read_http_request_head(
@@ -826,12 +861,10 @@ pub async fn sync_provider_from_endpoints_with_arc(
         let meta = read_token_metadata(secrets_read.as_ref(), provider);
         let access = secrets_read
             .get(secret_key_for_provider(provider))?
-            .filter(|s| !s.expose().trim().is_empty())
-            .map(|s| s.expose().to_owned());
+            .filter(|s| !s.expose().trim().is_empty());
         let refresh = secrets_read
             .get(&refresh_key_for_provider(provider))?
-            .filter(|s| !s.expose().trim().is_empty())
-            .map(|s| s.expose().to_owned());
+            .filter(|s| !s.expose().trim().is_empty());
         Ok::<_, LibraryError>((meta, access, refresh))
     })
     .await
@@ -847,13 +880,13 @@ pub async fn sync_provider_from_endpoints_with_arc(
             .expires_at
             .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS));
 
-    let access_token = if needs_refresh {
+    let access_token: SecretString = if needs_refresh {
         let refresh = stored_refresh
-            .clone()
+            .as_ref()
             .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
         let (validated_token_url, parsed) =
-            refresh_token_http(client_id, &refresh, &token_url, http, policy).await?;
-        let new_token = parsed.access_token.clone();
+            refresh_token_http(client_id, refresh.expose(), &token_url, http, policy).await?;
+        let new_token = SecretString::from(parsed.access_token.as_str());
         let secrets_write = Arc::clone(&secrets);
         tokio::task::spawn_blocking(move || {
             persist_token_response(
@@ -867,15 +900,21 @@ pub async fn sync_provider_from_endpoints_with_arc(
         .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))??;
         new_token
     } else {
-        stored_access.unwrap_or_default()
+        stored_access.unwrap_or_else(|| SecretString::from(""))
     };
 
     let fetch_res = match provider {
         SyncProvider::AniList => {
-            fetch_anilist_entries(validated_api_url.as_str(), &access_token, http).await
+            fetch_anilist_entries(validated_api_url.as_str(), access_token.expose(), http).await
         }
         SyncProvider::Trakt => {
-            fetch_trakt_entries(validated_api_url.as_str(), client_id, &access_token, http).await
+            fetch_trakt_entries(
+                validated_api_url.as_str(),
+                client_id,
+                access_token.expose(),
+                http,
+            )
+            .await
         }
     };
 
@@ -885,8 +924,8 @@ pub async fn sync_provider_from_endpoints_with_arc(
             let refresh = stored_refresh
                 .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
             let (validated_token_url, parsed) =
-                refresh_token_http(client_id, &refresh, &token_url, http, policy).await?;
-            let refreshed = parsed.access_token.clone();
+                refresh_token_http(client_id, refresh.expose(), &token_url, http, policy).await?;
+            let refreshed = SecretString::from(parsed.access_token.as_str());
             let secrets_write = Arc::clone(&secrets);
             tokio::task::spawn_blocking(move || {
                 persist_token_response(
@@ -900,11 +939,17 @@ pub async fn sync_provider_from_endpoints_with_arc(
             .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))??;
             match provider {
                 SyncProvider::AniList => {
-                    fetch_anilist_entries(validated_api_url.as_str(), &refreshed, http).await?
+                    fetch_anilist_entries(validated_api_url.as_str(), refreshed.expose(), http)
+                        .await?
                 }
                 SyncProvider::Trakt => {
-                    fetch_trakt_entries(validated_api_url.as_str(), client_id, &refreshed, http)
-                        .await?
+                    fetch_trakt_entries(
+                        validated_api_url.as_str(),
+                        client_id,
+                        refreshed.expose(),
+                        http,
+                    )
+                    .await?
                 }
             }
         }

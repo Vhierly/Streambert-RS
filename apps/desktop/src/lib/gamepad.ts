@@ -173,6 +173,9 @@ export function collectVisibleFocusables(root?: ParentNode | null): HTMLElement[
     'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
   );
   return Array.from(nodes).filter((el) => {
+    if (el.closest("[inert]")) {
+      return false;
+    }
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   });

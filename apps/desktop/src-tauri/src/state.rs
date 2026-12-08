@@ -1735,7 +1735,7 @@ impl AppState {
             provider,
             &session.client_id,
             code.trim(),
-            &session.verifier,
+            session.verifier.expose(),
             &session.redirect_uri,
             &session.token_url,
             &http,

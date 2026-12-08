@@ -68,30 +68,35 @@ pub struct FfmpegStatus {
     pub executable_path: Option<String>,
 }
 
-/// Searches executable directory, app data `bin/`, `PATH`, and common install folders for FFmpeg.
+/// Searches app data `bin/`, `PATH`, and common install folders for FFmpeg.
 pub fn resolve_ffmpeg_path(app_data_dir: &Path) -> Option<PathBuf> {
-    let exe_name = if cfg!(target_os = "windows") {
+    let path_var = std::env::var_os("PATH");
+    let fallbacks = fallback_ffmpeg_paths();
+    resolve_ffmpeg_path_with(app_data_dir, path_var.as_deref(), &fallbacks)
+}
+
+fn ffmpeg_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
         "ffmpeg.exe"
     } else {
         "ffmpeg"
-    };
-
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(dir) = current_exe.parent() {
-            let sibling = dir.join(exe_name);
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
     }
+}
+
+fn resolve_ffmpeg_path_with(
+    app_data_dir: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    fallbacks: &[PathBuf],
+) -> Option<PathBuf> {
+    let exe_name = ffmpeg_exe_name();
 
     let managed = app_data_dir.join("bin").join(exe_name);
     if managed.is_file() {
         return Some(managed);
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
             let candidate = dir.join(exe_name);
             if candidate.is_file() {
                 return Some(candidate);
@@ -99,9 +104,10 @@ pub fn resolve_ffmpeg_path(app_data_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    fallback_ffmpeg_paths()
-        .into_iter()
+    fallbacks
+        .iter()
         .find(|candidate| candidate.is_file())
+        .cloned()
 }
 
 /// Returns existing FFmpeg binary path or downloads the standalone static binary on Windows.
@@ -969,16 +975,14 @@ fn parse_hms_duration(raw: &str) -> Option<f64> {
 
 fn fallback_ffmpeg_paths() -> Vec<PathBuf> {
     if cfg!(target_os = "windows") {
-        let mut paths = vec![
-            PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
-            PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
-        ];
+        let mut paths = vec![PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe")];
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             paths.push(PathBuf::from(profile).join(r"scoop\shims\ffmpeg.exe"));
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             paths.push(PathBuf::from(local).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
         }
+        paths.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
         paths
     } else if cfg!(target_os = "macos") {
         vec![
@@ -990,5 +994,65 @@ fn fallback_ffmpeg_paths() -> Vec<PathBuf> {
             PathBuf::from("/usr/bin/ffmpeg"),
             PathBuf::from("/usr/local/bin/ffmpeg"),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_ffmpeg_path_prefers_managed_bin_over_path_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data_dir = dir.path().join("appdata");
+        let managed_dir = app_data_dir.join("bin");
+        let path_dir = dir.path().join("path-bin");
+        let fallback_dir = dir.path().join("fallback-bin");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let exe_name = ffmpeg_exe_name();
+        let managed_bin = managed_dir.join(exe_name);
+        let path_bin = path_dir.join(exe_name);
+        let fallback_bin = fallback_dir.join(exe_name);
+        std::fs::write(&managed_bin, b"managed").unwrap();
+        std::fs::write(&path_bin, b"path").unwrap();
+        std::fs::write(&fallback_bin, b"fallback").unwrap();
+
+        let path_var = std::env::join_paths([&path_dir]).unwrap();
+        let fallbacks = [fallback_bin.clone()];
+
+        assert_eq!(
+            resolve_ffmpeg_path_with(&app_data_dir, Some(path_var.as_os_str()), &fallbacks),
+            Some(managed_bin.clone())
+        );
+
+        std::fs::remove_file(&managed_bin).unwrap();
+        assert_eq!(
+            resolve_ffmpeg_path_with(&app_data_dir, Some(path_var.as_os_str()), &fallbacks),
+            Some(path_bin.clone())
+        );
+
+        std::fs::remove_file(&path_bin).unwrap();
+        assert_eq!(
+            resolve_ffmpeg_path_with(&app_data_dir, Some(path_var.as_os_str()), &fallbacks),
+            Some(fallback_bin)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_fallback_ffmpeg_paths_prioritize_program_files() {
+        let fallbacks = fallback_ffmpeg_paths();
+        let pf_idx = fallbacks
+            .iter()
+            .position(|p| p == Path::new(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"))
+            .expect("Program Files fallback should exist");
+        let root_idx = fallbacks
+            .iter()
+            .position(|p| p == Path::new(r"C:\ffmpeg\bin\ffmpeg.exe"))
+            .expect("C:\\ffmpeg fallback should exist");
+        assert!(pf_idx < root_idx);
     }
 }
