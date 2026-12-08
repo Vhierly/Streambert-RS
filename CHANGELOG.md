@@ -6,7 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Changes after `v0.5.2` (PR [#38](https://github.com/Vhierly/Streambert-RS/pull/38), PR [#59](https://github.com/Vhierly/Streambert-RS/pull/59), PR [#60](https://github.com/Vhierly/Streambert-RS/pull/60), PR [#61](https://github.com/Vhierly/Streambert-RS/pull/61), and PR [#62](https://github.com/Vhierly/Streambert-RS/pull/62)).
+---
+
+## [0.5.3] - 2026-12-09
+
+PR [#38](https://github.com/Vhierly/Streambert-RS/pull/38), PR [#59](https://github.com/Vhierly/Streambert-RS/pull/59), PR [#60](https://github.com/Vhierly/Streambert-RS/pull/60), PR [#61](https://github.com/Vhierly/Streambert-RS/pull/61), PR [#62](https://github.com/Vhierly/Streambert-RS/pull/62), PR [#63](https://github.com/Vhierly/Streambert-RS/pull/63), and PR [#64](https://github.com/Vhierly/Streambert-RS/pull/64) — In-App Auto-Updater, Security Hardening, Download/Media Lifecycles & Vitest 4 Upgrade.
+
+### Added
+- **#64 — Signed in-app GitHub Releases auto-updater** (`apps/desktop/src-tauri/{Cargo.toml,tauri.conf.json,capabilities/default.json,src/lib.rs}`, `apps/desktop/src/lib/{updater.ts,useAppUpdater.ts}`, `apps/desktop/src/{App.tsx,pages/SettingsPage.tsx}`, `.github/workflows/release.yml`): Added official Tauri v2 updater (`tauri-plugin-updater`) and process relaunch (`tauri-plugin-process`) integration with an embedded Minisign public key, silent startup update checks with a dismissible notification banner and Settings indicator dot, a **Software Updates** card in Settings (`Check for Updates`, release notes, download progress bar, **Download & Install**, and **Restart Now**), and automated `.sig` + `latest.json` release manifest generation (including macOS `app,dmg` updater tarballs) when `TAURI_SIGNING_PRIVATE_KEY` is configured.
 
 ### Fixed
 - **#17 — Enforce Unix execute permissions (`0o755`) on FFmpeg downloads & binary discovery** (`crates/streambert-media/src/ffmpeg.rs`, `crates/streambert-downloads/src/tools.rs`): Checked executable mode bits (`mode & 0o111 != 0`) on Unix inside `resolve_ffmpeg_path` and `detect_yt_dlp_in_dirs`, applied `0o755` permissions in `ensure_ffmpeg_from_url`, and added `$HOME/.local/bin` to non-Windows `yt-dlp` search paths.
@@ -132,7 +139,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.2.0...v0.5.0
