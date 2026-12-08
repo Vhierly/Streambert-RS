@@ -19,6 +19,7 @@ const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
 const QUOTA_RECHECK_BYTES: u64 = 512 * 1024;
 const MAX_HTTP_ATTEMPTS: usize = 3;
+const MAX_PROGRESS_RESETS: usize = 16;
 
 /// Cooperative control signal sent from [`crate::manager::DownloadManager`] to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,7 @@ pub async fn download_http_job_with_policy(
 
     let mut force_restart = false;
     let mut attempt: usize = 0;
+    let mut progress_resets: usize = 0;
 
     loop {
         if let Some(early) = handle_early_signal(&signal_rx, store, &mut job, &part_path).await? {
@@ -447,6 +449,16 @@ pub async fn download_http_job_with_policy(
         let _ = store.update_job_async(job.clone()).await;
 
         if let Some(err) = stream_err {
+            if response_bytes_written > 0 && progress_resets < MAX_PROGRESS_RESETS {
+                attempt = 0;
+                progress_resets += 1;
+                if let Some(sig) =
+                    wait_backoff_or_signal(1, &mut signal_rx, store, &mut job, &part_path).await?
+                {
+                    return Ok(sig);
+                }
+                continue;
+            }
             attempt += 1;
             if attempt < MAX_HTTP_ATTEMPTS {
                 if let Some(sig) =
@@ -480,6 +492,10 @@ pub async fn download_http_job_with_policy(
 
         if let Some(expected) = total_bytes {
             if written != expected {
+                if written < expected && response_bytes_written > 0 {
+                    attempt = 0;
+                    continue;
+                }
                 attempt += 1;
                 if attempt < MAX_HTTP_ATTEMPTS && written < expected {
                     if let Some(sig) =

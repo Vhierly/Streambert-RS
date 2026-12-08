@@ -899,5 +899,64 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(within(nextSourceDialog).getByText(/S2 E4 — S2 Episode 4/i)).toBeInTheDocument();
     expect(within(nextSourceDialog).queryByText(/S1 E4/i)).not.toBeInTheDocument();
   });
+
+  it("reloads Stremio addons and triggers onBackupRestored immediately after backup restore (#49)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.2",
+    };
+
+    const listAddonsSpy = vi
+      .spyOn(api, "listStremioAddons")
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        {
+          id: "org.restored.addon",
+          name: "Restored Addon",
+          version: "1.0.0",
+          description: "Restored from backup",
+          logo: null,
+          manifest_url: "https://addon.example.invalid/manifest.json",
+          base_url: "https://addon.example.invalid",
+          types: ["movie"],
+          enabled: true,
+        },
+      ]);
+    const onBackupRestored = vi.fn();
+
+    const exported = await api.exportAppBackup();
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+        onBackupRestored={onBackupRestored}
+      />,
+    );
+
+    expect(await screen.findByText("No Stremio addons configured yet.")).toBeInTheDocument();
+
+    const fileInput = screen.getByLabelText(/Choose backup JSON file/i);
+    const backupFile = new File([exported.backup_json], exported.file_name, {
+      type: "application/json",
+    });
+    if (typeof backupFile.text !== "function") {
+      Object.defineProperty(backupFile, "text", {
+        value: async () => exported.backup_json,
+      });
+    }
+    fireEvent.change(fileInput, { target: { files: [backupFile] } });
+    expect(await screen.findByText("Checksum verified")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore Backup" }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Restore \(Merge\)/i }));
+
+    expect(await screen.findByText("Restored Addon")).toBeInTheDocument();
+    expect(listAddonsSpy).toHaveBeenCalledTimes(2);
+    expect(onBackupRestored).toHaveBeenCalledTimes(1);
+  });
 });
 

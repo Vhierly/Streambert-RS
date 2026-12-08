@@ -30,6 +30,7 @@ interface SettingsPageProps {
   onOpenTokenModal: () => void;
   watchHistoryCount?: number;
   onWatchHistoryCleared?: () => void;
+  onBackupRestored?: () => void;
 }
 
 const LANGUAGE_OPTIONS = [
@@ -76,6 +77,7 @@ export function SettingsPage({
   onOpenTokenModal,
   watchHistoryCount = 0,
   onWatchHistoryCleared,
+  onBackupRestored,
 }: SettingsPageProps) {
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
   const [customUrlInput, setCustomUrlInput] = useState(bootstrap?.doh.custom_url ?? "");
@@ -515,12 +517,13 @@ export function SettingsPage({
   }
 
   async function refreshAfterBackupChange() {
-    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups] = await Promise.all([
+    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups, nextAddons] = await Promise.all([
       api.bootstrap().catch(() => null),
       api.getDohSettings().catch(() => null),
       api.getPrivacyStats().catch(() => null),
       api.getDiscordRpcStatus().catch(() => null),
       api.listLocalBackups().catch(() => []),
+      api.listStremioAddons().catch(() => null),
     ]);
     if (nextBoot) {
       onBootstrapUpdated(nextBoot);
@@ -538,7 +541,11 @@ export function SettingsPage({
       setDiscordStatus(nextDiscord);
       setDiscordClientIdInput(nextDiscord.client_id);
     }
+    if (nextAddons) {
+      setAddons(nextAddons);
+    }
     setLocalBackups(backups);
+    onBackupRestored?.();
   }
 
   async function handleExportBackup() {

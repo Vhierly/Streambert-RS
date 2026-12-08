@@ -2799,3 +2799,198 @@ async fn test_http_206_overflowing_content_range_and_content_length_rejected() {
         "expected clean failure without worker panic, got: {cr_msg}"
     );
 }
+
+#[tokio::test]
+async fn test_http_download_resets_retry_counter_across_more_than_three_bounded_206_slices() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let payload: &'static [u8] = b"0123456789ABCDEFGHIJKLMN"; // 24 bytes total
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let start = req_str
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")?
+                            .split('-')
+                            .next()?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let end = (start + 3).min(payload.len() - 1);
+                let slice = &payload[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    std::fs::write(dl_dir.join("slices.mp4.part"), &payload[..4]).expect("seed part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "slices-206".to_owned(),
+        title: "Chunked Slices".to_owned(),
+        url: format!("http://{addr}/slices.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("slices.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 4,
+        total_bytes: Some(payload.len() as u64),
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("slices-206").expect("resume");
+
+    let settled = wait_for_status(
+        &manager,
+        "slices-206",
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        settled.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        settled.error_message
+    );
+    assert_eq!(std::fs::read(&settled.output_path).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_cancel_and_remove_magnet_clean_original_p2p_dir_after_download_dir_change() {
+    let temp = tempdir().expect("tempdir");
+    let dir_a = temp.path().join("dir_a");
+    let dir_b = temp.path().join("dir_b");
+    std::fs::create_dir_all(&dir_a).expect("mkdir a");
+    std::fs::create_dir_all(&dir_b).expect("mkdir b");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dir_a.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings a");
+
+    for id in ["mag-cancel", "mag-remove"] {
+        let out_path = dir_a.join(format!("{id}.mkv"));
+        let p2p_dir = dir_a.join(".p2p").join(id);
+        std::fs::create_dir_all(&p2p_dir).expect("mkdir p2p");
+        std::fs::write(p2p_dir.join("fastresume.bin"), b"resume-data").expect("seed p2p");
+        store
+            .insert_job(&DownloadJob {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                url: format!(
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn={id}"
+                ),
+                referer: None,
+                kind: DownloadKind::Magnet,
+                status: DownloadStatus::Paused,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+                output_path: out_path.to_string_lossy().into_owned(),
+                bytes_downloaded: 0,
+                total_bytes: None,
+                segments_done: 0,
+                segments_total: None,
+                peers: 0,
+                speed_bps: 0,
+                retries: 0,
+                error_message: None,
+                etag: None,
+                last_modified: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .expect("insert magnet");
+    }
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    manager
+        .update_settings(DownloadSettings {
+            download_dir: dir_b.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("switch download_dir to dir_b");
+
+    manager.cancel("mag-cancel").expect("cancel mag-cancel");
+    manager
+        .remove("mag-remove", true)
+        .expect("remove mag-remove");
+
+    assert!(
+        !dir_a.join(".p2p").join("mag-cancel").exists(),
+        "cancel must clean original .p2p directory under dir_a"
+    );
+    assert!(
+        !dir_a.join(".p2p").join("mag-remove").exists(),
+        "remove must clean original .p2p directory under dir_a"
+    );
+}
