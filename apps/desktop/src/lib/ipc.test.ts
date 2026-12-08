@@ -425,4 +425,138 @@ describe("IPC layer and Demo Mode bridge", () => {
 
     vi.doUnmock("@tauri-apps/api/core");
   });
+
+  it("verifies full api.* Tauri IPC command names and camelCase argument contracts when __TAURI_INTERNALS__ is present", async () => {
+    vi.resetModules();
+    const invokeMock = vi.fn().mockResolvedValue({});
+    vi.doMock("@tauri-apps/api/core", () => ({
+      invoke: invokeMock,
+    }));
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const tauriIpc = await import("./ipc");
+    const a = tauriIpc.api;
+
+    const cases: Array<[() => Promise<unknown>, string, Record<string, unknown>]> = [
+      [() => a.bootstrap(), "bootstrap", {}],
+      [() => a.clearTmdbToken(), "clear_tmdb_token", {}],
+      [() => a.setTmdbLanguage("ja-JP"), "set_tmdb_language", { language: "ja-JP" }],
+      [() => a.getDohSettings(), "get_doh_settings", {}],
+      [
+        () => a.setDohSettings({ enabled: true, provider: "cloudflare", custom_url: "" }),
+        "set_doh_settings",
+        { settings: { enabled: true, provider: "cloudflare", custom_url: "" } },
+      ],
+      [() => a.testDohConnection(), "test_doh_connection", {}],
+      [() => a.fetchHomeTrending(), "fetch_home_trending", {}],
+      [() => a.smartSearch("frieren", 2, "Anime"), "smart_search", { query: "frieren", page: 2, tab: "Anime" }],
+      [() => a.listStremioAddons(), "list_stremio_addons", {}],
+      [() => a.addStremioAddon("https://addon.example/manifest.json"), "add_stremio_addon", { url: "https://addon.example/manifest.json" }],
+      [() => a.removeStremioAddon("a1"), "remove_stremio_addon", { addonId: "a1" }],
+      [() => a.toggleStremioAddon("a1", false), "toggle_stremio_addon", { addonId: "a1", enabled: false }],
+      [() => a.pingStremioAddon("a1"), "ping_stremio_addon", { addonId: "a1" }],
+      [() => a.fetchStremioStreams("Tv", "tt1", 1, 2), "fetch_stremio_streams", { mediaKind: "Tv", imdbId: "tt1", season: 1, episode: 2 }],
+      [() => a.fetchSkipSegments(10, 1, 2, 30, 1440, "tt1", true), "fetch_skip_segments", { tmdbId: 10, season: 1, episode: 2, malId: 30, episodeLengthSecs: 1440, imdbId: "tt1", isAnime: true }],
+      [() => a.registerLocalMedia("C:\\Videos\\ep.mkv"), "register_local_media", { filePath: "C:\\Videos\\ep.mkv" }],
+      [() => a.convertSubtitleText("raw"), "convert_subtitle_text", { raw: "raw" }],
+      [() => a.detectExternalPlayers(), "detect_external_players", {}],
+      [() => a.launchExternalPlayer("mpv", "http://127.0.0.1:4444/local/t", 12, "Title", "https://ref"), "launch_external_player", { kind: "mpv", target: "http://127.0.0.1:4444/local/t", startSecs: 12, title: "Title", referer: "https://ref" }],
+      [() => a.getWatchProgress("Tv", 10, 1, 2), "get_watch_progress", { mediaKind: "Tv", tmdbId: 10, season: 1, episode: 2 }],
+      [() => a.startMagnetStream("magnet:?xt=urn:btih:0123", 0), "start_magnet_stream", { magnetUri: "magnet:?xt=urn:btih:0123", fileIdx: 0 }],
+      [() => a.getMagnetStreamStatus("tok1"), "get_magnet_stream_status", { token: "tok1" }],
+      [() => a.stopMagnetStream("tok1"), "stop_magnet_stream", { token: "tok1" }],
+      [() => a.getFfmpegStatus(), "get_ffmpeg_status", {}],
+      [() => a.ensureFfmpeg(), "ensure_ffmpeg", {}],
+      [() => a.searchOnlineSubtitles("Movie", "tt1"), "search_online_subtitles", { mediaKind: "Movie", imdbId: "tt1", season: null, episode: null }],
+      [() => a.fetchSubtitleVtt("https://subs.example/a.srt"), "fetch_subtitle_vtt", { url: "https://subs.example/a.srt" }],
+      [() => a.extractEmbeddedSubtitle("tok1", 2), "extract_embedded_subtitle", { token: "tok1", subIdx: 2 }],
+      [() => a.listWatchProgress(), "list_watch_progress", {}],
+      [() => a.removeWatchProgress("movie:1"), "remove_watch_progress", { key: "movie:1" }],
+      [() => a.clearWatchProgress(), "clear_watch_progress", {}],
+      [() => a.checkNewEpisodes(true), "check_new_episodes", { force: true }],
+      [
+        () => a.saveWatchProgress("Tv", 10, 1, 2, 120, 1440, { title: "Show", posterPath: "/p.jpg", backdropPath: "/b.jpg", episodeName: "Ep 2" }),
+        "save_watch_progress",
+        { mediaKind: "Tv", tmdbId: 10, season: 1, episode: 2, positionSecs: 120, durationSecs: 1440, title: "Show", posterPath: "/p.jpg", backdropPath: "/b.jpg", episodeName: "Ep 2" },
+      ],
+      [() => a.getDownloadsSnapshot(), "get_downloads_snapshot", {}],
+      [() => a.enqueueDownload({ title: "Ep", url: "https://cdn.example/a.mp4" }), "enqueue_download", { req: { title: "Ep", url: "https://cdn.example/a.mp4" } }],
+      [() => a.enqueueBatchDownloads([{ title: "Ep", url: "https://cdn.example/a.mp4" }]), "enqueue_batch_downloads", { reqs: [{ title: "Ep", url: "https://cdn.example/a.mp4" }] }],
+      [() => a.pauseDownload("j1"), "pause_download", { id: "j1" }],
+      [() => a.resumeDownload("j1"), "resume_download", { id: "j1" }],
+      [() => a.retryDownload("j1"), "retry_download", { id: "j1" }],
+      [() => a.cancelDownload("j1"), "cancel_download", { id: "j1" }],
+      [() => a.removeDownload("j1", false), "remove_download", { id: "j1", deleteFile: false }],
+      [() => a.clearCompletedDownloads(), "clear_completed_downloads", {}],
+      [
+        () => a.updateDownloadSettings({ download_dir: "C:\\DL", max_concurrent: 2, disk_quota_mb: 0 }),
+        "update_download_settings",
+        { settings: { download_dir: "C:\\DL", max_concurrent: 2, disk_quota_mb: 0 } },
+      ],
+      [() => a.listLibraryEntries("watching"), "list_library_entries", { status: "watching" }],
+      [() => a.getLibraryEntry("e1"), "get_library_entry", { id: "e1" }],
+      [
+        () => a.upsertLibraryEntry({ media_kind: "Movie", title: "Dune", status: "completed" }),
+        "upsert_library_entry",
+        { req: { media_kind: "Movie", title: "Dune", status: "completed" } },
+      ],
+      [() => a.deleteLibraryEntry("e1"), "delete_library_entry", { id: "e1" }],
+      [() => a.listCustomCollections(), "list_custom_collections", {}],
+      [() => a.createCustomCollection("Favs", "Top"), "create_custom_collection", { name: "Favs", description: "Top" }],
+      [() => a.deleteCustomCollection("c1"), "delete_custom_collection", { collectionId: "c1" }],
+      [() => a.addEntryToCollection("c1", "e1"), "add_entry_to_collection", { collectionId: "c1", entryId: "e1" }],
+      [() => a.removeEntryFromCollection("c1", "e1"), "remove_entry_from_collection", { collectionId: "c1", entryId: "e1" }],
+      [() => a.getLibraryStats(), "get_library_stats", {}],
+      [() => a.getAiringCalendar("2026-01-01", "2026-01-31"), "get_airing_calendar", { fromYmd: "2026-01-01", toYmd: "2026-01-31" }],
+      [() => a.importLibraryFile("imdb_csv", "data"), "import_library_file", { format: "imdb_csv", content: "data" }],
+      [() => a.getSyncStatuses(), "get_sync_statuses", {}],
+      [() => a.startOAuthPkce("trakt", "cid"), "start_oauth_pkce", { provider: "trakt", clientId: "cid" }],
+      [() => a.completeOAuthCode("trakt", "code1"), "complete_oauth_code", { provider: "trakt", code: "code1" }],
+      [() => a.syncCloudProvider("trakt", "cid"), "sync_cloud_provider", { provider: "trakt", clientId: "cid" }],
+      [() => a.disconnectCloudProvider("trakt"), "disconnect_cloud_provider", { provider: "trakt" }],
+      [() => a.getPrivacyStats(), "get_privacy_stats", {}],
+      [
+        () => a.setPrivacySettings({ enabled: true, custom_blocked_domains: ["ads.example"] }),
+        "set_privacy_settings",
+        { settings: { enabled: true, custom_blocked_domains: ["ads.example"] } },
+      ],
+      [() => a.resetPrivacyStats(), "reset_privacy_stats", {}],
+      [() => a.checkPrivacyUrl("https://doubleclick.net"), "check_privacy_url", { url: "https://doubleclick.net" }],
+      [() => a.getDiscordRpcStatus(), "get_discord_rpc_status", {}],
+      [
+        () => a.setDiscordRpcSettings({ enabled: true, client_id: "123", show_timestamps: true }),
+        "set_discord_rpc_settings",
+        { settings: { enabled: true, client_id: "123", show_timestamps: true } },
+      ],
+      [
+        () =>
+          a.updateDiscordActivity({
+            details: "Dune",
+            state: null,
+            large_text: null,
+            start_timestamp: null,
+            end_timestamp: null,
+          }),
+        "update_discord_activity",
+        {
+          activity: {
+            details: "Dune",
+            state: null,
+            large_text: null,
+            start_timestamp: null,
+            end_timestamp: null,
+          },
+        },
+      ],
+      [() => a.clearDiscordActivity(), "clear_discord_activity", {}],
+    ];
+
+    for (const [callFn, cmd, args] of cases) {
+      invokeMock.mockClear();
+      await callFn();
+      expect(invokeMock).toHaveBeenCalledWith(cmd, args);
+    }
+
+    vi.doUnmock("@tauri-apps/api/core");
+  });
 });

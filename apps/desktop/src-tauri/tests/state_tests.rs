@@ -1621,7 +1621,14 @@ async fn test_register_local_media_forces_remux_and_enforces_ts_and_external_pla
     } else {
         "ffmpeg"
     };
-    std::fs::write(bin_dir.join(ffmpeg_name), b"not-executed-placeholder").unwrap();
+    let ffmpeg_placeholder = bin_dir.join(ffmpeg_name);
+    std::fs::write(&ffmpeg_placeholder, b"not-executed-placeholder").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ffmpeg_placeholder, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
 
     // Valid 188-byte MPEG-TS (.ts), 192-byte BDAV M2TS (.m2ts), and .avi files.
     let mut ts_bytes = vec![0u8; 376];
@@ -1725,6 +1732,111 @@ async fn test_app_state_startup_prunes_expired_cache_entries() {
     assert_eq!(
         check_storage.get_cache("live_key", 0).unwrap().as_deref(),
         Some("fresh")
+    );
+
+    state.shutdown().await;
+}
+
+#[test]
+fn test_tauri_conf_csp_restricts_wildcard_image_and_localhost_origins() {
+    let conf_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let raw = std::fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
+    let csp = parsed["app"]["security"]["csp"]
+        .as_str()
+        .expect("app.security.csp must be a string");
+
+    let find_directive = |name: &str| -> String {
+        csp.split(';')
+            .map(str::trim)
+            .find(|dir| dir.starts_with(name))
+            .unwrap_or("")
+            .to_owned()
+    };
+
+    let img_src = find_directive("img-src");
+    assert!(
+        !img_src.split_whitespace().any(|tok| tok == "https:"),
+        "img-src must not permit arbitrary https: hosts: {img_src}"
+    );
+    assert!(img_src.contains("https://image.tmdb.org"));
+    assert!(img_src.contains("https://s4.anilist.co"));
+
+    for directive_name in ["media-src", "connect-src"] {
+        let directive = find_directive(directive_name);
+        assert!(
+            !directive.contains("http://localhost:*"),
+            "{directive_name} should not allow http://localhost:*: {directive}"
+        );
+        assert!(directive.contains("http://127.0.0.1:*"));
+    }
+}
+
+#[tokio::test]
+async fn test_validate_local_media_path_ensure_ffmpeg_and_oauth_pkce_guards() {
+    use streambert_library::SyncProvider;
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let p2p_dir = app_dir.path().join("downloads").join(".p2p");
+    let bin_dir = app_dir.path().join("bin");
+    std::fs::create_dir_all(&p2p_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let p2p_file = p2p_dir.join("staging.mkv");
+    std::fs::write(&p2p_file, b"matroska").unwrap();
+
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let managed_ffmpeg = bin_dir.join(exe_name);
+    std::fs::write(&managed_ffmpeg, b"stub-ffmpeg").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&managed_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    let p2p_err = state
+        .register_local_media(p2p_file.to_str().unwrap())
+        .await
+        .expect_err("register_local_media must reject downloads/.p2p staging files");
+    assert!(
+        p2p_err.to_string().contains("not permitted"),
+        "unexpected error for .p2p file: {p2p_err}"
+    );
+
+    if cfg!(target_os = "windows") {
+        let win_hosts = std::path::Path::new(r"C:\Windows\System32\drivers\etc\hosts");
+        if win_hosts.exists() {
+            let sys_err = state
+                .register_local_media(win_hosts.to_str().unwrap())
+                .await
+                .expect_err("register_local_media must reject Windows system directories");
+            assert!(sys_err.to_string().contains("not permitted"));
+        }
+    }
+
+    let ffmpeg_status = state
+        .ensure_ffmpeg()
+        .await
+        .expect("ensure_ffmpeg should resolve existing managed binary offline");
+    assert!(ffmpeg_status.available);
+    assert_eq!(
+        ffmpeg_status.executable_path.as_deref(),
+        Some(managed_ffmpeg.to_string_lossy().as_ref())
+    );
+
+    let oauth_err = state
+        .start_oauth_pkce(SyncProvider::Trakt, "   ")
+        .await
+        .expect_err("empty OAuth client_id must be rejected cleanly");
+    assert!(
+        !oauth_err.to_string().is_empty(),
+        "expected non-empty error for empty OAuth client_id"
     );
 
     state.shutdown().await;

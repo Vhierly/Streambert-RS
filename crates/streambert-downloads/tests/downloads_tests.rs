@@ -149,14 +149,21 @@ fn test_tool_detection_in_custom_dir() {
     } else {
         "ffmpeg"
     };
-    std::fs::write(bin_dir.join(ytdlp_name), b"stub").expect("write ytdlp");
-    std::fs::write(bin_dir.join(ffmpeg_name), b"stub").expect("write ffmpeg");
+    let ytdlp_path = bin_dir.join(ytdlp_name);
+    let ffmpeg_path = bin_dir.join(ffmpeg_name);
+    std::fs::write(&ytdlp_path, b"stub").expect("write ytdlp");
+    std::fs::write(&ffmpeg_path, b"stub").expect("write ffmpeg");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ytdlp_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ytdlp");
+        std::fs::set_permissions(&ffmpeg_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ffmpeg");
+    }
 
     let detected_yt = detect_yt_dlp_in_dirs(std::slice::from_ref(&bin_dir));
-    assert_eq!(
-        detected_yt.as_deref(),
-        Some(bin_dir.join(ytdlp_name).as_path())
-    );
+    assert_eq!(detected_yt.as_deref(), Some(ytdlp_path.as_path()));
 
     let status = detect_download_tools(dir.path());
     assert!(status.ffmpeg_available);
@@ -3193,4 +3200,34 @@ async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
     }
     assert!(dl_dir.join("slow1.mp4.part").exists());
     assert!(dl_dir.join("slow2.mp4.part").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_detect_yt_dlp_in_dirs_skips_non_executable_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let non_exec_dir = dir.path().join("non_exec");
+    let exec_dir = dir.path().join("exec");
+    std::fs::create_dir_all(&non_exec_dir).unwrap();
+    std::fs::create_dir_all(&exec_dir).unwrap();
+
+    let non_exec = non_exec_dir.join("yt-dlp");
+    std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(
+        detect_yt_dlp_in_dirs(std::slice::from_ref(&non_exec_dir)),
+        None
+    );
+
+    let exec_bin = exec_dir.join("yt-dlp");
+    std::fs::write(&exec_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        detect_yt_dlp_in_dirs(&[non_exec_dir, exec_dir]).as_deref(),
+        Some(exec_bin.as_path())
+    );
 }

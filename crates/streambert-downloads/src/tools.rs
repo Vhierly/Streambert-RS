@@ -18,6 +18,20 @@ pub fn detect_download_tools(app_data_dir: &Path) -> DownloadToolsStatus {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 /// Searches the provided directories in order for a `yt-dlp` binary.
 pub fn detect_yt_dlp_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
@@ -28,7 +42,7 @@ pub fn detect_yt_dlp_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
 
     for dir in dirs {
         let candidate = dir.join(exe_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -63,6 +77,9 @@ fn build_yt_dlp_search_dirs(app_data_dir: &Path) -> Vec<PathBuf> {
 
     #[cfg(not(target_os = "windows"))]
     {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/bin"));
+        }
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/bin"));

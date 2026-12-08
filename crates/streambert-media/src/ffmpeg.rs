@@ -83,6 +83,20 @@ fn ffmpeg_exe_name() -> &'static str {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn resolve_ffmpeg_path_with(
     app_data_dir: &Path,
     path_var: Option<&std::ffi::OsStr>,
@@ -91,14 +105,14 @@ fn resolve_ffmpeg_path_with(
     let exe_name = ffmpeg_exe_name();
 
     let managed = app_data_dir.join("bin").join(exe_name);
-    if managed.is_file() {
+    if is_executable_file(&managed) {
         return Some(managed);
     }
 
     if let Some(raw_path) = path_var {
         for dir in std::env::split_paths(raw_path) {
             let candidate = dir.join(exe_name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -106,7 +120,7 @@ fn resolve_ffmpeg_path_with(
 
     fallbacks
         .iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
         .cloned()
 }
 
@@ -231,6 +245,13 @@ pub async fn ensure_ffmpeg_from_url(
             return Err(MediaError::Process(format!(
                 "FFmpeg SHA-256 verification failed (expected {expected_hex}, got {actual_hex})"
             )));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&temp_target, std::fs::Permissions::from_mode(0o755))
+                .await?;
         }
 
         if target.exists() {
@@ -1027,6 +1048,13 @@ mod tests {
         std::fs::write(&managed_bin, b"managed").unwrap();
         std::fs::write(&path_bin, b"path").unwrap();
         std::fs::write(&fallback_bin, b"fallback").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for bin_path in [&managed_bin, &path_bin, &fallback_bin] {
+                std::fs::set_permissions(bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
 
         let path_var = std::env::join_paths([&path_dir]).unwrap();
         let fallbacks = [fallback_bin.clone()];

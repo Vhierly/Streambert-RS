@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use streambert_core::discord_rpc::{
     build_set_activity_payload, decode_ipc_frame, encode_ipc_frame, DiscordActivity,
-    DiscordIpcTransport, DiscordRpcManager, DiscordRpcSettings, OP_HANDSHAKE,
+    DiscordIpcTransport, DiscordRpcManager, DiscordRpcSettings, OP_FRAME, OP_HANDSHAKE,
 };
 use streambert_core::storage::Storage;
 
@@ -468,4 +468,79 @@ fn test_discord_rpc_clear_and_disable_race_sets_connected_false() {
     assert!(!bg2_res.enabled);
     assert!(!bg2_res.connected);
     assert!(bg2_res.current_activity.is_none());
+}
+
+#[test]
+fn test_discord_rpc_reconnects_once_on_broken_pipe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StatefulTransport {
+        conn_id: usize,
+        fail_after_first: bool,
+        frames_written: usize,
+        writes: Arc<Mutex<Vec<(usize, u32)>>>,
+    }
+
+    impl DiscordIpcTransport for StatefulTransport {
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let (op, _) = decode_ipc_frame(buf).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            })?;
+            if op == OP_FRAME {
+                self.frames_written += 1;
+                if self.fail_after_first && self.frames_written == 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "pipe broken after first activity",
+                    ));
+                }
+            }
+            self.writes.lock().unwrap().push((self.conn_id, op));
+            Ok(())
+        }
+
+        fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+            Ok((1, json!({ "evt": "READY" })))
+        }
+    }
+
+    let sample_activity = |title: &str| DiscordActivity {
+        details: title.to_owned(),
+        state: None,
+        large_text: None,
+        large_image: None,
+        small_image: None,
+        small_text: None,
+        start_timestamp: None,
+        end_timestamp: None,
+    };
+
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let mgr = DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    });
+    let connector = || {
+        let id = conn_count.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Box::new(StatefulTransport {
+            conn_id: id,
+            fail_after_first: id == 1,
+            frames_written: 0,
+            writes: Arc::clone(&writes),
+        }) as Box<dyn DiscordIpcTransport>)
+    };
+
+    let s1 = mgr.update_activity_with_connector(sample_activity("Ep 1"), connector);
+    assert!(s1.connected);
+    assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+    let s2 = mgr.update_activity_with_connector(sample_activity("Ep 2"), connector);
+    assert!(s2.connected);
+    assert_eq!(
+        s2.current_activity.as_ref().map(|a| a.details.as_str()),
+        Some("Ep 2")
+    );
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
 }

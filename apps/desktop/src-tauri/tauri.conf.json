@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https://image.tmdb.org https://s4.anilist.co https://i.ytimg.com https://raw.githubusercontent.com https:; media-src 'self' blob: data: http://127.0.0.1:* http://localhost:* https:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* http://localhost:* https:; worker-src 'self' blob:; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https://image.tmdb.org https://s4.anilist.co https://i.ytimg.com https://raw.githubusercontent.com; media-src 'self' blob: data: http://127.0.0.1:* https:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:* https:; worker-src 'self' blob:; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {

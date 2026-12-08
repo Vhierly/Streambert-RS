@@ -96,6 +96,10 @@ jobs:
       - name: Audit production npm dependencies
         run: npm --prefix apps/desktop audit --omit=dev --audit-level=high
 
+      - name: Audit all npm dependencies including dev (non-blocking)
+        continue-on-error: true
+        run: npm --prefix apps/desktop audit --audit-level=high
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
 
