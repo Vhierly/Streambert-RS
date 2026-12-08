@@ -435,7 +435,7 @@ pub async fn download_http_job_with_policy(
                 }
                 job.bytes_downloaded = written;
                 job.updated_at = Utc::now().timestamp();
-                let _ = store.update_job_async(job.clone()).await;
+                let _ = store.update_job_progress_async(job.clone()).await;
                 bytes_since_flush = 0;
                 last_flush = Instant::now();
             }

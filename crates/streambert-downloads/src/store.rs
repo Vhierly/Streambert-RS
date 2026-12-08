@@ -210,6 +210,41 @@ impl DownloadStore {
         Ok(())
     }
 
+    /// Updates progress counters while keeping non-downloading status (`Paused`/`Cancelled`) intact.
+    pub fn update_job_progress(&self, job: &DownloadJob) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE download_jobs SET
+                bytes_downloaded = ?2,
+                total_bytes = ?3,
+                segments_done = ?4,
+                segments_total = ?5,
+                retries = MAX(retries, ?6),
+                updated_at = ?7,
+                output_path = ?8,
+                peers = ?9,
+                speed_bps = ?10,
+                etag = ?11,
+                last_modified = ?12
+             WHERE id = ?1 AND status = 'downloading'",
+            params![
+                job.id,
+                u64_to_i64_saturating(job.bytes_downloaded),
+                job.total_bytes.map(u64_to_i64_saturating),
+                i64::from(job.segments_done),
+                job.segments_total.map(i64::from),
+                i64::from(job.retries),
+                job.updated_at,
+                job.output_path,
+                i64::from(job.peers),
+                u64_to_i64_saturating(job.speed_bps),
+                job.etag,
+                job.last_modified,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Updates only status, error_message, speed/peers, and timestamp without clobbering progress counters.
     pub fn update_job_status(
         &self,
@@ -267,6 +302,14 @@ impl DownloadStore {
     pub async fn update_job_async(&self, job: DownloadJob) -> Result<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.update_job(&job))
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::update_job_progress`] to `tokio::task::spawn_blocking`.
+    pub async fn update_job_progress_async(&self, job: DownloadJob) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.update_job_progress(&job))
             .await
             .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
     }

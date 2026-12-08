@@ -383,10 +383,66 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
 
     fireEvent.click(btn4x);
     await waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledWith(
+    expect(updateSpy).toHaveBeenCalledWith(
         expect.objectContaining({ max_concurrent: 4 }),
       );
     });
     expect(btn4x).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("enables AAC Audio Remux for completed .ts HLS offline jobs (#45)", async () => {
+    const snap = await api.getDownloadsSnapshot();
+    const hlsJob: Awaited<ReturnType<typeof api.getDownloadsSnapshot>>["jobs"][number] = {
+      id: "hls-offline-ts",
+      title: "Offline HLS Episode",
+      url: "https://cdn.example.com/hls/master.m3u8",
+      referer: null,
+      kind: "hls",
+      status: "completed",
+      media_kind: "Tv",
+      tmdb_id: 999,
+      season: 1,
+      episode: 1,
+      file_idx: null,
+      poster_path: null,
+      output_path: "C:/Downloads/Offline HLS Episode.ts",
+      bytes_downloaded: 4096,
+      total_bytes: 4096,
+      segments_done: 2,
+      segments_total: 2,
+      peers: 0,
+      speed_bps: 0,
+      retries: 0,
+      error_message: null,
+      created_at: 1,
+      updated_at: 2,
+    };
+    vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({
+      ...snap,
+      jobs: [hlsJob],
+    });
+    const regSpy = vi.spyOn(api, "registerLocalMedia").mockResolvedValue({
+      token: "ts-token",
+      url: "http://127.0.0.1:4444/media/ts-token",
+      remux_url: "http://127.0.0.1:4444/remux/ts-token",
+      file_name: "Offline HLS Episode.ts",
+      mime_type: "video/mp2t",
+      size_bytes: 4096,
+      duration_secs: 1400,
+      needs_audio_remux: true,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
+    });
+
+    render(<DownloadsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Completed" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Play Offline/i }));
+
+    await waitFor(() => {
+      expect(regSpy).toHaveBeenCalledWith("C:/Downloads/Offline HLS Episode.ts");
+    });
+    const playerDialog = await screen.findByRole("dialog", { name: /Playing Offline HLS Episode/i });
+    expect(within(playerDialog).getByText(/AAC Audio Remux/i)).toBeInTheDocument();
   });
 });

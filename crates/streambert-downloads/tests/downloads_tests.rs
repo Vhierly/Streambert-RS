@@ -1473,9 +1473,11 @@ async fn test_http_and_hls_redirect_to_metadata_ip_rejected() {
 #[tokio::test]
 async fn test_update_settings_validates_download_dir() {
     let temp = tempdir().expect("tempdir");
-    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
     let manager =
-        DownloadManager::new(store, make_client(), temp.path().to_path_buf()).expect("manager");
+        DownloadManager::new(store, make_client(), app_data_dir.clone()).expect("manager");
 
     // Relative path rejected
     assert!(manager
@@ -1507,7 +1509,42 @@ async fn test_update_settings_validates_download_dir() {
         })
         .is_err());
 
-    // Valid directory accepted and canonicalized
+    // Internal app_data_dir paths (root, bin, backups, .p2p) and OS system paths are rejected (#28).
+    for forbidden in [
+        app_data_dir.clone(),
+        app_data_dir.join("bin"),
+        app_data_dir.join("backups"),
+        app_data_dir.join("downloads").join(".p2p"),
+        if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\Windows")
+        } else {
+            std::path::PathBuf::from("/etc")
+        },
+    ] {
+        assert!(
+            manager
+                .update_settings(DownloadSettings {
+                    download_dir: forbidden.to_string_lossy().into_owned(),
+                    max_concurrent: 2,
+                    disk_quota_mb: 0,
+                })
+                .is_err(),
+            "forbidden dir must be rejected: {}",
+            forbidden.display()
+        );
+    }
+
+    // app_data_dir/downloads and external directories are accepted and canonicalized.
+    let internal_downloads = app_data_dir.join("downloads");
+    let saved_internal = manager
+        .update_settings(DownloadSettings {
+            download_dir: internal_downloads.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("app_data_dir/downloads should succeed");
+    assert!(std::path::Path::new(&saved_internal.download_dir).is_dir());
+
     let valid_dir = temp.path().join("valid_downloads");
     let saved = manager
         .update_settings(DownloadSettings {
@@ -1515,7 +1552,7 @@ async fn test_update_settings_validates_download_dir() {
             max_concurrent: 3,
             disk_quota_mb: 256,
         })
-        .expect("valid dir");
+        .expect("valid external dir");
     assert!(std::path::Path::new(&saved.download_dir).is_dir());
     assert_eq!(saved.max_concurrent, 3);
 }
@@ -2967,7 +3004,7 @@ async fn test_cancel_and_remove_magnet_clean_original_p2p_dir_after_download_dir
     let manager = DownloadManager::new_with_policy(
         store,
         make_client(),
-        temp.path().to_path_buf(),
+        temp.path().join("app_data"),
         UrlPolicy::AllowLoopbackForTests,
     )
     .expect("manager");
@@ -2993,4 +3030,167 @@ async fn test_cancel_and_remove_magnet_clean_original_p2p_dir_after_download_dir
         !dir_a.join(".p2p").join("mag-remove").exists(),
         "remove must clean original .p2p directory under dir_a"
     );
+}
+
+#[test]
+fn test_update_job_progress_does_not_revert_paused_or_cancelled_status() {
+    let temp = tempdir().expect("tempdir");
+    let store = DownloadStore::open(temp.path().join("progress_guard.db")).expect("open store");
+    let mut job = DownloadJob {
+        id: "prog-guard-1".to_owned(),
+        title: "Guarded Progress".to_owned(),
+        url: "https://cdn.example.invalid/video.mp4".to_owned(),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: temp.path().join("video.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 100,
+        total_bytes: Some(1000),
+        segments_done: 1,
+        segments_total: Some(10),
+        peers: 0,
+        speed_bps: 500,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    // While status is Downloading, update_job_progress updates counters cleanly.
+    job.bytes_downloaded = 250;
+    job.segments_done = 2;
+    assert!(store.update_job_progress(&job).unwrap());
+    assert_eq!(
+        store.get_job(&job.id).unwrap().unwrap().bytes_downloaded,
+        250
+    );
+
+    // Once control action transitions job to Paused (or Cancelled), stale progress writes are no-ops.
+    for terminal in [DownloadStatus::Paused, DownloadStatus::Cancelled] {
+        store
+            .update_job_status(&job.id, terminal, None)
+            .expect("set status");
+        job.bytes_downloaded = 600;
+        job.segments_done = 6;
+        assert!(!store.update_job_progress(&job).unwrap());
+        let saved = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.status, terminal);
+        assert_eq!(saved.bytes_downloaded, 250);
+    }
+}
+
+#[tokio::test]
+async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<()>(2);
+
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let tx = sent_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\nPART")
+                    .await;
+                let _ = sock.flush().await;
+                let _ = tx.send(()).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let app_data = temp.path().join("app_data");
+    let dl_dir = app_data.join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        app_data,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let j1 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Concurrent Shutdown 1".to_owned(),
+            url: format!("http://{addr}/slow1.mp4"),
+            referer: None,
+            filename: Some("slow1.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue 1");
+    let j2 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Concurrent Shutdown 2".to_owned(),
+            url: format!("http://{addr}/slow2.mp4"),
+            referer: None,
+            filename: Some("slow2.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue 2");
+
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(3), sent_rx.recv())
+            .await
+            .expect("worker started")
+            .expect("channel open");
+    }
+    for name in ["slow1.mp4.part", "slow2.mp4.part"] {
+        let p = dl_dir.join(name);
+        for _ in 0..40 {
+            if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
+        .await
+        .expect("concurrent shutdown finishes promptly");
+
+    let snap = manager.snapshot().expect("snapshot");
+    for id in [&j1.id, &j2.id] {
+        let job = snap
+            .jobs
+            .iter()
+            .find(|j| &j.id == id)
+            .expect("job persisted");
+        assert_eq!(job.status, DownloadStatus::Paused);
+    }
+    assert!(dl_dir.join("slow1.mp4.part").exists());
+    assert!(dl_dir.join("slow2.mp4.part").exists());
 }

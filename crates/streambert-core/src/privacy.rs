@@ -157,42 +157,98 @@ impl PrivacyFilter {
         if !settings.enabled {
             return FilterDecision::Allowed;
         }
-        let Ok(parsed) = Url::parse(raw_url.trim()) else {
-            return FilterDecision::Allowed;
-        };
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return FilterDecision::Allowed;
-        }
-        let Some(host_raw) = parsed.host_str() else {
-            return FilterDecision::Allowed;
-        };
-        let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-        if host.is_empty() {
-            return FilterDecision::Allowed;
-        }
-
-        for rule in &settings.custom_blocked_domains {
-            if let Some(clean_rule) = normalize_domain_rule(rule) {
-                if domain_matches(&host, &clean_rule) {
-                    return FilterDecision::Blocked {
-                        domain: host,
-                        reason: "Custom blocklist".to_owned(),
-                    };
-                }
-            }
-        }
-
-        for rule in BUILTIN_BLOCKED_DOMAINS {
-            if domain_matches(&host, rule) {
-                return FilterDecision::Blocked {
-                    domain: host,
-                    reason: "Built-in ad/tracker filter".to_owned(),
-                };
-            }
-        }
-
-        FilterDecision::Allowed
+        let normalized_custom: Vec<String> = settings
+            .custom_blocked_domains
+            .iter()
+            .filter_map(|rule| normalize_domain_rule(rule))
+            .collect();
+        evaluate_url_with_normalized_rules(&normalized_custom, raw_url)
     }
+}
+
+fn evaluate_url_with_normalized_rules(
+    normalized_custom: &[String],
+    raw_url: &str,
+) -> FilterDecision {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return FilterDecision::Allowed;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return FilterDecision::Allowed;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return FilterDecision::Allowed;
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return FilterDecision::Allowed;
+    }
+
+    for clean_rule in normalized_custom {
+        if domain_matches(&host, clean_rule) {
+            return FilterDecision::Blocked {
+                domain: host,
+                reason: "Custom blocklist".to_owned(),
+            };
+        }
+    }
+
+    for rule in BUILTIN_BLOCKED_DOMAINS {
+        if domain_matches(&host, rule) {
+            return FilterDecision::Blocked {
+                domain: host,
+                reason: "Built-in ad/tracker filter".to_owned(),
+            };
+        }
+    }
+
+    FilterDecision::Allowed
+}
+
+/// Evaluates `raw_urls` against pre-normalized rules and persists all blocked stats in one transaction.
+pub fn check_and_record_urls(
+    storage: &Storage,
+    settings: &PrivacyFilterSettings,
+    raw_urls: &[&str],
+    now_unix: i64,
+) -> Result<Vec<FilterDecision>> {
+    if !settings.enabled || raw_urls.is_empty() {
+        return Ok(vec![FilterDecision::Allowed; raw_urls.len()]);
+    }
+    let normalized_custom: Vec<String> = settings
+        .custom_blocked_domains
+        .iter()
+        .filter_map(|rule| normalize_domain_rule(rule))
+        .collect();
+    let mut decisions = Vec::with_capacity(raw_urls.len());
+    let mut blocked_entries = Vec::new();
+    for &raw_url in raw_urls {
+        let decision = evaluate_url_with_normalized_rules(&normalized_custom, raw_url);
+        if let FilterDecision::Blocked {
+            ref domain,
+            ref reason,
+        } = decision
+        {
+            blocked_entries.push(BlockedRequestEntry {
+                domain: domain.clone(),
+                reason: reason.clone(),
+                blocked_at: now_unix,
+            });
+        }
+        decisions.push(decision);
+    }
+    if !blocked_entries.is_empty() {
+        storage.update_setting::<StoredPrivacyStats, _>(PRIVACY_STATS_KEY, |stored| {
+            stored.blocked_total = stored
+                .blocked_total
+                .saturating_add(blocked_entries.len() as u64);
+            for entry in blocked_entries {
+                stored.recent_blocked.insert(0, entry);
+            }
+            stored.recent_blocked.truncate(MAX_RECENT_BLOCKED);
+        })?;
+    }
+    Ok(decisions)
 }
 
 /// Evaluates `raw_url` and increments persistent block counters when blocked.
@@ -202,26 +258,8 @@ pub fn check_and_record_url(
     raw_url: &str,
     now_unix: i64,
 ) -> Result<FilterDecision> {
-    let decision = PrivacyFilter::evaluate_url(settings, raw_url);
-    if let FilterDecision::Blocked {
-        ref domain,
-        ref reason,
-    } = decision
-    {
-        storage.update_setting::<StoredPrivacyStats, _>(PRIVACY_STATS_KEY, |stored| {
-            stored.blocked_total = stored.blocked_total.saturating_add(1);
-            stored.recent_blocked.insert(
-                0,
-                BlockedRequestEntry {
-                    domain: domain.clone(),
-                    reason: reason.clone(),
-                    blocked_at: now_unix,
-                },
-            );
-            stored.recent_blocked.truncate(MAX_RECENT_BLOCKED);
-        })?;
-    }
-    Ok(decision)
+    let mut results = check_and_record_urls(storage, settings, &[raw_url], now_unix)?;
+    Ok(results.pop().unwrap_or(FilterDecision::Allowed))
 }
 
 /// Loads combined privacy settings and persistent block statistics.

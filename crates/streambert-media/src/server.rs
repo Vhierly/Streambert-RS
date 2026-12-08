@@ -309,6 +309,13 @@ impl LocalMediaServer {
             )));
         }
         let mime_type = mime_for_media_path(&canonical)?;
+        if canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("m2ts"))
+        {
+            verify_mpeg_ts_magic(&canonical)?;
+        }
         let metadata = std::fs::metadata(&canonical)?;
         let size_bytes = metadata.len();
         let file_name = canonical
@@ -1553,6 +1560,32 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|pos| pos + 4)
+}
+
+fn verify_mpeg_ts_magic(path: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 400];
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let n = file.read(&mut buf[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    let slice = &buf[..read_total];
+    let is_ts_188 = (slice.len() >= 189 && slice[0] == 0x47 && slice[188] == 0x47)
+        || (slice.len() == 188 && slice[0] == 0x47);
+    let is_m2ts_192 = (slice.len() >= 197 && slice[4] == 0x47 && slice[196] == 0x47)
+        || (slice.len() == 192 && slice[4] == 0x47);
+    if is_ts_188 || is_m2ts_192 {
+        return Ok(());
+    }
+    Err(MediaError::UnsupportedFormat(
+        "File does not contain valid MPEG-TS sync bytes (0x47)".to_owned(),
+    ))
 }
 
 fn parse_byte_ranges(header: &str, total_size: u64) -> Option<Vec<(u64, u64)>> {

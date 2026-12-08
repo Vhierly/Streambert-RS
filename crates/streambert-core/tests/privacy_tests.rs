@@ -1,6 +1,6 @@
 use streambert_core::privacy::{
-    check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision, PrivacyFilter,
-    PrivacyFilterSettings, MAX_RECENT_BLOCKED,
+    check_and_record_url, check_and_record_urls, load_privacy_stats, reset_privacy_stats,
+    FilterDecision, PrivacyFilter, PrivacyFilterSettings, MAX_RECENT_BLOCKED,
 };
 use streambert_core::storage::Storage;
 
@@ -143,4 +143,40 @@ fn test_privacy_concurrent_stats_and_idn_punycode() {
     }
     let stats = load_privacy_stats(&storage).unwrap();
     assert_eq!(stats.blocked_total, 80);
+}
+
+#[test]
+fn test_check_and_record_urls_batches_multiple_blocks_accurately() {
+    let storage = Storage::open_in_memory().expect("in-memory db");
+    let settings = PrivacyFilterSettings {
+        enabled: true,
+        custom_blocked_domains: vec!["tracker.custom.invalid".to_owned()],
+    };
+    let urls = [
+        "https://cdn.example.com/ok.mp4",
+        "https://sub.tracker.custom.invalid/ad.mp4",
+        "https://ads.doubleclick.net/beacon.js",
+        "https://stream.example.org/video.mkv",
+    ];
+    let decisions =
+        check_and_record_urls(&storage, &settings, &urls, 1_700_000_500).expect("batch eval");
+
+    assert_eq!(decisions.len(), 4);
+    assert_eq!(decisions[0], FilterDecision::Allowed);
+    assert!(matches!(
+        decisions[1],
+        FilterDecision::Blocked { ref domain, ref reason }
+            if domain == "sub.tracker.custom.invalid" && reason == "Custom blocklist"
+    ));
+    assert!(matches!(
+        decisions[2],
+        FilterDecision::Blocked { ref domain, .. } if domain == "ads.doubleclick.net"
+    ));
+    assert_eq!(decisions[3], FilterDecision::Allowed);
+
+    let stats = load_privacy_stats(&storage).expect("load stats");
+    assert_eq!(stats.blocked_total, 2);
+    assert_eq!(stats.recent_blocked.len(), 2);
+    assert_eq!(stats.recent_blocked[0].domain, "ads.doubleclick.net");
+    assert_eq!(stats.recent_blocked[1].domain, "sub.tracker.custom.invalid");
 }

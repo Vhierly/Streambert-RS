@@ -49,6 +49,11 @@ impl Drop for SessionDropGuard {
     }
 }
 
+async fn stop_session_gracefully(session: &Arc<Session>) {
+    session.cancellation_token().cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), session.stop()).await;
+}
+
 /// Lazily initializes a shared `librqbit` session (kept for API compatibility).
 pub async fn ensure_p2p_session(
     cell: &OnceCell<Arc<Session>>,
@@ -137,7 +142,9 @@ pub(crate) async fn download_magnet_job_with_aligner(
     };
 
     if *signal_rx.borrow() == ControlSignal::Cancel {
-        drop(session_guard);
+        if let Some(sess) = session_guard.session.take() {
+            stop_session_gracefully(&sess).await;
+        }
         drop(session);
         tokio::task::yield_now().await;
         let _ = fs::remove_dir_all(&work_dir).await;
@@ -206,6 +213,9 @@ pub(crate) async fn download_magnet_job_with_aligner(
         let add_resp = match add_outcome {
             AddOutcome::Added(resp) => *resp,
             AddOutcome::Signal(ControlSignal::Pause) => {
+                if let Some(sess) = session_guard.session.take() {
+                    stop_session_gracefully(&sess).await;
+                }
                 job.status = DownloadStatus::Paused;
                 job.peers = 0;
                 job.speed_bps = 0;
@@ -214,7 +224,9 @@ pub(crate) async fn download_magnet_job_with_aligner(
                 return Ok(DownloadStatus::Paused);
             }
             AddOutcome::Signal(ControlSignal::Cancel) => {
-                drop(session_guard);
+                if let Some(sess) = session_guard.session.take() {
+                    stop_session_gracefully(&sess).await;
+                }
                 drop(session);
                 tokio::task::yield_now().await;
                 let _ = fs::remove_dir_all(&work_dir).await;
@@ -276,6 +288,10 @@ pub(crate) async fn download_magnet_job_with_aligner(
         match sig {
             ControlSignal::Pause => {
                 let _ = session.pause(&handle).await;
+                drop(handle);
+                if let Some(sess) = session_guard.session.take() {
+                    stop_session_gracefully(&sess).await;
+                }
                 job.status = DownloadStatus::Paused;
                 job.peers = 0;
                 job.speed_bps = 0;
@@ -286,7 +302,9 @@ pub(crate) async fn download_magnet_job_with_aligner(
             ControlSignal::Cancel => {
                 let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
                 drop(handle);
-                drop(session_guard);
+                if let Some(sess) = session_guard.session.take() {
+                    stop_session_gracefully(&sess).await;
+                }
                 drop(session);
                 tokio::task::yield_now().await;
                 let _ = fs::remove_dir_all(&work_dir).await;
@@ -381,6 +399,10 @@ pub(crate) async fn download_magnet_job_with_aligner(
         let sig = *signal_rx.borrow();
         if sig == ControlSignal::Pause {
             let _ = session.pause(&handle).await;
+            drop(handle);
+            if let Some(sess) = session_guard.session.take() {
+                stop_session_gracefully(&sess).await;
+            }
             job.status = DownloadStatus::Paused;
             job.peers = 0;
             job.speed_bps = 0;
@@ -391,7 +413,10 @@ pub(crate) async fn download_magnet_job_with_aligner(
         if sig == ControlSignal::Cancel {
             let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
             drop(handle);
-            drop(session_guard);
+            if let Some(sess) = session_guard.session.take() {
+                stop_session_gracefully(&sess).await;
+            }
+            drop(session);
             let _ = fs::remove_dir_all(&work_dir).await;
             job.status = DownloadStatus::Cancelled;
             job.peers = 0;
@@ -450,7 +475,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
         job.peers = peers;
         job.speed_bps = speed_bps;
         job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_async(job.clone()).await;
+        let _ = store.update_job_progress_async(job.clone()).await;
 
         if stats.finished {
             break;
@@ -468,7 +493,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
     let _ = session.delete(TorrentIdOrHash::Id(torrent_id), false).await;
     drop(handle);
     if let Some(sess) = session_guard.session.take() {
-        sess.cancellation_token().cancel();
+        stop_session_gracefully(&sess).await;
         drop(sess);
     }
     tokio::task::yield_now().await;
