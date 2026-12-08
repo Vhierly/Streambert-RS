@@ -24,7 +24,7 @@ use streambert_library::types::{
     ImportFormat, LibraryBackupSnapshot, LibraryStatus, SyncProvider, UpsertLibraryEntryRequest,
 };
 use tempfile::tempdir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client() -> reqwest::Client {
@@ -401,6 +401,16 @@ async fn test_sync_provider_anilist_and_trakt_via_wiremock() {
     // AniList GraphQL mock
     Mock::given(method("POST"))
         .and(path("/graphql"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 42 } }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("MediaListCollection"))
+        .and(body_string_contains("\"userId\":42"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": {
                 "MediaListCollection": {
@@ -1067,6 +1077,16 @@ async fn test_oauth_redaction_probe_resilience_refresh_and_rate_limit() {
     // AniList pagination + 100-pt score scaling + MOVIE format.
     Mock::given(method("POST"))
         .and(path("/graphql-paged"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 77 } }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql-paged"))
+        .and(body_string_contains("MediaListCollection"))
+        .and(body_string_contains("\"userId\":77"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": {
                 "MediaListCollection": {
@@ -1456,4 +1476,165 @@ async fn test_library_store_clone_spawn_blocking_and_oauth_arc() {
     .expect("arc sync");
     assert_eq!(run.imported, 1);
     assert!(store.get_entry("tmdb:movie:55555").unwrap().is_some());
+}
+
+#[test]
+fn test_library_status_maps_all_anilist_statuses() {
+    assert_eq!(
+        LibraryStatus::from_str_strict("CURRENT"),
+        Some(LibraryStatus::Watching)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("REPEATING"),
+        Some(LibraryStatus::Watching)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("rewatching"),
+        Some(LibraryStatus::Watching)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("PLANNING"),
+        Some(LibraryStatus::PlanToWatch)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("COMPLETED"),
+        Some(LibraryStatus::Completed)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("PAUSED"),
+        Some(LibraryStatus::OnHold)
+    );
+    assert_eq!(
+        LibraryStatus::from_str_strict("DROPPED"),
+        Some(LibraryStatus::Dropped)
+    );
+}
+
+#[tokio::test]
+async fn test_anilist_sync_queries_viewer_id_and_maps_repeating_status() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql-strict"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 9001 } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql-strict"))
+        .and(body_string_contains("MediaListCollection"))
+        .and(body_string_contains("\"userId\":9001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "MediaListCollection": {
+                    "hasNextChunk": false,
+                    "lists": [{
+                        "entries": [{
+                            "status": "REPEATING",
+                            "score": 10,
+                            "progress": 5,
+                            "media": {
+                                "id": 2001,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "genres": ["Drama"],
+                                "title": { "english": "Ping Pong the Animation", "romaji": "Ping Pong" }
+                            }
+                        }]
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(ANILIST_TOKEN_KEY, "ani-strict-tok").unwrap();
+
+    let res = sync_provider_from_endpoints(
+        SyncProvider::AniList,
+        "cid",
+        &format!("{}/graphql-strict", server.uri()),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("AniList sync with Viewer -> userId should succeed");
+    assert_eq!(res.imported, 1);
+
+    let entry = store
+        .get_entry("ext:anilist:2001")
+        .unwrap()
+        .expect("synced entry should exist");
+    assert_eq!(entry.status, LibraryStatus::Watching);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_sync_policy_does_not_double_refresh_when_access_missing_and_expired() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "single-refreshed-tok",
+            "refresh_token": "single-refresh-next",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "movie": { "title": "Single Refresh Film", "ids": { "tmdb": 88801 } }
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets
+        .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "seed-refresh")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "expires_at": 100,
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let res = sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("sync should refresh once and succeed");
+    assert_eq!(res.imported, 1);
+    assert_eq!(
+        secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
+        "single-refreshed-tok"
+    );
+    server.verify().await;
 }

@@ -987,21 +987,24 @@ pub async fn sync_provider_from_endpoints_with_policy(
         .clone()
         .unwrap_or_else(|| OAuthEndpoints::production(provider).token_url);
 
+    let mut refreshed_now = false;
     let mut access_token = match secrets
         .get(secret_key_for_provider(provider))?
         .filter(|s| !s.expose().trim().is_empty())
     {
         Some(t) => t.expose().to_owned(),
         None => {
+            refreshed_now = true;
             refresh_access_token_with_policy(provider, client_id, &token_url, http, secrets, policy)
                 .await?
         }
     };
 
     let now = Utc::now().timestamp();
-    if meta
-        .expires_at
-        .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS))
+    if !refreshed_now
+        && meta
+            .expires_at
+            .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS))
     {
         access_token = refresh_access_token_with_policy(
             provider, client_id, &token_url, http, secrets, policy,
@@ -1119,9 +1122,44 @@ async fn fetch_anilist_entries(
     access_token: &str,
     http: &reqwest::Client,
 ) -> Result<Vec<UpsertLibraryEntryRequest>> {
+    let viewer_payload = serde_json::json!({
+        "query": "query { Viewer { id } }",
+    });
+    let (viewer_status, viewer_text) = send_json_post_with_retry(
+        http,
+        api_url,
+        Some(access_token),
+        &viewer_payload,
+        MAX_SYNC_API_BODY_BYTES,
+    )
+    .await?;
+    if !viewer_status.is_success() {
+        return Err(LibraryError::HttpStatus {
+            status: viewer_status.as_u16(),
+            body: sanitize_error_body(&viewer_text),
+        });
+    }
+    let viewer_val: serde_json::Value = serde_json::from_str(&viewer_text)?;
+    if let Some(errors) = viewer_val.get("errors").and_then(|v| v.as_array()) {
+        if !errors.is_empty() {
+            let first_msg = errors
+                .first()
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("AniList GraphQL error");
+            return Err(LibraryError::OAuth(sanitize_single_line(first_msg, 240)));
+        }
+    }
+    let user_id = viewer_val
+        .pointer("/data/Viewer/id")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            LibraryError::OAuth("AniList Viewer query did not return a user id".to_owned())
+        })?;
+
     let query = r#"
-        query ($chunk: Int) {
-            MediaListCollection(type: ANIME, chunk: $chunk, perChunk: 500) {
+        query ($userId: Int!, $chunk: Int) {
+            MediaListCollection(userId: $userId, type: ANIME, chunk: $chunk, perChunk: 500) {
                 hasNextChunk
                 lists {
                     entries {
@@ -1148,7 +1186,7 @@ async fn fetch_anilist_entries(
     loop {
         let payload = serde_json::json!({
             "query": query,
-            "variables": { "chunk": chunk },
+            "variables": { "userId": user_id, "chunk": chunk },
         });
         let (status, text) = send_json_post_with_retry(
             http,

@@ -2547,3 +2547,255 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
     assert_eq!(done.retries, 1);
     assert_eq!(std::fs::read(&done.output_path).unwrap(), b"RETRIED_OK");
 }
+
+#[tokio::test]
+async fn test_hls_parser_strips_utf8_bom_and_rejects_missing_extm3u() {
+    let base = url::Url::parse("https://cdn.example.com/live/master.m3u8").unwrap();
+    let bom_master = "\u{feff}#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhigh.m3u8\n";
+    let variant = streambert_downloads::hls::parse_master_playlist_with_policy(
+        &base,
+        bom_master,
+        UrlPolicy::PublicOnly,
+    )
+    .expect("BOM master playlist should parse");
+    assert_eq!(variant.as_str(), "https://cdn.example.com/live/high.m3u8");
+
+    let bom_media = "\u{feff}#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let segments = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        bom_media,
+        UrlPolicy::PublicOnly,
+    )
+    .expect("BOM media playlist should parse");
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].url.as_str(),
+        "https://cdn.example.com/live/seg0.ts"
+    );
+
+    let html_err = "<html><body>Blocked</body></html>";
+    assert!(
+        streambert_downloads::hls::parse_master_playlist_with_policy(
+            &base,
+            html_err,
+            UrlPolicy::PublicOnly,
+        )
+        .is_none()
+    );
+    let media_err = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        html_err,
+        UrlPolicy::PublicOnly,
+    )
+    .expect_err("non-EXTM3U HTML response must be rejected");
+    assert!(matches!(media_err, DownloadError::Http(_)));
+
+    // End-to-end BOM-prefixed master + media download succeeds cleanly.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bom/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "\u{feff}#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nvariant.m3u8\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bom/variant.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("\u{feff}#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bom/seg0.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TSDATA00".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "BOM HLS".to_owned(),
+            url: format!("{}/bom/master.m3u8", server.uri()),
+            referer: None,
+            filename: Some("bom_hls.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(std::fs::read(&done.output_path).unwrap(), b"TSDATA00");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_http_206_overflowing_content_range_and_content_length_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.contains("/overflow-cl.mp4") {
+                    let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-10/*\r\nContent-Length: 18446744073709551613\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(header.as_bytes()).await;
+                } else {
+                    let header = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-18446744073709551615/*\r\nConnection: close\r\n\r\n56";
+                    let _ = sock.write_all(header.as_bytes()).await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    std::fs::write(dl_dir.join("ovf.mp4.part"), b"1234").expect("seed part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "ovf-cl-1".to_owned(),
+        title: "Overflow CL".to_owned(),
+        url: format!("http://{addr}/overflow-cl.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("ovf.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 4,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+    let store_handle = store.clone();
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("ovf-cl-1").expect("resume");
+
+    let settled = wait_for_status(
+        &manager,
+        "ovf-cl-1",
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    let msg = settled.error_message.unwrap_or_default();
+    assert!(
+        msg.contains("invalid HTTP 206 Content-Length overflow"),
+        "expected handled overflow error message, got: {msg}"
+    );
+
+    // Also verify Content-Range ending at u64::MAX without Content-Length is rejected cleanly without panic.
+    std::fs::write(dl_dir.join("ovf2.mp4.part"), b"1234").expect("seed part 2");
+    let job_cr = DownloadJob {
+        id: "ovf-cr-1".to_owned(),
+        title: "Overflow CR".to_owned(),
+        url: format!("http://{addr}/overflow-cr.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("ovf2.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 4,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store_handle.insert_job(&job_cr).expect("insert job 2");
+    manager.resume("ovf-cr-1").expect("resume job 2");
+    let settled_cr = wait_for_status(
+        &manager,
+        "ovf-cr-1",
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled_cr.status, DownloadStatus::Failed);
+    let cr_msg = settled_cr.error_message.unwrap_or_default();
+    assert!(
+        !cr_msg.contains("panic"),
+        "expected clean failure without worker panic, got: {cr_msg}"
+    );
+}

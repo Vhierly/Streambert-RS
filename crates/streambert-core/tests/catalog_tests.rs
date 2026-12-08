@@ -989,8 +989,9 @@ async fn test_anilist_multihop_sequels_live_mismatch_and_movie_tv_cache_separati
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Ataque a los Titanes"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": { "Media": null }
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "data": { "Media": null },
+            "errors": [{ "message": "Not Found.", "status": 404 }]
         })))
         .expect(1)
         .mount(&loc_server)
@@ -1163,4 +1164,200 @@ async fn test_anilist_multihop_sequels_live_mismatch_and_movie_tv_cache_separati
         8002
     );
     split_server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_fallback_continues_on_http_404_and_graphql_not_found() {
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    // 1. HTTP 404 with AniList JSON "Not Found." falls through to fallback_titles.
+    let server_404 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Ataque a los Titanes"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "data": { "Media": null },
+            "errors": [{ "message": "Not Found.", "status": 404 }]
+        })))
+        .expect(1)
+        .mount(&server_404)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("進撃の巨人"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 16498,
+                    "idMal": 16498,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Shingeki no Kyojin",
+                        "english": "Attack on Titan",
+                        "native": "進撃の巨人"
+                    },
+                    "episodes": 25,
+                    "startDate": { "year": 2013, "month": 4 },
+                    "seasonYear": 2013,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server_404)
+        .await;
+
+    let client_404 = AniListClient::new(reqwest::Client::new(), server_404.uri());
+    let resolved_404 = client_404
+        .fetch_media_for_kind(
+            "Ataque a los Titanes",
+            &["進撃の巨人"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(9101),
+            &storage,
+            now,
+        )
+        .await
+        .expect("HTTP 404 Not Found should continue to fallback_titles")
+        .expect("fallback title should resolve");
+    assert_eq!(resolved_404.id, 16498);
+    server_404.verify().await;
+
+    // 2. HTTP 200 with GraphQL errors "Not Found." falls through to fallback_titles.
+    let server_gql = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Der Angriff der Titanen"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": null },
+            "errors": [{ "message": "Not Found.", "status": 404 }]
+        })))
+        .expect(1)
+        .mount(&server_gql)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("進撃の巨人"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 16498,
+                    "idMal": 16498,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Shingeki no Kyojin",
+                        "english": "Attack on Titan",
+                        "native": "進撃の巨人"
+                    },
+                    "episodes": 25,
+                    "startDate": { "year": 2013, "month": 4 },
+                    "seasonYear": 2013,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server_gql)
+        .await;
+
+    let client_gql = AniListClient::new(reqwest::Client::new(), server_gql.uri());
+    let resolved_gql = client_gql
+        .fetch_media_for_kind(
+            "Der Angriff der Titanen",
+            &["進撃の巨人"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(9102),
+            &storage,
+            now,
+        )
+        .await
+        .expect("GraphQL Not Found should continue to fallback_titles")
+        .expect("fallback title should resolve");
+    assert_eq!(resolved_gql.id, 16498);
+    server_gql.verify().await;
+
+    // 3. Blank primary title is skipped; all-blank returns Ok(None) with 0 HTTP calls.
+    let server_blank = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("進撃の巨人"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 16498,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Shingeki no Kyojin",
+                        "english": "Attack on Titan",
+                        "native": "進撃の巨人"
+                    },
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server_blank)
+        .await;
+    let client_blank = AniListClient::new(reqwest::Client::new(), server_blank.uri());
+    let some_blank = client_blank
+        .fetch_media_for_kind(
+            "   ",
+            &["進撃の巨人"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(9104),
+            &storage,
+            now,
+        )
+        .await
+        .expect("blank primary title should fall back to non-blank title")
+        .expect("fallback should match");
+    assert_eq!(some_blank.id, 16498);
+    server_blank.verify().await;
+
+    // 4. Non-JSON 404 HTML error and 500 server error still return Err.
+    let server_err = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("HtmlMiss"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("<html>404 Not Found</html>"))
+        .expect(1)
+        .mount(&server_err)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("ServerErr"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("Internal error"))
+        .expect(1)
+        .mount(&server_err)
+        .await;
+    let client_err = AniListClient::new(reqwest::Client::new(), server_err.uri());
+    assert!(client_err
+        .fetch_media_for_kind(
+            "HtmlMiss",
+            &["Fallback"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(9105),
+            &storage,
+            now,
+        )
+        .await
+        .is_err());
+    assert!(client_err
+        .fetch_media_for_kind(
+            "ServerErr",
+            &["Fallback"],
+            "ANIME",
+            Some(MediaKind::Tv),
+            Some(9106),
+            &storage,
+            now,
+        )
+        .await
+        .is_err());
+    server_err.verify().await;
 }

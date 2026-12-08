@@ -247,9 +247,18 @@ pub async fn download_http_job_with_policy(
                     }
                 }
             }
-            let total = cr
-                .total
-                .or_else(|| content_length.map(|cl| existing_len + cl));
+            let total = match cr.total {
+                Some(t) => Some(t),
+                None => match content_length {
+                    Some(cl) => Some(existing_len.checked_add(cl).ok_or_else(|| {
+                        DownloadError::Http(format!(
+                            "invalid HTTP 206 Content-Length overflow from {}",
+                            job.url
+                        ))
+                    })?),
+                    None => None,
+                },
+            };
             if let (Some(prev_total), Some(new_total)) = (job.total_bytes, total) {
                 if prev_total != new_total {
                     force_restart = true;
@@ -263,7 +272,9 @@ pub async fn download_http_job_with_policy(
         let expected_response_bytes = content_length.or_else(|| {
             if append_mode {
                 content_range.and_then(|cr| match (cr.start, cr.end) {
-                    (Some(s), Some(e)) if e >= s => Some(e - s + 1),
+                    (Some(s), Some(e)) if e >= s => {
+                        e.checked_sub(s).and_then(|diff| diff.checked_add(1))
+                    }
                     _ => None,
                 })
             } else {
@@ -607,8 +618,13 @@ pub(crate) fn parse_content_range(header_value: &str) -> Option<ParsedContentRan
     let (start_s, end_s) = range_trimmed.split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
     let end = end_s.trim().parse::<u64>().ok()?;
-    if end < start {
+    if end < start || end.checked_add(1).is_none() {
         return None;
+    }
+    if let Some(t) = total {
+        if end >= t {
+            return None;
+        }
     }
 
     Some(ParsedContentRange {
@@ -616,4 +632,18 @@ pub(crate) fn parse_content_range(header_value: &str) -> Option<ParsedContentRan
         end: Some(end),
         total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_content_range;
+
+    #[test]
+    fn test_parse_content_range_rejects_u64_max_end_and_inconsistent_total() {
+        assert!(parse_content_range("bytes 0-18446744073709551615/*").is_none());
+        assert!(parse_content_range("bytes 4-18446744073709551615/*").is_none());
+        assert!(parse_content_range("bytes 0-10/5").is_none());
+        assert!(parse_content_range("bytes 0-9/10").is_some());
+        assert!(parse_content_range("bytes 4-9/*").is_some());
+    }
 }

@@ -67,8 +67,8 @@ use streambert_media::progress::{
 use streambert_media::server::{LocalMediaServer, RegisteredMedia};
 use streambert_media::skip::{SkipClient, SkipSegment};
 use streambert_media::stremio::{
-    load_addons, remove_addon, toggle_addon, upsert_addon, AddonHealthResult, ResolvedStream,
-    StremioAddon, StremioClient,
+    load_addons, normalize_addon_url, remove_addon, toggle_addon, upsert_addon, AddonHealthResult,
+    ResolvedStream, StremioAddon, StremioClient,
 };
 use streambert_media::subtitles::{srt_to_vtt, OnlineSubtitleItem, SubtitleSearchClient};
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus, MagnetStreamer};
@@ -812,8 +812,9 @@ impl AppState {
         &self,
         url: &str,
     ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        let (manifest_url, _) = normalize_addon_url(url)?;
         let state_check = self.clone();
-        let url_owned = url.to_owned();
+        let url_owned = manifest_url.clone();
         tokio::task::spawn_blocking(move || state_check.enforce_privacy_url_media(&url_owned))
             .await
             .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
@@ -823,7 +824,7 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let addon = stremio.fetch_manifest(url).await?;
+        let addon = stremio.fetch_manifest(&manifest_url).await?;
         let storage = self.storage.clone();
         tokio::task::spawn_blocking(move || upsert_addon(&storage, addon))
             .await
