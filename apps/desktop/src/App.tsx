@@ -268,7 +268,12 @@ export function App() {
   }, []);
 
   const handleCycleTab = useCallback((delta: -1 | 1) => {
-    if (document.querySelector('[data-streambert-player="true"]')) {
+    if (
+      searchOpen ||
+      showTokenModal ||
+      document.querySelector('[data-streambert-player="true"]') ||
+      document.querySelector('[role="dialog"]')
+    ) {
       return;
     }
     const order: BasePage[] = ["home", "explore", "library", "downloads", "settings"];
@@ -279,7 +284,7 @@ export function App() {
       const nextIdx = (idx + delta + order.length) % order.length;
       return { page: order[nextIdx] };
     });
-  }, []);
+  }, [searchOpen, showTokenModal]);
 
   const handleGamepadBack = useCallback(() => {
     if (document.querySelector('[data-streambert-player="true"]')) {
@@ -306,11 +311,16 @@ export function App() {
   }, [searchOpen, showTokenModal]);
 
   const handleGamepadSearch = useCallback(() => {
-    if (document.querySelector('[data-streambert-player="true"]')) {
+    if (
+      searchOpen ||
+      showTokenModal ||
+      document.querySelector('[data-streambert-player="true"]') ||
+      document.querySelector('[role="dialog"]')
+    ) {
       return;
     }
     setSearchOpen(true);
-  }, []);
+  }, [searchOpen, showTokenModal]);
 
   useGamepadNavigation({
     enabled: gamepadEnabled,
@@ -515,6 +525,10 @@ export function App() {
               onOpenTokenModal={() => setShowTokenModal(true)}
               watchHistoryCount={continueWatching.length}
               onWatchHistoryCleared={() => setContinueWatching([])}
+              onBackupRestored={() => {
+                refreshContinueWatching();
+                refreshDownloadCount();
+              }}
             />
           ) : null}
         </Suspense>

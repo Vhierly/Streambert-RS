@@ -315,10 +315,11 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
                 <button
                   key={cap}
                   type="button"
+                  disabled={!snapshot}
                   aria-label={`Concurrency ${cap}x`}
                   aria-pressed={selected}
                   onClick={() => void handleConcurrencyChange(cap)}
-                  className={`rounded-[3px] px-2.5 py-1 text-[12px] font-semibold tabular-nums transition-colors ${
+                  className={`rounded-[3px] px-2.5 py-1 text-[12px] font-semibold tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                     selected
                       ? "bg-brass text-void"
                       : "text-ink-muted hover:text-ink"
@@ -334,6 +335,7 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
             type="button"
             variant="secondary"
             size="sm"
+            disabled={!snapshot}
             aria-expanded={settingsOpen}
             onClick={() => setSettingsOpen((prev) => !prev)}
           >

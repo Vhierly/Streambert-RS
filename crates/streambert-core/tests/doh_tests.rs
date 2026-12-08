@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use streambert_core::doh::resolver::{
-    build_http_client, probe_doh_connection, DohResolver, DEFAULT_PROBE_URL,
+    build_download_http_client_with_policy, build_http_client, probe_doh_connection, DohResolver,
+    DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::wire::{decode_response, encode_query, DnsAnswer, RecordType};
 use streambert_core::doh::{DohProvider, DohSettings};
@@ -851,4 +852,75 @@ async fn test_doh_probe_exercises_doh_resolver_and_fails_when_doh_broken() {
     assert_eq!(passed.error, None);
     working_doh.verify().await;
     probe_server.verify().await;
+}
+
+#[tokio::test]
+async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_out_on_stall() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/paced") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    for chunk in [b"AAAA", b"BBBB", b"CCCC", b"DDDD"] {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        if sock.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nPART")
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let client = build_download_http_client_with_policy(
+        &DohSettings::default(),
+        Duration::from_secs(2),
+        Duration::from_millis(350),
+        streambert_core::url_guard::UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("download client");
+
+    // 1. Paced stream (~720ms total > 350ms read_timeout) succeeds because each chunk arrives < 350ms.
+    let paced_bytes = client
+        .get(format!("http://{addr}/paced"))
+        .send()
+        .await
+        .expect("paced send")
+        .bytes()
+        .await
+        .expect("paced body should not hit read_timeout");
+    assert_eq!(&paced_bytes[..], b"AAAABBBBCCCCDDDD");
+
+    // 2. Stalled stream (> 350ms gap after headers/first bytes) fails with a timeout error.
+    let stalled_res = client
+        .get(format!("http://{addr}/stalled"))
+        .send()
+        .await
+        .expect("stalled send")
+        .bytes()
+        .await;
+    assert!(stalled_res.is_err(), "stalled stream must time out");
 }

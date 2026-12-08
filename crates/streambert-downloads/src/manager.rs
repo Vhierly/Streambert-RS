@@ -465,14 +465,7 @@ impl DownloadManager {
                 worker.intent = WorkerIntent::Cancel;
                 let _ = worker.signal_tx.send(ControlSignal::Cancel);
             } else {
-                let p2p_dir = if job.kind == DownloadKind::Magnet {
-                    self.store
-                        .get_settings(&self.data_dir)
-                        .ok()
-                        .map(|s| magnet_work_dir(Path::new(&s.download_dir), id))
-                } else {
-                    None
-                };
+                let p2p_dir = self.resolve_magnet_p2p_dir(&job);
                 let out_path = PathBuf::from(&job.output_path);
                 let cleaning_key = mark_cleaning(&mut coord, &out_path);
                 need_sync_cleanup = Some((out_path, p2p_dir, cleaning_key));
@@ -517,14 +510,7 @@ impl DownloadManager {
                     sync_delete_completed = Some(PathBuf::from(&job.output_path));
                 }
             } else {
-                let p2p_dir = if job.kind == DownloadKind::Magnet {
-                    self.store
-                        .get_settings(&self.data_dir)
-                        .ok()
-                        .map(|s| magnet_work_dir(Path::new(&s.download_dir), id))
-                } else {
-                    None
-                };
+                let p2p_dir = self.resolve_magnet_p2p_dir(&job);
                 let out_path = PathBuf::from(&job.output_path);
                 let cleaning_key = mark_cleaning(&mut coord, &out_path);
                 need_sync_cleanup = Some((out_path, p2p_dir, cleaning_key));
@@ -767,6 +753,23 @@ impl DownloadManager {
         }
 
         Ok(())
+    }
+
+    fn resolve_magnet_p2p_dir(&self, job: &DownloadJob) -> Option<PathBuf> {
+        if job.kind != DownloadKind::Magnet {
+            return None;
+        }
+        let parent = Path::new(&job.output_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                self.store
+                    .get_settings(&self.data_dir)
+                    .ok()
+                    .map(|s| PathBuf::from(s.download_dir))
+            })?;
+        Some(magnet_work_dir(&parent, &job.id))
     }
 
     async fn complete_worker_async(

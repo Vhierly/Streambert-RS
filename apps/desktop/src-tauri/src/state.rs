@@ -22,13 +22,14 @@ use streambert_core::discover::{
     SearchResultItem, SearchTab,
 };
 use streambert_core::doh::resolver::{
-    build_http_client_with_policy, probe_doh_connection, DohProbeResult, DEFAULT_PROBE_URL,
+    build_download_http_client_with_policy, build_http_client_with_policy, probe_doh_connection,
+    DohProbeResult, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
 use streambert_core::privacy::{
     check_and_record_url, load_privacy_stats, reset_privacy_stats, FilterDecision,
-    PrivacyBlockStats, PrivacyFilterSettings,
+    PrivacyBlockStats, PrivacyFilterSettings, PRIVACY_SETTINGS_KEY,
 };
 use streambert_core::secrets::{
     FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
@@ -62,13 +63,13 @@ use streambert_media::progress::{
     clear_watch_progress as wipe_watch_progress, get_watch_progress as read_watch_progress,
     list_watch_progress as read_all_watch_progress, progress_key,
     remove_watch_progress as delete_watch_progress, save_watch_progress as write_watch_progress,
-    WatchProgress,
+    WatchProgress, WATCH_PROGRESS_KEY,
 };
 use streambert_media::server::{LocalMediaServer, RegisteredMedia};
 use streambert_media::skip::{SkipClient, SkipSegment};
 use streambert_media::stremio::{
     load_addons, normalize_addon_url, remove_addon, toggle_addon, upsert_addon, AddonHealthResult,
-    ResolvedStream, StremioAddon, StremioClient,
+    ResolvedStream, StremioAddon, StremioClient, STREMIO_ADDONS_KEY,
 };
 use streambert_media::subtitles::{srt_to_vtt, OnlineSubtitleItem, SubtitleSearchClient};
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus, MagnetStreamer};
@@ -77,6 +78,8 @@ use tokio::sync::OnceCell;
 const TMDB_LANGUAGE_KEY: &str = "tmdb_language";
 const DEFAULT_TMDB_LANGUAGE: &str = "en-US";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const OAUTH_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 const FULL_BACKUP_PREFIX: &str = "streambert-full-backup-";
 const SAFETY_BACKUP_PREFIX: &str = "streambert-pre-restore-";
@@ -297,28 +300,44 @@ impl AppState {
         let anilist_url = anilist_url.into();
         let probe_url = probe_url.into();
 
-        let language = read_tmdb_language(&storage)?;
-        let http = match DohSettings::load(&storage) {
+        let language = match read_tmdb_language(&storage) {
+            Ok(lang) => lang,
+            Err(err) => {
+                eprintln!(
+                    "[settings] invalid persisted tmdb_language on startup, falling back to default: {err}"
+                );
+                DEFAULT_TMDB_LANGUAGE.to_owned()
+            }
+        };
+        let (http, effective_doh) = match DohSettings::load(&storage) {
             Ok(loaded) => match build_http_client_with_policy(&loaded, HTTP_TIMEOUT, url_policy) {
-                Ok(client) => client,
+                Ok(client) => (client, loaded),
                 Err(err) => {
                     eprintln!(
                         "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
                     );
-                    build_http_client_with_policy(
-                        &DohSettings::default(),
-                        HTTP_TIMEOUT,
-                        url_policy,
-                    )?
+                    let fallback_doh = DohSettings::default();
+                    let client =
+                        build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
+                    (client, fallback_doh)
                 }
             },
             Err(err) => {
                 eprintln!(
                     "[doh] failed reading persisted DoH config on startup, falling back to default: {err}"
                 );
-                build_http_client_with_policy(&DohSettings::default(), HTTP_TIMEOUT, url_policy)?
+                let fallback_doh = DohSettings::default();
+                let client =
+                    build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
+                (client, fallback_doh)
             }
         };
+        let download_http = build_download_http_client_with_policy(
+            &effective_doh,
+            DOWNLOAD_CONNECT_TIMEOUT,
+            DOWNLOAD_READ_TIMEOUT,
+            url_policy,
+        )?;
         let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
             Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
                 TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
@@ -331,12 +350,20 @@ impl AppState {
         let subtitle_client = SubtitleSearchClient::with_url_policy(http.clone(), url_policy);
         let downloads = DownloadManager::new_with_policy(
             download_store,
-            http.clone(),
+            download_http,
             data_dir.clone(),
             url_policy,
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let discord_settings = DiscordRpcSettings::load(&storage)?;
+        let discord_settings = match DiscordRpcSettings::load(&storage) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                eprintln!(
+                    "[discord] invalid persisted discord_rpc_settings on startup, falling back to default: {err}"
+                );
+                DiscordRpcSettings::default()
+            }
+        };
         let discord_rpc = Arc::new(DiscordRpcManager::new(discord_settings));
 
         Ok(Self {
@@ -424,8 +451,9 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        let tmdb_language = read_tmdb_language(&self.storage)?;
-        let doh = DohSettings::load(&self.storage)?;
+        let tmdb_language =
+            read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
+        let doh = DohSettings::load(&self.storage).unwrap_or_default();
         Ok(BootstrapStatus {
             has_tmdb_token,
             tmdb_language,
@@ -449,7 +477,8 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let language = read_tmdb_language(&self.storage)?;
+        let language =
+            read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
         let client = Arc::new(TmdbClient::new(
             http,
             self.tmdb_base_url.clone(),
@@ -506,7 +535,14 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         let endpoint = settings.resolve_endpoint()?;
         let new_http = build_http_client_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
-        let language = read_tmdb_language(&self.storage)?;
+        let new_download_http = build_download_http_client_with_policy(
+            &settings,
+            DOWNLOAD_CONNECT_TIMEOUT,
+            DOWNLOAD_READ_TIMEOUT,
+            self.url_policy,
+        )?;
+        let language =
+            read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
         let rebuilt_tmdb = match self.secrets.get(TMDB_TOKEN_KEY)? {
             Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(TmdbClient::new(
                 new_http.clone(),
@@ -525,13 +561,13 @@ impl AppState {
         settings.save(&self.storage)?;
         let normalized = DohSettings::load(&self.storage)?;
 
-        *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http.clone();
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
         *self.anilist.write().unwrap_or_else(|e| e.into_inner()) = new_anilist;
         *self.stremio.write().unwrap_or_else(|e| e.into_inner()) = new_stremio;
         *self.skip.write().unwrap_or_else(|e| e.into_inner()) = new_skip;
         *self.subtitles.write().unwrap_or_else(|e| e.into_inner()) = new_subtitles;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = rebuilt_tmdb;
-        self.downloads.update_http_client(new_http);
+        self.downloads.update_http_client(new_download_http);
 
         Ok(DohApplyResult {
             ok: true,
@@ -1956,6 +1992,10 @@ impl AppState {
     }
 
     fn export_app_backup_blocking(&self) -> Result<AppBackupExport> {
+        let _export_guard = self
+            .backup_restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = Utc::now();
         let (backup_json, sha256, settings_count, library_entries_count, collections_count) =
             self.build_full_backup_payload(now)?;
@@ -2078,7 +2118,19 @@ impl AppState {
                 "DoH settings restore failed (state rolled back): {err}"
             )));
         }
-        let discord = DiscordRpcSettings::load(&self.storage).unwrap_or_default();
+        let discord = match DiscordRpcSettings::load(&self.storage) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                rollback_storage_and_library();
+                let _ = self
+                    .downloads
+                    .update_settings(pre_restore_dl_settings.clone());
+                let _ = self.set_doh_settings(pre_restore_doh);
+                return Err(CoreError::Storage(format!(
+                    "Discord RPC settings restore failed (state rolled back): {err}"
+                )));
+            }
+        };
         let _ = self.discord_rpc.apply_settings(discord);
 
         Ok(AppBackupRestoreResult {
@@ -2523,22 +2575,78 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         ));
     }
     if let Some(raw_doh) = settings_obj.get("doh_settings") {
-        if !raw_doh.is_null() {
-            let doh: DohSettings = serde_json::from_value(raw_doh.clone()).map_err(|err| {
-                CoreError::Parse(format!("backup contains malformed doh_settings: {err}"))
-            })?;
-            doh.validate()?;
+        if raw_doh.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null doh_settings".to_owned(),
+            ));
         }
+        let doh: DohSettings = serde_json::from_value(raw_doh.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed doh_settings: {err}"))
+        })?;
+        doh.validate()?;
     }
     if let Some(raw_discord) = settings_obj.get("discord_rpc_settings") {
-        if !raw_discord.is_null() {
-            let _: DiscordRpcSettings =
-                serde_json::from_value(raw_discord.clone()).map_err(|err| {
-                    CoreError::Parse(format!(
-                        "backup contains malformed discord_rpc_settings: {err}"
-                    ))
-                })?;
+        if raw_discord.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null discord_rpc_settings".to_owned(),
+            ));
         }
+        let _: DiscordRpcSettings = serde_json::from_value(raw_discord.clone()).map_err(|err| {
+            CoreError::Parse(format!(
+                "backup contains malformed discord_rpc_settings: {err}"
+            ))
+        })?;
+    }
+    if let Some(raw_lang) = settings_obj.get(TMDB_LANGUAGE_KEY) {
+        if raw_lang.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null tmdb_language".to_owned(),
+            ));
+        }
+        let lang: String = serde_json::from_value(raw_lang.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed tmdb_language: {err}"))
+        })?;
+        if lang.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup contains empty tmdb_language".to_owned(),
+            ));
+        }
+    }
+    if let Some(raw_privacy) = settings_obj.get(PRIVACY_SETTINGS_KEY) {
+        if raw_privacy.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null privacy_filter_settings".to_owned(),
+            ));
+        }
+        let _: PrivacyFilterSettings =
+            serde_json::from_value(raw_privacy.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed privacy_filter_settings: {err}"
+                ))
+            })?;
+    }
+    if let Some(raw_addons) = settings_obj.get(STREMIO_ADDONS_KEY) {
+        if raw_addons.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null stremio_addons".to_owned(),
+            ));
+        }
+        let _: Vec<StremioAddon> = serde_json::from_value(raw_addons.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed stremio_addons: {err}"))
+        })?;
+    }
+    if let Some(raw_progress) = settings_obj.get(WATCH_PROGRESS_KEY) {
+        if raw_progress.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null watch_progress_v1".to_owned(),
+            ));
+        }
+        let _: Vec<WatchProgress> =
+            serde_json::from_value(raw_progress.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed watch_progress_v1: {err}"
+                ))
+            })?;
     }
 
     let library: Option<LibraryBackupSnapshot> = match data.get("library") {

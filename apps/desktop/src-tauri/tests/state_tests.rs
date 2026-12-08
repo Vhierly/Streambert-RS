@@ -1412,3 +1412,193 @@ async fn test_add_stremio_addon_blocks_stremio_scheme_and_schemeless_privacy_dom
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-08T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    let invalid_settings_cases = vec![
+        ("doh_settings null", json!({ "doh_settings": null })),
+        (
+            "discord_rpc_settings null",
+            json!({ "discord_rpc_settings": null }),
+        ),
+        ("tmdb_language null", json!({ "tmdb_language": null })),
+        ("tmdb_language int", json!({ "tmdb_language": 123 })),
+        ("tmdb_language blank", json!({ "tmdb_language": "   " })),
+        (
+            "privacy_filter_settings null",
+            json!({ "privacy_filter_settings": null }),
+        ),
+        (
+            "privacy_filter_settings string",
+            json!({ "privacy_filter_settings": "bad" }),
+        ),
+        ("stremio_addons null", json!({ "stremio_addons": null })),
+        ("stremio_addons object", json!({ "stremio_addons": {} })),
+        (
+            "watch_progress_v1 null",
+            json!({ "watch_progress_v1": null }),
+        ),
+        (
+            "watch_progress_v1 string",
+            json!({ "watch_progress_v1": "bad" }),
+        ),
+    ];
+
+    for (label, settings_val) in invalid_settings_cases {
+        let bad_backup = sign_v2(json!({ "settings": settings_val }));
+        assert!(
+            state.preview_app_backup(&bad_backup).await.is_err(),
+            "preview_app_backup must reject {label}"
+        );
+        assert!(
+            state.restore_app_backup(&bad_backup, false).await.is_err(),
+            "restore_app_backup must reject {label}"
+        );
+    }
+    assert_eq!(state.bootstrap().unwrap().tmdb_language, "en-US");
+    state.shutdown().await;
+
+    // Pre-seeded corrupt rows in streambert.db must not brick AppState startup.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    {
+        let storage = Storage::open(corrupt_dir.path().join("streambert.db")).unwrap();
+        storage
+            .set_setting("discord_rpc_settings", &serde_json::Value::Null)
+            .unwrap();
+        storage
+            .set_setting("tmdb_language", &serde_json::Value::Null)
+            .unwrap();
+    }
+    let recovered = AppState::for_app_data_dir(corrupt_dir.path())
+        .expect("AppState startup must recover from null discord_rpc_settings / tmdb_language");
+    assert_eq!(recovered.bootstrap().unwrap().tmdb_language, "en-US");
+    assert!(!recovered.get_discord_rpc_status().enabled);
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_concurrent_backup_export_and_restore_never_produces_torn_snapshot() {
+    use streambert_library::types::{LibraryStatus, UpsertLibraryEntryRequest};
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState::for_app_data_dir(app_dir.path()).unwrap());
+
+    // State A: en-US + Movie A
+    state.set_tmdb_language("en-US").unwrap();
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(1001),
+            external_id: None,
+            title: "Movie A".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Completed,
+            rating: None,
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: Some(100),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let backup_a = state.export_app_backup().await.unwrap().backup_json;
+
+    // State B: ja-JP + Movie B
+    state.set_tmdb_language("ja-JP").unwrap();
+    state.delete_library_entry("tmdb:movie:1001").unwrap();
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(2002),
+            external_id: None,
+            title: "Movie B".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: None,
+            episodes_watched: 0,
+            total_episodes: Some(1),
+            runtime_mins: Some(95),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let backup_b = state.export_app_backup().await.unwrap().backup_json;
+
+    // Race concurrent export_app_backup and restore_app_backup calls.
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let s = Arc::clone(&state);
+        let b = if i % 2 == 0 {
+            backup_a.clone()
+        } else {
+            backup_b.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            s.restore_app_backup(&b, true).await.expect("restore ok");
+        }));
+        let s_exp = Arc::clone(&state);
+        handles.push(tokio::spawn(async move {
+            let exported = s_exp.export_app_backup().await.expect("export ok");
+            let env: serde_json::Value = serde_json::from_str(&exported.backup_json).unwrap();
+            let lang = env
+                .pointer("/data/settings/tmdb_language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let entries = env
+                .pointer("/data/library/entries")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let titles: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| e.get("title").and_then(|t| t.as_str()))
+                .collect();
+            if lang == "en-US" {
+                assert_eq!(
+                    titles,
+                    vec!["Movie A"],
+                    "torn snapshot for en-US: {titles:?}"
+                );
+            } else if lang == "ja-JP" {
+                assert_eq!(
+                    titles,
+                    vec!["Movie B"],
+                    "torn snapshot for ja-JP: {titles:?}"
+                );
+            } else {
+                panic!("unexpected tmdb_language in exported snapshot: {lang}");
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    state.shutdown().await;
+}
