@@ -1621,7 +1621,14 @@ async fn test_register_local_media_forces_remux_and_enforces_ts_and_external_pla
     } else {
         "ffmpeg"
     };
-    std::fs::write(bin_dir.join(ffmpeg_name), b"not-executed-placeholder").unwrap();
+    let ffmpeg_placeholder = bin_dir.join(ffmpeg_name);
+    std::fs::write(&ffmpeg_placeholder, b"not-executed-placeholder").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ffmpeg_placeholder, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
 
     // Valid 188-byte MPEG-TS (.ts), 192-byte BDAV M2TS (.m2ts), and .avi files.
     let mut ts_bytes = vec![0u8; 376];

@@ -1048,6 +1048,13 @@ mod tests {
         std::fs::write(&managed_bin, b"managed").unwrap();
         std::fs::write(&path_bin, b"path").unwrap();
         std::fs::write(&fallback_bin, b"fallback").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for bin_path in [&managed_bin, &path_bin, &fallback_bin] {
+                std::fs::set_permissions(bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
 
         let path_var = std::env::join_paths([&path_dir]).unwrap();
         let fallbacks = [fallback_bin.clone()];
