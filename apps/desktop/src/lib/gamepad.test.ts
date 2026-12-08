@@ -94,4 +94,24 @@ describe("Gamepad Spatial Focus & Input Mapping", () => {
       player.remove();
     }
   });
+
+  it("excludes elements inside [inert] containers from collectVisibleFocusables (#47)", () => {
+    const player = document.createElement("div");
+    player.setAttribute("data-streambert-player", "true");
+    const hud = document.createElement("div");
+    hud.setAttribute("inert", "");
+    const hiddenBtn = makeRectEl(20, 20);
+    hud.appendChild(hiddenBtn);
+    const skipBtn = makeRectEl(200, 200);
+    player.append(hud, skipBtn);
+    document.body.appendChild(player);
+
+    try {
+      expect(collectVisibleFocusables()).toEqual([skipBtn]);
+      hud.removeAttribute("inert");
+      expect(collectVisibleFocusables()).toEqual([hiddenBtn, skipBtn]);
+    } finally {
+      player.remove();
+    }
+  });
 });

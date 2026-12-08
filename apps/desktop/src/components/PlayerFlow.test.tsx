@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DEMO_ANIME, DEMO_MOVIES } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
 import { DetailPage } from "../pages/DetailPage";
 import { HomePage } from "../pages/HomePage";
 import { SettingsPage } from "../pages/SettingsPage";
 import type { BootstrapStatus } from "../types/catalog";
+import { collectVisibleFocusables } from "../lib/gamepad";
+import { StreamSourceModal } from "./StreamSourceModal";
 import { VideoPlayerModal } from "./VideoPlayerModal";
 
 describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
@@ -1361,6 +1363,181 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     const skipOutroB = await within(dialogB).findByRole("button", { name: /Skip Outro/i });
     fireEvent.click(skipOutroB);
     expect(onNextB).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels in-flight magnet resolution and stops stale token when StreamSourceModal closes (#46)", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.p2p.slow",
+        name: "Slow P2P Addon",
+        version: "1.0.0",
+        description: "Test slow magnet addon",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["movie"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue([
+      {
+        id: "org.p2p.slow:0",
+        addon_id: "org.p2p.slow",
+        addon_name: "Slow P2P Addon",
+        title: "Slow.Magnet.1080p.mp4",
+        description: "1080p",
+        quality: "1080p",
+        url: null,
+        external_url: null,
+        info_hash: "0123456789abcdef0123456789abcdef01234567",
+        magnet_uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        file_idx: 0,
+        headers: {},
+        is_hls: false,
+        seeds: 5,
+        score: 100,
+      },
+    ]);
+
+    let resolveMagnet!: (value: Awaited<ReturnType<typeof api.startMagnetStream>>) => void;
+    vi.spyOn(api, "startMagnetStream").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMagnet = resolve;
+        }),
+    );
+    const stopSpy = vi.spyOn(api, "stopMagnetStream").mockResolvedValue(undefined);
+    const onPlayStream = vi.fn();
+    const onOpenChange = vi.fn();
+
+    const baseProps = {
+      onOpenChange,
+      title: "Slow Movie",
+      mediaKind: "Movie" as const,
+      tmdbId: 999,
+      imdbId: "tt15239678",
+      externalPlayers: [],
+      onPlayStream,
+    };
+
+    const { rerender } = render(<StreamSourceModal open={true} {...baseProps} />);
+    const playBtn = await screen.findByRole("button", { name: /Play P2P/i });
+    fireEvent.click(playBtn);
+
+    rerender(<StreamSourceModal open={false} {...baseProps} />);
+
+    resolveMagnet({
+      token: "stale-magnet-token",
+      torrent_id: 1,
+      stream_url: "http://127.0.0.1:4444/torrent/stale-magnet-token",
+      remux_url: null,
+      file_name: "Slow.Magnet.1080p.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 1_000_000,
+      duration_secs: 120,
+      needs_audio_remux: false,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
+      peers: 2,
+      download_speed_bps: 0,
+      downloaded_bytes: 0,
+      progress_pct: 0,
+    });
+
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith("stale-magnet-token");
+    });
+    expect(onPlayStream).not.toHaveBeenCalled();
+  });
+
+  it("keeps Escape, Tab focus trap, and shortcuts active on Volume slider and marks hidden HUD inert (#47)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+
+    const onClose = vi.fn();
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(
+        () =>
+          ({
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 32,
+            width: 100,
+            height: 32,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+
+    render(
+      <div>
+        <button type="button">Background Nav</button>
+        <VideoPlayerModal
+          session={{
+            title: "Volume Focus Test",
+            subtitleLabel: "Movie",
+            streamUrl: "https://cdn.example.invalid/video.mp4",
+            isHls: false,
+            mediaKind: "Movie",
+            tmdbId: 47,
+          }}
+          externalPlayers={[]}
+          onClose={onClose}
+        />
+      </div>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Volume Focus Test/i });
+    const bgBtn = screen.getByRole("button", { name: "Background Nav" });
+    const volumeSlider = within(dialog).getByLabelText("Volume") as HTMLInputElement;
+    volumeSlider.focus();
+    expect(document.activeElement).toBe(volumeSlider);
+
+    // Non-arrow shortcut 'm' works while range slider has focus.
+    fireEvent.keyDown(volumeSlider, { key: "m" });
+    expect(within(dialog).getByRole("button", { name: /Unmute/i })).toBeInTheDocument();
+
+    // Tab wraps within the modal from the last focusable and never escapes to bgBtn.
+    const focusables = collectVisibleFocusables(dialog);
+    expect(focusables.length).toBeGreaterThan(2);
+    const lastFocusable = focusables[focusables.length - 1];
+    lastFocusable.focus();
+    fireEvent.keyDown(lastFocusable, { key: "Tab" });
+    expect(document.activeElement).toBe(focusables[0]);
+    expect(document.activeElement).not.toBe(bgBtn);
+
+    // Shift+Tab wraps from first focusable back to last focusable.
+    fireEvent.keyDown(focusables[0], { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastFocusable);
+
+    // Hidden HUD becomes inert after inactivity timer during active playback.
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "paused", { value: false, configurable: true });
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        fireEvent.pointerMove(dialog.querySelector(".cursor-pointer")!);
+      });
+      expect(within(dialog).getByRole("button", { name: /Exit Player/i }).closest("[inert]")).toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(2900);
+      });
+      expect(within(dialog).getByRole("button", { name: /Exit Player/i }).closest("[inert]")).not.toBeNull();
+      expect(collectVisibleFocusables(dialog)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Escape closes the modal even when focused on the Volume slider.
+    volumeSlider.focus();
+    fireEvent.keyDown(volumeSlider, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    rectSpy.mockRestore();
   });
 });
 

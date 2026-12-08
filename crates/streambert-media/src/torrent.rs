@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -8,7 +9,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, OnceCell};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
@@ -111,6 +112,8 @@ pub struct MagnetStreamer {
     session: OnceCell<Arc<Session>>,
     session_dir: PathBuf,
     start_lock: tokio::sync::Mutex<()>,
+    cancel_tx: watch::Sender<u64>,
+    shutting_down: AtomicBool,
     active: Mutex<HashMap<String, ActiveMagnetEntry>>,
 }
 
@@ -131,12 +134,28 @@ impl MagnetStreamer {
     pub fn new() -> Self {
         let root = std::env::temp_dir().join("streambert-rs-p2p");
         let session_dir = root.join(format!("session-{}", Uuid::new_v4().simple()));
+        let (cancel_tx, _) = watch::channel(0u64);
         Self {
             session: OnceCell::new(),
             session_dir,
             start_lock: tokio::sync::Mutex::new(()),
+            cancel_tx,
+            shutting_down: AtomicBool::new(false),
             active: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn bump_cancel_gen(&self) -> u64 {
+        let mut next = 0u64;
+        self.cancel_tx.send_modify(|gen_val| {
+            *gen_val = gen_val.wrapping_add(1);
+            next = *gen_val;
+        });
+        next
+    }
+
+    fn is_cancelled(&self, expected_gen: u64) -> bool {
+        self.shutting_down.load(Ordering::SeqCst) || *self.cancel_tx.borrow() != expected_gen
     }
 
     async fn ensure_session(&self) -> Result<&Arc<Session>> {
@@ -161,29 +180,55 @@ impl MagnetStreamer {
         preferred_file_idx: Option<usize>,
         server: &LocalMediaServer,
     ) -> Result<MagnetStreamInfo> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(MediaError::Network(
+                "Magnet streamer is shutting down".to_owned(),
+            ));
+        }
         let enriched = enrich_magnet_uri(magnet_uri)?;
+        let req_gen = self.bump_cancel_gen();
         let _op_guard = self.start_lock.lock().await;
+        if self.is_cancelled(req_gen) {
+            return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+        }
         self.stop_all_locked(Some(server)).await;
 
-        let session = Arc::clone(self.ensure_session().await?);
-        let add_resp = session
-            .add_torrent(
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        let session = tokio::select! {
+            _ = wait_for_generation_change(&mut cancel_rx, req_gen) => {
+                return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+            }
+            res = self.ensure_session() => Arc::clone(res?),
+        };
+        if self.is_cancelled(req_gen) {
+            return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+        }
+
+        let add_resp = tokio::select! {
+            _ = wait_for_generation_change(&mut cancel_rx, req_gen) => {
+                return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+            }
+            res = session.add_torrent(
                 AddTorrent::from_url(enriched),
                 Some(AddTorrentOptions {
                     overwrite: true,
                     ..Default::default()
                 }),
-            )
-            .await
-            .map_err(|err| MediaError::Network(err.to_string()))?;
+            ) => res.map_err(|err| MediaError::Network(err.to_string()))?,
+        };
 
         let handle = add_resp.into_handle().ok_or_else(|| {
             MediaError::InvalidAddon("magnet returned no torrent handle".to_owned())
         })?;
         let torrent_id = handle.id();
 
-        let init_res =
-            tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await;
+        let init_res = tokio::select! {
+            _ = wait_for_generation_change(&mut cancel_rx, req_gen) => {
+                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+                return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+            }
+            res = tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()) => res,
+        };
         match init_res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -244,10 +289,22 @@ impl MagnetStreamer {
 
         let is_mkv = file_name.to_ascii_lowercase().ends_with(".mkv");
         let probe = if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
-            probe_media_with_hint(&ffmpeg_bin, &reg.url, is_mkv).await
+            tokio::select! {
+                _ = wait_for_generation_change(&mut cancel_rx, req_gen) => {
+                    server.unregister_torrent_stream(&reg.token);
+                    let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+                    return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+                }
+                res = probe_media_with_hint(&ffmpeg_bin, &reg.url, is_mkv) => res,
+            }
         } else {
             Default::default()
         };
+        if self.is_cancelled(req_gen) {
+            server.unregister_torrent_stream(&reg.token);
+            let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+            return Err(MediaError::Network("Magnet stream cancelled".to_owned()));
+        }
         if !probe.video_codec.is_empty() {
             server.set_token_video_codec(&reg.token, &probe.video_codec);
         }
@@ -339,12 +396,15 @@ impl MagnetStreamer {
 
     /// Stops all currently tracked magnet streams to reclaim disk space and bandwidth.
     pub async fn stop_all(&self, server: Option<&LocalMediaServer>) {
+        self.bump_cancel_gen();
         let _op_guard = self.start_lock.lock().await;
         self.stop_all_locked(server).await;
     }
 
     /// Stops all active magnet streams, halts the `librqbit` session, and removes temp P2P storage.
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.bump_cancel_gen();
         let _op_guard = self.start_lock.lock().await;
         self.stop_all_locked(None).await;
         if let Some(session) = self.session.get() {
@@ -367,6 +427,17 @@ impl MagnetStreamer {
                     .delete(TorrentIdOrHash::Id(entry.torrent_id), true)
                     .await;
             }
+        }
+    }
+}
+
+async fn wait_for_generation_change(rx: &mut watch::Receiver<u64>, expected_gen: u64) {
+    if *rx.borrow_and_update() != expected_gen {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() != expected_gen {
+            return;
         }
     }
 }

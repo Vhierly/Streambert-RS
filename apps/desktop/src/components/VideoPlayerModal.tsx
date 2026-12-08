@@ -87,6 +87,41 @@ function formatClock(sec: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "range",
+  "button",
+  "checkbox",
+  "radio",
+  "submit",
+  "reset",
+  "file",
+  "color",
+]);
+
+function isTextInputElement(target: HTMLElement | null): boolean {
+  if (!target) {
+    return false;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  if (target.tagName === "TEXTAREA") {
+    return true;
+  }
+  if (target.tagName === "INPUT") {
+    const inputType = (target as HTMLInputElement).type?.toLowerCase() || "text";
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+function isRangeInputElement(target: HTMLElement | null): boolean {
+  return (
+    target?.tagName === "INPUT" &&
+    (target as HTMLInputElement).type?.toLowerCase() === "range"
+  );
+}
+
 export function VideoPlayerModal({
   session,
   externalPlayers,
@@ -95,6 +130,8 @@ export function VideoPlayerModal({
   onClose,
 }: VideoPlayerModalProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const topHudRef = useRef<HTMLDivElement | null>(null);
+  const bottomHudRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<HlsType | null>(null);
   const scrubRef = useRef<HTMLDivElement | null>(null);
@@ -249,6 +286,19 @@ export function VideoPlayerModal({
       }
     }, 2800);
   }, [openMenu]);
+
+  useEffect(() => {
+    for (const el of [topHudRef.current, bottomHudRef.current]) {
+      if (!el) {
+        continue;
+      }
+      if (hudVisible) {
+        el.removeAttribute("inert");
+      } else {
+        el.setAttribute("inert", "");
+      }
+    }
+  }, [hudVisible]);
 
   useEffect(() => {
     scheduleHideHud();
@@ -1141,9 +1191,6 @@ export function VideoPlayerModal({
     function onKeyDown(event: KeyboardEvent) {
       const st = keyStateRef.current;
       const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
-        return;
-      }
 
       if (event.key === "Tab") {
         const root = containerRef.current;
@@ -1152,7 +1199,11 @@ export function VideoPlayerModal({
             root.querySelectorAll<HTMLElement>(
               'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
             ),
-          ).filter((el) => el.offsetParent !== null || el.getBoundingClientRect().width > 0);
+          ).filter(
+            (el) =>
+              !el.closest("[inert]") &&
+              (el.offsetParent !== null || el.getBoundingClientRect().width > 0),
+          );
           if (focusables.length > 0) {
             const idx = focusables.indexOf(document.activeElement as HTMLElement);
             if (idx === -1) {
@@ -1179,6 +1230,19 @@ export function VideoPlayerModal({
         } else {
           st.handleClose();
         }
+        return;
+      }
+
+      if (isTextInputElement(target)) {
+        return;
+      }
+      if (
+        isRangeInputElement(target) &&
+        (event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "ArrowUp" ||
+          event.key === "ArrowDown")
+      ) {
         return;
       }
       if (event.key === " " || event.key.toLowerCase() === "k") {
@@ -1302,7 +1366,7 @@ export function VideoPlayerModal({
   useEffect(() => {
     function onSkipHotkey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+      if (isTextInputElement(target)) {
         return;
       }
       if (event.key.toLowerCase() === "s" && activeSkipSegment) {
@@ -1583,6 +1647,7 @@ export function VideoPlayerModal({
 
       {/* Top HUD */}
       <div
+        ref={topHudRef}
         className={`pointer-events-none absolute inset-x-0 top-0 z-20 [transform:translateZ(0)] flex items-center justify-between gap-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-6 py-5 transition-opacity duration-200 ${
           hudVisible ? "opacity-100" : "opacity-0"
         }`}
@@ -1769,6 +1834,7 @@ export function VideoPlayerModal({
 
       {/* Bottom HUD */}
       <div
+        ref={bottomHudRef}
         className={`absolute inset-x-0 bottom-0 z-20 [transform:translateZ(0)] flex flex-col gap-3 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-6 pt-10 pb-5 transition-opacity duration-200 ${
           hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
         }`}

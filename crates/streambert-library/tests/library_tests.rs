@@ -958,7 +958,7 @@ async fn test_oauth_redaction_probe_resilience_refresh_and_rate_limit() {
 
     // PendingOAuthSession Debug must redact verifier and state.
     let dbg = format!("{:?}", started.session);
-    assert!(!dbg.contains(&started.session.verifier));
+    assert!(!dbg.contains(started.session.verifier.expose()));
     assert!(!dbg.contains(&started.session.state));
 
     // Probe /favicon.ico and POST; neither should kill the listener.
@@ -1635,6 +1635,72 @@ async fn test_sync_policy_does_not_double_refresh_when_access_missing_and_expire
     assert_eq!(
         secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
         "single-refreshed-tok"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_oauth_callback_slow_idle_socket_does_not_block_valid_callback() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "fast-callback-tok",
+            "refresh_token": "fast-callback-refresh",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", server.uri()),
+        token_url: format!("{}/oauth/token", server.uri()),
+        api_url: server.uri(),
+    };
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let http = make_client();
+    let started = start_loopback_oauth(
+        SyncProvider::Trakt,
+        "cid-trakt",
+        endpoints,
+        http.clone(),
+        Arc::clone(&secrets),
+    )
+    .await
+    .expect("start oauth");
+
+    // Hold an idle TCP connection open without writing any HTTP request bytes.
+    let parsed_redirect = url::Url::parse(&started.result.redirect_uri).unwrap();
+    let port = parsed_redirect.port().unwrap();
+    let _stalled_socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("idle connection should connect");
+
+    // A concurrent valid callback must finish promptly without waiting 10s for the idle socket.
+    let ok_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        http.get(format!(
+            "{}?code=fast-code&state={}",
+            started.result.redirect_uri, started.result.state
+        ))
+        .send(),
+    )
+    .await
+    .expect("valid OAuth callback must not stall behind idle socket")
+    .expect("valid callback HTTP request should succeed");
+    assert_eq!(ok_resp.status().as_u16(), 200);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.completion)
+        .await
+        .expect("OAuth completion must finish promptly")
+        .expect("join should succeed")
+        .expect("OAuth code exchange should succeed");
+
+    assert_eq!(
+        secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
+        "fast-callback-tok"
     );
     server.verify().await;
 }

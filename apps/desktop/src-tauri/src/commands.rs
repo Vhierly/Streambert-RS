@@ -627,8 +627,10 @@ pub async fn remove_watch_progress(
 
 /// Clears all Continue Watching watch history entries.
 #[tauri::command]
-pub fn clear_watch_progress(state: State<'_, AppState>) -> Result<Vec<WatchProgress>, String> {
-    state.clear_watch_progress().map_err(|e| e.to_string())
+pub async fn clear_watch_progress(
+    state: State<'_, AppState>,
+) -> Result<Vec<WatchProgress>, String> {
+    run_blocking_result(&state, |s| s.clear_watch_progress()).await
 }
 
 /// Checks tracked TV/anime shows for newly aired episodes.
@@ -640,7 +642,7 @@ pub async fn check_new_episodes(
     state
         .check_new_episodes(force.unwrap_or(false))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(sanitize_ipc_error)
 }
 
 /// Checks whether FFmpeg is installed on PATH or in local app bin storage.
