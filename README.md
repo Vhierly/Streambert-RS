@@ -17,6 +17,8 @@
 
 Streambert-RS re-architects the Streambert desktop catalog hub onto a native Rust core (`streambert-core`) and a Tauri v2 + React TypeScript desktop shell (`apps/desktop`). Credentials stay in your operating system keychain, metadata requests optionally route through an RFC 8484 DNS-over-HTTPS resolver, and every view supports an offline Demo Mode (`?demo=1`).
 
+See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
+
 | Plan | Scope | Status | Key Deliverables |
 | :--- | :--- | :--- | :--- |
 | **Plan 1** | Core Catalog & Privacy Engine (`crates/streambert-core`) | Implemented | SQLite WAL storage + scheduled backups, OS Keychain `SecretStore`, RFC 8484 DoH anti-ISP resolver, Explore/Discover query builder & Smart Search classifier, TMDB + AniList clients |

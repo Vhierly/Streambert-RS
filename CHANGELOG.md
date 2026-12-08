@@ -1,0 +1,110 @@
+# Changelog
+
+All notable changes to **Streambert-RS** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Changes merged to `main` after `v0.5.2` (PR [#38](https://github.com/Vhierly/Streambert-RS/pull/38) — Wave 2B).
+
+### Fixed
+- **#11 — Bounded HLS streaming & strict HTTP `206` range checks** (`crates/streambert-downloads/src/hls.rs`): Replaced unbounded `resp.text()` / `resp.bytes()` buffering with `resp.chunk()` streaming capped at `8 MiB` for playlists and `128 MiB` for segments / `200 OK` fallback reads, stopped `200 OK` byte-range fallback reads once the target slice completes, and validated HTTP `206 Partial Content` length and `Content-Range` consistency to reject truncated segments.
+- **#12 — Atomic `#EXT-X-MAP` init segment commits** (`crates/streambert-downloads/src/hls.rs`): Fetch both the optional `#EXT-X-MAP` init segment and media segment before disk-quota checks and file writes, rolling back with `set_len` and deferring `written_map` updates until both succeed so pause, error, or quota retries never duplicate init headers.
+- **#13 — HTTP `200 OK` restart quota & validator reset** (`crates/streambert-downloads/src/http_dl.rs`): Always subtract truncated `.part` `existing_len` from `disk_used_at_start` and clear stale `ETag` / `Last-Modified` validators when falling back to a full `200 OK` restart.
+- **#14 — Synchronized magnet output alignment & worker cleanup guards** (`crates/streambert-downloads/src/{magnet_dl.rs,manager.rs}`): Replaced overwrite-prone `fs::rename` with `fs::hard_link` / `OpenOptions::create_new(true)` completion moves and `AlreadyExists` re-alignment retries, added synchronized `align_job_output_path` / `align_active_job_output_path`, and shared `cleaning_paths` reservations (`CleaningPathGuard`) across `enqueue_batch`, `cancel`, `remove`, and worker cleanup.
+- **Exiting-worker `retry()` & `remove()` races** (`crates/streambert-downloads/src/{manager.rs,store.rs}`): Added `WorkerIntent::CancelAndRequeue`, allowed `DownloadManager::retry()` while an exiting worker is still draining `coord.active` (while rejecting duplicate concurrent retries), synchronously deleted finalized output files on `remove(id, true)` for completed jobs, and made `DownloadStore::update_job()` preserve monotonic `retries = MAX(retries, ?7)`.
+- **#7 — Windows Discord RPC named-pipe timeouts & `clear_activity()` race** (`crates/streambert-core/src/discord_rpc.rs`, `crates/streambert-core/Cargo.toml`): Implemented safe Tokio `WindowsPipeTransport` with a 2s `IPC_IO_TIMEOUT` (zero `unsafe`), constructed `tokio::time::timeout` inside `rt.block_on(async { ... })`, held `io_guard` across post-I/O state validation, and ensured `connected = false` when `stale_or_disabled` races with `clear_activity()` or `apply_settings(disabled)`.
+- **#21 — Domain-based DoH probe & fresh client** (`crates/streambert-core/src/doh/resolver.rs`, `apps/desktop/src-tauri/src/state.rs`): Switched `DEFAULT_PROBE_URL` from `https://1.1.1.1/cdn-cgi/trace` to `https://one.one.one.one/cdn-cgi/trace` and built a fresh `reqwest::Client` from active `DohSettings` in `AppState::test_doh_connection` so probes exercise `DohResolver`.
+- **#22 — Clamp `ReleaseDateDesc` upper bound to `today_ymd`** (`crates/streambert-core/src/discover.rs`, `apps/desktop/src/lib/ipc.ts`): Clamped the upper release-date filter bound to `today_ymd` when sorting by `ReleaseDateDesc`, even when year or ongoing-decade presets are selected.
+
+### Changed
+- **#32 — Fork-PR safe CI security audit & per-format release verification** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`): Removed `checks: write` in `ci.yml`, switched `security-audit` to `taiki-e/install-action@cargo-audit` + `cargo-audit audit --ignore RUSTSEC-2026-0293`, passed explicit per-OS `--bundles` (`nsis,msi`, `dmg`, `appimage,deb`) in `release.yml`, and verified every expected installer glob produces non-empty artifacts.
+
+---
+
+## [0.5.2] - 2026-12-07
+
+PR [#37](https://github.com/Vhierly/Streambert-RS/pull/37) — Wave 2A: Playback, Anime Metadata & Resume Polish.
+
+### Fixed
+- **#10 — Multi-hop AniList sequel chains & locale cache separation** (`crates/streambert-core`, `apps/desktop/src-tauri/src/state.rs`): Traversed AniList `SEQUEL` edges across multi-hop chains via batched `Page(id_in)` queries so Season 3+ metadata, `mal_id` mappings, airing countdowns, and `RELEASING` cache TTLs are preserved; forwarded TMDB `original_title` / `original_name` fallbacks and guarded live responses with `has_title_mismatch_any` before caching; namespaced AniList cache keys by TMDB `MediaKind` (`movie` vs `tv`).
+- **#20 — Preserve position across AAC remux toggles & prevent progress clobber** (`apps/desktop/src/components/VideoPlayerModal.tsx`): Preserved the active playback timestamp through `switchRemuxMode` when toggling AAC Audio Remux in Settings or error recovery (*Try direct stream* / *Try AAC remux*), and gated watch-progress saves on `resumeHydratedRef` / `pendingHydratedRemuxOffsetRef`.
+- **#23 — Forward `malId` for P2P magnet & local playback** (`apps/desktop/src/components/StreamSourceModal.tsx`): Included `malId` in `handlePlayMagnet` and `handlePlayLocalPath` so AniSkip intro/outro skipping works across P2P magnet and local file sources.
+- **#24 — Prefer exact `video.duration` over TMDB hint** (`apps/desktop/src/components/VideoPlayerModal.tsx`): Prioritized measured `video.duration` over TMDB `durationHintSecs` and retained unclamped raw `skipSegments` for accurate Skip Outro / auto-next triggers.
+- **#25 — Season-scoped `nextEpisodeAfterActive` & resume sync** (`apps/desktop/src/pages/DetailPage.tsx`): Filtered next-episode candidates by active `season_number` and synced `selectedSeason` when launching from the hero `Resume S{n} E{m}` button.
+- **#16 — Strip Windows verbatim `\\?\` prefix for external players** (`crates/streambert-media/src/external.rs`): Normalized local file paths (stripping `\\?\` and mapping `\\?\UNC\` to `\\server\share`) before invoking VLC or MPV.
+
+---
+
+## [0.5.1] - 2026-12-07
+
+PR [#2](https://github.com/Vhierly/Streambert-RS/pull/2) & PR [#36](https://github.com/Vhierly/Streambert-RS/pull/36) (`4f35bf2`) — Security Hotfix, SkipDB, New Episodes & Release Countdowns.
+
+### Added
+- **SkipDB + AniSkip v2 + TheIntroDB integration**: Added `skipdb.tv` segment lookup, automatic AniList `idMal` resolution, `skipSafety` EOF clamping, and resilient subtitle state preservation during skips (`#2`).
+- **New episode checker & countdown badges**: Added background `check_new_episodes` with 15-minute caching, a **Checking for new episodes...** indicator, a Home **New episodes** shelf, Library new-episode badges, and live **Unreleased** / `Tomorrow` / `In Xd` countdown badges cross-checked against AniList airing schedules (`#2`).
+- **Watch history clearing & isolated dev profile**: Added a one-click **Clear watch history** button in Settings and separated debug app data into a `dev/` subfolder (`#2`).
+
+### Security
+- **#4 — Enforce DNS policy resolver when DoH is disabled & on custom DoH**: Added `PolicyDnsResolver` and HTTPS-only redirect validation (`safe_redirect_policy_with_https`) across direct connections and `DohResolver`'s internal HTTP client (`crates/streambert-core/src/{url_guard.rs,doh/resolver.rs}`).
+- **#5 — Encrypt `FileSecretStore` at rest & preserve keyring errors**: Upgraded fallback token storage to AES-256-GCM authenticated encryption with atomic `0o600` file creation, symlink rejection, legacy plaintext migration, removal of unconditional plaintext mirroring on `FallbackSecretStore::set()`, and primary keyring error preservation on `delete()` (`crates/streambert-core/src/secrets.rs`).
+- **#18 — Restrict FFmpeg `-protocol_whitelist` & `-format_whitelist`**: Scoped FFmpeg protocol whitelists to `file,pipe` (local files) and loopback-only `http,tcp,pipe` (rejecting non-loopback/remote URLs) with explicit `-format_whitelist` across probe, remux, and subtitle extraction (`crates/streambert-media/src/ffmpeg.rs`).
+- **Dependency advisory `RUSTSEC-2026-0649`**: Updated `serde_json` to `1.0.157`.
+
+### Fixed
+- **#3 — React Rules of Hooks crash in `DetailPage`**: Fixed hook call ordering across Person and Movie/TV route transitions (`apps/desktop/src/{App.tsx,pages/DetailPage.tsx}`).
+- **#6 — Preserve user data in Windows NSIS post-uninstall hook**: Removed `$APPDATA\com.streambert.rs` deletion from `NSIS_HOOK_POSTUNINSTALL`, scoping cleanup strictly to disposable `$TEMP\streambert-rs-p2p` (`apps/desktop/src-tauri/windows/installer-hooks.nsh`).
+- **#8 — Fix FFmpeg 6-permit semaphore leak**: Added client-disconnect racing, bounded child termination (`terminate_ffmpeg_child`), and idle timeouts (`45s` remux / `300s` subtitle) in `crates/streambert-media/src/server.rs`.
+- **#9 — Enable P2P MKV seeking/resuming past `0.5s`**: Passed `-seekable 1 -multiple_requests 1` when `start_secs > 0.5` while keeping `-seekable 0` on initial sequential playback start (`crates/streambert-media/src/{ffmpeg.rs,server.rs}`).
+- **#15 — Atomic multi-DB backup restore & DoH validation**: Added `DohSettings::validate()`, early `doh_settings` / `discord_rpc_settings` validation in `parse_and_validate_app_backup()`, `backup_restore_lock` serialization with full multi-DB rollback, and resilient startup DoH fallback (`apps/desktop/src-tauri/src/state.rs`).
+- **#19 — Embedded subtitle freeze on Off/`c`, cue deduplication & seek gaps**: Added `mergeVttTracks`, disjoint `SubtitleCoverageRange` tracking (`skipSafety.ts`), unified embedded track activation (`VideoPlayerModal.tsx`), and season/episode-keyed modal state resets (`DetailPage.tsx`).
+- **OS Keychain token persistence**: Enabled `keyring` OS backends (`windows-native`, `apple-native`, `sync-secret-service`) so TMDB tokens persist reliably across app restarts (`#2`).
+
+---
+
+## [0.5.0] - 2026-12-06
+
+PR [#1](https://github.com/Vhierly/Streambert-RS/pull/1) — Production-Grade Enhancement & Hardening.
+
+### Added
+- Checksummed v2 JSON Backup & Restore in Settings (`Merge` / `Full Replace` preview and automatic pre-restore safety JSON + SQLite `VACUUM INTO` backups).
+- Route-level `React.lazy` code splitting and manual Vite vendor chunks (`react-vendor`, `radix-ui`, `lucide`, dynamic `hls.js`).
+- Automated `npm audit --omit=dev --audit-level=high` and RustSec advisory checks in GitHub Actions CI.
+
+### Changed & Security
+- Offloaded synchronous SQLite queries and OS keyring calls onto Tokio `spawn_blocking` workers with WAL concurrency tuning (`busy_timeout=5000`, `synchronous=NORMAL`).
+- Hardened graceful `AppState::shutdown()` draining downloads, BitTorrent sessions, loopback media server, OAuth listeners, and Discord Rich Presence on exit.
+- Enforced workspace-wide `UrlPolicy::PublicOnly` SSRF/redirect guards, strict WebView2 Content Security Policy (`security.csp`), `Zeroize` on `SecretString`, upgraded `rusqlite` to `0.41` (`RUSTSEC-2026-0459`), and isolated Cargo CI caches by OS.
+
+### Fixed
+- Hardened HTTP Range resume (`ETag`/`Last-Modified` checks, HTTP `416` handling, truncated EOF detection), bounded HLS segment retries, single-track FFmpeg AAC remux selection, SHA-256 verification for managed FFmpeg downloads, Windows BitTorrent early-cancel cleanup races, and transactional rollbacks for IMDb/Letterboxd/MAL importers.
+
+---
+
+## [0.2.0] - 2026-12-06
+
+Plans 4–6 — Offline Downloads, Library 2.0, Privacy & Desktop Polish.
+
+### Added
+- **Offline Download Manager** (`crates/streambert-downloads`): Concurrent `1x`–`4x` Tokio download queue with SQLite persistence, resumable HTTP Range downloads, HLS `.m3u8` master/media segment downloads, permanent `librqbit` P2P magnet downloads, disk quota guard, `ffmpeg`/`yt-dlp` binary detection, Downloads UI page, and batch season queue controls.
+- **Library 2.0 & Cloud Sync** (`crates/streambert-library`): Five-status Library shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv.
+- **Privacy, PiP, Gamepad & Discord RPC**: Request-level ad/tracker privacy filter with persistent block counter, Picture-in-Picture pop-out & always-on-top mini mode, modal-scoped spatial gamepad navigation, zero-config Discord Rich Presence IPC (`Watching` status + cover art), compact episode range picker for long seasons, and cross-platform Windows/macOS/Linux GitHub Actions CI & Tauri installer workflows.
+
+---
+
+## [0.1.0] - 2026-12-06
+
+Plans 1–3 — Initial Release.
+
+### Added
+- **Core Catalog & Anti-ISP DoH Engine** (`crates/streambert-core`): SQLite WAL storage + automated backups, OS keyring `SecretStore`, RFC 8484 DNS-over-HTTPS wire codec & resolver, Explore/Discover query builder, Smart Search classifier, and TMDB + AniList clients with stale-cache fallback.
+- **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
+- **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
+
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.2.0...v0.5.0
+[0.2.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Vhierly/Streambert-RS/releases/tag/v0.1.0
