@@ -8,7 +8,17 @@ pub mod state;
 
 /// Builds and runs the Streambert-RS Tauri v2 desktop application.
 pub fn run() {
+    let mut updater_builder = tauri_plugin_updater::Builder::new();
+    if let Some(pubkey) = option_env!("TAURI_UPDATER_PUBKEY") {
+        let trimmed = pubkey.trim();
+        if !trimmed.is_empty() {
+            updater_builder = updater_builder.pubkey(trimmed);
+        }
+    }
+
     let app = match tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(updater_builder.build())
         .setup(|app| {
             let base_app_data_dir = app.path().app_data_dir()?;
             let app_data_dir = if cfg!(debug_assertions) {
