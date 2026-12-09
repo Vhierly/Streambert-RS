@@ -402,17 +402,15 @@ pub async fn download_hls_job_with_policy(
                             .await;
                     }
                     Err(err) => {
-                        if matches!(err, DownloadError::QuotaExceeded { .. }) {
-                            file.flush().await?;
-                            drop(file);
-                            if written == 0 {
-                                let _ = fs::remove_file(&part_path).await;
-                            }
-                            job.bytes_downloaded = written;
-                            job.speed_bps = 0;
-                            job.updated_at = Utc::now().timestamp();
-                            let _ = store.update_job_async(job.clone()).await;
-                        }
+                        persist_hls_error_checkpoint(
+                            file,
+                            &part_path,
+                            store,
+                            &mut job,
+                            written,
+                            matches!(err, DownloadError::QuotaExceeded { .. }),
+                        )
+                        .await;
                         return Err(err);
                     }
                 }
@@ -442,17 +440,15 @@ pub async fn download_hls_job_with_policy(
                 return finish_signal(sig, file, &part_path, store, &mut job, written).await;
             }
             Err(err) => {
-                if matches!(err, DownloadError::QuotaExceeded { .. }) {
-                    file.flush().await?;
-                    drop(file);
-                    if written == 0 {
-                        let _ = fs::remove_file(&part_path).await;
-                    }
-                    job.bytes_downloaded = written;
-                    job.speed_bps = 0;
-                    job.updated_at = Utc::now().timestamp();
-                    let _ = store.update_job_async(job.clone()).await;
-                }
+                persist_hls_error_checkpoint(
+                    file,
+                    &part_path,
+                    store,
+                    &mut job,
+                    written,
+                    matches!(err, DownloadError::QuotaExceeded { .. }),
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -468,26 +464,22 @@ pub async fn download_hls_job_with_policy(
         )
         .await
         {
-            file.flush().await?;
-            drop(file);
-            if written == 0 {
-                let _ = fs::remove_file(&part_path).await;
-            }
-            job.bytes_downloaded = written;
-            job.speed_bps = 0;
-            job.updated_at = Utc::now().timestamp();
-            let _ = store.update_job_async(job.clone()).await;
+            persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true).await;
             return Err(err);
         }
 
         let prev_written = written;
-        write_hls_segment_atomic(
+        if let Err(err) = write_hls_segment_atomic(
             &mut file,
             prev_written,
             pending_init_bytes.as_deref(),
             &bytes,
         )
-        .await?;
+        .await
+        {
+            persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false).await;
+            return Err(err.into());
+        }
         if need_init_map {
             written_map = seg.init_map.clone();
         } else if seg.init_map.is_none() {
@@ -558,6 +550,35 @@ async fn check_hls_quota(
         baseline_other_bytes.saturating_add(written)
     };
     check_quota_allows(current_used, next_bytes, Some(limit))
+}
+
+async fn persist_hls_error_checkpoint(
+    mut file: tokio::fs::File,
+    part_path: &Path,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    written: u64,
+    remove_empty_part: bool,
+) {
+    let _ = file.flush().await;
+    drop(file);
+    if remove_empty_part && written == 0 {
+        let _ = fs::remove_file(part_path).await;
+    }
+    job.bytes_downloaded = written;
+    job.speed_bps = 0;
+    job.updated_at = Utc::now().timestamp();
+    if !matches!(store.update_job_progress_async(job.clone()).await, Ok(true)) {
+        if let Ok(Some(current)) = store.get_job_async(job.id.clone()).await {
+            if matches!(
+                current.status,
+                DownloadStatus::Downloading | DownloadStatus::Queued
+            ) {
+                job.status = current.status;
+                let _ = store.update_job_async(job.clone()).await;
+            }
+        }
+    }
 }
 
 enum FetchOutcome<T> {
@@ -1345,5 +1366,80 @@ mod tests {
         assert_eq!(err3.kind(), std::io::ErrorKind::StorageFull);
         assert_eq!(seg_after_init_fail.data, b"PREV");
         assert!(seg_after_init_fail.flushed);
+    }
+
+    #[tokio::test]
+    async fn test_persist_hls_error_checkpoint_flushes_progress_and_preserves_non_downloading_status(
+    ) {
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        use super::persist_hls_error_checkpoint;
+        use crate::store::DownloadStore;
+        use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DownloadStore::open(dir.path().join("dl.db")).unwrap());
+        let part_path = dir.path().join("video.ts.part");
+        let output_path = dir.path().join("video.ts");
+
+        let mut job = DownloadJob {
+            id: "hls-checkpoint-job".to_owned(),
+            title: "Checkpoint Test".to_owned(),
+            url: "https://example.com/playlist.m3u8".to_owned(),
+            referer: None,
+            kind: DownloadKind::Hls,
+            status: DownloadStatus::Downloading,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: output_path.to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: Some(5),
+            peers: 0,
+            speed_bps: 1024,
+            retries: 0,
+            error_message: None,
+            etag: None,
+            last_modified: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.insert_job(&job).unwrap();
+
+        let mut file = tokio::fs::File::create(&part_path).await.unwrap();
+        file.write_all(b"SEG0SEG1SEG2").await.unwrap();
+        job.segments_done = 3;
+
+        persist_hls_error_checkpoint(file, &part_path, &store, &mut job, 12, false).await;
+
+        let saved = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(saved.status, DownloadStatus::Downloading);
+        assert_eq!(saved.segments_done, 3);
+        assert_eq!(saved.bytes_downloaded, 12);
+        assert_eq!(saved.speed_bps, 0);
+        assert_eq!(std::fs::read(&part_path).unwrap(), b"SEG0SEG1SEG2");
+
+        // Concurrent non-downloading transition (e.g. Paused) must not be clobbered.
+        store
+            .update_job_status(&job.id, DownloadStatus::Paused, None)
+            .unwrap();
+        let empty_keep = tokio::fs::File::create(&part_path).await.unwrap();
+        job.segments_done = 4;
+        persist_hls_error_checkpoint(empty_keep, &part_path, &store, &mut job, 0, false).await;
+        let paused = store.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(paused.status, DownloadStatus::Paused);
+        assert_eq!(paused.segments_done, 3);
+        assert!(part_path.exists());
+
+        // Quota-style cleanup removes 0-byte .part when remove_empty_part is true.
+        let empty_remove = tokio::fs::File::create(&part_path).await.unwrap();
+        persist_hls_error_checkpoint(empty_remove, &part_path, &store, &mut job, 0, true).await;
+        assert!(!part_path.exists());
     }
 }

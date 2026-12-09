@@ -3231,3 +3231,103 @@ fn test_detect_yt_dlp_in_dirs_skips_non_executable_files() {
         Some(exec_bin.as_path())
     );
 }
+
+#[tokio::test]
+async fn test_hls_resume_after_non_quota_http_error_does_not_duplicate_segments() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/resume-dedup.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\nseg0.ts\nseg1.ts\nseg2.ts\nseg3.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&server)
+        .await;
+    for (idx, body) in [(0, "SEG0"), (1, "SEG1"), (2, "SEG2")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/seg{idx}.ts")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .mount(&server)
+            .await;
+    }
+    // Fail seg3.ts across all 3 initial attempts before succeeding on retry.
+    Mock::given(method("GET"))
+        .and(path("/seg3.ts"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg3.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SEG3".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "HLS Error Resume Dedup".to_owned(),
+            url: format!("{}/resume-dedup.m3u8", server.uri()),
+            referer: None,
+            filename: Some("resume_dedup.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let failed = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(failed.status, DownloadStatus::Failed);
+    assert_eq!(failed.segments_done, 3);
+    assert_eq!(failed.bytes_downloaded, 12);
+    assert_eq!(
+        std::fs::read(dl_dir.join("resume_dedup.ts.part")).unwrap(),
+        b"SEG0SEG1SEG2"
+    );
+
+    manager.retry(&job.id).expect("retry");
+    let completed = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert_eq!(completed.segments_done, 4);
+    assert_eq!(completed.bytes_downloaded, 16);
+    assert_eq!(
+        std::fs::read(&completed.output_path).unwrap(),
+        b"SEG0SEG1SEG2SEG3"
+    );
+}
