@@ -119,6 +119,29 @@ struct StoredTokenMetadata {
     expires_at: Option<i64>,
     #[serde(default)]
     token_url: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+fn clean_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn resolve_client_id(caller_client_id: &str, meta: &StoredTokenMetadata) -> Result<String> {
+    if let Some(id) = clean_non_empty(caller_client_id) {
+        return Ok(id);
+    }
+    if let Some(id) = meta.client_id.as_deref().and_then(clean_non_empty) {
+        return Ok(id);
+    }
+    Err(LibraryError::InvalidInput(
+        "OAuth client ID is required; reconnect or provide a client ID".to_owned(),
+    ))
 }
 
 /// Generates an RFC 7636 PKCE `(code_verifier, S256 code_challenge)` pair.
@@ -185,6 +208,7 @@ pub fn get_sync_statuses(
             .expires_at
             .is_some_and(|exp| now >= exp && !has_refresh);
         let connected = has_access && !expired_without_refresh;
+        let client_id = meta_info.client_id.and_then(|c| clean_non_empty(&c));
 
         let meta = store.get_sync_metadata(provider)?;
         out.push(SyncProviderStatus {
@@ -192,6 +216,7 @@ pub fn get_sync_statuses(
             connected,
             last_synced_at: meta.as_ref().map(|(ts, _)| *ts),
             last_summary: meta.map(|(_, summary)| summary),
+            client_id,
         });
     }
     Ok(out)
@@ -567,6 +592,7 @@ struct TokenResponse {
 fn persist_token_response(
     provider: SyncProvider,
     token_url: &str,
+    client_id: Option<&str>,
     parsed: &TokenResponse,
     secrets: &dyn SecretStore,
 ) -> Result<()> {
@@ -590,9 +616,15 @@ fn persist_token_response(
         .expires_in
         .filter(|&secs| secs > 0)
         .map(|secs| Utc::now().timestamp().saturating_add(secs));
+    let persisted_client_id = client_id.and_then(clean_non_empty).or_else(|| {
+        read_token_metadata(secrets, provider)
+            .client_id
+            .and_then(|c| clean_non_empty(&c))
+    });
     let meta = StoredTokenMetadata {
         expires_at,
         token_url: Some(token_url.to_owned()),
+        client_id: persisted_client_id,
     };
     save_token_metadata(secrets, provider, &meta)?;
     Ok(())
@@ -647,7 +679,13 @@ pub async fn exchange_authorization_code_with_policy(
         policy,
     )
     .await?;
-    persist_token_response(provider, validated_token_url.as_str(), &parsed, secrets)
+    persist_token_response(
+        provider,
+        validated_token_url.as_str(),
+        Some(client_id),
+        &parsed,
+        secrets,
+    )
 }
 
 /// Exchanges an authorization code + PKCE verifier with owned `Arc<dyn SecretStore>`, offloading keyring writes.
@@ -673,10 +711,12 @@ pub async fn exchange_authorization_code_with_arc(
         policy,
     )
     .await?;
+    let client_id_owned = client_id.to_owned();
     tokio::task::spawn_blocking(move || {
         persist_token_response(
             provider,
             validated_token_url.as_str(),
+            Some(&client_id_owned),
             &parsed,
             secrets.as_ref(),
         )
@@ -749,6 +789,8 @@ async fn refresh_access_token_with_policy(
     policy: UrlPolicy,
 ) -> Result<String> {
     let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
+    let meta = read_token_metadata(secrets, provider);
+    let effective_client_id = resolve_client_id(client_id, &meta)?;
     let refresh_token = secrets
         .get(&refresh_key_for_provider(provider))?
         .filter(|s| !s.expose().trim().is_empty())
@@ -756,7 +798,7 @@ async fn refresh_access_token_with_policy(
 
     let payload = serde_json::json!({
         "grant_type": "refresh_token",
-        "client_id": client_id,
+        "client_id": effective_client_id,
         "refresh_token": refresh_token.expose(),
     });
     let (status, body) = send_json_post_with_retry(
@@ -775,7 +817,13 @@ async fn refresh_access_token_with_policy(
     }
 
     let parsed: TokenResponse = serde_json::from_str(&body)?;
-    persist_token_response(provider, validated_token_url.as_str(), &parsed, secrets)?;
+    persist_token_response(
+        provider,
+        validated_token_url.as_str(),
+        Some(&effective_client_id),
+        &parsed,
+        secrets,
+    )?;
     Ok(parsed.access_token)
 }
 
@@ -870,6 +918,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
     .await
     .map_err(|e| LibraryError::OAuth(format!("secret read task failed: {e}")))??;
 
+    let effective_client_id = resolve_client_id(client_id, &meta)?;
     let token_url = meta
         .token_url
         .clone()
@@ -884,14 +933,22 @@ pub async fn sync_provider_from_endpoints_with_arc(
         let refresh = stored_refresh
             .as_ref()
             .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
-        let (validated_token_url, parsed) =
-            refresh_token_http(client_id, refresh.expose(), &token_url, http, policy).await?;
+        let (validated_token_url, parsed) = refresh_token_http(
+            &effective_client_id,
+            refresh.expose(),
+            &token_url,
+            http,
+            policy,
+        )
+        .await?;
         let new_token = SecretString::from(parsed.access_token.as_str());
         let secrets_write = Arc::clone(&secrets);
+        let client_id_owned = effective_client_id.clone();
         tokio::task::spawn_blocking(move || {
             persist_token_response(
                 provider,
                 validated_token_url.as_str(),
+                Some(&client_id_owned),
                 &parsed,
                 secrets_write.as_ref(),
             )
@@ -910,7 +967,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
         SyncProvider::Trakt => {
             fetch_trakt_entries(
                 validated_api_url.as_str(),
-                client_id,
+                &effective_client_id,
                 access_token.expose(),
                 http,
             )
@@ -923,14 +980,22 @@ pub async fn sync_provider_from_endpoints_with_arc(
         Err(LibraryError::HttpStatus { status: 401, .. }) => {
             let refresh = stored_refresh
                 .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
-            let (validated_token_url, parsed) =
-                refresh_token_http(client_id, refresh.expose(), &token_url, http, policy).await?;
+            let (validated_token_url, parsed) = refresh_token_http(
+                &effective_client_id,
+                refresh.expose(),
+                &token_url,
+                http,
+                policy,
+            )
+            .await?;
             let refreshed = SecretString::from(parsed.access_token.as_str());
             let secrets_write = Arc::clone(&secrets);
+            let client_id_owned = effective_client_id.clone();
             tokio::task::spawn_blocking(move || {
                 persist_token_response(
                     provider,
                     validated_token_url.as_str(),
+                    Some(&client_id_owned),
                     &parsed,
                     secrets_write.as_ref(),
                 )
@@ -945,7 +1010,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
                 SyncProvider::Trakt => {
                     fetch_trakt_entries(
                         validated_api_url.as_str(),
-                        client_id,
+                        &effective_client_id,
                         refreshed.expose(),
                         http,
                     )
@@ -966,10 +1031,15 @@ async fn refresh_token_http(
     http: &reqwest::Client,
     policy: UrlPolicy,
 ) -> Result<(Url, TokenResponse)> {
+    let clean_client_id = clean_non_empty(client_id).ok_or_else(|| {
+        LibraryError::InvalidInput(
+            "OAuth client ID is required; reconnect or provide a client ID".to_owned(),
+        )
+    })?;
     let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
     let payload = serde_json::json!({
         "grant_type": "refresh_token",
-        "client_id": client_id,
+        "client_id": clean_client_id,
         "refresh_token": refresh_token,
     });
     let (status, body) = send_json_post_with_retry(
@@ -1027,6 +1097,7 @@ pub async fn sync_provider_from_endpoints_with_policy(
 ) -> Result<SyncRunResult> {
     let validated_api_url = validate_http_url(api_url, !policy.allows_loopback(), policy)?;
     let meta = read_token_metadata(secrets, provider);
+    let effective_client_id = resolve_client_id(client_id, &meta)?;
     let token_url = meta
         .token_url
         .clone()
@@ -1040,8 +1111,15 @@ pub async fn sync_provider_from_endpoints_with_policy(
         Some(t) => t.expose().to_owned(),
         None => {
             refreshed_now = true;
-            refresh_access_token_with_policy(provider, client_id, &token_url, http, secrets, policy)
-                .await?
+            refresh_access_token_with_policy(
+                provider,
+                &effective_client_id,
+                &token_url,
+                http,
+                secrets,
+                policy,
+            )
+            .await?
         }
     };
 
@@ -1052,7 +1130,12 @@ pub async fn sync_provider_from_endpoints_with_policy(
             .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS))
     {
         access_token = refresh_access_token_with_policy(
-            provider, client_id, &token_url, http, secrets, policy,
+            provider,
+            &effective_client_id,
+            &token_url,
+            http,
+            secrets,
+            policy,
         )
         .await?;
     }
@@ -1062,7 +1145,13 @@ pub async fn sync_provider_from_endpoints_with_policy(
             fetch_anilist_entries(validated_api_url.as_str(), &access_token, http).await
         }
         SyncProvider::Trakt => {
-            fetch_trakt_entries(validated_api_url.as_str(), client_id, &access_token, http).await
+            fetch_trakt_entries(
+                validated_api_url.as_str(),
+                &effective_client_id,
+                &access_token,
+                http,
+            )
+            .await
         }
     };
 
@@ -1076,7 +1165,12 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
             }
             let refreshed = refresh_access_token_with_policy(
-                provider, client_id, &token_url, http, secrets, policy,
+                provider,
+                &effective_client_id,
+                &token_url,
+                http,
+                secrets,
+                policy,
             )
             .await?;
             match provider {
@@ -1084,8 +1178,13 @@ pub async fn sync_provider_from_endpoints_with_policy(
                     fetch_anilist_entries(validated_api_url.as_str(), &refreshed, http).await?
                 }
                 SyncProvider::Trakt => {
-                    fetch_trakt_entries(validated_api_url.as_str(), client_id, &refreshed, http)
-                        .await?
+                    fetch_trakt_entries(
+                        validated_api_url.as_str(),
+                        &effective_client_id,
+                        &refreshed,
+                        http,
+                    )
+                    .await?
                 }
             }
         }

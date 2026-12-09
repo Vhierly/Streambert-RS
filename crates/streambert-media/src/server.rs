@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
 
@@ -343,6 +343,17 @@ impl LocalMediaServer {
     /// Returns the number of currently available FFmpeg process semaphore permits.
     pub fn available_ffmpeg_permits(&self) -> usize {
         self.registry.ffmpeg_sem.available_permits()
+    }
+
+    /// Acquires an FFmpeg process semaphore permit, timing out if all slots are busy.
+    pub async fn acquire_ffmpeg_permit(&self) -> Result<OwnedSemaphorePermit> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&self.registry.ffmpeg_sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| MediaError::Process("Too many concurrent FFmpeg processes".to_owned()))?
+        .map_err(|_| MediaError::Process("FFmpeg semaphore closed".to_owned()))
     }
 
     /// Returns the count of currently tracked active connection tasks.
