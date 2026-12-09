@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api, isTauriRuntime } from "@/lib/ipc";
@@ -551,13 +552,15 @@ export function VideoPlayerModal({
       return;
     }
     let active = true;
+    let statusSeq = 0;
     keepMagnetAliveRef.current = false;
 
     const poll = () => {
+      const seq = ++statusSeq;
       api
         .getMagnetStreamStatus(token)
         .then((status) => {
-          if (active) {
+          if (active && seq === statusSeq) {
             setMagnetStatus(status);
           }
         })
@@ -565,10 +568,37 @@ export function VideoPlayerModal({
     };
 
     poll();
-    const timer = window.setInterval(poll, 2000);
+    const pollMs = isTauriRuntime() ? 10_000 : 2000;
+    const timer = window.setInterval(poll, pollMs);
+
+    let unlisten: UnlistenFn | null = null;
+    if (isTauriRuntime()) {
+      void listen<MagnetStreamStatus>("magnet://status", (event) => {
+        if (!active || !mountedRef.current) {
+          return;
+        }
+        if (event.payload.token !== token) {
+          return;
+        }
+        statusSeq += 1;
+        setMagnetStatus(event.payload.state === "stopped" ? null : event.payload);
+      })
+        .then((fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
       active = false;
       window.clearInterval(timer);
+      if (unlisten) {
+        unlisten();
+      }
       if (!keepMagnetAliveRef.current) {
         void api.stopMagnetStream(token).catch(() => {});
       }

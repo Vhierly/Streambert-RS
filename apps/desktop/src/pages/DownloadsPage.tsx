@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   CheckCircle2,
   Download,
@@ -14,7 +15,7 @@ import { Button } from "@/components/ui/button";
 const VideoPlayerModal = lazy(() =>
   import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
 );
-import { api } from "@/lib/ipc";
+import { api, isTauriRuntime } from "@/lib/ipc";
 import type {
   DownloadJob,
   DownloadQueueSnapshot,
@@ -145,6 +146,38 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
       .catch(() => {});
   }, [loadSnapshot]);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void listen<DownloadQueueSnapshot>("downloads://snapshot", (event) => {
+      if (!active || !mountedRef.current) {
+        return;
+      }
+      reqIdRef.current += 1;
+      applySnapshot(event.payload);
+      setError(null);
+      setLoading(false);
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [applySnapshot]);
+
   const hasInFlight = Boolean(
     snapshot?.jobs.some((j) => j.status === "queued" || j.status === "downloading"),
   );
@@ -153,9 +186,10 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
     if (!hasInFlight) {
       return;
     }
+    const pollMs = isTauriRuntime() ? 10_000 : 1200;
     const timer = window.setInterval(() => {
       void loadSnapshot();
-    }, 1200);
+    }, pollMs);
     return () => window.clearInterval(timer);
   }, [hasInFlight, loadSnapshot]);
 

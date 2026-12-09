@@ -1,14 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { DEMO_MOVIES } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
 import { DetailPage } from "./DetailPage";
 import { LibraryPage } from "./LibraryPage";
 
+const { listenMock } = vi.hoisted(() => ({
+  listenMock: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: listenMock,
+}));
+
 describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
   beforeEach(() => {
+    listenMock.mockReset();
     window.history.replaceState({}, "", "/?demo=1");
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     delete (window as unknown as Record<string, unknown>).__TAURI__;
@@ -222,6 +230,97 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
       expect(completeSpy).toHaveBeenCalledWith("trakt", "auth_code_123");
     });
     expect(await within(traktCard).findByRole("button", { name: "Sync Now" })).toBeInTheDocument();
+  });
+
+  it("subscribes to oauth://completed in Tauri runtime and narrows fallback polling to getSyncStatuses", async () => {
+    window.history.replaceState({}, "", "/");
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    let oauthHandler:
+      | ((event: { payload: { provider: "anilist" | "trakt"; ok: boolean; error: string | null } }) => void)
+      | null = null;
+    const unlistenSpy = vi.fn();
+    listenMock.mockImplementationOnce(async (_event: string, cb: typeof oauthHandler) => {
+      oauthHandler = cb;
+      return unlistenSpy;
+    });
+
+    const listEntriesSpy = vi.spyOn(api, "listLibraryEntries").mockResolvedValue([]);
+    vi.spyOn(api, "listCustomCollections").mockResolvedValue([]);
+    vi.spyOn(api, "getAiringCalendar").mockResolvedValue([]);
+    vi.spyOn(api, "getLibraryStats").mockResolvedValue({
+      total_entries: 0,
+      movies_count: 0,
+      tv_count: 0,
+      status_counts: { watching: 0, plan_to_watch: 0, completed: 0, on_hold: 0, dropped: 0 },
+      total_episodes_watched: 0,
+      estimated_watch_hours: 0,
+      average_rating: null,
+      top_genres: [],
+    });
+    const syncStatusesSpy = vi
+      .spyOn(api, "getSyncStatuses")
+      .mockResolvedValue([
+        { provider: "anilist", connected: false, last_synced_at: null, last_summary: null },
+        { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
+      ]);
+    vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
+      provider: "anilist",
+      authorize_url: "https://oauth.example.invalid/anilist",
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "st",
+    });
+
+    let capturedPollCallback: (() => void) | null = null;
+    const setIntervalSpy = vi
+      .spyOn(window, "setInterval")
+      .mockImplementation((cb: TimerHandler) => {
+        capturedPollCallback = cb as () => void;
+        return 1 as unknown as number;
+      });
+    vi.spyOn(window, "clearInterval").mockImplementation(() => {});
+
+    const { unmount } = render(<LibraryPage />);
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Library 2.0" })).toBeInTheDocument();
+    expect(listenMock).toHaveBeenCalledWith("oauth://completed", expect.any(Function));
+
+    fireEvent.click(screen.getByRole("button", { name: "Import & Sync" }));
+    const anilistCard = screen.getByTestId("sync-card-anilist");
+    fireEvent.change(within(anilistCard).getByLabelText("Client ID"), {
+      target: { value: "anilist-client" },
+    });
+    fireEvent.click(within(anilistCard).getByRole("button", { name: "Connect PKCE" }));
+
+    await waitFor(() => {
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
+    });
+
+    const entriesCallsBeforePoll = listEntriesSpy.mock.calls.length;
+    const statusCallsBeforePoll = syncStatusesSpy.mock.calls.length;
+
+    // Fallback poll while still disconnected calls getSyncStatuses() only, not loadAll().
+    await act(async () => {
+      capturedPollCallback?.();
+      await Promise.resolve();
+    });
+    expect(syncStatusesSpy.mock.calls.length).toBe(statusCallsBeforePoll + 1);
+    expect(listEntriesSpy.mock.calls.length).toBe(entriesCallsBeforePoll);
+
+    // Pushing oauth://completed triggers loadAll() once and renders Sync Now.
+    syncStatusesSpy.mockResolvedValue([
+      { provider: "anilist", connected: true, last_synced_at: null, last_summary: null },
+      { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
+    ]);
+    await act(async () => {
+      oauthHandler?.({ payload: { provider: "anilist", ok: true, error: null } });
+    });
+
+    expect(await within(anilistCard).findByRole("button", { name: "Sync Now" })).toBeInTheDocument();
+    expect(listEntriesSpy.mock.calls.length).toBe(entriesCallsBeforePoll + 1);
+
+    unmount();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
   });
 
   it("prefills persisted client_id from sync status and reuses it on Sync Now", async () => {
