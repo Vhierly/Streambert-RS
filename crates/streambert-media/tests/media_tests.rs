@@ -1910,3 +1910,170 @@ async fn test_local_media_server_reaps_active_conns_after_rapid_requests() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_oversized_500_error_bodies_are_capped_across_media_clients() {
+    use streambert_media::MediaError;
+
+    let server = MockServer::start().await;
+    let oversized_body = "E".repeat(20 * 1024);
+
+    Mock::given(method("GET"))
+        .and(path("/addon/manifest.json"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sub.srt"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ffmpeg-err"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/small-err.srt"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .mount(&server)
+        .await;
+
+    let http = reqwest::Client::new();
+    let stremio = StremioClient::with_url_policy(http.clone(), UrlPolicy::AllowLoopbackForTests);
+    let stremio_err = stremio
+        .fetch_manifest(&format!("{}/addon", server.uri()))
+        .await
+        .expect_err("500 manifest should fail");
+    match stremio_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(
+                body.len() <= 16 * 1024,
+                "expected bounded error body, got {} bytes",
+                body.len()
+            );
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let subs =
+        SubtitleSearchClient::with_url_policy(http.clone(), UrlPolicy::AllowLoopbackForTests);
+    let sub_err = subs
+        .fetch_vtt(&format!("{}/sub.srt", server.uri()))
+        .await
+        .expect_err("500 subtitle should fail");
+    match sub_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(body.len() <= 16 * 1024);
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let small_err = subs
+        .fetch_vtt(&format!("{}/small-err.srt", server.uri()))
+        .await
+        .expect_err("500 small subtitle should fail");
+    match small_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert_eq!(body, "upstream error");
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let dir = tempdir().unwrap();
+    let ffmpeg_err = ensure_ffmpeg_from_url(
+        &http,
+        dir.path(),
+        &format!("{}/ffmpeg-err", server.uri()),
+        &"0".repeat(64),
+    )
+    .await
+    .expect_err("500 ffmpeg download should fail");
+    match ffmpeg_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(body.len() <= 16 * 1024);
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_ensure_ffmpeg_rejects_oversized_content_length_before_eof_and_cleans_tmp() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf).await;
+        // Advertise 300 MiB (> 256 MiB limit) and keep connection open without sending body.
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 314572800\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("http://{addr}/ffmpeg.exe");
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        ensure_ffmpeg_from_url(&http, dir.path(), &url, &"b".repeat(64)),
+    )
+    .await
+    .expect("oversized Content-Length download must reject immediately before EOF");
+
+    let err = res.expect_err("oversized Content-Length must fail");
+    assert!(
+        err.to_string().contains("exceeds limit"),
+        "unexpected error: {err}"
+    );
+
+    let bin_dir = dir.path().join("bin");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_acquire_ffmpeg_permit_enforces_concurrency_cap() {
+    let server = LocalMediaServer::start().await.unwrap();
+    let total = server.available_ffmpeg_permits();
+    assert_eq!(total, 6);
+
+    let mut permits = Vec::new();
+    for _ in 0..total {
+        permits.push(server.acquire_ffmpeg_permit().await.unwrap());
+    }
+    assert_eq!(server.available_ffmpeg_permits(), 0);
+
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(120), server.acquire_ffmpeg_permit()).await;
+    assert!(
+        blocked.is_err(),
+        "acquiring a 7th permit must block while 6 permits are held"
+    );
+
+    drop(permits.pop());
+    assert_eq!(server.available_ffmpeg_permits(), 1);
+    let reacquired = server.acquire_ffmpeg_permit().await;
+    assert!(
+        reacquired.is_ok(),
+        "releasing a permit must allow acquiring the freed slot"
+    );
+
+    drop(reacquired);
+    drop(permits);
+    assert_eq!(server.available_ffmpeg_permits(), total);
+    server.shutdown().await;
+}

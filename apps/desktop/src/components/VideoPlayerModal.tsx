@@ -158,6 +158,7 @@ export function VideoPlayerModal({
     >
   >(new Map());
   const lastSelectedSubIdRef = useRef<string | null>(null);
+  const onlineSubReqRef = useRef(0);
   const subTracksRef = useRef<LoadedSubtitleTrack[]>([]);
   const effectiveDurationRef = useRef<number>(session.durationHintSecs ?? 0);
   const mountedRef = useRef(true);
@@ -344,6 +345,7 @@ export function VideoPlayerModal({
   }, [selectedSubId]);
 
   useEffect(() => {
+    onlineSubReqRef.current += 1;
     embeddedSubAbortRef.current?.abort();
     embeddedSubAbortRef.current = null;
     activeEmbeddedRef.current = null;
@@ -722,6 +724,7 @@ export function VideoPlayerModal({
       }
       const trackId = `emb-${subIdx}`;
       const startParam = Math.max(0, Math.floor(startSecs));
+      onlineSubReqRef.current += 1;
       embeddedSubAbortRef.current?.abort();
       const controller = new AbortController();
       embeddedSubAbortRef.current = controller;
@@ -885,6 +888,7 @@ export function VideoPlayerModal({
 
   const activateEmbeddedSub = useCallback(
     async (subIdx: number, label: string, targetTimeSecs: number) => {
+      onlineSubReqRef.current += 1;
       const trackId = `emb-${subIdx}`;
       const meta = embeddedMetaRef.current.get(trackId);
       const track = subTracksRef.current.find((t) => t.id === trackId);
@@ -901,6 +905,7 @@ export function VideoPlayerModal({
         setEmbeddedStreaming(false);
       }
 
+      setLoadingSubId(null);
       setSelectedSubId(trackId);
 
       if (meta?.completed) {
@@ -1330,10 +1335,12 @@ export function VideoPlayerModal({
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
         if (st.selectedSubId !== "off") {
+          onlineSubReqRef.current += 1;
           embeddedSubAbortRef.current?.abort();
           activeEmbeddedRef.current = null;
           embeddedStreamingRef.current = false;
           setEmbeddedStreaming(false);
+          setLoadingSubId(null);
           setSelectedSubId("off");
         } else if (st.subTracks.length > 0) {
           const preferredId =
@@ -1350,6 +1357,8 @@ export function VideoPlayerModal({
               return;
             }
           }
+          onlineSubReqRef.current += 1;
+          setLoadingSubId(null);
           setSelectedSubId(targetTrack.id);
         } else {
           setOpenMenu("cc");
@@ -1445,10 +1454,12 @@ export function VideoPlayerModal({
     if (!file) {
       return;
     }
+    onlineSubReqRef.current += 1;
     embeddedSubAbortRef.current?.abort();
     activeEmbeddedRef.current = null;
     embeddedStreamingRef.current = false;
     setEmbeddedStreaming(false);
+    setLoadingSubId(null);
     setSubError(null);
     try {
       const raw = await file.text();
@@ -1465,12 +1476,16 @@ export function VideoPlayerModal({
   }
 
   async function handleSelectOnlineSub(sub: OnlineSubtitleItem) {
+    const reqId = ++onlineSubReqRef.current;
     embeddedSubAbortRef.current?.abort();
     activeEmbeddedRef.current = null;
     embeddedStreamingRef.current = false;
     setEmbeddedStreaming(false);
-    const existing = subTracks.find((t) => t.id === `online-${sub.id}`);
+    const trackId = `online-${sub.id}`;
+    const existing = subTracksRef.current.find((t) => t.id === trackId);
     if (existing) {
+      setLoadingSubId(null);
+      setSubError(null);
       setSelectedSubId(existing.id);
       return;
     }
@@ -1478,16 +1493,23 @@ export function VideoPlayerModal({
     setSubError(null);
     try {
       const vtt = await api.fetchSubtitleVtt(sub.url);
-      const trackId = `online-${sub.id}`;
+      if (!mountedRef.current || reqId !== onlineSubReqRef.current) {
+        return;
+      }
       setSubTracks((prev) => [
-        ...prev,
+        ...prev.filter((t) => t.id !== trackId),
         { id: trackId, label: `${sub.lang_label} (${sub.source})`, vtt },
       ]);
       setSelectedSubId(trackId);
     } catch (err) {
+      if (!mountedRef.current || reqId !== onlineSubReqRef.current) {
+        return;
+      }
       setSubError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingSubId(null);
+      if (mountedRef.current && reqId === onlineSubReqRef.current) {
+        setLoadingSubId(null);
+      }
     }
   }
 
@@ -2106,10 +2128,12 @@ export function VideoPlayerModal({
                 <button
                   type="button"
                   onClick={() => {
+                    onlineSubReqRef.current += 1;
                     embeddedSubAbortRef.current?.abort();
                     activeEmbeddedRef.current = null;
                     embeddedStreamingRef.current = false;
                     setEmbeddedStreaming(false);
+                    setLoadingSubId(null);
                     setSelectedSubId("off");
                   }}
                   className={`block w-full rounded-[4px] px-2.5 py-1.5 text-left ${
@@ -2132,10 +2156,12 @@ export function VideoPlayerModal({
                           return;
                         }
                       }
+                      onlineSubReqRef.current += 1;
                       embeddedSubAbortRef.current?.abort();
                       activeEmbeddedRef.current = null;
                       embeddedStreamingRef.current = false;
                       setEmbeddedStreaming(false);
+                      setLoadingSubId(null);
                       setSelectedSubId(track.id);
                     }}
                     className={`block w-full truncate rounded-[4px] px-2.5 py-1.5 text-left ${

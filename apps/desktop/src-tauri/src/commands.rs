@@ -1016,7 +1016,7 @@ pub async fn sync_cloud_provider(
     provider: SyncProvider,
     client_id: String,
 ) -> Result<SyncRunResult, String> {
-    validate_non_empty_bounded(&client_id, "OAuth client ID", MAX_ID_LEN)?;
+    validate_optional_bounded(Some(&client_id), "OAuth client ID", MAX_ID_LEN)?;
     state
         .sync_cloud_provider(provider, &client_id)
         .await

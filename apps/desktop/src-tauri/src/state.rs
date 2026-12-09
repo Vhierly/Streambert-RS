@@ -1194,6 +1194,7 @@ impl AppState {
                 "media stream token not found: {token}"
             )));
         };
+        let _ffmpeg_permit = server.acquire_ffmpeg_permit().await?;
         extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
     }
 
@@ -1759,11 +1760,26 @@ impl AppState {
         provider: SyncProvider,
         client_id: &str,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
+        self.start_oauth_pkce_with_endpoints(
+            provider,
+            client_id,
+            OAuthEndpoints::production(provider),
+        )
+        .await
+    }
+
+    /// Starts a local loopback OAuth 2.0 PKCE session against explicit [`OAuthEndpoints`].
+    pub async fn start_oauth_pkce_with_endpoints(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+        endpoints: OAuthEndpoints,
+    ) -> std::result::Result<OAuthStartResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let started = start_loopback_oauth_with_policy(
             provider,
             client_id,
-            OAuthEndpoints::production(provider),
+            endpoints,
             http,
             Arc::clone(&self.secrets),
             self.url_policy,
@@ -1774,9 +1790,32 @@ impl AppState {
         let session = started.session;
         let result = started.result;
         let completion = started.completion;
+        let completed_state = session.state.clone();
+
+        {
+            let mut guard = match self.oauth_sessions.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    abort_handle.abort();
+                    return Err(LibraryError::InvalidInput(
+                        "oauth session mutex poisoned".to_owned(),
+                    ));
+                }
+            };
+            prune_expired_oauth_sessions(&mut guard);
+            if let Some(previous) = guard.insert(
+                provider,
+                TrackedOAuthSession {
+                    session,
+                    abort_handle,
+                    created_at: Instant::now(),
+                },
+            ) {
+                previous.abort_handle.abort();
+            }
+        }
 
         let oauth_sessions = Arc::clone(&self.oauth_sessions);
-        let completed_state = session.state.clone();
         tokio::spawn(async move {
             let outcome = completion.await;
             match outcome {
@@ -1800,22 +1839,17 @@ impl AppState {
             }
         });
 
-        let mut guard = self
-            .oauth_sessions
-            .lock()
-            .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
-        prune_expired_oauth_sessions(&mut guard);
-        if let Some(previous) = guard.insert(
-            provider,
-            TrackedOAuthSession {
-                session,
-                abort_handle,
-                created_at: Instant::now(),
-            },
-        ) {
-            previous.abort_handle.abort();
-        }
         Ok(result)
+    }
+
+    /// Returns whether an unexpired pending OAuth PKCE session is tracked for `provider`.
+    #[doc(hidden)]
+    pub fn has_pending_oauth_session(&self, provider: SyncProvider) -> bool {
+        let Ok(mut guard) = self.oauth_sessions.lock() else {
+            return false;
+        };
+        prune_expired_oauth_sessions(&mut guard);
+        guard.contains_key(&provider)
     }
 
     /// Completes a pending OAuth PKCE session manually from an authorization code.
@@ -1888,6 +1922,14 @@ impl AppState {
         &self,
         provider: SyncProvider,
     ) -> std::result::Result<(), LibraryError> {
+        {
+            let mut guard = self.oauth_sessions.lock().map_err(|_| {
+                LibraryError::InvalidInput("oauth session mutex poisoned".to_owned())
+            })?;
+            if let Some(removed) = guard.remove(&provider) {
+                removed.abort_handle.abort();
+            }
+        }
         disconnect_provider(provider, &self.library, self.secrets.as_ref())
     }
 
