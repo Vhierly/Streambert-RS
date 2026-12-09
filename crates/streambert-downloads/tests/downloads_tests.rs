@@ -2177,6 +2177,18 @@ async fn test_hls_init_map_not_duplicated_on_segment_failure_or_pause_resume() {
         .await
         .expect("seg1 request started")
         .expect("seg1 sender alive");
+    // Wait for seg0 to commit in order before pausing while seg1 remains blocked in flight.
+    for _ in 0..100 {
+        let snap = manager.snapshot().expect("snapshot");
+        if snap
+            .jobs
+            .iter()
+            .any(|j| j.id == j2.id && j.segments_done >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     manager.pause(&j2.id).expect("pause");
     let paused2 = wait_for_status(&manager, &j2.id, &[DownloadStatus::Paused]).await;
     assert_eq!(paused2.segments_done, 1);
@@ -3335,4 +3347,417 @@ async fn test_hls_resume_after_non_quota_http_error_does_not_duplicate_segments(
         std::fs::read(&completed.output_path).unwrap(),
         b"SEG0SEG1SEG2SEG3"
     );
+}
+
+#[tokio::test]
+async fn test_hls_parallel_prefetch_out_of_order_responses_write_in_playlist_order() {
+    let server = MockServer::start().await;
+    let playlist = "#EXTM3U\n\
+                    #EXT-X-TARGETDURATION:4\n\
+                    seg0.ts\n\
+                    seg1.ts\n\
+                    seg2.ts\n\
+                    seg3.ts\n\
+                    seg4.ts\n\
+                    seg5.ts\n\
+                    #EXT-X-ENDLIST\n";
+    Mock::given(method("GET"))
+        .and(path("/ooo.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Delay earlier segments longer than later ones so HTTP responses arrive out of order.
+    let delays_ms = [160u64, 15, 5, 0, 120, 10];
+    for (idx, delay_ms) in delays_ms.iter().enumerate() {
+        Mock::given(method("GET"))
+            .and(path(format!("/seg{idx}.ts")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(*delay_ms))
+                    .set_body_bytes(format!("SEG{idx}-").into_bytes()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "HLS Out Of Order".to_owned(),
+            url: format!("{}/ooo.m3u8", server.uri()),
+            referer: None,
+            filename: Some("ooo.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(done.segments_done, 6);
+    assert_eq!(
+        std::fs::read(&done.output_path).unwrap(),
+        b"SEG0-SEG1-SEG2-SEG3-SEG4-SEG5-"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_hls_repeated_ext_x_map_fetched_once_and_reused_across_discontinuities() {
+    let server = MockServer::start().await;
+    let playlist = "#EXTM3U\n\
+                    #EXT-X-MAP:URI=\"init1.mp4\"\n\
+                    seg0.m4s\n\
+                    #EXT-X-DISCONTINUITY\n\
+                    seg1.m4s\n\
+                    #EXT-X-DISCONTINUITY\n\
+                    seg2.m4s\n\
+                    #EXT-X-MAP:URI=\"init2.mp4\"\n\
+                    seg3.m4s\n\
+                    #EXT-X-MAP:URI=\"init1.mp4\"\n\
+                    seg4.m4s\n\
+                    #EXT-X-ENDLIST\n";
+    Mock::given(method("GET"))
+        .and(path("/maps.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/init1.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"INIT1-".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/init2.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"INIT2-".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for idx in 0..5 {
+        Mock::given(method("GET"))
+            .and(path(format!("/seg{idx}.m4s")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(format!("SEG{idx}-").into_bytes()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "HLS Init Map Cache".to_owned(),
+            url: format!("{}/maps.m3u8", server.uri()),
+            referer: None,
+            filename: Some("maps.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(done.segments_done, 5);
+    assert_eq!(
+        std::fs::read(&done.output_path).unwrap(),
+        b"INIT1-SEG0-INIT1-SEG1-INIT1-SEG2-INIT2-SEG3-INIT1-SEG4-"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_written() {
+    // Subcase 1: seg0 completes & commits, seg1 stalls while seg2/seg3 finish out-of-order.
+    // Pausing must leave segments_done == 1 and .part == b"SEG0", then resume finishes cleanly.
+    let seg1_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let seg1_addr = seg1_listener.local_addr().expect("addr");
+    let (seg1_entered_tx, seg1_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let seg1_calls = Arc::new(AtomicUsize::new(0));
+    let seg1_calls_srv = Arc::clone(&seg1_calls);
+
+    tokio::spawn(async move {
+        let mut entered_tx = Some(seg1_entered_tx);
+        loop {
+            let Ok((mut sock, _)) = seg1_listener.accept().await else {
+                break;
+            };
+            let call = seg1_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let tx_first = if call == 0 { entered_tx.take() } else { None };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = tx_first {
+                    let _ = tx.send(());
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nSEG1")
+                        .await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let server = MockServer::start().await;
+    let seg2_served = Arc::new(AtomicUsize::new(0));
+    let seg3_served = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/pause-prefetch.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "#EXTM3U\nseg0.ts\nhttp://{seg1_addr}/seg1.ts\nseg2.ts\nseg3.ts\n#EXT-X-ENDLIST\n"
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg0.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"SEG0".to_vec()))
+        .mount(&server)
+        .await;
+    {
+        let c2 = Arc::clone(&seg2_served);
+        Mock::given(method("GET"))
+            .and(path("/seg2.ts"))
+            .respond_with(move |_: &wiremock::Request| {
+                c2.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_bytes(b"SEG2".to_vec())
+            })
+            .mount(&server)
+            .await;
+    }
+    {
+        let c3 = Arc::clone(&seg3_served);
+        Mock::given(method("GET"))
+            .and(path("/seg3.ts"))
+            .respond_with(move |_: &wiremock::Request| {
+                c3.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_bytes(b"SEG3".to_vec())
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let j1 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Prefetch Pause".to_owned(),
+            url: format!("{}/pause-prefetch.m3u8", server.uri()),
+            referer: None,
+            filename: Some("prefetch_pause.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue pause");
+
+    tokio::time::timeout(Duration::from_secs(3), seg1_entered_rx)
+        .await
+        .expect("seg1 started")
+        .expect("seg1 sender alive");
+    for _ in 0..100 {
+        let snap = manager.snapshot().expect("snapshot");
+        let committed_seg0 = snap
+            .jobs
+            .iter()
+            .any(|j| j.id == j1.id && j.segments_done >= 1);
+        if committed_seg0
+            && seg2_served.load(Ordering::SeqCst) >= 1
+            && seg3_served.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(seg2_served.load(Ordering::SeqCst) >= 1);
+    assert!(seg3_served.load(Ordering::SeqCst) >= 1);
+
+    manager.pause(&j1.id).expect("pause");
+    let paused = wait_for_status(&manager, &j1.id, &[DownloadStatus::Paused]).await;
+    assert_eq!(paused.segments_done, 1);
+    assert_eq!(paused.bytes_downloaded, 4);
+    assert_eq!(
+        std::fs::read(dl_dir.join("prefetch_pause.ts.part")).unwrap(),
+        b"SEG0"
+    );
+
+    manager.resume(&j1.id).expect("resume");
+    let completed = wait_for_status(
+        &manager,
+        &j1.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        completed.error_message
+    );
+    assert_eq!(completed.segments_done, 4);
+    assert_eq!(
+        std::fs::read(&completed.output_path).unwrap(),
+        b"SEG0SEG1SEG2SEG3"
+    );
+
+    // Subcase 2: Cancel while seg1 stalls and seg2 already returned must clean .part
+    // and never advance segments_done past written segments.
+    let cancel_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let cancel_addr = cancel_listener.local_addr().expect("addr");
+    let (cancel_entered_tx, cancel_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut entered_tx = Some(cancel_entered_tx);
+        while let Ok((mut sock, _)) = cancel_listener.accept().await {
+            let tx = entered_tx.take();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/cancel-prefetch.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "#EXTM3U\nseg0.ts\nhttp://{cancel_addr}/seg1.ts\nseg2.ts\n#EXT-X-ENDLIST\n"
+        )))
+        .mount(&server)
+        .await;
+
+    let j2 = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Prefetch Cancel".to_owned(),
+            url: format!("{}/cancel-prefetch.m3u8", server.uri()),
+            referer: None,
+            filename: Some("prefetch_cancel.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue cancel");
+
+    tokio::time::timeout(Duration::from_secs(3), cancel_entered_rx)
+        .await
+        .expect("cancel seg1 started")
+        .expect("cancel sender alive");
+    for _ in 0..100 {
+        let snap = manager.snapshot().expect("snapshot");
+        if snap
+            .jobs
+            .iter()
+            .any(|j| j.id == j2.id && j.segments_done >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    manager.cancel(&j2.id).expect("cancel");
+    let cancel_part = dl_dir.join("prefetch_cancel.ts.part");
+    for _ in 0..80 {
+        if !cancel_part.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!cancel_part.exists());
+    let cancelled = wait_for_status(&manager, &j2.id, &[DownloadStatus::Cancelled]).await;
+    assert_eq!(cancelled.segments_done, 1);
 }

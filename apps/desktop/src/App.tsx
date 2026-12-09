@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Download, RotateCcw, Search, X } from "lucide-react";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
@@ -44,6 +44,8 @@ type AppRoute =
 export function App() {
   const [route, setRoute] = useState<AppRoute>({ page: "home" });
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
+  const bootstrapRef = useRef<BootstrapStatus | null>(null);
+  bootstrapRef.current = bootstrap;
   const [homeData, setHomeData] = useState<HomeTrendingResponse | null>(null);
   const [continueWatching, setContinueWatching] = useState<WatchProgress[]>([]);
   const [homeLoading, setHomeLoading] = useState(true);
@@ -184,6 +186,7 @@ export function App() {
   async function handleSaveToken(token: string) {
     setDemoPreview(false);
     const updated = await api.setTmdbToken(token);
+    bootstrapRef.current = updated;
     setBootstrap(updated);
     setShowTokenModal(false);
     void runCheckNewEpisodes(true);
@@ -601,9 +604,18 @@ export function App() {
             <SettingsPage
               bootstrap={bootstrap}
               onBootstrapUpdated={(next) => {
+                const prev = bootstrapRef.current;
+                bootstrapRef.current = next;
                 setBootstrap(next);
-                if (bootstrap && next.tmdb_language !== bootstrap.tmdb_language) {
+                if (!next.has_tmdb_token) {
+                  setNewEpisodes([]);
+                  setDismissedNewEpisodeIds([]);
+                }
+                if (prev && next.tmdb_language !== prev.tmdb_language) {
                   void loadHome().catch(() => {});
+                  if (next.has_tmdb_token) {
+                    void runCheckNewEpisodes(false);
+                  }
                 }
               }}
               onDohUpdated={handleDohUpdated}
@@ -613,6 +625,9 @@ export function App() {
               onBackupRestored={() => {
                 refreshContinueWatching();
                 refreshDownloadCount();
+                if (bootstrapRef.current?.has_tmdb_token) {
+                  void runCheckNewEpisodes(false);
+                }
               }}
               updater={updater}
             />

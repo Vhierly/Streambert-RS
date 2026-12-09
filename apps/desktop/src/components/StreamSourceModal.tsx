@@ -90,6 +90,7 @@ export function StreamSourceModal({
       reqIdRef.current += 1;
       setLoadingStreams(false);
       setResolvingMagnetId(null);
+      setBusyLocal(false);
       return;
     }
     let active = true;
@@ -271,7 +272,12 @@ export function StreamSourceModal({
         void api.stopMagnetStream(info.token).catch(() => {});
         return;
       }
-      await api.launchExternalPlayer(player.kind, info.stream_url, 0, title, null);
+      try {
+        await api.launchExternalPlayer(player.kind, info.stream_url, 0, title, null);
+      } catch (err) {
+        void api.stopMagnetStream(info.token).catch(() => {});
+        throw err;
+      }
       notifyExternalPlaybackDiscord(player.name);
     } catch (err) {
       if (openRef.current && reqId === reqIdRef.current) {
@@ -398,10 +404,14 @@ export function StreamSourceModal({
       setSourceError("Select a file or paste a local media file path.");
       return;
     }
+    const reqId = ++reqIdRef.current;
     setBusyLocal(true);
     setSourceError(null);
     try {
       const registered = await api.registerLocalMedia(trimmed);
+      if (!openRef.current || reqId !== reqIdRef.current) {
+        return;
+      }
       onOpenChange(false);
       onPlayStream({
         title,
@@ -427,9 +437,13 @@ export function StreamSourceModal({
         embeddedSubs: registered.embedded_subs ?? [],
       });
     } catch (err) {
-      setSourceError(err instanceof Error ? err.message : String(err));
+      if (openRef.current && reqId === reqIdRef.current) {
+        setSourceError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setBusyLocal(false);
+      if (openRef.current && reqId === reqIdRef.current) {
+        setBusyLocal(false);
+      }
     }
   }
 

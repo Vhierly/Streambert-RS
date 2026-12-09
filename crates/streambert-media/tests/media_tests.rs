@@ -2101,6 +2101,399 @@ async fn test_local_media_server_http_keep_alive_and_close_semantics() {
     server.shutdown().await;
 }
 
+#[test]
+fn test_remux_args_audio_stream_copy_vs_aac_reencode_and_adtstoasc() {
+    use streambert_media::ffmpeg::{
+        build_remux_args, build_remux_args_with_options, can_copy_audio_track,
+        container_needs_aac_adtstoasc, AudioTrackInfo, RemuxOptions,
+    };
+
+    let stereo_aac = AudioTrackInfo {
+        audio_idx: 0,
+        lang: "eng".to_owned(),
+        codec: "aac".to_owned(),
+        channels: "Stereo".to_owned(),
+        label: "ENG (AAC)".to_owned(),
+        needs_remux: false,
+    };
+    let surround_aac = AudioTrackInfo {
+        channels: "5.1".to_owned(),
+        needs_remux: true,
+        ..stereo_aac.clone()
+    };
+    let stereo_opus = AudioTrackInfo {
+        codec: "opus".to_owned(),
+        needs_remux: false,
+        ..stereo_aac.clone()
+    };
+    let eac3 = AudioTrackInfo {
+        codec: "eac3".to_owned(),
+        needs_remux: true,
+        ..stereo_aac.clone()
+    };
+
+    assert!(can_copy_audio_track(&stereo_aac));
+    assert!(!can_copy_audio_track(&surround_aac));
+    assert!(!can_copy_audio_track(&stereo_opus));
+    assert!(!can_copy_audio_track(&eac3));
+
+    assert!(container_needs_aac_adtstoasc("episode.ts"));
+    assert!(container_needs_aac_adtstoasc("movie.M2TS"));
+    assert!(container_needs_aac_adtstoasc("audio.aac"));
+    assert!(!container_needs_aac_adtstoasc("movie.mkv"));
+    assert!(!container_needs_aac_adtstoasc("movie.mp4"));
+
+    // MKV with browser-safe stereo AAC: copy audio without aac_adtstoasc.
+    let mkv_copy = build_remux_args_with_options(
+        "/tmp/sample.mkv",
+        0.0,
+        0,
+        false,
+        false,
+        false,
+        RemuxOptions {
+            copy_audio: true,
+            needs_aac_adtstoasc: false,
+            hw_encoder: None,
+        },
+    )
+    .unwrap();
+    assert!(mkv_copy.windows(2).any(|w| w == ["-c:a", "copy"]));
+    assert!(!mkv_copy.iter().any(|a| a == "aac_adtstoasc"));
+    assert!(!mkv_copy.iter().any(|a| a == "192k"));
+
+    // TS container with copied AAC: emit -bsf:a aac_adtstoasc.
+    let ts_copy = build_remux_args_with_options(
+        "/tmp/stream.ts",
+        0.0,
+        0,
+        false,
+        false,
+        false,
+        RemuxOptions {
+            copy_audio: true,
+            needs_aac_adtstoasc: false,
+            hw_encoder: None,
+        },
+    )
+    .unwrap();
+    assert!(ts_copy.windows(2).any(|w| w == ["-c:a", "copy"]));
+    assert!(ts_copy.windows(2).any(|w| w == ["-bsf:a", "aac_adtstoasc"]));
+
+    // Loopback HTTP torrent URL with explicit ADTS/TS flag also emits -bsf:a aac_adtstoasc.
+    let p2p_ts_copy = build_remux_args_with_options(
+        "http://127.0.0.1:45555/torrent/tok1",
+        0.0,
+        0,
+        false,
+        false,
+        false,
+        RemuxOptions {
+            copy_audio: true,
+            needs_aac_adtstoasc: true,
+            hw_encoder: None,
+        },
+    )
+    .unwrap();
+    assert!(p2p_ts_copy.windows(2).any(|w| w == ["-c:a", "copy"]));
+    assert!(p2p_ts_copy
+        .windows(2)
+        .any(|w| w == ["-bsf:a", "aac_adtstoasc"]));
+
+    // Non-copyable audio falls back to Stereo AAC 192k and never sets aac_adtstoasc even on .ts.
+    let ts_reencode = build_remux_args("/tmp/stream.ts", 0.0, 0, false, false, false).unwrap();
+    assert!(ts_reencode.windows(2).any(|w| w == ["-c:a", "aac"]));
+    assert!(ts_reencode.windows(2).any(|w| w == ["-ac", "2"]));
+    assert!(ts_reencode.windows(2).any(|w| w == ["-b:a", "192k"]));
+    assert!(!ts_reencode.iter().any(|a| a == "aac_adtstoasc"));
+}
+
+#[test]
+fn test_hw_h264_encoder_probe_parsing_and_arg_generation() {
+    use streambert_media::ffmpeg::{
+        build_remux_args_with_options, parse_hw_h264_encoder_output,
+        parse_hw_h264_encoder_output_for, HwH264Encoder, RemuxOptions,
+    };
+
+    let full_encoders = r#"
+Encoders:
+ V..... = Video
+ A..... = Audio
+ ------
+ V....D libx264              libx264 H.264 / AVC (codec h264)
+ V..... h264_amf             AMD AMF H.264 encoder (codec h264)
+ V..... h264_qsv             Intel QSV H.264 encoder (codec h264)
+ V..... h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V..... h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+ V..... h264_videotoolbox    VideoToolbox H.264 Encoder (codec h264)
+"#;
+
+    // Platform priority order checks across all supported OS candidate lists.
+    assert_eq!(
+        parse_hw_h264_encoder_output_for(
+            full_encoders,
+            &[HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf],
+        ),
+        Some(HwH264Encoder::Nvenc)
+    );
+    assert_eq!(
+        parse_hw_h264_encoder_output_for(
+            " V..... h264_amf             AMD AMF\n",
+            &[HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf],
+        ),
+        Some(HwH264Encoder::Amf)
+    );
+    assert_eq!(
+        parse_hw_h264_encoder_output_for(full_encoders, &[HwH264Encoder::VideoToolbox]),
+        Some(HwH264Encoder::VideoToolbox)
+    );
+    assert_eq!(
+        parse_hw_h264_encoder_output_for(
+            " V..... h264_vaapi           VAAPI\n V..... h264_qsv             QSV\n",
+            &[
+                HwH264Encoder::Nvenc,
+                HwH264Encoder::Vaapi,
+                HwH264Encoder::Qsv
+            ],
+        ),
+        Some(HwH264Encoder::Vaapi)
+    );
+
+    // Non-video lines or descriptions mentioning encoder names must be ignored.
+    let software_only = r#"
+ V....D libx264              libx264 H.264 (not h264_nvenc)
+ A..... aac                  AAC (Advanced Audio Coding)
+"#;
+    assert_eq!(parse_hw_h264_encoder_output(software_only), None);
+
+    // Fallback libx264 args when no hardware encoder is available.
+    let sw_args = build_remux_args_with_options(
+        "/tmp/sample.mkv",
+        0.0,
+        0,
+        true,
+        false,
+        false,
+        RemuxOptions {
+            hw_encoder: None,
+            ..RemuxOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sw_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+    assert!(sw_args.windows(2).any(|w| w == ["-preset", "ultrafast"]));
+    assert!(sw_args.windows(2).any(|w| w == ["-crf", "23"]));
+    assert!(sw_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+
+    // Hardware encoder arg generation for each backend.
+    for (enc, expected_codec) in [
+        (HwH264Encoder::Nvenc, "h264_nvenc"),
+        (HwH264Encoder::Qsv, "h264_qsv"),
+        (HwH264Encoder::Amf, "h264_amf"),
+        (HwH264Encoder::VideoToolbox, "h264_videotoolbox"),
+        (HwH264Encoder::Vaapi, "h264_vaapi"),
+    ] {
+        let hw_args = build_remux_args_with_options(
+            "/tmp/sample.mkv",
+            0.0,
+            0,
+            true,
+            false,
+            false,
+            RemuxOptions {
+                hw_encoder: Some(enc),
+                ..RemuxOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            hw_args.windows(2).any(|w| w == ["-c:v", expected_codec]),
+            "missing {expected_codec} in {hw_args:?}"
+        );
+        assert!(!hw_args.iter().any(|a| a == "libx264"));
+        if enc == HwH264Encoder::Vaapi {
+            let dev_pos = hw_args
+                .iter()
+                .position(|a| a == "-vaapi_device")
+                .expect("vaapi must include -vaapi_device");
+            let input_pos = hw_args
+                .iter()
+                .position(|a| a == "-i")
+                .expect("args must include -i");
+            assert!(dev_pos < input_pos, "-vaapi_device must precede -i");
+            assert!(hw_args
+                .windows(2)
+                .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        }
+    }
+
+    // When vtranscode is false, video stays copy even if hw_encoder is set.
+    let copy_args = build_remux_args_with_options(
+        "/tmp/sample.mkv",
+        0.0,
+        0,
+        false,
+        false,
+        false,
+        RemuxOptions {
+            hw_encoder: Some(HwH264Encoder::Vaapi),
+            ..RemuxOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(copy_args.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(!copy_args.iter().any(|a| a == "-vaapi_device"));
+}
+
+#[tokio::test]
+async fn test_probe_hw_h264_encoder_caches_by_path_and_serve_remux_applies_copy_and_hwaccel() {
+    use streambert_media::ffmpeg::{
+        os_hw_h264_encoder_candidates, probe_hw_h264_encoder, AudioTrackInfo,
+    };
+
+    let dir = tempdir().unwrap();
+    let marker = dir.path().join("probe_count.txt");
+    let ts_path = dir.path().join("sample.ts");
+    let mut ts_bytes = vec![0u8; 188 * 2];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    std::fs::write(&ts_path, ts_bytes).unwrap();
+
+    let expected_hw = os_hw_h264_encoder_candidates()[0];
+    let hw_name = expected_hw.as_str();
+
+    let (hw_ffmpeg, sw_ffmpeg) = if cfg!(target_os = "windows") {
+        let hw = dir.path().join("ffmpeg_hw.cmd");
+        std::fs::write(
+            &hw,
+            format!(
+                "@echo off\r\nif \"%2\"==\"-encoders\" (\r\n  echo x>>\"{}\"\r\n  echo  V..... {hw_name}           HW encoder\r\n  exit /b 0\r\n)\r\necho %*\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let sw = dir.path().join("ffmpeg_sw.cmd");
+        std::fs::write(
+            &sw,
+            "@echo off\r\nif \"%2\"==\"-encoders\" (\r\n  echo  V..... libx264           SW encoder\r\n  exit /b 0\r\n)\r\necho %*\r\n",
+        )
+        .unwrap();
+        (hw, sw)
+    } else {
+        let hw = dir.path().join("ffmpeg_hw.sh");
+        std::fs::write(
+            &hw,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"-encoders\" ]; then\n  printf 'x' >> \"{}\"\n  printf ' V..... {hw_name}           HW encoder\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        let sw = dir.path().join("ffmpeg_sw.sh");
+        std::fs::write(
+            &sw,
+            "#!/bin/sh\nif [ \"$2\" = \"-encoders\" ]; then\n  printf ' V..... libx264           SW encoder\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\"\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&hw, &sw] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        (hw, sw)
+    };
+
+    // Probe caches result per ffmpeg path (script runs once despite two probes + remux request).
+    assert_eq!(probe_hw_h264_encoder(&hw_ffmpeg).await, Some(expected_hw));
+    assert_eq!(probe_hw_h264_encoder(&hw_ffmpeg).await, Some(expected_hw));
+    assert_eq!(probe_hw_h264_encoder(&sw_ffmpeg).await, None);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim().len(), 1);
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&ts_path).unwrap();
+    server.set_token_audio_tracks(
+        &media.token,
+        &[
+            AudioTrackInfo {
+                audio_idx: 0,
+                lang: "eng".to_owned(),
+                codec: "aac".to_owned(),
+                channels: "Stereo".to_owned(),
+                label: "ENG (AAC)".to_owned(),
+                needs_remux: false,
+            },
+            AudioTrackInfo {
+                audio_idx: 1,
+                lang: "eng".to_owned(),
+                codec: "eac3".to_owned(),
+                channels: "5.1".to_owned(),
+                label: "ENG (EAC3 5.1)".to_owned(),
+                needs_remux: true,
+            },
+        ],
+    );
+    server.set_ffmpeg_bin(hw_ffmpeg.clone());
+
+    let client = reqwest::Client::new();
+
+    // Audio 0 (browser-safe AAC in .ts) -> -c:a copy + -bsf:a aac_adtstoasc, plus HW encoder when vtranscode=1.
+    let copy_resp = client
+        .get(format!(
+            "{}/remux/{}?audio=0&vtranscode=1",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(copy_resp.contains("-c:a copy"), "got: {copy_resp}");
+    assert!(
+        copy_resp.contains("-bsf:a aac_adtstoasc"),
+        "got: {copy_resp}"
+    );
+    assert!(
+        copy_resp.contains(&format!("-c:v {hw_name}")),
+        "got: {copy_resp}"
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().trim().len(), 1);
+
+    // Audio 1 (EAC3 5.1) -> -c:a aac -ac 2 -b:a 192k, no aac_adtstoasc; SW fallback binary -> libx264.
+    server.set_ffmpeg_bin(sw_ffmpeg);
+    let fallback_resp = client
+        .get(format!(
+            "{}/remux/{}?audio=1&vtranscode=1",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        fallback_resp.contains("-c:a aac -ac 2 -b:a 192k"),
+        "got: {fallback_resp}"
+    );
+    assert!(
+        !fallback_resp.contains("aac_adtstoasc"),
+        "got: {fallback_resp}"
+    );
+    assert!(
+        fallback_resp.contains("-c:v libx264"),
+        "got: {fallback_resp}"
+    );
+
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn test_local_media_server_unregister_and_bounded_eviction_caps() {
     let dir = tempdir().unwrap();
@@ -2228,5 +2621,172 @@ async fn test_local_media_server_unregister_and_bounded_eviction_caps() {
         200
     );
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_oversized_500_error_bodies_are_capped_across_media_clients() {
+    use streambert_media::MediaError;
+
+    let server = MockServer::start().await;
+    let oversized_body = "E".repeat(20 * 1024);
+
+    Mock::given(method("GET"))
+        .and(path("/addon/manifest.json"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sub.srt"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ffmpeg-err"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(oversized_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/small-err.srt"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .mount(&server)
+        .await;
+
+    let http = reqwest::Client::new();
+    let stremio = StremioClient::with_url_policy(http.clone(), UrlPolicy::AllowLoopbackForTests);
+    let stremio_err = stremio
+        .fetch_manifest(&format!("{}/addon", server.uri()))
+        .await
+        .expect_err("500 manifest should fail");
+    match stremio_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(
+                body.len() <= 16 * 1024,
+                "expected bounded error body, got {} bytes",
+                body.len()
+            );
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let subs =
+        SubtitleSearchClient::with_url_policy(http.clone(), UrlPolicy::AllowLoopbackForTests);
+    let sub_err = subs
+        .fetch_vtt(&format!("{}/sub.srt", server.uri()))
+        .await
+        .expect_err("500 subtitle should fail");
+    match sub_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(body.len() <= 16 * 1024);
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let small_err = subs
+        .fetch_vtt(&format!("{}/small-err.srt", server.uri()))
+        .await
+        .expect_err("500 small subtitle should fail");
+    match small_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert_eq!(body, "upstream error");
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let dir = tempdir().unwrap();
+    let ffmpeg_err = ensure_ffmpeg_from_url(
+        &http,
+        dir.path(),
+        &format!("{}/ffmpeg-err", server.uri()),
+        &"0".repeat(64),
+    )
+    .await
+    .expect_err("500 ffmpeg download should fail");
+    match ffmpeg_err {
+        MediaError::HttpStatus { status, body } => {
+            assert_eq!(status, 500);
+            assert!(body.len() <= 16 * 1024);
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_ensure_ffmpeg_rejects_oversized_content_length_before_eof_and_cleans_tmp() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf).await;
+        // Advertise 300 MiB (> 256 MiB limit) and keep connection open without sending body.
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 314572800\r\n\r\n")
+            .await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("http://{addr}/ffmpeg.exe");
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        ensure_ffmpeg_from_url(&http, dir.path(), &url, &"b".repeat(64)),
+    )
+    .await
+    .expect("oversized Content-Length download must reject immediately before EOF");
+
+    let err = res.expect_err("oversized Content-Length must fail");
+    assert!(
+        err.to_string().contains("exceeds limit"),
+        "unexpected error: {err}"
+    );
+
+    let bin_dir = dir.path().join("bin");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty());
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn test_acquire_ffmpeg_permit_enforces_concurrency_cap() {
+    let server = LocalMediaServer::start().await.unwrap();
+    let total = server.available_ffmpeg_permits();
+    assert_eq!(total, 6);
+
+    let mut permits = Vec::new();
+    for _ in 0..total {
+        permits.push(server.acquire_ffmpeg_permit().await.unwrap());
+    }
+    assert_eq!(server.available_ffmpeg_permits(), 0);
+
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(120), server.acquire_ffmpeg_permit()).await;
+    assert!(
+        blocked.is_err(),
+        "acquiring a 7th permit must block while 6 permits are held"
+    );
+
+    drop(permits.pop());
+    assert_eq!(server.available_ffmpeg_permits(), 1);
+    let reacquired = server.acquire_ffmpeg_permit().await;
+    assert!(
+        reacquired.is_ok(),
+        "releasing a permit must allow acquiring the freed slot"
+    );
+
+    drop(reacquired);
+    drop(permits);
+    assert_eq!(server.available_ffmpeg_permits(), total);
     server.shutdown().await;
 }

@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
 
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
-    filename_suggests_hevc, spawn_remux_process_with_hint,
-    spawn_subtitle_extract_process_with_hint, AudioTrackInfo, EmbeddedSubtitleInfo,
+    can_copy_audio_track, container_needs_aac_adtstoasc, filename_suggests_hevc,
+    probe_hw_h264_encoder, spawn_remux_process_with_options,
+    spawn_subtitle_extract_process_with_hint, AudioTrackInfo, EmbeddedSubtitleInfo, RemuxOptions,
 };
 
 const ALLOWED_MEDIA_EXTENSIONS: &[&str] =
@@ -185,6 +186,7 @@ struct ServerRegistry {
     subtitles: RwLock<BoundedLruMap<String>>,
     torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
     video_codecs: RwLock<BoundedLruMap<String>>,
+    audio_tracks: RwLock<BoundedLruMap<Vec<AudioTrackInfo>>>,
     ffmpeg_bin: RwLock<Option<PathBuf>>,
     ffmpeg_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
@@ -199,6 +201,7 @@ impl Default for ServerRegistry {
             subtitles: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_SUBTITLES)),
             torrent_streams: RwLock::new(HashMap::new()),
             video_codecs: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
+            audio_tracks: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
             ffmpeg_bin: RwLock::new(None),
             ffmpeg_sem: Arc::new(Semaphore::new(MAX_FFMPEG_PROCESSES)),
             next_conn_id: AtomicU64::new(1),
@@ -428,6 +431,11 @@ impl LocalMediaServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.registry
+            .audio_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Returns the base origin URL (`http://127.0.0.1:<port>`).
@@ -438,6 +446,17 @@ impl LocalMediaServer {
     /// Returns the number of currently available FFmpeg process semaphore permits.
     pub fn available_ffmpeg_permits(&self) -> usize {
         self.registry.ffmpeg_sem.available_permits()
+    }
+
+    /// Acquires an FFmpeg process semaphore permit, timing out if all slots are busy.
+    pub async fn acquire_ffmpeg_permit(&self) -> Result<OwnedSemaphorePermit> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&self.registry.ffmpeg_sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| MediaError::Process("Too many concurrent FFmpeg processes".to_owned()))?
+        .map_err(|_| MediaError::Process("FFmpeg semaphore closed".to_owned()))
     }
 
     /// Returns the count of currently tracked active connection tasks.
@@ -484,6 +503,15 @@ impl LocalMediaServer {
             .insert(token.to_owned(), codec.to_ascii_lowercase());
     }
 
+    /// Stores probed audio track metadata for a registered stream token.
+    pub fn set_token_audio_tracks(&self, token: &str, tracks: &[AudioTrackInfo]) {
+        self.registry
+            .audio_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.to_owned(), tracks.to_vec());
+    }
+
     /// Validates an existing local media file and issues a token URL (`/media/{token}`).
     pub fn register_media_file(&self, path: &Path) -> Result<RegisteredMedia> {
         let canonical = std::fs::canonicalize(path).map_err(|_| {
@@ -521,6 +549,11 @@ impl LocalMediaServer {
         if let Some(old_token) = evicted {
             self.registry
                 .video_codecs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_token);
+            self.registry
+                .audio_tracks
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&old_token);
@@ -609,6 +642,11 @@ impl LocalMediaServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token);
+        self.registry
+            .audio_tracks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
     }
 
     /// Unregisters an in-memory WebVTT subtitle token.
@@ -629,6 +667,11 @@ impl LocalMediaServer {
             .remove(token);
         self.registry
             .video_codecs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        self.registry
+            .audio_tracks
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(token);
@@ -1311,35 +1354,51 @@ async fn serve_remux(
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .get_cloned(token);
-    let is_hevc = hevc_hint
-        || match probed_codec.as_deref() {
-            Some(codec) => codec == "hevc",
-            None => {
-                registry
-                    .torrent_streams
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(token)
-                    .is_some_and(|ts| filename_suggests_hevc(&ts.file_name))
-                    || registry
-                        .media_files
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .peek_cloned(token)
-                        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-                        .is_some_and(|name| filename_suggests_hevc(&name))
-            }
-        };
-
-    let is_torrent_mkv = registry
+    let torrent_file_name = registry
         .torrent_streams
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(token)
-        .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
+        .map(|ts| ts.file_name.clone());
+    let registered_file_name = torrent_file_name.clone().or_else(|| {
+        registry
+            .media_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek_cloned(token)
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+    });
+    let is_hevc = hevc_hint
+        || match probed_codec.as_deref() {
+            Some(codec) => codec == "hevc",
+            None => registered_file_name
+                .as_deref()
+                .is_some_and(filename_suggests_hevc),
+        };
+
+    let is_torrent_mkv = torrent_file_name
+        .as_deref()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".mkv"));
     let prefer_sequential = is_torrent_mkv && !(start_secs.is_finite() && start_secs > 0.5);
 
-    let child = match spawn_remux_process_with_hint(
+    let copy_audio = registry
+        .audio_tracks
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek_cloned(token)
+        .and_then(|tracks| tracks.into_iter().find(|tr| tr.audio_idx == audio_idx))
+        .is_some_and(|tr| can_copy_audio_track(&tr));
+    let needs_aac_adtstoasc = copy_audio
+        && registered_file_name
+            .as_deref()
+            .is_some_and(container_needs_aac_adtstoasc);
+    let hw_encoder = if vtranscode {
+        probe_hw_h264_encoder(&ffmpeg_bin).await
+    } else {
+        None
+    };
+
+    let child = match spawn_remux_process_with_options(
         &ffmpeg_bin,
         &source_url,
         start_secs,
@@ -1347,6 +1406,11 @@ async fn serve_remux(
         vtranscode,
         is_hevc,
         prefer_sequential,
+        RemuxOptions {
+            copy_audio,
+            needs_aac_adtstoasc,
+            hw_encoder,
+        },
     ) {
         Ok(c) => c,
         Err(err) => {
