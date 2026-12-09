@@ -281,6 +281,15 @@ function createInitialDemoState(): DemoRuntimeState {
 let demoState: DemoRuntimeState = createInitialDemoState();
 let demoPreviewEnabled = false;
 
+export interface DiagnosticLogExport {
+  logs_text: string;
+  saved_path: string;
+  file_name: string;
+  logs_dir: string;
+  file_count: number;
+  line_count: number;
+}
+
 export function isTauriRuntime(): boolean {
   if (typeof window === "undefined") {
     return false;
@@ -2315,5 +2324,27 @@ export const api = {
       throw new Error(`Backup file not found: ${fileName}`);
     }
     return api.restoreAppBackup(found.backup_json, replaceExisting);
+  },
+
+  async exportDiagnosticLogs(): Promise<DiagnosticLogExport> {
+    if (!isDemoMode()) {
+      return invoke<DiagnosticLogExport>("export_diagnostic_logs", {});
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const fileName = `streambert-diagnostics-${stamp}.log`;
+    const logsDir = "C:\\Users\\Demo\\AppData\\Roaming\\Streambert\\logs";
+    const logsText = [
+      "# Streambert-RS Diagnostic Logs (demo mode)",
+      "2026-12-09T12:00:00Z INFO streambert_desktop_lib: initialized app state",
+      "2026-12-09T12:00:01Z WARN streambert_desktop_lib::state: demo mode active, local log files simulated",
+    ].join("\n");
+    return {
+      logs_text: logsText,
+      saved_path: `${logsDir}\\${fileName}`,
+      file_name: fileName,
+      logs_dir: logsDir,
+      file_count: 1,
+      line_count: 2,
+    };
   },
 };

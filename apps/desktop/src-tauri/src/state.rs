@@ -304,11 +304,14 @@ impl AppState {
         let anilist_url = anilist_url.into();
         let probe_url = probe_url.into();
 
+        crate::logging::init_logging(&data_dir.join("logs"));
+
         let language = match read_tmdb_language(&storage) {
             Ok(lang) => lang,
             Err(err) => {
-                eprintln!(
-                    "[settings] invalid persisted tmdb_language on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "invalid persisted tmdb_language on startup, falling back to default"
                 );
                 DEFAULT_TMDB_LANGUAGE.to_owned()
             }
@@ -325,8 +328,9 @@ impl AppState {
                 }) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    eprintln!(
-                        "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
+                    tracing::warn!(
+                        error = %err,
+                        "invalid persisted DoH config on startup, falling back to default"
                     );
                     let fallback_doh = DohSettings::default();
                     let resolver =
@@ -340,8 +344,9 @@ impl AppState {
                 }
             },
             Err(err) => {
-                eprintln!(
-                    "[doh] failed reading persisted DoH config on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "failed reading persisted DoH config on startup, falling back to default"
                 );
                 let fallback_doh = DohSettings::default();
                 let resolver =
@@ -378,8 +383,9 @@ impl AppState {
         let discord_settings = match DiscordRpcSettings::load(&storage) {
             Ok(loaded) => loaded,
             Err(err) => {
-                eprintln!(
-                    "[discord] invalid persisted discord_rpc_settings on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "invalid persisted discord_rpc_settings on startup, falling back to default"
                 );
                 DiscordRpcSettings::default()
             }
@@ -687,7 +693,7 @@ impl AppState {
                 }
                 Err(CoreError::Unauthorized(code)) => Err(CoreError::Unauthorized(code)),
                 Err(err) => {
-                    eprintln!("[tmdb] trending feed '{name}' failed: {err}");
+                    tracing::warn!(feed = name, error = %err, "TMDB trending feed failed");
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -832,8 +838,11 @@ impl AppState {
                 {
                     Ok(opt) => opt,
                     Err(err) => {
-                        eprintln!(
-                            "[anilist] metadata enrichment failed for tmdb:{id} ({primary_title}): {err}"
+                        tracing::warn!(
+                            tmdb_id = id,
+                            title = primary_title,
+                            error = %err,
+                            "AniList metadata enrichment failed"
                         );
                         None
                     }
@@ -1869,10 +1878,18 @@ impl AppState {
                     }
                 }
                 Ok(Err(err)) => {
-                    eprintln!("[oauth] loopback completion failed for {provider:?}: {err}");
+                    tracing::warn!(
+                        provider = ?provider,
+                        error = %err,
+                        "OAuth loopback completion failed"
+                    );
                 }
                 Err(join_err) if !join_err.is_cancelled() => {
-                    eprintln!("[oauth] loopback listener panicked for {provider:?}: {join_err}");
+                    tracing::error!(
+                        provider = ?provider,
+                        error = %join_err,
+                        "OAuth loopback listener panicked"
+                    );
                 }
                 Err(_) => {}
             }
@@ -2094,6 +2111,18 @@ impl AppState {
         })
         .await
         .map_err(|err| CoreError::Storage(format!("local backup restore task failed: {err}")))?
+    }
+
+    /// Exports redacted diagnostic logs from `data_dir/logs` and writes a snapshot file.
+    pub async fn export_diagnostic_logs(&self) -> Result<crate::logging::DiagnosticLogExport> {
+        let logs_dir = self.data_dir.join("logs");
+        tokio::task::spawn_blocking(move || {
+            crate::logging::export_diagnostic_logs(&logs_dir, env!("CARGO_PKG_VERSION")).map_err(
+                |err| CoreError::Storage(format!("failed exporting diagnostic logs: {err}")),
+            )
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("diagnostic log export task failed: {err}")))?
     }
 
     fn backups_dir(&self) -> PathBuf {
