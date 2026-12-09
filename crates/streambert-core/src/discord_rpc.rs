@@ -13,13 +13,19 @@ pub const DISCORD_RPC_SETTINGS_KEY: &str = "discord_rpc_settings";
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1522558650076627076";
 const LEGACY_PLACEHOLDER_CLIENT_ID: &str = "1342529880694722641";
 pub const DEFAULT_DISCORD_APP_ICON_URL: &str =
-    "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png";
+    "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png";
 pub const OP_HANDSHAKE: u32 = 0;
 pub const OP_FRAME: u32 = 1;
 pub const OP_CLOSE: u32 = 2;
+pub const OP_PING: u32 = 3;
+pub const OP_PONG: u32 = 4;
 
 const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCORD_MIN_TEXT_CHARS: usize = 2;
+const DISCORD_MAX_TEXT_CHARS: usize = 128;
+const DISCORD_MAX_ASSET_CHARS: usize = 256;
+const MAX_IPC_READ_ATTEMPTS: usize = 8;
 
 fn default_show_timestamps() -> bool {
     true
@@ -146,6 +152,31 @@ pub fn build_handshake_payload(client_id: &str) -> serde_json::Value {
     })
 }
 
+fn sanitize_discord_text(raw: &str, required_fallback: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return required_fallback.map(str::to_owned);
+    }
+    let count = trimmed.chars().count();
+    if count < DISCORD_MIN_TEXT_CHARS {
+        return required_fallback.map(|_| format!("{trimmed} "));
+    }
+    if count > DISCORD_MAX_TEXT_CHARS {
+        let mut out: String = trimmed.chars().take(DISCORD_MAX_TEXT_CHARS - 3).collect();
+        out.push_str("...");
+        return Some(out);
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_discord_asset(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > DISCORD_MAX_ASSET_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Builds a `SET_ACTIVITY` JSON-RPC command payload (or null activity when clearing).
 pub fn build_set_activity_payload(
     pid: u32,
@@ -158,21 +189,35 @@ pub fn build_set_activity_payload(
         Some(act) => {
             let mut obj = serde_json::Map::new();
             obj.insert("type".to_owned(), json!(3));
-            obj.insert("details".to_owned(), json!(act.details));
-            if let Some(ref st) = act.state {
+            let details = sanitize_discord_text(&act.details, Some("Streambert-RS"))
+                .unwrap_or_else(|| "Streambert-RS".to_owned());
+            obj.insert("details".to_owned(), json!(details));
+            if let Some(st) = act
+                .state
+                .as_deref()
+                .and_then(|s| sanitize_discord_text(s, None))
+            {
                 obj.insert("state".to_owned(), json!(st));
             }
             let mut assets = serde_json::Map::new();
-            if let Some(ref large_image) = act.large_image {
+            if let Some(large_image) = act.large_image.as_deref().and_then(sanitize_discord_asset) {
                 assets.insert("large_image".to_owned(), json!(large_image));
             }
-            if let Some(ref large_text) = act.large_text {
+            if let Some(large_text) = act
+                .large_text
+                .as_deref()
+                .and_then(|s| sanitize_discord_text(s, None))
+            {
                 assets.insert("large_text".to_owned(), json!(large_text));
             }
-            if let Some(ref small_image) = act.small_image {
+            if let Some(small_image) = act.small_image.as_deref().and_then(sanitize_discord_asset) {
                 assets.insert("small_image".to_owned(), json!(small_image));
             }
-            if let Some(ref small_text) = act.small_text {
+            if let Some(small_text) = act
+                .small_text
+                .as_deref()
+                .and_then(|s| sanitize_discord_text(s, None))
+            {
                 assets.insert("small_text".to_owned(), json!(small_text));
             }
             if !assets.is_empty() {
@@ -779,26 +824,34 @@ fn write_and_read(
 ) -> std::result::Result<(), String> {
     let encoded = encode_ipc_frame(opcode, payload).map_err(|e| e.to_string())?;
     tx.write_all(&encoded).map_err(|e| e.to_string())?;
-    let (resp_op, resp) = tx.read_frame().map_err(|e| e.to_string())?;
-    if resp_op == OP_CLOSE {
-        let msg = resp
-            .pointer("/data/message")
-            .or_else(|| resp.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("Discord closed IPC connection");
-        return Err(format!("Discord IPC closed: {msg}"));
+    for _ in 0..MAX_IPC_READ_ATTEMPTS {
+        let (resp_op, resp) = tx.read_frame().map_err(|e| e.to_string())?;
+        if resp_op == OP_PING {
+            let pong = encode_ipc_frame(OP_PONG, &resp).map_err(|e| e.to_string())?;
+            tx.write_all(&pong).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if resp_op == OP_CLOSE {
+            let msg = resp
+                .pointer("/data/message")
+                .or_else(|| resp.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Discord closed IPC connection");
+            return Err(format!("Discord IPC closed: {msg}"));
+        }
+        let is_error =
+            resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR") || resp.get("code").is_some();
+        if is_error {
+            let msg = resp
+                .pointer("/data/message")
+                .or_else(|| resp.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Discord rejected IPC request");
+            return Err(format!("Discord IPC error: {msg}"));
+        }
+        return Ok(());
     }
-    let is_error =
-        resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR") || resp.get("code").is_some();
-    if is_error {
-        let msg = resp
-            .pointer("/data/message")
-            .or_else(|| resp.get("message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("Discord rejected IPC request");
-        return Err(format!("Discord IPC error: {msg}"));
-    }
-    Ok(())
+    Err("Discord IPC sent too many ping frames without replying".to_owned())
 }
 
 fn snapshot_state(guard: &DiscordRpcState) -> DiscordRpcStatus {

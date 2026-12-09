@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { DISCORD_APP_ICON_URL } from "@/lib/discord";
 import { api } from "@/lib/ipc";
 import { GITHUB_RELEASES_URL } from "@/lib/updater";
 import { useAppUpdater, type UseAppUpdaterResult } from "@/lib/useAppUpdater";
@@ -486,7 +487,7 @@ export function SettingsPage({
         details: "Idling",
         state: "Browsing Streambert-RS",
         large_text: "Streambert-RS",
-        large_image: "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png",
+        large_image: DISCORD_APP_ICON_URL,
         small_image: null,
         small_text: null,
         start_timestamp: Math.floor(Date.now() / 1000),

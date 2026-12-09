@@ -77,6 +77,17 @@ import {
 const ANIMATION_GENRE_ID = 16;
 const MAX_CUSTOM_URL_LEN = 512;
 
+let discordRpcQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueDiscordRpc<T>(op: () => Promise<T>): Promise<T> {
+  const next = discordRpcQueue.then(op, op);
+  discordRpcQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 const DOH_PRESET_URLS: Record<Exclude<DohProvider, "custom">, string> = {
   cloudflare: "https://1.1.1.1/dns-query",
   google: "https://8.8.8.8/dns-query",
@@ -2125,7 +2136,9 @@ export const api = {
 
   async setDiscordRpcSettings(settings: DiscordRpcSettings): Promise<DiscordRpcStatus> {
     if (!isDemoMode()) {
-      return invoke<DiscordRpcStatus>("set_discord_rpc_settings", { settings });
+      return enqueueDiscordRpc(() =>
+        invoke<DiscordRpcStatus>("set_discord_rpc_settings", { settings }),
+      );
     }
     demoState.discordStatus = {
       ...demoState.discordStatus,
@@ -2140,7 +2153,9 @@ export const api = {
 
   async updateDiscordActivity(activity: DiscordActivity): Promise<DiscordRpcStatus> {
     if (!isDemoMode()) {
-      return invoke<DiscordRpcStatus>("update_discord_activity", { activity });
+      return enqueueDiscordRpc(() =>
+        invoke<DiscordRpcStatus>("update_discord_activity", { activity }),
+      );
     }
     if (demoState.discordStatus.enabled) {
       demoState.discordStatus.current_activity = { ...activity };
@@ -2150,7 +2165,7 @@ export const api = {
 
   async clearDiscordActivity(): Promise<DiscordRpcStatus> {
     if (!isDemoMode()) {
-      return invoke<DiscordRpcStatus>("clear_discord_activity", {});
+      return enqueueDiscordRpc(() => invoke<DiscordRpcStatus>("clear_discord_activity", {}));
     }
     demoState.discordStatus.current_activity = null;
     return api.getDiscordRpcStatus();

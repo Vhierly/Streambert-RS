@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use streambert_core::discord_rpc::{
     build_set_activity_payload, decode_ipc_frame, encode_ipc_frame, DiscordActivity,
-    DiscordIpcTransport, DiscordRpcManager, DiscordRpcSettings, OP_FRAME, OP_HANDSHAKE,
+    DiscordIpcTransport, DiscordRpcManager, DiscordRpcSettings, DEFAULT_DISCORD_APP_ICON_URL,
+    OP_FRAME, OP_HANDSHAKE, OP_PING, OP_PONG,
 };
 use streambert_core::storage::Storage;
 
@@ -54,14 +55,16 @@ fn test_activity_payload_timestamps_and_clear() {
         state: Some("S1 E1 - The Journey's End".to_owned()),
         large_text: Some("Streambert-RS".to_owned()),
         large_image: Some("https://image.tmdb.org/t/p/w500/frieren.jpg".to_owned()),
-        small_image: Some(
-            "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png"
-                .to_owned(),
-        ),
+        small_image: Some(DEFAULT_DISCORD_APP_ICON_URL.to_owned()),
         small_text: Some("Streambert-RS".to_owned()),
         start_timestamp: Some(1_700_000_000),
         end_timestamp: None,
     };
+
+    assert_eq!(
+        DEFAULT_DISCORD_APP_ICON_URL,
+        "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png"
+    );
 
     let with_ts = build_set_activity_payload(42, Some(&activity), true, "nonce-1");
     assert_eq!(with_ts["cmd"], "SET_ACTIVITY");
@@ -543,4 +546,105 @@ fn test_discord_rpc_reconnects_once_on_broken_pipe() {
         Some("Ep 2")
     );
     assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_activity_payload_sanitizes_discord_length_limits() {
+    let long_details = "A".repeat(160);
+    let long_state = "B".repeat(150);
+    let long_asset = format!("https://example.com/{}", "c".repeat(260));
+    let sanitized = build_set_activity_payload(
+        7,
+        Some(&DiscordActivity {
+            details: long_details,
+            state: Some(long_state),
+            large_text: Some("Z".to_owned()),
+            large_image: Some(long_asset),
+            small_image: Some(DEFAULT_DISCORD_APP_ICON_URL.to_owned()),
+            small_text: Some("   ".to_owned()),
+            start_timestamp: None,
+            end_timestamp: None,
+        }),
+        true,
+        "nonce-sanitize-1",
+    );
+
+    let act = &sanitized["args"]["activity"];
+    let details_str = act["details"].as_str().unwrap();
+    assert_eq!(details_str.chars().count(), 128);
+    assert!(details_str.ends_with("..."));
+
+    let state_str = act["state"].as_str().unwrap();
+    assert_eq!(state_str.chars().count(), 128);
+    assert!(state_str.ends_with("..."));
+
+    assert!(act["assets"].get("large_image").is_none());
+    assert!(act["assets"].get("large_text").is_none());
+    assert!(act["assets"].get("small_text").is_none());
+    assert_eq!(act["assets"]["small_image"], DEFAULT_DISCORD_APP_ICON_URL);
+
+    let short_required = build_set_activity_payload(
+        7,
+        Some(&DiscordActivity {
+            details: "X".to_owned(),
+            state: Some("Y".to_owned()),
+            large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        }),
+        true,
+        "nonce-sanitize-2",
+    );
+    assert_eq!(short_required["args"]["activity"]["details"], "X ");
+    assert!(short_required["args"]["activity"].get("state").is_none());
+}
+
+#[test]
+fn test_discord_rpc_handles_op_ping_before_set_activity_reply() {
+    let ping_state = Arc::new(Mutex::new(MockState {
+        sent_frames: Vec::new(),
+        responses: VecDeque::from([
+            (1, json!({ "evt": "READY" })),
+            (OP_PING, json!({ "nonce": "ping-1" })),
+            (OP_FRAME, json!({ "cmd": "SET_ACTIVITY" })),
+        ]),
+    }));
+    let mgr = DiscordRpcManager::new(DiscordRpcSettings {
+        enabled: true,
+        client_id: "999888777".to_owned(),
+        show_timestamps: true,
+    });
+    let res = mgr.update_activity_with_connector(
+        DiscordActivity {
+            details: "Spirited Away".to_owned(),
+            state: Some("Watching Movie".to_owned()),
+            large_text: Some("Spirited Away".to_owned()),
+            large_image: Some(DEFAULT_DISCORD_APP_ICON_URL.to_owned()),
+            small_image: None,
+            small_text: None,
+            start_timestamp: Some(1_700_000_000),
+            end_timestamp: None,
+        },
+        || {
+            Ok(Box::new(MockTransport {
+                state: Arc::clone(&ping_state),
+            }))
+        },
+    );
+
+    assert!(res.connected);
+    assert!(res.last_error.is_none());
+    assert_eq!(
+        res.current_activity.as_ref().map(|a| a.details.as_str()),
+        Some("Spirited Away")
+    );
+    let frames = &ping_state.lock().unwrap().sent_frames;
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].0, OP_HANDSHAKE);
+    assert_eq!(frames[1].0, OP_FRAME);
+    assert_eq!(frames[2].0, OP_PONG);
+    assert_eq!(frames[2].1, json!({ "nonce": "ping-1" }));
 }
