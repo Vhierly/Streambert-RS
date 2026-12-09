@@ -540,7 +540,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
     Ok(DownloadStatus::Completed)
 }
 
-async fn align_output_for_job(
+pub(crate) async fn align_output_for_job(
     aligner: Option<&OutputPathAligner>,
     target: PathBuf,
     actual_rel: PathBuf,

@@ -1052,6 +1052,11 @@ async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
         "err={:?}",
         done.error_message
     );
+    assert!(
+        done.output_path.ends_with(".mp4"),
+        "expected fMP4 HLS download to save as .mp4, got {}",
+        done.output_path
+    );
     assert_eq!(
         std::fs::read(&done.output_path).unwrap(),
         b"INITAAA1INITBBB2"
