@@ -5092,6 +5092,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-core",
  "wiremock",
 ]
 

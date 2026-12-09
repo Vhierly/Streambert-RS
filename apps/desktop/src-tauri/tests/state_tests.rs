@@ -1956,3 +1956,28 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .iter()
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
+
+#[tokio::test]
+async fn test_diagnostic_logs_export_redacts_secrets_and_writes_snapshot() {
+    let app_dir = tempfile::tempdir().unwrap();
+    let logs_dir = app_dir.path().join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("streambert.log"),
+        "2026-12-09T12:00:00Z WARN streambert_desktop_lib::state: failed auth Bearer super_secret_jwt api_key=tmdb_secret_key\n",
+    )
+    .unwrap();
+
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+    let exported = state.export_diagnostic_logs().await.unwrap();
+
+    assert!(exported.file_count >= 1);
+    assert!(exported.line_count >= 1);
+    assert!(exported.file_name.starts_with("streambert-diagnostics-"));
+    assert!(std::path::Path::new(&exported.saved_path).is_file());
+    assert!(!exported.logs_text.contains("super_secret_jwt"));
+    assert!(!exported.logs_text.contains("tmdb_secret_key"));
+    assert!(exported.logs_text.contains("[REDACTED]"));
+
+    state.shutdown().await;
+}

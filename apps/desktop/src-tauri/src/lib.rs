@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 pub mod commands;
+pub mod logging;
 pub mod state;
 
 /// Builds and runs the Streambert-RS Tauri v2 desktop application.
@@ -26,6 +27,7 @@ pub fn run() {
             } else {
                 base_app_data_dir
             };
+            logging::init_logging(&app_data_dir.join("logs"));
             let state = state::AppState::for_app_data_dir(&app_data_dir)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
             app.manage(state);
@@ -110,12 +112,13 @@ pub fn run() {
             commands::restore_app_backup,
             commands::list_local_backups,
             commands::restore_local_backup,
+            commands::export_diagnostic_logs,
         ])
         .build(tauri::generate_context!())
     {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("error while building tauri application: {err}");
+            tracing::error!(error = %err, "error while building tauri application");
             return;
         }
     };

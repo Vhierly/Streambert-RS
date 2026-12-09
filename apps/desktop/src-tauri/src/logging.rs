@@ -1,0 +1,687 @@
+use std::fmt::{self, Write as FmtWrite};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use tracing_core::field::{Field, Visit};
+use tracing_core::{span, Event, Level, Metadata, Subscriber};
+
+pub const LOG_FILE_NAME: &str = "streambert.log";
+const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_MAX_ROTATED_FILES: usize = 3;
+const MAX_EXPORT_BYTES: usize = 2 * 1024 * 1024;
+
+static INIT: OnceLock<()> = OnceLock::new();
+
+/// Exported diagnostic log bundle returned to the UI and saved under `logs/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticLogExport {
+    pub logs_text: String,
+    pub saved_path: String,
+    pub file_name: String,
+    pub logs_dir: String,
+    pub file_count: usize,
+    pub line_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevelFilter {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+impl LogLevelFilter {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "error" => Some(Self::Error),
+            "warn" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "trace" => Some(Self::Trace),
+            _ => None,
+        }
+    }
+
+    fn allows(self, level: &Level) -> bool {
+        let level_rank = match *level {
+            Level::ERROR => 1,
+            Level::WARN => 2,
+            Level::INFO => 3,
+            Level::DEBUG => 4,
+            Level::TRACE => 5,
+        };
+        level_rank <= self as u8
+    }
+}
+
+/// Target-aware `RUST_LOG` filter defaulting to `info` for `streambert*` and `warn` elsewhere.
+#[derive(Debug, Clone)]
+pub struct LogFilter {
+    default_level: LogLevelFilter,
+    has_bare_default: bool,
+    rules: Vec<(String, LogLevelFilter)>,
+}
+
+impl LogFilter {
+    pub fn parse(spec: Option<&str>) -> Self {
+        let mut default_level = LogLevelFilter::Warn;
+        let mut has_bare_default = false;
+        let mut rules = Vec::new();
+
+        if let Some(raw_spec) = spec {
+            for part in raw_spec.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((target_raw, level_raw)) = trimmed.split_once('=') {
+                    let target = target_raw.trim().trim_end_matches('*').trim();
+                    if !target.is_empty() {
+                        if let Some(level) = LogLevelFilter::parse(level_raw) {
+                            rules.push((target.to_owned(), level));
+                        }
+                    }
+                } else if let Some(level) = LogLevelFilter::parse(trimmed) {
+                    default_level = level;
+                    has_bare_default = true;
+                }
+            }
+        }
+
+        Self {
+            default_level,
+            has_bare_default,
+            rules,
+        }
+    }
+
+    pub fn enabled_for(&self, target: &str, level: &Level) -> bool {
+        self.effective_level(target).allows(level)
+    }
+
+    fn effective_level(&self, target: &str) -> LogLevelFilter {
+        let mut best: Option<(usize, LogLevelFilter)> = None;
+        for (rule_target, rule_level) in &self.rules {
+            if target_matches_prefix(target, rule_target) {
+                let len = rule_target.len();
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, *rule_level));
+                }
+            }
+        }
+        if let Some((_, level)) = best {
+            return level;
+        }
+        if !self.has_bare_default && target_matches_prefix(target, "streambert") {
+            return LogLevelFilter::Info;
+        }
+        self.default_level
+    }
+}
+
+fn target_matches_prefix(target: &str, prefix: &str) -> bool {
+    if target == prefix {
+        return true;
+    }
+    let Some(rest) = target.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.starts_with("::") || rest.starts_with('_') || rest.starts_with('-')
+}
+
+/// Collapses control characters and redacts tokens, API keys, OAuth codes, and secrets.
+pub fn redact_secrets(input: &str) -> String {
+    let collapsed: String = input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+
+    let mut out = redact_bearer_tokens(&collapsed);
+    out = redact_prefixed_tokens(&out);
+    for key in [
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "code_verifier",
+        "tmdb_read_token",
+        "trakt-api-key",
+        "trakt_api_key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+        "code",
+    ] {
+        out = redact_key_value_pattern(&out, key);
+    }
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, "bearer ") {
+        result.push_str(&rest[..pos + "bearer ".len()]);
+        let after = &rest[pos + "bearer ".len()..];
+        let token_len = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&'))
+            .unwrap_or(after.len());
+        if token_len > 0 {
+            result.push_str("[REDACTED]");
+            rest = &after[token_len..];
+        } else {
+            rest = after;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_prefixed_tokens(input: &str) -> String {
+    let mut out = input.to_owned();
+    for prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        out = redact_single_prefix(&out, prefix);
+    }
+    out
+}
+
+fn redact_single_prefix(input: &str, prefix: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        let boundary_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !boundary_ok {
+            result.push_str(&rest[..pos + prefix.len()]);
+            rest = &rest[pos + prefix.len()..];
+            continue;
+        }
+        let after_prefix = &rest[pos + prefix.len()..];
+        let token_len = after_prefix
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_prefix.len());
+        if token_len > 0 {
+            result.push_str(&rest[..pos]);
+            result.push_str("[REDACTED]");
+            rest = &after_prefix[token_len..];
+        } else {
+            result.push_str(&rest[..pos + prefix.len()]);
+            rest = after_prefix;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn redact_key_value_pattern(input: &str, key: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, key) {
+        let boundary_ok = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !boundary_ok {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = &rest[pos + key.len()..];
+            continue;
+        }
+
+        let after_key = &rest[pos + key.len()..];
+        let mut cursor = after_key;
+        let key_quoted = if let Some(stripped) = cursor.strip_prefix('"') {
+            cursor = stripped;
+            true
+        } else if let Some(stripped) = cursor.strip_prefix('\'') {
+            cursor = stripped;
+            true
+        } else {
+            false
+        };
+        let trimmed = cursor.trim_start_matches(' ');
+        let sep = if trimmed.starts_with('=') {
+            '='
+        } else if trimmed.starts_with(':') {
+            ':'
+        } else {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = after_key;
+            continue;
+        };
+
+        // Avoid redacting prose like "exit code: 0" while keeping `code=...` and `"code":...`.
+        if key == "code" && sep == ':' && !key_quoted {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = after_key;
+            continue;
+        }
+
+        let after_sep = trimmed[sep.len_utf8()..].trim_start_matches(' ');
+        let prefix_len = rest.len() - after_sep.len();
+        result.push_str(&rest[..prefix_len]);
+
+        if let Some(quote) = after_sep.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner = &after_sep[1..];
+            let end = inner.find(quote).unwrap_or(inner.len());
+            result.push(quote);
+            result.push_str("[REDACTED]");
+            if end < inner.len() {
+                result.push(quote);
+                rest = &inner[end + 1..];
+            } else {
+                rest = "";
+            }
+        } else {
+            let end = after_sep
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+                .unwrap_or(after_sep.len());
+            result.push_str("[REDACTED]");
+            rest = &after_sep[end..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle_lower.as_bytes();
+    if n_bytes.is_empty() || h_bytes.len() < n_bytes.len() {
+        return None;
+    }
+    h_bytes
+        .windows(n_bytes.len())
+        .position(|w| w.eq_ignore_ascii_case(n_bytes))
+}
+
+struct RotatingFileWriter {
+    logs_dir: PathBuf,
+    file_name: String,
+    max_file_bytes: u64,
+    max_rotated: usize,
+    file: Option<File>,
+    current_bytes: u64,
+}
+
+impl RotatingFileWriter {
+    fn new(logs_dir: PathBuf, file_name: &str, max_file_bytes: u64, max_rotated: usize) -> Self {
+        Self {
+            logs_dir,
+            file_name: file_name.to_owned(),
+            max_file_bytes: max_file_bytes.max(128),
+            max_rotated: max_rotated.max(1),
+            file: None,
+            current_bytes: 0,
+        }
+    }
+
+    fn base_path(&self) -> PathBuf {
+        self.logs_dir.join(&self.file_name)
+    }
+
+    fn rotated_path(&self, index: usize) -> PathBuf {
+        self.logs_dir.join(format!("{}.{index}", self.file_name))
+    }
+
+    fn ensure_open(&mut self) -> io::Result<&mut File> {
+        if self.file.is_none() {
+            fs::create_dir_all(&self.logs_dir)?;
+            let path = self.base_path();
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            self.current_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("file opened above"))
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.flush();
+        }
+        let oldest = self.rotated_path(self.max_rotated);
+        if oldest.exists() {
+            let _ = fs::remove_file(&oldest);
+        }
+        for idx in (1..self.max_rotated).rev() {
+            let src = self.rotated_path(idx);
+            if src.exists() {
+                let dst = self.rotated_path(idx + 1);
+                let _ = fs::remove_file(&dst);
+                fs::rename(&src, &dst)?;
+            }
+        }
+        let active = self.base_path();
+        if active.exists() {
+            let first_rotated = self.rotated_path(1);
+            let _ = fs::remove_file(&first_rotated);
+            fs::rename(&active, &first_rotated)?;
+        }
+        let fresh = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&active)?;
+        self.current_bytes = 0;
+        self.file = Some(fresh);
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.ensure_open()?;
+        let bytes_needed = line.len() as u64 + 1;
+        if self.current_bytes > 0
+            && self.current_bytes.saturating_add(bytes_needed) > self.max_file_bytes
+        {
+            self.rotate()?;
+        }
+        let file = self.ensure_open()?;
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        self.current_bytes = self.current_bytes.saturating_add(bytes_needed);
+        Ok(())
+    }
+}
+
+struct FieldVisitor {
+    message: Option<String>,
+    fields: String,
+}
+
+impl FieldVisitor {
+    fn new() -> Self {
+        Self {
+            message: None,
+            fields: String::new(),
+        }
+    }
+}
+
+impl Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            let _ = write!(self.fields, " {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_owned());
+        } else {
+            let _ = write!(self.fields, " {}={value}", field.name());
+        }
+    }
+}
+
+/// Thread-safe `tracing_core::Subscriber` writing redacted events to rotating files.
+pub struct RotatingSubscriber {
+    filter: LogFilter,
+    writer: Mutex<RotatingFileWriter>,
+    next_span_id: AtomicU64,
+    mirror_stderr: bool,
+}
+
+impl RotatingSubscriber {
+    pub fn new(
+        logs_dir: &Path,
+        max_file_bytes: u64,
+        max_rotated: usize,
+        rust_log: Option<&str>,
+        mirror_stderr: bool,
+    ) -> Self {
+        Self {
+            filter: LogFilter::parse(rust_log),
+            writer: Mutex::new(RotatingFileWriter::new(
+                logs_dir.to_path_buf(),
+                LOG_FILE_NAME,
+                max_file_bytes,
+                max_rotated,
+            )),
+            next_span_id: AtomicU64::new(1),
+            mirror_stderr,
+        }
+    }
+}
+
+impl Subscriber for RotatingSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.filter.enabled_for(metadata.target(), metadata.level())
+    }
+
+    fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
+        span::Id::from_u64(id)
+    }
+
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let meta = event.metadata();
+        if !self.enabled(meta) {
+            return;
+        }
+        let mut visitor = FieldVisitor::new();
+        event.record(&mut visitor);
+
+        let body = match (visitor.message, visitor.fields.is_empty()) {
+            (Some(msg), true) => msg,
+            (Some(msg), false) => format!("{msg}{}", visitor.fields),
+            (None, false) => visitor.fields.trim_start().to_owned(),
+            (None, true) => String::new(),
+        };
+        let redacted_body = redact_secrets(&body);
+        let ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let line = format!("{ts} {} {}: {redacted_body}", meta.level(), meta.target());
+
+        if self.mirror_stderr {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{line}");
+        }
+
+        if let Ok(mut guard) = self.writer.lock() {
+            let _ = guard.write_line(&line);
+        }
+    }
+
+    fn enter(&self, _span: &span::Id) {}
+
+    fn exit(&self, _span: &span::Id) {}
+}
+
+/// Initializes the global rotating tracing subscriber idempotently.
+pub fn init_logging(logs_dir: &Path) {
+    let dir = logs_dir.to_path_buf();
+    INIT.get_or_init(|| {
+        let rust_log = std::env::var("RUST_LOG").ok();
+        let subscriber = RotatingSubscriber::new(
+            &dir,
+            DEFAULT_MAX_FILE_BYTES,
+            DEFAULT_MAX_ROTATED_FILES,
+            rust_log.as_deref(),
+            cfg!(debug_assertions),
+        );
+        let _ =
+            tracing_core::dispatcher::set_global_default(tracing_core::Dispatch::new(subscriber));
+    });
+}
+
+/// Collects active and rotated log files, re-redacts lines, and writes a diagnostic export file.
+pub fn export_diagnostic_logs(
+    logs_dir: &Path,
+    app_version: &str,
+) -> io::Result<DiagnosticLogExport> {
+    fs::create_dir_all(logs_dir)?;
+
+    let mut ordered_paths = Vec::new();
+    for idx in (1..=DEFAULT_MAX_ROTATED_FILES).rev() {
+        let rotated = logs_dir.join(format!("{LOG_FILE_NAME}.{idx}"));
+        if rotated.is_file() {
+            ordered_paths.push(rotated);
+        }
+    }
+    let active = logs_dir.join(LOG_FILE_NAME);
+    if active.is_file() {
+        ordered_paths.push(active);
+    }
+
+    let file_count = ordered_paths.len();
+    let mut lines: Vec<String> = Vec::new();
+    for path in ordered_paths {
+        let content = fs::read_to_string(&path)?;
+        for raw_line in content.lines() {
+            let clean = redact_secrets(raw_line);
+            if !clean.trim().is_empty() {
+                lines.push(clean);
+            }
+        }
+    }
+
+    let line_count = lines.len();
+    let mut body = cap_tail_lines(&lines, MAX_EXPORT_BYTES);
+    if body.is_empty() {
+        body = "(no log entries recorded yet)".to_owned();
+    }
+
+    let now = Utc::now();
+    let header = format!(
+        "# Streambert-RS Diagnostic Logs\n# Version: {app_version}\n# Exported: {}\n# Logs directory: {}\n",
+        now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        logs_dir.to_string_lossy()
+    );
+    let logs_text = format!("{header}{body}\n");
+
+    let file_name = format!("streambert-diagnostics-{}.log", now.format("%Y%m%d-%H%M%S"));
+    let saved_path = logs_dir.join(&file_name);
+    let tmp_path = logs_dir.join(format!(".{file_name}.tmp"));
+    fs::write(&tmp_path, logs_text.as_bytes())?;
+    fs::rename(&tmp_path, &saved_path)?;
+
+    Ok(DiagnosticLogExport {
+        logs_text,
+        saved_path: saved_path.to_string_lossy().into_owned(),
+        file_name,
+        logs_dir: logs_dir.to_string_lossy().into_owned(),
+        file_count,
+        line_count,
+    })
+}
+
+fn cap_tail_lines(lines: &[String], max_bytes: usize) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut total = 0usize;
+    let mut start = lines.len();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        let needed = line.len().saturating_add(1);
+        if total.saturating_add(needed) > max_bytes && start < lines.len() {
+            break;
+        }
+        total = total.saturating_add(needed);
+        start = idx;
+    }
+    lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_defaults_to_info_for_streambert_and_warn_for_others() {
+        let default_filter = LogFilter::parse(None);
+        assert!(default_filter.enabled_for("streambert_desktop_lib::state", &Level::INFO));
+        assert!(!default_filter.enabled_for("streambert_desktop_lib::state", &Level::DEBUG));
+        assert!(default_filter.enabled_for("reqwest::connect", &Level::WARN));
+        assert!(!default_filter.enabled_for("reqwest::connect", &Level::INFO));
+
+        let custom_filter = LogFilter::parse(Some("streambert=debug,reqwest=trace"));
+        assert!(custom_filter.enabled_for("streambert_desktop_lib::state", &Level::DEBUG));
+        assert!(!custom_filter.enabled_for("streambert_desktop_lib::state", &Level::TRACE));
+        assert!(custom_filter.enabled_for("reqwest::connect", &Level::TRACE));
+        assert!(!custom_filter.enabled_for("hyper::proto", &Level::INFO));
+
+        let global_debug = LogFilter::parse(Some("debug"));
+        assert!(global_debug.enabled_for("hyper::proto", &Level::DEBUG));
+        assert!(global_debug.enabled_for("streambert_core", &Level::DEBUG));
+    }
+
+    #[test]
+    fn redact_secrets_strips_tokens_api_keys_and_oauth_codes() {
+        let raw = "auth failed: Authorization: Bearer eyJ_secret_jwt \
+            url=https://api.themoviedb.org/3/movie/1?api_key=tmdb_secret_99&language=en-US \
+            trakt-api-key: trakt_secret_key \
+            token=ghp_1234567890abcdef \
+            {\"access_token\":\"acc_123\",\"refresh_token\":\"ref_456\"} \
+            callback?code=oauth_code_789&state=ok \
+            exit code: 0\r\nforged_line";
+        let clean = redact_secrets(raw);
+        assert!(!clean.contains("eyJ_secret_jwt"));
+        assert!(!clean.contains("tmdb_secret_99"));
+        assert!(!clean.contains("trakt_secret_key"));
+        assert!(!clean.contains("ghp_1234567890abcdef"));
+        assert!(!clean.contains("acc_123"));
+        assert!(!clean.contains("ref_456"));
+        assert!(!clean.contains("oauth_code_789"));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(clean.contains("exit code: 0"));
+        assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rotating_subscriber_caps_file_size_rotates_and_redacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        let subscriber =
+            RotatingSubscriber::new(&logs_dir, 260, 3, Some("streambert=debug"), false);
+        let dispatch = tracing_core::Dispatch::new(subscriber);
+
+        tracing_core::dispatcher::with_default(&dispatch, || {
+            for idx in 0..12 {
+                tracing::info!(
+                    target: "streambert_test",
+                    attempt = idx,
+                    "calling upstream with Bearer secret-token-{idx} and api_key=key-{idx}"
+                );
+            }
+            tracing::info!(target: "third_party_crate", "should be filtered out");
+        });
+
+        let active = logs_dir.join(LOG_FILE_NAME);
+        let rot1 = logs_dir.join(format!("{LOG_FILE_NAME}.1"));
+        let rot2 = logs_dir.join(format!("{LOG_FILE_NAME}.2"));
+        assert!(active.is_file());
+        assert!(rot1.is_file());
+        assert!(rot2.is_file());
+        assert!(!logs_dir.join(format!("{LOG_FILE_NAME}.4")).exists());
+
+        let exported = export_diagnostic_logs(&logs_dir, "0.5.3").unwrap();
+        assert!(exported.file_count >= 2);
+        assert!(exported.line_count > 0);
+        assert!(!exported.logs_text.contains("secret-token-"));
+        assert!(!exported.logs_text.contains("key-1"));
+        assert!(!exported.logs_text.contains("should be filtered out"));
+        assert!(exported.logs_text.contains("[REDACTED]"));
+        assert!(PathBuf::from(&exported.saved_path).is_file());
+    }
+}
