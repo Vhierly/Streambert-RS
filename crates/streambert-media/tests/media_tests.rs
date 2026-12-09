@@ -1776,3 +1776,69 @@ async fn test_local_media_server_extract_sub_error_status_codes() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_skip_client_rejects_imdb_injection_and_oversized_bodies() {
+    let server = MockServer::start().await;
+
+    // 1. Query-parameter injection or malformed IMDb IDs must be rejected before issuing HTTP requests.
+    Mock::given(method("GET"))
+        .and(path("/api/segments"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let skip = SkipClient::with_all_bases(
+        reqwest::Client::new(),
+        format!("{}/v2", server.uri()),
+        format!("{}/v1", server.uri()),
+        format!("{}/api", server.uri()),
+    );
+    assert!(skip
+        .fetch_skipdb("tt0903747&season=99", 1, 2, None)
+        .await
+        .is_empty());
+    assert!(skip.fetch_skipdb("tt", 1, 2, None).await.is_empty());
+
+    // 2. Oversized responses (> 1 MiB) from any skip provider must be rejected cleanly.
+    let huge_pad = "x".repeat(1024 * 1024 + 64);
+    let oversized_skipdb = format!(
+        r#"{{"pad":"{huge_pad}","segments":{{"intro":{{"start_ms":1000,"end_ms":5000}}}}}}"#
+    );
+    let oversized_introdb =
+        format!(r#"{{"pad":"{huge_pad}","intro":[{{"start_ms":1000,"end_ms":5000}}]}}"#);
+    let oversized_aniskip = format!(
+        r#"{{"found":true,"pad":"{huge_pad}","results":[{{"skipType":"op","interval":{{"startTime":10.0,"endTime":90.0}}}}]}}"#
+    );
+
+    let oversize_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/segments"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized_skipdb))
+        .mount(&oversize_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/media"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized_introdb))
+        .mount(&oversize_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/skip-times/52991/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(oversized_aniskip))
+        .mount(&oversize_server)
+        .await;
+
+    let bounded_skip = SkipClient::with_all_bases(
+        reqwest::Client::new(),
+        format!("{}/v2", oversize_server.uri()),
+        format!("{}/v1", oversize_server.uri()),
+        format!("{}/api", oversize_server.uri()),
+    );
+    assert!(bounded_skip
+        .fetch_skipdb("tt0903747", 1, 2, None)
+        .await
+        .is_empty());
+    assert!(bounded_skip.fetch_introdb(209867, 1, 2).await.is_empty());
+    assert!(bounded_skip.fetch_aniskip(52991, 1, None).await.is_empty());
+}
