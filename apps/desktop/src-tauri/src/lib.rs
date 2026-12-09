@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 pub mod commands;
 pub mod state;
@@ -28,6 +28,10 @@ pub fn run() {
             };
             let state = state::AppState::for_app_data_dir(&app_data_dir)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+            let emit_handle = app.handle().clone();
+            state.set_event_emitter(Arc::new(move |event, payload| {
+                let _ = emit_handle.emit(event, payload);
+            }));
             app.manage(state);
             Ok(())
         })

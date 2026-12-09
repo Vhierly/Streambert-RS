@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { BatchDownloadModal } from "../components/BatchDownloadModal";
 import { StreamSourceModal } from "../components/StreamSourceModal";
@@ -9,8 +9,16 @@ import { api, resetDemoState } from "../lib/ipc";
 import { DetailPage } from "./DetailPage";
 import { DownloadsPage } from "./DownloadsPage";
 
+const { listenMock } = vi.hoisted(() => ({
+  listenMock: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: listenMock,
+}));
+
 describe("Offline Download Manager UI & Batch Season Queue", () => {
   beforeEach(() => {
+    listenMock.mockReset();
     window.history.replaceState({}, "", "/?demo=1");
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     delete (window as unknown as Record<string, unknown>).__TAURI__;
@@ -444,5 +452,99 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     });
     const playerDialog = await screen.findByRole("dialog", { name: /Playing Offline HLS Episode/i });
     expect(within(playerDialog).getByText(/AAC Audio Remux/i)).toBeInTheDocument();
+  });
+
+  it("subscribes to downloads://snapshot in Tauri runtime, uses gentle fallback polling, and unlistens on unmount", async () => {
+    const initialSnap = await api.getDownloadsSnapshot();
+    window.history.replaceState({}, "", "/");
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    let handler: ((event: { payload: typeof initialSnap }) => void) | null = null;
+    const unlistenSpy = vi.fn();
+    listenMock.mockImplementationOnce(async (_event: string, cb: typeof handler) => {
+      handler = cb;
+      return unlistenSpy;
+    });
+
+    const snapSpy = vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({
+      ...initialSnap,
+      jobs: [
+        {
+          id: "tauri-dl-1",
+          title: "Event Driven Movie",
+          url: "https://cdn.example.invalid/event.mp4",
+          referer: null,
+          kind: "http",
+          status: "downloading",
+          media_kind: "Movie",
+          tmdb_id: 1,
+          season: null,
+          episode: null,
+          file_idx: null,
+          poster_path: null,
+          output_path: "C:/Downloads/event.mp4",
+          bytes_downloaded: 100,
+          total_bytes: 1000,
+          segments_done: 0,
+          segments_total: null,
+          peers: 0,
+          speed_bps: 1000,
+          retries: 0,
+          error_message: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      ],
+    });
+    vi.spyOn(api, "detectExternalPlayers").mockResolvedValue([]);
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+
+    const { unmount } = render(<DownloadsPage />);
+
+    expect(await screen.findByText("Event Driven Movie")).toBeInTheDocument();
+    expect(listenMock).toHaveBeenCalledWith("downloads://snapshot", expect.any(Function));
+    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
+    expect(snapSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      handler?.({
+        payload: {
+          ...initialSnap,
+          jobs: [
+            {
+              id: "tauri-dl-1",
+              title: "Event Driven Movie",
+              url: "https://cdn.example.invalid/event.mp4",
+              referer: null,
+              kind: "http",
+              status: "completed",
+              media_kind: "Movie",
+              tmdb_id: 1,
+              season: null,
+              episode: null,
+              file_idx: null,
+              poster_path: null,
+              output_path: "C:/Downloads/event.mp4",
+              bytes_downloaded: 1000,
+              total_bytes: 1000,
+              segments_done: 0,
+              segments_total: null,
+              peers: 0,
+              speed_bps: 0,
+              retries: 0,
+              error_message: null,
+              created_at: 1,
+              updated_at: 2,
+            },
+          ],
+        },
+      });
+    });
+
+    expect(await screen.findByRole("button", { name: /Play Offline/i })).toBeInTheDocument();
+    expect(snapSpy).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -3336,3 +3336,187 @@ async fn test_hls_resume_after_non_quota_http_error_does_not_duplicate_segments(
         b"SEG0SEG1SEG2SEG3"
     );
 }
+
+#[test]
+fn test_snapshot_caches_tools_and_invalidates_on_explicit_or_settings_change() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir dl");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let snap_initial = manager.snapshot().expect("initial snapshot");
+
+    let ffmpeg_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let managed_ffmpeg = bin_dir.join(ffmpeg_name);
+    std::fs::write(&managed_ffmpeg, b"stub-ffmpeg").expect("write ffmpeg");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&managed_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ffmpeg");
+    }
+
+    let snap_cached = manager.snapshot().expect("cached snapshot");
+    assert_eq!(snap_cached.tools, snap_initial.tools);
+
+    manager.invalidate_tools_cache();
+    let snap_refreshed = manager.snapshot().expect("refreshed snapshot");
+    assert!(snap_refreshed.tools.ffmpeg_available);
+    assert_eq!(
+        snap_refreshed.tools.ffmpeg_path.as_deref(),
+        Some(managed_ffmpeg.to_string_lossy().as_ref())
+    );
+
+    let ytdlp_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let managed_ytdlp = bin_dir.join(ytdlp_name);
+    std::fs::write(&managed_ytdlp, b"stub-ytdlp").expect("write ytdlp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&managed_ytdlp, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ytdlp");
+    }
+
+    let snap_cached_2 = manager.snapshot().expect("cached snapshot 2");
+    assert_eq!(snap_cached_2.tools, snap_refreshed.tools);
+
+    manager
+        .update_settings(DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 3,
+            disk_quota_mb: 0,
+        })
+        .expect("update settings");
+    let snap_after_settings = manager.snapshot().expect("snapshot after settings");
+    assert!(snap_after_settings.tools.yt_dlp_available);
+    assert_eq!(
+        snap_after_settings.tools.yt_dlp_path.as_deref(),
+        Some(managed_ytdlp.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn test_snapshot_caches_dir_usage_and_invalidates_on_completion_and_removal() {
+    let server = MockServer::start().await;
+    let payload = vec![b'A'; 4096];
+    Mock::given(method("GET"))
+        .and(path("/cached-usage.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let snapshots: Arc<std::sync::Mutex<Vec<streambert_downloads::DownloadQueueSnapshot>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let snapshots_cb = Arc::clone(&snapshots);
+    manager.set_snapshot_listener(Arc::new(move |snap| {
+        snapshots_cb.lock().expect("lock").push(snap);
+    }));
+
+    assert_eq!(manager.snapshot().expect("snap0").disk_used_bytes, 0);
+
+    // External file added directly is hidden behind dir usage cache until explicit invalidation.
+    std::fs::write(dl_dir.join("external.bin"), vec![0u8; 512]).expect("write external");
+    assert_eq!(manager.snapshot().expect("cached snap").disk_used_bytes, 0);
+
+    manager.invalidate_dir_usage_cache();
+    assert_eq!(
+        manager
+            .snapshot()
+            .expect("invalidated snap")
+            .disk_used_bytes,
+        512
+    );
+
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Cache Test".to_owned(),
+            url: format!("{}/cached-usage.mp4", server.uri()),
+            referer: None,
+            filename: Some("cache_test.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let completed = wait_for_status(&manager, &job.id, &[DownloadStatus::Completed]).await;
+    assert_eq!(completed.bytes_downloaded, 4096);
+
+    // Completion invalidates dir_usage_cache immediately without waiting for TTL.
+    assert_eq!(
+        manager.snapshot().expect("after complete").disk_used_bytes,
+        512 + 4096
+    );
+
+    manager.remove(&job.id, true).expect("remove with delete");
+    assert_eq!(
+        manager.snapshot().expect("after remove").disk_used_bytes,
+        512
+    );
+
+    {
+        let emitted = snapshots.lock().expect("lock");
+        assert!(
+            emitted.iter().any(|s| s
+                .jobs
+                .iter()
+                .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)),
+            "expected snapshot listener to receive Completed transition"
+        );
+        assert!(
+            emitted.last().is_some_and(|s| s.jobs.is_empty()),
+            "expected final snapshot after remove to have empty jobs"
+        );
+    }
+
+    manager.shutdown().await;
+}

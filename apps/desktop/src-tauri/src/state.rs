@@ -209,6 +209,17 @@ pub struct NewEpisodeAlert {
 const NEW_EPISODES_CACHE_TTL_SECS: i64 = 900;
 
 type NewEpisodesCache = Arc<RwLock<Option<(i64, Vec<NewEpisodeAlert>)>>>;
+
+/// Callback used to push backend state transitions to the Tauri event bus.
+pub type AppEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// Payload emitted on `oauth://completed` when loopback or manual PKCE completes or fails.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthCompletedEvent {
+    pub provider: SyncProvider,
+    pub ok: bool,
+    pub error: Option<String>,
+}
 /// Filtered multi-search response returned by Smart Search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartSearchResponse {
@@ -234,6 +245,8 @@ pub struct AppState {
     library: Arc<LibraryStore>,
     discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
+    magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    event_emitter: Arc<RwLock<Option<AppEventEmitter>>>,
     new_episodes_cache: NewEpisodesCache,
     client_rebuild_lock: Arc<Mutex<()>>,
     backup_restore_lock: Arc<Mutex<()>>,
@@ -392,6 +405,8 @@ impl AppState {
             library: Arc::new(library_store),
             discord_rpc,
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
+            magnet_watchers: Arc::new(Mutex::new(HashMap::new())),
+            event_emitter: Arc::new(RwLock::new(None)),
             new_episodes_cache: Arc::new(RwLock::new(None)),
             client_rebuild_lock: Arc::new(Mutex::new(())),
             backup_restore_lock: Arc::new(Mutex::new(())),
@@ -428,6 +443,38 @@ impl AppState {
         )
     }
 
+    /// Attaches a push event emitter (e.g. `AppHandle::emit`) and bridges download snapshots.
+    pub fn set_event_emitter(&self, emitter: AppEventEmitter) {
+        *self
+            .event_emitter
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&emitter));
+        self.downloads
+            .set_snapshot_listener(Arc::new(move |snapshot| {
+                if let Ok(payload) = serde_json::to_value(snapshot) {
+                    emitter("downloads://snapshot", payload);
+                }
+            }));
+    }
+
+    fn emit_event(&self, event: &str, payload: Value) {
+        let emitter = self
+            .event_emitter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = emitter {
+            cb(event, payload);
+        }
+    }
+
+    fn has_event_emitter(&self) -> bool {
+        self.event_emitter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     /// Returns the active SSRF / loopback [`UrlPolicy`] for this state instance.
     pub fn url_policy(&self) -> UrlPolicy {
         self.url_policy
@@ -444,6 +491,11 @@ impl AppState {
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for (_, tracked) in guard.drain() {
                 tracked.abort_handle.abort();
+            }
+        }
+        if let Ok(mut guard) = self.magnet_watchers.lock() {
+            for (_, handle) in guard.drain() {
+                handle.abort();
             }
         }
         self.downloads.shutdown().await;
@@ -1089,9 +1141,62 @@ impl AppState {
         if server.ffmpeg_bin().is_none() {
             let _ = self.ensure_ffmpeg().await;
         }
-        self.magnet_streamer
+        let info = self
+            .magnet_streamer
             .start_stream(magnet_uri, file_idx, server)
-            .await
+            .await?;
+        if let Ok(status) = self.magnet_streamer.get_status(&info.token) {
+            if let Ok(payload) = serde_json::to_value(&status) {
+                self.emit_event("magnet://status", payload);
+            }
+        }
+        self.spawn_magnet_watcher(info.token.clone());
+        Ok(info)
+    }
+
+    fn spawn_magnet_watcher(&self, token: String) {
+        if !self.has_event_emitter() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let magnet_streamer = Arc::clone(&self.magnet_streamer);
+        let event_emitter = Arc::clone(&self.event_emitter);
+        let watchers = Arc::clone(&self.magnet_watchers);
+        let token_for_task = token.clone();
+
+        let join = runtime.spawn(async move {
+            let mut last_sent: Option<MagnetStreamStatus> = None;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let Ok(status) = magnet_streamer.get_status(&token_for_task) else {
+                    break;
+                };
+                let changed = last_sent.as_ref().is_none_or(|prev| prev != &status);
+                if changed {
+                    if let Ok(payload) = serde_json::to_value(&status) {
+                        let emitter = event_emitter
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(cb) = emitter {
+                            cb("magnet://status", payload);
+                        }
+                    }
+                    last_sent = Some(status);
+                }
+            }
+            if let Ok(mut guard) = watchers.lock() {
+                guard.remove(&token_for_task);
+            }
+        });
+
+        if let Ok(mut guard) = self.magnet_watchers.lock() {
+            if let Some(previous) = guard.insert(token, join.abort_handle()) {
+                previous.abort();
+            }
+        }
     }
 
     /// Reads live peer count and download speed for an active magnet stream.
@@ -1104,8 +1209,27 @@ impl AppState {
 
     /// Stops an active magnet stream and releases its HTTP token and temporary P2P files.
     pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
+        if let Ok(mut guard) = self.magnet_watchers.lock() {
+            if let Some(handle) = guard.remove(token) {
+                handle.abort();
+            }
+        }
         let server = self.media_server.get().map(|arc| arc.as_ref());
-        self.magnet_streamer.stop_stream(token, server).await
+        self.magnet_streamer.stop_stream(token, server).await?;
+        let stopped = MagnetStreamStatus {
+            token: token.to_owned(),
+            file_name: String::new(),
+            peers: 0,
+            download_speed_bps: 0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            progress_pct: 0.0,
+            state: "stopped".to_owned(),
+        };
+        if let Ok(payload) = serde_json::to_value(&stopped) {
+            self.emit_event("magnet://status", payload);
+        }
+        Ok(())
     }
 
     /// Checks whether FFmpeg is currently available on the host or inside app storage.
@@ -1124,6 +1248,8 @@ impl AppState {
         if let Some(server) = self.media_server.get() {
             server.set_ffmpeg_bin(bin.clone());
         }
+        self.downloads.invalidate_tools_cache();
+        self.downloads.notify_snapshot();
         Ok(FfmpegStatus {
             available: true,
             executable_path: Some(bin.to_string_lossy().into_owned()),
@@ -1738,11 +1864,26 @@ impl AppState {
         provider: SyncProvider,
         client_id: &str,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
+        self.start_oauth_pkce_with_endpoints(
+            provider,
+            client_id,
+            OAuthEndpoints::production(provider),
+        )
+        .await
+    }
+
+    /// Starts a local loopback OAuth 2.0 PKCE session against explicit endpoints.
+    pub async fn start_oauth_pkce_with_endpoints(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+        endpoints: OAuthEndpoints,
+    ) -> std::result::Result<OAuthStartResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let started = start_loopback_oauth_with_policy(
             provider,
             client_id,
-            OAuthEndpoints::production(provider),
+            endpoints,
             http,
             Arc::clone(&self.secrets),
             self.url_policy,
@@ -1755,10 +1896,11 @@ impl AppState {
         let completion = started.completion;
 
         let oauth_sessions = Arc::clone(&self.oauth_sessions);
+        let event_emitter = Arc::clone(&self.event_emitter);
         let completed_state = session.state.clone();
         tokio::spawn(async move {
             let outcome = completion.await;
-            match outcome {
+            let event = match outcome {
                 Ok(Ok(())) => {
                     if let Ok(mut guard) = oauth_sessions.lock() {
                         if guard
@@ -1768,14 +1910,40 @@ impl AppState {
                             guard.remove(&provider);
                         }
                     }
+                    Some(OAuthCompletedEvent {
+                        provider,
+                        ok: true,
+                        error: None,
+                    })
                 }
                 Ok(Err(err)) => {
                     eprintln!("[oauth] loopback completion failed for {provider:?}: {err}");
+                    Some(OAuthCompletedEvent {
+                        provider,
+                        ok: false,
+                        error: Some(err.to_string()),
+                    })
                 }
                 Err(join_err) if !join_err.is_cancelled() => {
                     eprintln!("[oauth] loopback listener panicked for {provider:?}: {join_err}");
+                    Some(OAuthCompletedEvent {
+                        provider,
+                        ok: false,
+                        error: Some(join_err.to_string()),
+                    })
                 }
-                Err(_) => {}
+                Err(_) => None,
+            };
+            if let Some(ev) = event {
+                if let Ok(payload) = serde_json::to_value(ev) {
+                    let emitter = event_emitter
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(cb) = emitter {
+                        cb("oauth://completed", payload);
+                    }
+                }
             }
         });
 
@@ -1836,6 +2004,13 @@ impl AppState {
                     removed.abort_handle.abort();
                 }
             }
+        }
+        if let Ok(payload) = serde_json::to_value(OAuthCompletedEvent {
+            provider,
+            ok: true,
+            error: None,
+        }) {
+            self.emit_event("oauth://completed", payload);
         }
         Ok(())
     }

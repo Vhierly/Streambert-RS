@@ -1956,3 +1956,221 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .iter()
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
+
+#[tokio::test]
+async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
+    use std::sync::Mutex;
+    use streambert_core::secrets::MemorySecretStore;
+    use streambert_desktop_lib::state::OAuthCompletedEvent;
+    use streambert_downloads::{DownloadSettings, DownloadStatus, EnqueueDownloadRequest};
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+
+    let download_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/event-test.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"EVENT_VIDEO".to_vec()))
+        .mount(&download_server)
+        .await;
+
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mock-anilist-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&oauth_server)
+        .await;
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let dl_dir = app_dir.path().join("downloads");
+    let bin_dir = app_dir.path().join("bin");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let ffmpeg_exe = bin_dir.join(if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    });
+    std::fs::write(&ffmpeg_exe, b"stub-ffmpeg").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ffmpeg_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    state.set_event_emitter(Arc::new(move |name, payload| {
+        events_cb.lock().unwrap().push((name.to_owned(), payload));
+    }));
+
+    state.ensure_ffmpeg().await.unwrap();
+    {
+        let guard = events.lock().unwrap();
+        assert!(
+            guard.iter().any(|(name, payload)| {
+                name == "downloads://snapshot"
+                    && payload["tools"]["ffmpeg_available"].as_bool() == Some(true)
+            }),
+            "expected ensure_ffmpeg to emit downloads://snapshot with ffmpeg_available=true"
+        );
+    }
+    state.shutdown().await;
+
+    let loopback_state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let loopback_events: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let loopback_events_cb = Arc::clone(&loopback_events);
+    loopback_state.set_event_emitter(Arc::new(move |name, payload| {
+        loopback_events_cb
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), payload));
+    }));
+
+    let dl_dir_2 = app_dir.path().join("loopback-dl");
+    std::fs::create_dir_all(&dl_dir_2).unwrap();
+    loopback_state
+        .update_download_settings(DownloadSettings {
+            download_dir: dl_dir_2.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .unwrap();
+
+    let job = loopback_state
+        .enqueue_download(EnqueueDownloadRequest {
+            title: "Event Download".to_owned(),
+            url: format!("{}/event-test.mp4", download_server.uri()),
+            referer: None,
+            filename: Some("event_test.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .unwrap();
+
+    let mut saw_completed_event = false;
+    for _ in 0..100 {
+        {
+            let guard = loopback_events.lock().unwrap();
+            saw_completed_event = guard.iter().any(|(name, payload)| {
+                name == "downloads://snapshot"
+                    && payload["jobs"].as_array().is_some_and(|jobs| {
+                        jobs.iter().any(|j| {
+                            j["id"].as_str() == Some(job.id.as_str())
+                                && j["status"].as_str() == Some(DownloadStatus::Completed.as_str())
+                        })
+                    })
+            });
+        }
+        if saw_completed_event {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_completed_event,
+        "expected downloads://snapshot event for completed job"
+    );
+
+    // Successful loopback OAuth emits oauth://completed { ok: true }.
+    let started_ok = loopback_state
+        .start_oauth_pkce_with_endpoints(
+            SyncProvider::AniList,
+            "client-1",
+            OAuthEndpoints {
+                authorize_url: format!("{}/oauth/authorize", oauth_server.uri()),
+                token_url: format!("{}/oauth/token", oauth_server.uri()),
+                api_url: oauth_server.uri(),
+            },
+        )
+        .await
+        .unwrap();
+    let http_client = reqwest::Client::new();
+    let cb_resp = http_client
+        .get(format!(
+            "{}?code=auth_ok_123&state={}",
+            started_ok.redirect_uri, started_ok.state
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(cb_resp.status().is_success());
+
+    let mut oauth_ok_event: Option<OAuthCompletedEvent> = None;
+    for _ in 0..100 {
+        {
+            let guard = loopback_events.lock().unwrap();
+            oauth_ok_event = guard
+                .iter()
+                .filter(|(name, _)| name == "oauth://completed")
+                .filter_map(|(_, val)| {
+                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                })
+                .find(|ev| ev.provider == SyncProvider::AniList);
+        }
+        if oauth_ok_event.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        oauth_ok_event,
+        Some(OAuthCompletedEvent {
+            provider: SyncProvider::AniList,
+            ok: true,
+            error: None,
+        })
+    );
+
+    // Failed loopback OAuth emits oauth://completed { ok: false, error: Some(...) }.
+    let started_err = loopback_state
+        .start_oauth_pkce(SyncProvider::Trakt, "client-2")
+        .await
+        .unwrap();
+    let _ = http_client
+        .get(format!(
+            "{}?error=access_denied&state={}",
+            started_err.redirect_uri, started_err.state
+        ))
+        .send()
+        .await;
+
+    let mut oauth_err_event: Option<OAuthCompletedEvent> = None;
+    for _ in 0..100 {
+        {
+            let guard = loopback_events.lock().unwrap();
+            oauth_err_event = guard
+                .iter()
+                .filter(|(name, _)| name == "oauth://completed")
+                .filter_map(|(_, val)| {
+                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                })
+                .find(|ev| ev.provider == SyncProvider::Trakt);
+        }
+        if oauth_err_event.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let oauth_err_event = oauth_err_event.expect("expected Trakt oauth://completed failure event");
+    assert!(!oauth_err_event.ok);
+    assert!(oauth_err_event.error.is_some());
+
+    loopback_state.shutdown().await;
+}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   BarChart3,
   Calendar,
@@ -11,7 +12,7 @@ import {
   Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/ipc";
+import { api, isTauriRuntime } from "@/lib/ipc";
 import type { MediaItem, NewEpisodeAlert } from "@/types/catalog";
 import type {
   AiringCalendarItem,
@@ -26,6 +27,12 @@ import type {
 } from "@/types/library";
 
 type LibraryTab = "shelf" | "collections" | "calendar" | "stats" | "sync";
+
+interface OAuthCompletedEvent {
+  provider: SyncProvider;
+  ok: boolean;
+  error: string | null;
+}
 
 const STATUS_OPTIONS: Array<{ value: LibraryStatus; label: string }> = [
   { value: "watching", label: "Watching" },
@@ -107,9 +114,9 @@ export function LibraryPage({
       setStats(libStats);
       setSyncStatuses(statuses);
       setError(null);
-      if (pendingOAuthProvider && statuses.find((s) => s.provider === pendingOAuthProvider)?.connected) {
-        setPendingOAuthProvider(null);
-      }
+      setPendingOAuthProvider((prev) =>
+        prev && statuses.find((s) => s.provider === prev)?.connected ? null : prev,
+      );
     } catch (err) {
       if (mountedRef.current && seq === loadSeqRef.current) {
         setError(err instanceof Error ? err.message : String(err));
@@ -119,19 +126,76 @@ export function LibraryPage({
         setLoading(false);
       }
     }
-  }, [pendingOAuthProvider]);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    void listen<OAuthCompletedEvent>("oauth://completed", (event) => {
+      if (!active || !mountedRef.current) {
+        return;
+      }
+      const payload = event.payload;
+      setPendingOAuthProvider((prev) => (prev === payload.provider ? null : prev));
+      if (payload.ok) {
+        setAuthUrlNotice(null);
+        setSyncNotice(`Connected ${payload.provider}. Ready to sync.`);
+        void loadAll();
+      } else if (payload.error) {
+        setError(payload.error);
+      }
+    })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [loadAll]);
 
   useEffect(() => {
     if (!pendingOAuthProvider) {
       return;
     }
+    let active = true;
+    const pollMs = isTauriRuntime() ? 10_000 : 2000;
     const timer = window.setInterval(() => {
-      void loadAll();
-    }, 2000);
+      void api
+        .getSyncStatuses()
+        .then((statuses) => {
+          if (!active || !mountedRef.current) {
+            return;
+          }
+          setSyncStatuses(statuses);
+          const connectedNow = statuses.find(
+            (s) => s.provider === pendingOAuthProvider,
+          )?.connected;
+          if (connectedNow) {
+            setPendingOAuthProvider(null);
+            setAuthUrlNotice(null);
+            setSyncNotice(`Connected ${pendingOAuthProvider}. Ready to sync.`);
+            void loadAll();
+          }
+        })
+        .catch(() => {});
+    }, pollMs);
     const timeout = window.setTimeout(() => {
       setPendingOAuthProvider(null);
     }, 180_000);
     return () => {
+      active = false;
       window.clearInterval(timer);
       window.clearTimeout(timeout);
     };

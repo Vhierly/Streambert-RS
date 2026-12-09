@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use librqbit::Session;
@@ -23,11 +23,58 @@ use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
 use crate::types::{
     sanitize_filename, validate_download_source_with_policy, DownloadJob, DownloadKind,
-    DownloadQueueSnapshot, DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
+    DownloadQueueSnapshot, DownloadSettings, DownloadStatus, DownloadToolsStatus,
+    EnqueueDownloadRequest,
 };
 
 const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const DIR_USAGE_CACHE_TTL: Duration = Duration::from_secs(5);
+const PROGRESS_EMIT_THROTTLE: Duration = Duration::from_millis(400);
+
+/// Callback invoked when the download queue snapshot changes or active jobs progress.
+pub type SnapshotListener = Arc<dyn Fn(DownloadQueueSnapshot) + Send + Sync>;
+
+struct ToolsCacheState {
+    generation: u64,
+    value: Option<DownloadToolsStatus>,
+}
+
+struct CachedDirUsage {
+    dir: PathBuf,
+    bytes: u64,
+    measured_at: Instant,
+}
+
+struct DirUsageCacheState {
+    generation: u64,
+    entry: Option<CachedDirUsage>,
+}
+
+type JobProgressSignature = (
+    String,
+    DownloadStatus,
+    u64,
+    Option<u64>,
+    u32,
+    Option<u32>,
+    u32,
+    u64,
+    String,
+    i64,
+);
+
+#[derive(Default)]
+struct SnapshotEmitState {
+    last_emitted_at: Option<Instant>,
+    last_signature: Option<Vec<JobProgressSignature>>,
+}
+
+#[derive(Default)]
+struct ProgressWatcherState {
+    running: bool,
+    abort: Option<AbortHandle>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerIntent {
@@ -66,6 +113,12 @@ pub struct DownloadManager {
     p2p_session: Arc<OnceCell<Arc<Session>>>,
     coordinator: Mutex<CoordinatorState>,
     enqueue_lock: Mutex<()>,
+    tools_cache: Mutex<ToolsCacheState>,
+    dir_usage_cache: Mutex<DirUsageCacheState>,
+    dir_usage_ttl: Duration,
+    snapshot_listener: RwLock<Option<SnapshotListener>>,
+    snapshot_emit_state: Mutex<SnapshotEmitState>,
+    progress_watcher: Mutex<ProgressWatcherState>,
 }
 
 impl DownloadManager {
@@ -99,6 +152,18 @@ impl DownloadManager {
                 shutting_down: false,
             }),
             enqueue_lock: Mutex::new(()),
+            tools_cache: Mutex::new(ToolsCacheState {
+                generation: 0,
+                value: None,
+            }),
+            dir_usage_cache: Mutex::new(DirUsageCacheState {
+                generation: 0,
+                entry: None,
+            }),
+            dir_usage_ttl: DIR_USAGE_CACHE_TTL,
+            snapshot_listener: RwLock::new(None),
+            snapshot_emit_state: Mutex::new(SnapshotEmitState::default()),
+            progress_watcher: Mutex::new(ProgressWatcherState::default()),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             manager.schedule_next()?;
@@ -106,8 +171,43 @@ impl DownloadManager {
         Ok(manager)
     }
 
+    /// Attaches a push listener for queue snapshots and starts progress watching if jobs are active.
+    pub fn set_snapshot_listener(self: &Arc<Self>, listener: SnapshotListener) {
+        if let Ok(mut guard) = self.snapshot_listener.write() {
+            *guard = Some(listener);
+        }
+        self.ensure_progress_watcher();
+    }
+
+    /// Invalidates the cached `ffmpeg` / `yt-dlp` detection status.
+    pub fn invalidate_tools_cache(&self) {
+        if let Ok(mut cache) = self.tools_cache.lock() {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.value = None;
+        }
+    }
+
+    /// Invalidates the cached `download_dir` disk usage total.
+    pub fn invalidate_dir_usage_cache(&self) {
+        if let Ok(mut cache) = self.dir_usage_cache.lock() {
+            cache.generation = cache.generation.saturating_add(1);
+            cache.entry = None;
+        }
+    }
+
+    /// Immediately pushes the current queue snapshot to the attached listener, if any.
+    pub fn notify_snapshot(&self) {
+        self.emit_snapshot_immediate();
+    }
+
     /// Gracefully pauses active workers, aborts any that stall past the grace window, and persists state.
     pub async fn shutdown(&self) {
+        if let Ok(mut watcher) = self.progress_watcher.lock() {
+            watcher.running = false;
+            if let Some(abort) = watcher.abort.take() {
+                abort.abort();
+            }
+        }
         let mut handles: Vec<(String, AbortHandle, JoinHandle<()>)> = Vec::new();
         if let Ok(mut coord) = self.coordinator.lock() {
             coord.shutting_down = true;
@@ -170,9 +270,9 @@ impl DownloadManager {
     pub fn snapshot(&self) -> Result<DownloadQueueSnapshot> {
         let settings = self.store.get_settings(&self.data_dir)?;
         let jobs = self.store.list_jobs()?;
-        let disk_used_bytes = calculate_dir_usage(Path::new(&settings.download_dir));
+        let disk_used_bytes = self.cached_dir_usage(Path::new(&settings.download_dir));
         let disk_quota_bytes = settings.quota_bytes();
-        let tools = detect_download_tools(&self.data_dir);
+        let tools = self.cached_tools();
         Ok(DownloadQueueSnapshot {
             jobs,
             settings,
@@ -180,6 +280,161 @@ impl DownloadManager {
             disk_quota_bytes,
             tools,
         })
+    }
+
+    fn cached_tools(&self) -> DownloadToolsStatus {
+        let gen = match self.tools_cache.lock() {
+            Ok(cache) => {
+                if let Some(ref cached) = cache.value {
+                    return cached.clone();
+                }
+                cache.generation
+            }
+            Err(_) => return detect_download_tools(&self.data_dir),
+        };
+        let detected = detect_download_tools(&self.data_dir);
+        if let Ok(mut cache) = self.tools_cache.lock() {
+            if cache.generation == gen {
+                cache.value = Some(detected.clone());
+            }
+        }
+        detected
+    }
+
+    fn cached_dir_usage(&self, dir: &Path) -> u64 {
+        let gen = match self.dir_usage_cache.lock() {
+            Ok(cache) => {
+                if let Some(ref entry) = cache.entry {
+                    if entry.dir == dir && entry.measured_at.elapsed() < self.dir_usage_ttl {
+                        return entry.bytes;
+                    }
+                }
+                cache.generation
+            }
+            Err(_) => return calculate_dir_usage(dir),
+        };
+        let bytes = calculate_dir_usage(dir);
+        if let Ok(mut cache) = self.dir_usage_cache.lock() {
+            if cache.generation == gen {
+                cache.entry = Some(CachedDirUsage {
+                    dir: dir.to_path_buf(),
+                    bytes,
+                    measured_at: Instant::now(),
+                });
+            }
+        }
+        bytes
+    }
+
+    fn measure_and_cache_dir_usage(&self, dir: &Path) -> u64 {
+        let gen = self
+            .dir_usage_cache
+            .lock()
+            .map(|c| c.generation)
+            .unwrap_or(0);
+        let bytes = calculate_dir_usage(dir);
+        if let Ok(mut cache) = self.dir_usage_cache.lock() {
+            if cache.generation == gen {
+                cache.entry = Some(CachedDirUsage {
+                    dir: dir.to_path_buf(),
+                    bytes,
+                    measured_at: Instant::now(),
+                });
+            }
+        }
+        bytes
+    }
+
+    fn snapshot_listener(&self) -> Option<SnapshotListener> {
+        self.snapshot_listener
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn emit_snapshot_immediate(&self) {
+        let Some(listener) = self.snapshot_listener() else {
+            return;
+        };
+        let Ok(snap) = self.snapshot() else {
+            return;
+        };
+        let sig = snapshot_signature(&snap.jobs);
+        if let Ok(mut state) = self.snapshot_emit_state.lock() {
+            state.last_emitted_at = Some(Instant::now());
+            state.last_signature = Some(sig);
+        }
+        listener(snap);
+    }
+
+    fn emit_snapshot_throttled(&self) {
+        let Some(listener) = self.snapshot_listener() else {
+            return;
+        };
+        if let Ok(state) = self.snapshot_emit_state.lock() {
+            if state
+                .last_emitted_at
+                .is_some_and(|t| t.elapsed() < PROGRESS_EMIT_THROTTLE)
+            {
+                return;
+            }
+        }
+        let Ok(snap) = self.snapshot() else {
+            return;
+        };
+        let sig = snapshot_signature(&snap.jobs);
+        if let Ok(mut state) = self.snapshot_emit_state.lock() {
+            if state.last_signature.as_ref() == Some(&sig) {
+                return;
+            }
+            state.last_emitted_at = Some(Instant::now());
+            state.last_signature = Some(sig);
+        }
+        listener(snap);
+    }
+
+    fn ensure_progress_watcher(self: &Arc<Self>) {
+        if self.snapshot_listener().is_none() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let should_watch = self
+            .coordinator
+            .lock()
+            .map(|c| !c.shutting_down && !c.active.is_empty())
+            .unwrap_or(false);
+        if !should_watch {
+            return;
+        }
+        let Ok(mut watcher) = self.progress_watcher.lock() else {
+            return;
+        };
+        if watcher.running {
+            return;
+        }
+        watcher.running = true;
+        let mgr = Arc::clone(self);
+        let handle = runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(PROGRESS_EMIT_THROTTLE).await;
+                let keep_running = mgr
+                    .coordinator
+                    .lock()
+                    .map(|c| !c.shutting_down && !c.active.is_empty())
+                    .unwrap_or(false);
+                if !keep_running || mgr.snapshot_listener().is_none() {
+                    break;
+                }
+                mgr.emit_snapshot_throttled();
+            }
+            if let Ok(mut w) = mgr.progress_watcher.lock() {
+                w.running = false;
+                w.abort = None;
+            }
+        });
+        watcher.abort = Some(handle.abort_handle());
     }
 
     /// Validates, persists, and schedules a single download job.
@@ -210,8 +465,10 @@ impl DownloadManager {
         let download_dir = PathBuf::from(&settings.download_dir);
         std::fs::create_dir_all(&download_dir)?;
 
-        let disk_used = calculate_dir_usage(&download_dir);
-        check_quota_allows(disk_used, 1, settings.quota_bytes())?;
+        if let Some(quota_bytes) = settings.quota_bytes() {
+            let disk_used = self.measure_and_cache_dir_usage(&download_dir);
+            check_quota_allows(disk_used, 1, Some(quota_bytes))?;
+        }
 
         let existing_jobs = self.store.list_jobs()?;
         let mut reserved: HashSet<String> = existing_jobs
@@ -308,6 +565,7 @@ impl DownloadManager {
         drop(_enqueue_guard);
 
         self.schedule_next()?;
+        self.emit_snapshot_immediate();
         Ok(created)
     }
 
@@ -343,9 +601,12 @@ impl DownloadManager {
                 .update_job_status(id, DownloadStatus::Paused, None)?;
         }
 
-        self.store
+        let job = self
+            .store
             .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        self.emit_snapshot_immediate();
+        Ok(job)
     }
 
     /// Re-queues a paused or failed download job and triggers scheduling.
@@ -386,9 +647,12 @@ impl DownloadManager {
             self.schedule_next()?;
         }
 
-        self.store
+        let job = self
+            .store
             .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        self.emit_snapshot_immediate();
+        Ok(job)
     }
 
     /// Increments the retry counter and re-queues a failed or cancelled download job.
@@ -448,9 +712,12 @@ impl DownloadManager {
         if should_schedule {
             self.schedule_next()?;
         }
-        self.store
+        let job = self
+            .store
             .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        self.emit_snapshot_immediate();
+        Ok(job)
     }
 
     /// Cancels a non-completed download job and deletes any partial `.part` or P2P staging files.
@@ -493,12 +760,16 @@ impl DownloadManager {
                 key: cleaning_key,
             };
             cleanup_partial_files(&output_path, p2p_dir.as_deref());
+            self.invalidate_dir_usage_cache();
         }
 
         self.schedule_next()?;
-        self.store
+        let job = self
+            .store
             .get_job(id)?
-            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        self.emit_snapshot_immediate();
+        Ok(job)
     }
 
     /// Removes a download job from SQLite and optionally deletes downloaded files.
@@ -536,6 +807,7 @@ impl DownloadManager {
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
+            self.invalidate_dir_usage_cache();
         }
 
         if let Some((output_path, p2p_dir, cleaning_key)) = need_sync_cleanup {
@@ -547,9 +819,11 @@ impl DownloadManager {
             if delete_file && output_path.exists() {
                 let _ = std::fs::remove_file(&output_path);
             }
+            self.invalidate_dir_usage_cache();
         }
 
         self.schedule_next()?;
+        self.emit_snapshot_immediate();
         Ok(())
     }
 
@@ -603,7 +877,11 @@ impl DownloadManager {
 
     /// Removes all completed and cancelled jobs from the queue history.
     pub fn clear_completed(&self) -> Result<usize> {
-        self.store.clear_completed()
+        let count = self.store.clear_completed()?;
+        if count > 0 {
+            self.emit_snapshot_immediate();
+        }
+        Ok(count)
     }
 
     /// Persists updated download settings (clamping concurrency `1..=4`) and fills free worker slots.
@@ -622,9 +900,12 @@ impl DownloadManager {
             validate_and_prepare_download_dir(&normalized.download_dir, &self.data_dir)?;
         normalized.download_dir = validated_dir.to_string_lossy().into_owned();
         self.store.save_settings(&normalized)?;
+        self.invalidate_tools_cache();
+        self.invalidate_dir_usage_cache();
         if tokio::runtime::Handle::try_current().is_ok() {
             self.schedule_next()?;
         }
+        self.emit_snapshot_immediate();
         Ok(normalized)
     }
 
@@ -778,6 +1059,8 @@ impl DownloadManager {
             );
         }
 
+        drop(coord);
+        self.ensure_progress_watcher();
         Ok(())
     }
 
@@ -908,9 +1191,11 @@ impl DownloadManager {
                 !coord.shutting_down
             };
 
+            self.invalidate_dir_usage_cache();
             if finalized {
                 let mgr = Arc::clone(self);
                 let _ = tokio::task::spawn_blocking(move || mgr.schedule_next()).await;
+                self.emit_snapshot_immediate();
             }
             return;
         }
@@ -1023,10 +1308,31 @@ impl DownloadManager {
             }
         }
 
+        self.invalidate_dir_usage_cache();
         if should_reschedule {
             let _ = self.schedule_next();
+            self.emit_snapshot_immediate();
         }
     }
+}
+
+fn snapshot_signature(jobs: &[DownloadJob]) -> Vec<JobProgressSignature> {
+    jobs.iter()
+        .map(|j| {
+            (
+                j.id.clone(),
+                j.status,
+                j.bytes_downloaded,
+                j.total_bytes,
+                j.segments_done,
+                j.segments_total,
+                j.peers,
+                j.speed_bps,
+                j.output_path.clone(),
+                j.updated_at,
+            )
+        })
+        .collect()
 }
 
 fn collect_reserved_paths(
@@ -1480,5 +1786,40 @@ mod tests {
         let completed = completed.expect("job must complete after exiting worker finishes");
         assert_eq!(completed.retries, 1);
         assert_eq!(std::fs::read(&output_path).unwrap(), b"RECOVERED");
+    }
+
+    #[test]
+    fn test_dir_usage_cache_expires_after_ttl() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dl_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).expect("mkdir");
+        let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: dl_dir.to_string_lossy().into_owned(),
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+            })
+            .expect("settings");
+
+        let mut manager = DownloadManager::new_with_policy(
+            store,
+            reqwest::Client::new(),
+            temp.path().to_path_buf(),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .expect("manager");
+        Arc::get_mut(&mut manager).unwrap().dir_usage_ttl = Duration::from_millis(20);
+
+        let snap1 = manager.snapshot().expect("snap1");
+        assert_eq!(snap1.disk_used_bytes, 0);
+
+        std::fs::write(dl_dir.join("added.bin"), vec![0u8; 777]).expect("write file");
+        let snap2 = manager.snapshot().expect("snap2");
+        assert_eq!(snap2.disk_used_bytes, 0);
+
+        std::thread::sleep(Duration::from_millis(35));
+        let snap3 = manager.snapshot().expect("snap3");
+        assert_eq!(snap3.disk_used_bytes, 777);
     }
 }
