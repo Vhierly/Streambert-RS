@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **#83 — Migrate watch progress to indexed SQLite table** (`crates/streambert-core/src/storage.rs`, `crates/streambert-media/src/progress.rs`, `apps/desktop/src-tauri/src/state.rs`): Added SQLite schema v2 migration introducing the indexed `watch_progress` table (`PRIMARY KEY (key)`, `idx_watch_progress_updated_at`), migrated legacy `watch_progress_v1` JSON settings automatically on open, switched `progress.rs` to per-row indexed queries/upserts, and preserved full `watch_progress_v1` backup/restore and rollback compatibility.
+
 ---
 
 ## [0.5.3] - 2026-12-09
