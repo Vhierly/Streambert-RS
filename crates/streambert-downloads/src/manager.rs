@@ -12,7 +12,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{DownloadError, Result};
-use crate::hls::download_hls_job_with_policy;
+use crate::hls::download_hls_job_with_aligner;
 use crate::http_dl::{download_http_job_with_policy, part_path_for, ControlSignal};
 use crate::magnet_dl::{
     download_magnet_job_with_aligner, magnet_work_dir, resolve_unique_aligned_output_with_reserved,
@@ -715,7 +715,16 @@ impl DownloadManager {
                         .await
                     }
                     DownloadKind::Hls => {
-                        download_hls_job_with_policy(
+                        let align_mgr = Arc::clone(&manager);
+                        let align_id = job.id.clone();
+                        let aligner: OutputPathAligner = Arc::new(move |rel| {
+                            align_mgr.align_active_job_output_path(
+                                &align_id,
+                                Some(generation),
+                                &rel,
+                            )
+                        });
+                        download_hls_job_with_aligner(
                             &http_for_job,
                             &store,
                             job.clone(),
@@ -723,6 +732,7 @@ impl DownloadManager {
                             quota_bytes,
                             rx,
                             url_policy,
+                            Some(aligner),
                         )
                         .await
                     }

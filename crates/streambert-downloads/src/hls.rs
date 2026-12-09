@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{parse_content_range, part_path_for, ControlSignal};
+use crate::magnet_dl::{align_output_for_job, OutputPathAligner};
 use crate::quota::{calculate_dir_usage_async, check_quota_allows};
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
@@ -229,8 +230,43 @@ pub async fn download_hls_job(
     .await
 }
 
+fn is_fmp4_hls_playlist(segments: &[HlsSegment]) -> bool {
+    segments.iter().any(|s| s.init_map.is_some())
+}
+
+fn should_align_hls_to_mp4(segments: &[HlsSegment], output_path: &Path) -> bool {
+    is_fmp4_hls_playlist(segments)
+        && output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+}
+
 /// Downloads and concatenates an HLS stream while enforcing [`UrlPolicy`] on every URL.
 pub async fn download_hls_job_with_policy(
+    http: &reqwest::Client,
+    store: &Arc<DownloadStore>,
+    job: DownloadJob,
+    download_dir: &Path,
+    quota_bytes: Option<u64>,
+    signal_rx: watch::Receiver<ControlSignal>,
+    url_policy: UrlPolicy,
+) -> Result<DownloadStatus> {
+    download_hls_job_with_aligner(
+        http,
+        store,
+        job,
+        download_dir,
+        quota_bytes,
+        signal_rx,
+        url_policy,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_hls_job_with_aligner(
     http: &reqwest::Client,
     store: &Arc<DownloadStore>,
     mut job: DownloadJob,
@@ -238,6 +274,7 @@ pub async fn download_hls_job_with_policy(
     quota_bytes: Option<u64>,
     mut signal_rx: watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
+    aligner: Option<OutputPathAligner>,
 ) -> Result<DownloadStatus> {
     let root_url = validate_http_url(&job.url, false, url_policy)?;
     let referer = job
@@ -247,7 +284,7 @@ pub async fn download_hls_job_with_policy(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let output_path = PathBuf::from(&job.output_path);
+    let mut output_path = PathBuf::from(&job.output_path);
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -515,6 +552,19 @@ pub async fn download_hls_job_with_policy(
 
     file.flush().await?;
     drop(file);
+
+    if should_align_hls_to_mp4(&segments, &output_path) {
+        let aligned = align_output_for_job(
+            aligner.as_ref(),
+            output_path.clone(),
+            PathBuf::from("segment.mp4"),
+            Arc::clone(store),
+            job.id.clone(),
+        )
+        .await?;
+        output_path = aligned;
+        job.output_path = output_path.to_string_lossy().into_owned();
+    }
 
     if output_path.exists() {
         let _ = fs::remove_file(&output_path).await;
@@ -1441,5 +1491,93 @@ mod tests {
         let empty_remove = tokio::fs::File::create(&part_path).await.unwrap();
         persist_hls_error_checkpoint(empty_remove, &part_path, &store, &mut job, 0, true).await;
         assert!(!part_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_fmp4_hls_playlist_aligns_ts_output_to_mp4_without_collision() {
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use url::Url;
+
+        use super::{should_align_hls_to_mp4, HlsInitMap, HlsSegment};
+        use crate::magnet_dl::align_output_for_job;
+        use crate::store::DownloadStore;
+        use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+        let fmp4_segments = vec![HlsSegment {
+            url: Url::parse("https://cdn.example.com/seg0.m4s").unwrap(),
+            byte_range: None,
+            init_map: Some(HlsInitMap {
+                url: Url::parse("https://cdn.example.com/init.mp4").unwrap(),
+                byte_range: None,
+            }),
+            discontinuity_before: false,
+        }];
+        let ts_segments = vec![HlsSegment {
+            url: Url::parse("https://cdn.example.com/seg0.ts").unwrap(),
+            byte_range: None,
+            init_map: None,
+            discontinuity_before: false,
+        }];
+
+        assert!(should_align_hls_to_mp4(
+            &fmp4_segments,
+            &PathBuf::from("show.ts")
+        ));
+        assert!(!should_align_hls_to_mp4(
+            &fmp4_segments,
+            &PathBuf::from("show.mp4")
+        ));
+        assert!(!should_align_hls_to_mp4(
+            &ts_segments,
+            &PathBuf::from("show.ts")
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DownloadStore::open(dir.path().join("dl.db")).unwrap());
+        let existing_mp4 = dir.path().join("show.mp4");
+        std::fs::write(&existing_mp4, b"EXISTING").unwrap();
+        let initial_ts = dir.path().join("show.ts");
+
+        let job = DownloadJob {
+            id: "hls-fmp4-align".to_owned(),
+            title: "Show".to_owned(),
+            url: "https://cdn.example.com/master.m3u8".to_owned(),
+            referer: None,
+            kind: DownloadKind::Hls,
+            status: DownloadStatus::Downloading,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: initial_ts.to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 1,
+            segments_total: Some(1),
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: None,
+            etag: None,
+            last_modified: None,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.insert_job(&job).unwrap();
+
+        let aligned = align_output_for_job(
+            None,
+            initial_ts,
+            PathBuf::from("segment.mp4"),
+            store,
+            job.id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(aligned, dir.path().join("show_2.mp4"));
+        assert_eq!(std::fs::read(&existing_mp4).unwrap(), b"EXISTING");
     }
 }

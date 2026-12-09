@@ -1664,26 +1664,90 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|pos| pos + 4)
 }
 
-fn verify_mpeg_ts_magic(path: &Path) -> Result<()> {
-    use std::io::Read;
+const MAX_ID3_TAGS: usize = 4;
+const MAX_ID3_SKIP_BYTES: u64 = 16 * 1024 * 1024;
 
-    let mut file = std::fs::File::open(path)?;
-    let mut buf = [0u8; 400];
-    let mut read_total = 0usize;
-    while read_total < buf.len() {
-        let n = file.read(&mut buf[read_total..])?;
-        if n == 0 {
-            break;
-        }
-        read_total += n;
-    }
-    let slice = &buf[..read_total];
+fn has_mpeg_ts_sync(slice: &[u8]) -> bool {
     let is_ts_188 = (slice.len() >= 189 && slice[0] == 0x47 && slice[188] == 0x47)
         || (slice.len() == 188 && slice[0] == 0x47);
     let is_m2ts_192 = (slice.len() >= 197 && slice[4] == 0x47 && slice[196] == 0x47)
         || (slice.len() == 192 && slice[4] == 0x47);
-    if is_ts_188 || is_m2ts_192 {
-        return Ok(());
+    is_ts_188 || is_m2ts_192
+}
+
+fn parse_id3v2_tag_len(slice: &[u8]) -> Option<u64> {
+    if slice.len() < 10
+        || &slice[0..3] != b"ID3"
+        || slice[3] == 0xFF
+        || slice[4] == 0xFF
+        || !slice[6..10].iter().all(|b| (b & 0x80) == 0)
+    {
+        return None;
+    }
+    let body_len = (u64::from(slice[6] & 0x7F) << 21)
+        | (u64::from(slice[7] & 0x7F) << 14)
+        | (u64::from(slice[8] & 0x7F) << 7)
+        | u64::from(slice[9] & 0x7F);
+    let footer_len = if (slice[5] & 0x10) != 0 { 10 } else { 0 };
+    Some(10 + body_len + footer_len)
+}
+
+fn has_iso_bmff_ftyp(slice: &[u8]) -> bool {
+    if slice.len() < 16 || &slice[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    if box_size == 1 {
+        if slice.len() < 24 {
+            return false;
+        }
+        let ext_size = u64::from_be_bytes([
+            slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
+        ]);
+        return (24..=1_048_576).contains(&ext_size)
+            && slice[16..20]
+                .iter()
+                .all(|b| b.is_ascii_graphic() || *b == b' ');
+    }
+    (16..=1_048_576).contains(&box_size)
+        && slice[8..12]
+            .iter()
+            .all(|b| b.is_ascii_graphic() || *b == b' ')
+}
+
+fn verify_mpeg_ts_magic(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(path)?;
+    let mut offset = 0u64;
+    for _ in 0..=MAX_ID3_TAGS {
+        let mut buf = [0u8; 400];
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            let n = file.read(&mut buf[read_total..])?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        let slice = &buf[..read_total];
+        if has_mpeg_ts_sync(slice) {
+            return Ok(());
+        }
+        if offset == 0 && has_iso_bmff_ftyp(slice) {
+            return Ok(());
+        }
+        let Some(tag_len) = parse_id3v2_tag_len(slice) else {
+            break;
+        };
+        let Some(next_offset) = offset
+            .checked_add(tag_len)
+            .filter(|&off| off <= MAX_ID3_SKIP_BYTES)
+        else {
+            break;
+        };
+        file.seek(SeekFrom::Start(next_offset))?;
+        offset = next_offset;
     }
     Err(MediaError::UnsupportedFormat(
         "File does not contain valid MPEG-TS sync bytes (0x47)".to_owned(),
@@ -2089,5 +2153,107 @@ mod tests {
         .expect("all permits must be released after tasks complete");
 
         assert!(registry.active_conns.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_verify_mpeg_ts_magic_accepts_ts_m2ts_id3_ts_and_fmp4_and_rejects_text() {
+        fn make_ts_packets(count: usize) -> Vec<u8> {
+            let mut out = vec![0u8; count * 188];
+            for idx in 0..count {
+                out[idx * 188] = 0x47;
+            }
+            out
+        }
+
+        fn make_m2ts_packets(count: usize) -> Vec<u8> {
+            let mut out = vec![0u8; count * 192];
+            for idx in 0..count {
+                out[idx * 192 + 4] = 0x47;
+            }
+            out
+        }
+
+        fn make_id3_tag(body_len: usize, footer: bool) -> Vec<u8> {
+            let mut out = Vec::with_capacity(10 + body_len + if footer { 10 } else { 0 });
+            out.extend_from_slice(b"ID3");
+            out.push(0x04);
+            out.push(0x00);
+            out.push(if footer { 0x10 } else { 0x00 });
+            let size_u32 = body_len as u32;
+            out.push(((size_u32 >> 21) & 0x7F) as u8);
+            out.push(((size_u32 >> 14) & 0x7F) as u8);
+            out.push(((size_u32 >> 7) & 0x7F) as u8);
+            out.push((size_u32 & 0x7F) as u8);
+            out.extend(std::iter::repeat_n(b'T', body_len));
+            if footer {
+                out.extend_from_slice(b"3DI");
+                out.extend_from_slice(&[0x04, 0x00, 0x10, 0, 0, 0, 0]);
+            }
+            out
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let ts_path = dir.path().join("plain.ts");
+        std::fs::write(&ts_path, make_ts_packets(2)).unwrap();
+        verify_mpeg_ts_magic(&ts_path).expect("standard 188-byte TS must pass");
+
+        let m2ts_path = dir.path().join("bluray.m2ts");
+        std::fs::write(&m2ts_path, make_m2ts_packets(2)).unwrap();
+        verify_mpeg_ts_magic(&m2ts_path).expect("192-byte M2TS must pass");
+
+        let mut id3_ts = make_id3_tag(600, false);
+        id3_ts.extend_from_slice(&make_ts_packets(2));
+        let id3_ts_path = dir.path().join("id3.ts");
+        std::fs::write(&id3_ts_path, id3_ts).unwrap();
+        verify_mpeg_ts_magic(&id3_ts_path).expect("ID3v2-prefixed TS must pass");
+
+        let mut id3_footer_ts = make_id3_tag(128, true);
+        id3_footer_ts.extend_from_slice(&make_ts_packets(2));
+        let id3_footer_path = dir.path().join("id3_footer.ts");
+        std::fs::write(&id3_footer_path, id3_footer_ts).unwrap();
+        verify_mpeg_ts_magic(&id3_footer_path).expect("ID3v2 with footer TS must pass");
+
+        let mut stacked_id3_ts = make_id3_tag(40, false);
+        stacked_id3_ts.extend_from_slice(&make_id3_tag(60, false));
+        stacked_id3_ts.extend_from_slice(&make_ts_packets(2));
+        let stacked_path = dir.path().join("stacked_id3.ts");
+        std::fs::write(&stacked_path, stacked_id3_ts).unwrap();
+        verify_mpeg_ts_magic(&stacked_path).expect("stacked ID3v2 TS must pass");
+
+        let fmp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1".to_vec();
+        let fmp4_path = dir.path().join("legacy_fmp4.ts");
+        std::fs::write(&fmp4_path, fmp4_bytes).unwrap();
+        verify_mpeg_ts_magic(&fmp4_path).expect("legacy fMP4 saved as .ts must pass");
+
+        let text_ts = dir.path().join("source.ts");
+        std::fs::write(&text_ts, b"export const answer: number = 42;\n").unwrap();
+        assert!(matches!(
+            verify_mpeg_ts_magic(&text_ts),
+            Err(MediaError::UnsupportedFormat(_))
+        ));
+
+        let bogus_ftyp = dir.path().join("bogus_ftyp.ts");
+        std::fs::write(&bogus_ftyp, b"AAAAftypisom\x00\x00\x02\x00isom").unwrap();
+        assert!(matches!(
+            verify_mpeg_ts_magic(&bogus_ftyp),
+            Err(MediaError::UnsupportedFormat(_))
+        ));
+
+        let mut id3_text = make_id3_tag(32, false);
+        id3_text.extend_from_slice(b"not valid mpeg transport packets");
+        let id3_text_path = dir.path().join("id3_text.ts");
+        std::fs::write(&id3_text_path, id3_text).unwrap();
+        assert!(matches!(
+            verify_mpeg_ts_magic(&id3_text_path),
+            Err(MediaError::UnsupportedFormat(_))
+        ));
+
+        let empty_ts = dir.path().join("empty.ts");
+        std::fs::write(&empty_ts, b"").unwrap();
+        assert!(matches!(
+            verify_mpeg_ts_magic(&empty_ts),
+            Err(MediaError::UnsupportedFormat(_))
+        ));
     }
 }
