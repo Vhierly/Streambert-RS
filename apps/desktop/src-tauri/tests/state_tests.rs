@@ -2134,3 +2134,394 @@ async fn test_start_oauth_pkce_fast_completion_does_not_strand_session() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_new_episodes_cache_invalidated_on_library_and_watch_progress_mutations() {
+    use streambert_library::{ImportFormat, LibraryStatus, UpsertLibraryEntryRequest};
+
+    let tmdb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 101,
+            "name": "Watch Progress Show",
+            "number_of_episodes": 4,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Episode Two",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Library Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 3,
+                "name": "Episode Three",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/301"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/301"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 301,
+            "name": "Import Cache Check Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 3,
+                "name": "Episode Three",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("streambert.db")).unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        secrets,
+        tmdb_server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_tmdb_token("tok-1").unwrap();
+
+    // 1. save_watch_progress invalidates cache.
+    state
+        .save_watch_progress(
+            MediaKind::Tv,
+            101,
+            Some(1),
+            Some(1),
+            120.0,
+            1800.0,
+            Some("Watch Progress Show".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let alerts = state
+        .check_new_episodes_on_date(true, "2026-12-07", 1_796_550_000)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(tmdb_server.received_requests().await.unwrap().len(), 1);
+
+    // Within TTL: hits cache (no new HTTP request).
+    let cached = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_010)
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(tmdb_server.received_requests().await.unwrap().len(), 1);
+
+    // Catching up via save_watch_progress invalidates cache within TTL.
+    state
+        .save_watch_progress(
+            MediaKind::Tv,
+            101,
+            Some(1),
+            Some(2),
+            120.0,
+            1800.0,
+            Some("Watch Progress Show".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let after_catchup = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_020)
+        .await
+        .unwrap();
+    assert!(after_catchup.is_empty());
+
+    // 2. remove_watch_progress invalidates cache.
+    state.remove_watch_progress("tv:101:s1e2").unwrap();
+    let after_remove = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_030)
+        .await
+        .unwrap();
+    assert_eq!(after_remove.len(), 1);
+
+    // 3. clear_watch_progress invalidates cache.
+    state.clear_watch_progress().unwrap();
+    let after_clear = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_040)
+        .await
+        .unwrap();
+    assert!(after_clear.is_empty());
+
+    // 4. upsert_library_entry and delete_library_entry invalidate cache.
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(201),
+            external_id: None,
+            title: "Library Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: None,
+            episodes_watched: 1,
+            total_episodes: Some(5),
+            runtime_mins: Some(24),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let after_upsert = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_050)
+        .await
+        .unwrap();
+    assert_eq!(after_upsert.len(), 1);
+    assert_eq!(after_upsert[0].tmdb_id, 201);
+
+    // Deleting library entry invalidates cache.
+    state.delete_library_entry("tmdb:tv:201").unwrap();
+    let after_delete = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_060)
+        .await
+        .unwrap();
+    assert!(after_delete.is_empty());
+
+    // 5. import_library_file invalidates cache even when empty result was cached after transient 500.
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(301),
+            external_id: None,
+            title: "Import Cache Check Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: None,
+            episodes_watched: 1,
+            total_episodes: Some(5),
+            runtime_mins: Some(24),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let transient_empty = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_070)
+        .await
+        .unwrap();
+    assert!(transient_empty.is_empty());
+    // Still cached as empty within TTL before import.
+    assert!(state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_080)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
+        tt15239678,9,\"Dune: Part Two\",movie,166,\"Action\"\n";
+    state
+        .import_library_file(ImportFormat::ImdbCsv, imdb_csv)
+        .unwrap();
+    let after_import = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_090)
+        .await
+        .unwrap();
+    assert_eq!(after_import.len(), 1);
+    assert_eq!(after_import[0].tmdb_id, 301);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_new_episodes_cache_invalidated_on_tmdb_token_language_and_backup_restore() {
+    use streambert_library::{LibraryStatus, UpsertLibraryEntryRequest};
+
+    let tmdb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .and(header("authorization", "Bearer tok-1"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "English Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "English Ep",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .and(header("authorization", "Bearer tok-1"))
+        .and(query_param("language", "ja-JP"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Japanese Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Japanese Ep",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .and(header("authorization", "Bearer tok-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Token Two Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Token Two Ep",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .and(header("authorization", "Bearer tok-3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Token Three Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Token Three Ep",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&tmdb_server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("streambert.db")).unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        secrets,
+        tmdb_server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_tmdb_token("tok-1").unwrap();
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(201),
+            external_id: None,
+            title: "Library Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: None,
+            episodes_watched: 1,
+            total_episodes: Some(5),
+            runtime_mins: Some(24),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    // Populate cache under en-US + tok-1.
+    let en_alerts = state
+        .check_new_episodes_on_date(true, "2026-12-07", 1_796_550_000)
+        .await
+        .unwrap();
+    assert_eq!(en_alerts.len(), 1);
+    assert_eq!(en_alerts[0].title, "English Show");
+
+    // 1. set_tmdb_language invalidates cache within TTL.
+    state.set_tmdb_language("ja-JP").unwrap();
+    let ja_alerts = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_010)
+        .await
+        .unwrap();
+    assert_eq!(ja_alerts.len(), 1);
+    assert_eq!(ja_alerts[0].title, "Japanese Show");
+
+    // 2. clear_tmdb_token + set_tmdb_token invalidate cache within TTL.
+    state.clear_tmdb_token().unwrap();
+    assert!(state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_020)
+        .await
+        .unwrap()
+        .is_empty());
+
+    state.set_tmdb_token("tok-2").unwrap();
+    let tok2_alerts = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_030)
+        .await
+        .unwrap();
+    assert_eq!(tok2_alerts.len(), 1);
+    assert_eq!(tok2_alerts[0].title, "Token Two Show");
+
+    // 3. Direct set_tmdb_token overwrite invalidates cache within TTL.
+    state.set_tmdb_token("tok-3").unwrap();
+    let tok3_alerts = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_040)
+        .await
+        .unwrap();
+    assert_eq!(tok3_alerts.len(), 1);
+    assert_eq!(tok3_alerts[0].title, "Token Three Show");
+
+    // 4. restore_app_backup invalidates cache within TTL.
+    let backup = state.export_app_backup().await.unwrap();
+    state.delete_library_entry("tmdb:tv:201").unwrap();
+    let empty_cached = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_050)
+        .await
+        .unwrap();
+    assert!(empty_cached.is_empty());
+
+    state
+        .restore_app_backup(&backup.backup_json, true)
+        .await
+        .unwrap();
+    let restored_alerts = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_060)
+        .await
+        .unwrap();
+    assert_eq!(restored_alerts.len(), 1);
+    assert_eq!(restored_alerts[0].tmdb_id, 201);
+
+    state.shutdown().await;
+}
