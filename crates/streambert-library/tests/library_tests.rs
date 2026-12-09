@@ -24,7 +24,7 @@ use streambert_library::types::{
     ImportFormat, LibraryBackupSnapshot, LibraryStatus, SyncProvider, UpsertLibraryEntryRequest,
 };
 use tempfile::tempdir;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client() -> reqwest::Client {
@@ -1703,4 +1703,167 @@ async fn test_oauth_callback_slow_idle_socket_does_not_block_valid_callback() {
         "fast-callback-tok"
     );
     server.verify().await;
+}
+
+#[tokio::test]
+async fn test_oauth_persists_client_id_and_reuses_on_sync_and_refresh() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"grant_type\":\"authorization_code\"",
+        ))
+        .and(body_string_contains("\"client_id\":\"persisted-trakt-id\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "tok-initial",
+            "refresh_token": "ref-1",
+            "expires_in": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let http = make_client();
+
+    exchange_authorization_code_with_arc(
+        SyncProvider::Trakt,
+        "persisted-trakt-id",
+        "code-1",
+        "verifier-1",
+        "http://127.0.0.1:9999/callback",
+        &format!("{}/oauth/token", server.uri()),
+        &http,
+        Arc::clone(&secrets),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("exchange should succeed");
+
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let trakt_status = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert_eq!(
+        trakt_status.client_id.as_deref(),
+        Some("persisted-trakt-id")
+    );
+    let anilist_status = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist_status.client_id, None);
+
+    // Next sync has expired access token (expires_in=1 < 60s skew) and caller passes empty client_id.
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"grant_type\":\"refresh_token\""))
+        .and(body_string_contains("\"client_id\":\"persisted-trakt-id\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "tok-refreshed-arc",
+            "refresh_token": "ref-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(header("trakt-api-key", "persisted-trakt-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "movie": { "title": "Persisted Client Film", "ids": { "tmdb": 77112 } }
+            }
+        ])))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let arc_res = sync_provider_from_endpoints_with_arc(
+        SyncProvider::Trakt,
+        "",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("arc sync should reuse persisted client_id on refresh and fetch");
+    assert_eq!(arc_res.imported, 1);
+
+    // Client ID must still be preserved after refresh.
+    let statuses_after_refresh = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    assert_eq!(
+        statuses_after_refresh
+            .iter()
+            .find(|s| s.provider == SyncProvider::Trakt)
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some("persisted-trakt-id")
+    );
+
+    // Policy sync with empty caller client_id also reuses persisted client_id.
+    let policy_res = sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "   ",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("policy sync should reuse persisted client_id");
+    assert_eq!(policy_res.imported + policy_res.updated, 1);
+
+    disconnect_provider(SyncProvider::Trakt, &store, secrets.as_ref()).unwrap();
+    let after_disconnect = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    assert_eq!(
+        after_disconnect
+            .iter()
+            .find(|s| s.provider == SyncProvider::Trakt)
+            .unwrap()
+            .client_id,
+        None
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_sync_errors_when_client_id_missing_everywhere() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets
+        .set(TRAKT_TOKEN_KEY, "legacy-token-no-meta")
+        .unwrap();
+    let http = make_client();
+
+    let policy_err = sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await;
+    assert!(matches!(policy_err, Err(LibraryError::InvalidInput(_))));
+
+    let arc_err = sync_provider_from_endpoints_with_arc(
+        SyncProvider::Trakt,
+        "  ",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await;
+    assert!(matches!(arc_err, Err(LibraryError::InvalidInput(_))));
 }

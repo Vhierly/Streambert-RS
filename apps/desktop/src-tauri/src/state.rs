@@ -497,6 +497,7 @@ impl AppState {
             language,
         ));
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = Some(client);
+        self.invalidate_new_episodes_cache();
 
         self.bootstrap()
     }
@@ -509,6 +510,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.delete(TMDB_TOKEN_KEY)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidate_new_episodes_cache();
         self.bootstrap()
     }
 
@@ -530,6 +532,7 @@ impl AppState {
         if let Some(client) = self.tmdb.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             client.set_language(trimmed);
         }
+        self.invalidate_new_episodes_cache();
         Ok(trimmed.to_owned())
     }
 
@@ -1191,6 +1194,7 @@ impl AppState {
                 "media stream token not found: {token}"
             )));
         };
+        let _ffmpeg_permit = server.acquire_ffmpeg_permit().await?;
         extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
     }
 
@@ -1252,13 +1256,23 @@ impl AppState {
         &self,
         key: &str,
     ) -> std::result::Result<Vec<WatchProgress>, MediaError> {
-        delete_watch_progress(&self.storage, key)
+        let remaining = delete_watch_progress(&self.storage, key)?;
+        self.invalidate_new_episodes_cache();
+        Ok(remaining)
     }
 
     /// Clears all persisted watch progress entries.
     pub fn clear_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
         wipe_watch_progress(&self.storage)?;
+        self.invalidate_new_episodes_cache();
         Ok(Vec::new())
+    }
+
+    fn invalidate_new_episodes_cache(&self) {
+        *self
+            .new_episodes_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Checks Library Watching/On-Hold series and Continue Watching shows for newly aired episodes.
@@ -1559,7 +1573,9 @@ impl AppState {
             backdrop_path,
             episode_name,
         };
-        write_watch_progress(&self.storage, entry)
+        let saved = write_watch_progress(&self.storage, entry)?;
+        self.invalidate_new_episodes_cache();
+        Ok(saved)
     }
 
     /// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
@@ -1652,12 +1668,16 @@ impl AppState {
         &self,
         req: UpsertLibraryEntryRequest,
     ) -> std::result::Result<LibraryEntry, LibraryError> {
-        self.library.upsert_entry(req)
+        let entry = self.library.upsert_entry(req)?;
+        self.invalidate_new_episodes_cache();
+        Ok(entry)
     }
 
     /// Deletes a Library 2.0 entry and cascades out of custom collections.
     pub fn delete_library_entry(&self, id: &str) -> std::result::Result<(), LibraryError> {
-        self.library.delete_entry(id)
+        self.library.delete_entry(id)?;
+        self.invalidate_new_episodes_cache();
+        Ok(())
     }
 
     /// Lists all user-created custom collections.
@@ -1724,7 +1744,9 @@ impl AppState {
         format: ImportFormat,
         content: &str,
     ) -> std::result::Result<ImportSummary, LibraryError> {
-        import_into_store(&self.library, format, content)
+        let summary = import_into_store(&self.library, format, content)?;
+        self.invalidate_new_episodes_cache();
+        Ok(summary)
     }
 
     /// Returns cloud sync connection status without exposing tokens.
@@ -1738,11 +1760,26 @@ impl AppState {
         provider: SyncProvider,
         client_id: &str,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
+        self.start_oauth_pkce_with_endpoints(
+            provider,
+            client_id,
+            OAuthEndpoints::production(provider),
+        )
+        .await
+    }
+
+    /// Starts a local loopback OAuth 2.0 PKCE session against explicit [`OAuthEndpoints`].
+    pub async fn start_oauth_pkce_with_endpoints(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+        endpoints: OAuthEndpoints,
+    ) -> std::result::Result<OAuthStartResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let started = start_loopback_oauth_with_policy(
             provider,
             client_id,
-            OAuthEndpoints::production(provider),
+            endpoints,
             http,
             Arc::clone(&self.secrets),
             self.url_policy,
@@ -1753,9 +1790,32 @@ impl AppState {
         let session = started.session;
         let result = started.result;
         let completion = started.completion;
+        let completed_state = session.state.clone();
+
+        {
+            let mut guard = match self.oauth_sessions.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    abort_handle.abort();
+                    return Err(LibraryError::InvalidInput(
+                        "oauth session mutex poisoned".to_owned(),
+                    ));
+                }
+            };
+            prune_expired_oauth_sessions(&mut guard);
+            if let Some(previous) = guard.insert(
+                provider,
+                TrackedOAuthSession {
+                    session,
+                    abort_handle,
+                    created_at: Instant::now(),
+                },
+            ) {
+                previous.abort_handle.abort();
+            }
+        }
 
         let oauth_sessions = Arc::clone(&self.oauth_sessions);
-        let completed_state = session.state.clone();
         tokio::spawn(async move {
             let outcome = completion.await;
             match outcome {
@@ -1779,22 +1839,17 @@ impl AppState {
             }
         });
 
-        let mut guard = self
-            .oauth_sessions
-            .lock()
-            .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
-        prune_expired_oauth_sessions(&mut guard);
-        if let Some(previous) = guard.insert(
-            provider,
-            TrackedOAuthSession {
-                session,
-                abort_handle,
-                created_at: Instant::now(),
-            },
-        ) {
-            previous.abort_handle.abort();
-        }
         Ok(result)
+    }
+
+    /// Returns whether an unexpired pending OAuth PKCE session is tracked for `provider`.
+    #[doc(hidden)]
+    pub fn has_pending_oauth_session(&self, provider: SyncProvider) -> bool {
+        let Ok(mut guard) = self.oauth_sessions.lock() else {
+            return false;
+        };
+        prune_expired_oauth_sessions(&mut guard);
+        guard.contains_key(&provider)
     }
 
     /// Completes a pending OAuth PKCE session manually from an authorization code.
@@ -1848,7 +1903,7 @@ impl AppState {
     ) -> std::result::Result<SyncRunResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let endpoints = OAuthEndpoints::production(provider);
-        sync_provider_from_endpoints_with_arc(
+        let result = sync_provider_from_endpoints_with_arc(
             provider,
             client_id,
             &endpoints.api_url,
@@ -1857,7 +1912,9 @@ impl AppState {
             &http,
             self.url_policy,
         )
-        .await
+        .await?;
+        self.invalidate_new_episodes_cache();
+        Ok(result)
     }
 
     /// Removes stored OAuth credentials and sync metadata for a cloud provider.
@@ -1865,6 +1922,14 @@ impl AppState {
         &self,
         provider: SyncProvider,
     ) -> std::result::Result<(), LibraryError> {
+        {
+            let mut guard = self.oauth_sessions.lock().map_err(|_| {
+                LibraryError::InvalidInput("oauth session mutex poisoned".to_owned())
+            })?;
+            if let Some(removed) = guard.remove(&provider) {
+                removed.abort_handle.abort();
+            }
+        }
         disconnect_provider(provider, &self.library, self.secrets.as_ref())
     }
 
@@ -2213,6 +2278,7 @@ impl AppState {
             }
         };
         let _ = self.discord_rpc.apply_settings(discord);
+        self.invalidate_new_episodes_cache();
 
         Ok(AppBackupRestoreResult {
             settings_restored,

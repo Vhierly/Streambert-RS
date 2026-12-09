@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -27,8 +29,58 @@ const ATTACHED_IMAGE_CODECS: &[&str] = &["mjpeg", "png", "webp", "bmp", "gif", "
 const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov_text"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
+const HW_ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_ERROR_BYTES: usize = 16 * 1024;
+const MAX_FFMPEG_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PROBE_STDERR_BYTES: u64 = 64 * 1024;
+const MAX_SUBTITLE_STDERR_BYTES: u64 = 16 * 1024;
+const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
 
 static FFMPEG_DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static HW_H264_ENCODER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<HwH264Encoder>>>> =
+    OnceLock::new();
+
+/// Supported platform hardware H.264 encoders for FFmpeg video transcoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwH264Encoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    VideoToolbox,
+    Vaapi,
+}
+
+impl HwH264Encoder {
+    /// Returns the FFmpeg encoder name for `-c:v`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::Vaapi => "h264_vaapi",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "h264_nvenc" => Some(Self::Nvenc),
+            "h264_qsv" => Some(Self::Qsv),
+            "h264_amf" => Some(Self::Amf),
+            "h264_videotoolbox" => Some(Self::VideoToolbox),
+            "h264_vaapi" => Some(Self::Vaapi),
+            _ => None,
+        }
+    }
+}
+
+/// Optional remux audio-copy and hardware video encoder overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemuxOptions {
+    pub copy_audio: bool,
+    pub needs_aac_adtstoasc: bool,
+    pub hw_encoder: Option<HwH264Encoder>,
+}
 
 /// Detected audio track metadata from FFmpeg stream probing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,6 +204,23 @@ pub async fn ensure_ffmpeg_from_url(
     download_url: &str,
     expected_sha256: &str,
 ) -> Result<PathBuf> {
+    ensure_ffmpeg_from_url_with_limit(
+        http,
+        app_data_dir,
+        download_url,
+        expected_sha256,
+        MAX_FFMPEG_BINARY_BYTES,
+    )
+    .await
+}
+
+async fn ensure_ffmpeg_from_url_with_limit(
+    http: &reqwest::Client,
+    app_data_dir: &Path,
+    download_url: &str,
+    expected_sha256: &str,
+    max_bytes: u64,
+) -> Result<PathBuf> {
     let _guard = FFMPEG_DOWNLOAD_LOCK.lock().await;
     if let Some(existing) = resolve_ffmpeg_path(app_data_dir) {
         return Ok(existing);
@@ -188,11 +257,21 @@ pub async fn ensure_ffmpeg_from_url(
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body =
+                streambert_core::url_guard::read_bounded_text(response, MAX_HTTP_ERROR_BYTES)
+                    .await
+                    .unwrap_or_default();
             return Err(MediaError::HttpStatus { status, body });
         }
 
         let expected_len = response.content_length();
+        if let Some(expected) = expected_len {
+            if expected > max_bytes {
+                return Err(MediaError::Process(format!(
+                    "FFmpeg download size ({expected} bytes) exceeds limit of {max_bytes} bytes"
+                )));
+            }
+        }
         let mut downloaded_len: u64 = 0;
         let mut hasher = Sha256::new();
         let mut header_prefix = [0u8; 2];
@@ -212,6 +291,12 @@ pub async fn ensure_ffmpeg_from_url(
             downloaded_len = downloaded_len
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| MediaError::Process("FFmpeg download size overflow".to_owned()))?;
+            if downloaded_len > max_bytes {
+                drop(file);
+                return Err(MediaError::Process(format!(
+                    "FFmpeg download exceeded limit of {max_bytes} bytes"
+                )));
+            }
             hasher.update(&chunk);
             file.write_all(&chunk).await?;
         }
@@ -356,14 +441,17 @@ pub async fn probe_media_with_hint(
     let Ok(mut child) = cmd.spawn() else {
         return MediaProbeResult::default();
     };
-    let Some(mut stderr_pipe) = child.stderr.take() else {
+    let Some(stderr_pipe) = child.stderr.take() else {
         let _ = child.kill().await;
         return MediaProbeResult::default();
     };
 
     let mut stderr_bytes = Vec::new();
     let probe_fut = async {
-        let _ = stderr_pipe.read_to_end(&mut stderr_bytes).await;
+        let mut limited = stderr_pipe.take(MAX_PROBE_STDERR_BYTES);
+        let _ = limited.read_to_end(&mut stderr_bytes).await;
+        let mut remainder = limited.into_inner();
+        let _ = tokio::io::copy(&mut remainder, &mut tokio::io::sink()).await;
         let _ = child.wait().await;
     };
     if tokio::time::timeout(PROBE_TIMEOUT, probe_fut)
@@ -568,6 +656,23 @@ pub async fn extract_embedded_subtitle_vtt(
     input_url: &str,
     sub_idx: usize,
 ) -> Result<String> {
+    extract_embedded_subtitle_vtt_with_limits(
+        ffmpeg_bin,
+        input_url,
+        sub_idx,
+        MAX_SUBTITLE_BYTES,
+        MAX_SUBTITLE_STDERR_BYTES,
+    )
+    .await
+}
+
+async fn extract_embedded_subtitle_vtt_with_limits(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    sub_idx: usize,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: u64,
+) -> Result<String> {
     let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
@@ -609,29 +714,60 @@ pub async fn extract_embedded_subtitle_vtt(
     let mut child = cmd
         .spawn()
         .map_err(|err| MediaError::Process(err.to_string()))?;
-    let mut stdout_pipe = child
+    let stdout_pipe = child
         .stdout
         .take()
         .ok_or_else(|| MediaError::Process("Missing FFmpeg stdout pipe".to_owned()))?;
-    let mut stderr_pipe = child
+    let stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| MediaError::Process("Missing FFmpeg stderr pipe".to_owned()))?;
 
-    let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let extract_fut = async {
-        let (out_res, err_res, wait_res) = tokio::join!(
-            stdout_pipe.read_to_end(&mut stdout_bytes),
-            stderr_pipe.read_to_end(&mut stderr_bytes),
-            child.wait(),
-        );
-        out_res?;
-        err_res?;
-        wait_res
+        let out_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = stdout_pipe.take((max_stdout_bytes + 1) as u64);
+            limited.read_to_end(&mut buf).await?;
+            std::io::Result::Ok(buf)
+        };
+        let err_fut = async {
+            let mut limited = stderr_pipe.take(max_stderr_bytes);
+            let res = limited.read_to_end(&mut stderr_bytes).await?;
+            let mut remainder = limited.into_inner();
+            let _ = tokio::io::copy(&mut remainder, &mut tokio::io::sink()).await;
+            std::io::Result::Ok(res)
+        };
+        tokio::pin!(out_fut);
+        tokio::pin!(err_fut);
+
+        let mut stdout_bytes = Vec::new();
+        let mut out_done = false;
+        let mut err_done = false;
+        while !out_done || !err_done {
+            tokio::select! {
+                res = &mut out_fut, if !out_done => {
+                    stdout_bytes = res?;
+                    if stdout_bytes.len() > max_stdout_bytes {
+                        let _ = child.kill().await;
+                        return Err(MediaError::Process(format!(
+                            "Embedded subtitle output exceeded limit of {max_stdout_bytes} bytes"
+                        )));
+                    }
+                    out_done = true;
+                }
+                res = &mut err_fut, if !err_done => {
+                    res?;
+                    err_done = true;
+                }
+            }
+        }
+        let status = child.wait().await?;
+        Ok((status, stdout_bytes))
     };
 
-    let status = match tokio::time::timeout(SUB_EXTRACT_TIMEOUT, extract_fut).await {
+    let (status, stdout_bytes) = match tokio::time::timeout(SUB_EXTRACT_TIMEOUT, extract_fut).await
+    {
         Ok(res) => res?,
         Err(_) => {
             let _ = child.kill().await;
@@ -747,6 +883,124 @@ pub fn spawn_subtitle_extract_process_with_hint(
         .map_err(|err| MediaError::Process(err.to_string()))
 }
 
+/// Returns true when the audio track is already MP4-compatible AAC and needs no re-encoding.
+pub fn can_copy_audio_track(track: &AudioTrackInfo) -> bool {
+    !track.needs_remux && track.codec.eq_ignore_ascii_case("aac")
+}
+
+/// Returns true when copying AAC from an ADTS/MPEG-TS container into MP4 requires `aac_adtstoasc`.
+pub fn container_needs_aac_adtstoasc(file_name_or_url: &str) -> bool {
+    let path_part = file_name_or_url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [".ts", ".m2ts", ".mts", ".aac", ".adts"]
+        .iter()
+        .any(|ext| path_part.ends_with(ext))
+}
+
+/// Returns the ordered platform hardware H.264 encoder preference list for the current OS.
+pub const fn os_hw_h264_encoder_candidates() -> &'static [HwH264Encoder] {
+    if cfg!(target_os = "windows") {
+        &[HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf]
+    } else if cfg!(target_os = "macos") {
+        &[HwH264Encoder::VideoToolbox]
+    } else {
+        &[
+            HwH264Encoder::Nvenc,
+            HwH264Encoder::Vaapi,
+            HwH264Encoder::Qsv,
+        ]
+    }
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` stdout and picks the highest-priority encoder in `candidates`.
+pub fn parse_hw_h264_encoder_output_for(
+    encoders_stdout: &str,
+    candidates: &[HwH264Encoder],
+) -> Option<HwH264Encoder> {
+    let mut found = Vec::new();
+    for line in encoders_stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        if !flags.starts_with('V') || flags.len() < 6 {
+            continue;
+        }
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if let Some(enc) = HwH264Encoder::from_name(name) {
+            found.push(enc);
+        }
+    }
+    candidates.iter().copied().find(|c| found.contains(c))
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` stdout for the current OS's hardware H.264 encoders.
+pub fn parse_hw_h264_encoder_output(encoders_stdout: &str) -> Option<HwH264Encoder> {
+    parse_hw_h264_encoder_output_for(encoders_stdout, os_hw_h264_encoder_candidates())
+}
+
+fn cached_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<Option<HwH264Encoder>> {
+    HW_H264_ENCODER_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ffmpeg_bin)
+        .copied()
+}
+
+/// Probes available platform hardware H.264 encoders via `ffmpeg -hide_banner -encoders`, cached by path.
+pub async fn probe_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<HwH264Encoder> {
+    if let Some(cached) = cached_hw_h264_encoder(ffmpeg_bin) {
+        return cached;
+    }
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+    cmd.args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return None;
+    };
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return None;
+    };
+
+    let mut stdout_bytes = Vec::new();
+    let probe_fut = async {
+        let out_res = stdout_pipe.read_to_end(&mut stdout_bytes).await;
+        let wait_res = child.wait().await;
+        (out_res, wait_res)
+    };
+
+    let Ok((out_res, Ok(status))) = tokio::time::timeout(HW_ENCODER_PROBE_TIMEOUT, probe_fut).await
+    else {
+        let _ = child.kill().await;
+        return None;
+    };
+    if out_res.is_err() || !status.success() {
+        return None;
+    }
+
+    let encoder = parse_hw_h264_encoder_output(&String::from_utf8_lossy(&stdout_bytes));
+    HW_H264_ENCODER_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ffmpeg_bin.to_path_buf(), encoder);
+    encoder
+}
+
 /// Builds FFmpeg arguments for fragmented MP4 remuxing with scoped whitelists and seek policy.
 pub fn build_remux_args(
     input_url: &str,
@@ -755,6 +1009,27 @@ pub fn build_remux_args(
     vtranscode: bool,
     is_hevc: bool,
     prefer_sequential: bool,
+) -> Result<Vec<String>> {
+    build_remux_args_with_options(
+        input_url,
+        start_secs,
+        audio_idx,
+        vtranscode,
+        is_hevc,
+        prefer_sequential,
+        RemuxOptions::default(),
+    )
+}
+
+/// Builds FFmpeg arguments for fragmented MP4 remuxing with optional audio stream copy and HW H.264 encoding.
+pub fn build_remux_args_with_options(
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+    is_hevc: bool,
+    prefer_sequential: bool,
+    options: RemuxOptions,
 ) -> Result<Vec<String>> {
     let protocol_whitelist = resolve_ffmpeg_protocol_whitelist(input_url)?;
     let has_seek = start_secs.is_finite() && start_secs > 0.5;
@@ -787,6 +1062,9 @@ pub fn build_remux_args(
             ]);
         }
     }
+    if vtranscode && options.hw_encoder == Some(HwH264Encoder::Vaapi) {
+        args.extend(["-vaapi_device".to_owned(), "/dev/dri/renderD128".to_owned()]);
+    }
     args.extend([
         "-i".to_owned(),
         input_url.to_owned(),
@@ -799,16 +1077,70 @@ pub fn build_remux_args(
     ]);
 
     if vtranscode {
-        args.extend([
-            "-c:v".to_owned(),
-            "libx264".to_owned(),
-            "-preset".to_owned(),
-            "ultrafast".to_owned(),
-            "-crf".to_owned(),
-            "23".to_owned(),
-            "-pix_fmt".to_owned(),
-            "yuv420p".to_owned(),
-        ]);
+        match options.hw_encoder {
+            Some(HwH264Encoder::Nvenc) => args.extend([
+                "-c:v".to_owned(),
+                "h264_nvenc".to_owned(),
+                "-preset".to_owned(),
+                "fast".to_owned(),
+                "-cq".to_owned(),
+                "23".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+            ]),
+            Some(HwH264Encoder::Qsv) => args.extend([
+                "-c:v".to_owned(),
+                "h264_qsv".to_owned(),
+                "-preset".to_owned(),
+                "veryfast".to_owned(),
+                "-global_quality".to_owned(),
+                "23".to_owned(),
+                "-pix_fmt".to_owned(),
+                "nv12".to_owned(),
+            ]),
+            Some(HwH264Encoder::Amf) => args.extend([
+                "-c:v".to_owned(),
+                "h264_amf".to_owned(),
+                "-quality".to_owned(),
+                "speed".to_owned(),
+                "-rc".to_owned(),
+                "cqp".to_owned(),
+                "-qp_i".to_owned(),
+                "23".to_owned(),
+                "-qp_p".to_owned(),
+                "23".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+            ]),
+            Some(HwH264Encoder::VideoToolbox) => args.extend([
+                "-c:v".to_owned(),
+                "h264_videotoolbox".to_owned(),
+                "-realtime".to_owned(),
+                "true".to_owned(),
+                "-q:v".to_owned(),
+                "65".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+            ]),
+            Some(HwH264Encoder::Vaapi) => args.extend([
+                "-vf".to_owned(),
+                "format=nv12,hwupload".to_owned(),
+                "-c:v".to_owned(),
+                "h264_vaapi".to_owned(),
+                "-qp".to_owned(),
+                "23".to_owned(),
+            ]),
+            None => args.extend([
+                "-c:v".to_owned(),
+                "libx264".to_owned(),
+                "-preset".to_owned(),
+                "ultrafast".to_owned(),
+                "-crf".to_owned(),
+                "23".to_owned(),
+                "-pix_fmt".to_owned(),
+                "yuv420p".to_owned(),
+            ]),
+        }
     } else {
         args.extend(["-c:v".to_owned(), "copy".to_owned()]);
         if is_hevc {
@@ -816,13 +1148,23 @@ pub fn build_remux_args(
         }
     }
 
+    if options.copy_audio {
+        args.extend(["-c:a".to_owned(), "copy".to_owned()]);
+        if options.needs_aac_adtstoasc || container_needs_aac_adtstoasc(input_url) {
+            args.extend(["-bsf:a".to_owned(), "aac_adtstoasc".to_owned()]);
+        }
+    } else {
+        args.extend([
+            "-c:a".to_owned(),
+            "aac".to_owned(),
+            "-ac".to_owned(),
+            "2".to_owned(),
+            "-b:a".to_owned(),
+            "192k".to_owned(),
+        ]);
+    }
+
     args.extend([
-        "-c:a".to_owned(),
-        "aac".to_owned(),
-        "-ac".to_owned(),
-        "2".to_owned(),
-        "-b:a".to_owned(),
-        "192k".to_owned(),
         "-max_muxing_queue_size".to_owned(),
         "1024".to_owned(),
         "-avoid_negative_ts".to_owned(),
@@ -861,13 +1203,46 @@ pub fn spawn_remux_process_with_hint(
     is_hevc: bool,
     prefer_sequential: bool,
 ) -> Result<Child> {
-    let args = build_remux_args(
+    let hw_encoder = if vtranscode {
+        cached_hw_h264_encoder(ffmpeg_bin).flatten()
+    } else {
+        None
+    };
+    spawn_remux_process_with_options(
+        ffmpeg_bin,
         input_url,
         start_secs,
         audio_idx,
         vtranscode,
         is_hevc,
         prefer_sequential,
+        RemuxOptions {
+            hw_encoder,
+            ..RemuxOptions::default()
+        },
+    )
+}
+
+/// Spawns FFmpeg writing fragmented MP4 with explicit audio-copy and hardware video encoder options.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_remux_process_with_options(
+    ffmpeg_bin: &Path,
+    input_url: &str,
+    start_secs: f64,
+    audio_idx: usize,
+    vtranscode: bool,
+    is_hevc: bool,
+    prefer_sequential: bool,
+    options: RemuxOptions,
+) -> Result<Child> {
+    let args = build_remux_args_with_options(
+        input_url,
+        start_secs,
+        audio_idx,
+        vtranscode,
+        is_hevc,
+        prefer_sequential,
+        options,
     )?;
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
@@ -1090,5 +1465,121 @@ mod tests {
             .position(|p| p == Path::new(r"C:\ffmpeg\bin\ffmpeg.exe"))
             .expect("C:\\ffmpeg fallback should exist");
         assert!(pf_idx < root_idx);
+    }
+
+    #[tokio::test]
+    async fn test_ensure_ffmpeg_streaming_chunk_overflow_rejects_before_eof_and_cleans_tmp() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf).await;
+
+            // Chunked response with no Content-Length, sending 2x 600-byte chunks (> 1024 limit)
+            // and deliberately never sending the terminating 0-length chunk (never reaching EOF).
+            let mut body = Vec::new();
+            body.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let chunk = vec![b'M'; 600];
+            let chunk_hdr = format!("{:x}\r\n", chunk.len());
+            for _ in 0..2 {
+                body.extend_from_slice(chunk_hdr.as_bytes());
+                body.extend_from_slice(&chunk);
+                body.extend_from_slice(b"\r\n");
+            }
+            let _ = stream.write_all(&body).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/ffmpeg");
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            ensure_ffmpeg_from_url_with_limit(&http, dir.path(), &url, &"a".repeat(64), 1024),
+        )
+        .await
+        .expect("oversized chunked download must fail before EOF");
+
+        let err = res.expect_err("download exceeding limit must return error");
+        assert!(
+            err.to_string().contains("exceeded limit"),
+            "unexpected error: {err}"
+        );
+
+        let bin_dir = dir.path().join("bin");
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "temporary download file must be removed on overflow"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_extract_embedded_subtitle_bounds_stdout_and_drains_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy_input = dir.path().join("movie.mkv");
+        std::fs::write(&dummy_input, b"mkv").unwrap();
+
+        let noisy_script = if cfg!(target_os = "windows") {
+            let p = dir.path().join("fake_ffmpeg_sub.cmd");
+            // Writes >256 bytes to stderr, then valid WebVTT (~70 bytes) to stdout.
+            std::fs::write(
+                &p,
+                "@echo off\r\nfor /L %%i in (1,1,20) do echo noisy-stderr-line-0123456789abcdef 1>&2\r\necho WEBVTT\r\necho.\r\necho 00:00:01.000 --^> 00:00:02.000\r\necho Hello\r\n",
+            )
+            .unwrap();
+            p
+        } else {
+            let p = dir.path().join("fake_ffmpeg_sub.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\nfor i in $(seq 1 20); do echo noisy-stderr-line-0123456789abcdef >&2; done\nprintf 'WEBVTT\\n\\n00:00:01.000 --> 00:00:02.000\\nHello\\n'\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        // 1. Noisy stderr exceeding max_stderr_bytes does not deadlock and succeeds when stdout fits.
+        let ok_vtt = extract_embedded_subtitle_vtt_with_limits(
+            &noisy_script,
+            dummy_input.to_str().unwrap(),
+            0,
+            1024,
+            128,
+        )
+        .await
+        .expect("bounded stderr should drain without deadlock");
+        assert!(ok_vtt.contains("WEBVTT"));
+
+        // 2. Oversized stdout exceeding max_stdout_bytes returns clean error.
+        let err = extract_embedded_subtitle_vtt_with_limits(
+            &noisy_script,
+            dummy_input.to_str().unwrap(),
+            0,
+            16,
+            128,
+        )
+        .await
+        .expect_err("oversized subtitle stdout must be rejected");
+        assert!(
+            err.to_string().contains("exceeded limit"),
+            "unexpected error: {err}"
+        );
     }
 }
