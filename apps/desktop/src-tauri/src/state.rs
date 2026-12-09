@@ -29,7 +29,8 @@ use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
 use streambert_core::privacy::{
     check_and_record_url, check_and_record_urls, load_privacy_stats, reset_privacy_stats,
-    FilterDecision, PrivacyBlockStats, PrivacyFilterSettings, PRIVACY_SETTINGS_KEY,
+    FilterDecision, PrivacyBlockStats, PrivacyFilterSettings, StoredPrivacyStats,
+    PRIVACY_SETTINGS_KEY, PRIVACY_STATS_KEY,
 };
 use streambert_core::secrets::{
     FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
@@ -2668,6 +2669,19 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
             serde_json::from_value(raw_privacy.clone()).map_err(|err| {
                 CoreError::Parse(format!(
                     "backup contains malformed privacy_filter_settings: {err}"
+                ))
+            })?;
+    }
+    if let Some(raw_privacy_stats) = settings_obj.get(PRIVACY_STATS_KEY) {
+        if raw_privacy_stats.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null privacy_block_stats".to_owned(),
+            ));
+        }
+        let _: StoredPrivacyStats =
+            serde_json::from_value(raw_privacy_stats.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed privacy_block_stats: {err}"
                 ))
             })?;
     }

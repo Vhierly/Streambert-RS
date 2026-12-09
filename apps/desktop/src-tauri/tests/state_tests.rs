@@ -1459,6 +1459,26 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
             "watch_progress_v1 string",
             json!({ "watch_progress_v1": "bad" }),
         ),
+        (
+            "privacy_block_stats null",
+            json!({ "privacy_block_stats": null }),
+        ),
+        (
+            "privacy_block_stats string",
+            json!({ "privacy_block_stats": "bad" }),
+        ),
+        (
+            "privacy_block_stats blocked_total string",
+            json!({ "privacy_block_stats": { "blocked_total": "bad" } }),
+        ),
+        (
+            "privacy_block_stats recent_blocked number",
+            json!({ "privacy_block_stats": { "recent_blocked": [123] } }),
+        ),
+        (
+            "privacy_block_stats blocked_total null",
+            json!({ "privacy_block_stats": { "blocked_total": null } }),
+        ),
     ];
 
     for (label, settings_val) in invalid_settings_cases {
@@ -1473,6 +1493,32 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
         );
     }
     assert_eq!(state.bootstrap().unwrap().tmdb_language, "en-US");
+
+    let valid_stats_backup = sign_v2(json!({
+        "settings": {
+            "privacy_block_stats": {
+                "blocked_total": 42,
+                "recent_blocked": [{
+                    "domain": "ads.doubleclick.net",
+                    "reason": "Built-in ad/tracker filter",
+                    "blocked_at": 1_700_000_000
+                }]
+            }
+        }
+    }));
+    assert!(state.preview_app_backup(&valid_stats_backup).await.is_ok());
+    state
+        .restore_app_backup(&valid_stats_backup, false)
+        .await
+        .expect("valid privacy_block_stats backup must restore cleanly");
+    let restored_stats = state.get_privacy_stats().unwrap();
+    assert_eq!(restored_stats.blocked_total, 42);
+    assert_eq!(restored_stats.recent_blocked.len(), 1);
+    assert_eq!(
+        restored_stats.recent_blocked[0].domain,
+        "ads.doubleclick.net"
+    );
+
     state.shutdown().await;
 
     // Pre-seeded corrupt rows in streambert.db must not brick AppState startup.
@@ -1485,11 +1531,19 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
         storage
             .set_setting("tmdb_language", &serde_json::Value::Null)
             .unwrap();
+        storage
+            .set_setting("privacy_block_stats", &serde_json::Value::Null)
+            .unwrap();
     }
     let recovered = AppState::for_app_data_dir(corrupt_dir.path())
         .expect("AppState startup must recover from null discord_rpc_settings / tmdb_language");
     assert_eq!(recovered.bootstrap().unwrap().tmdb_language, "en-US");
     assert!(!recovered.get_discord_rpc_status().enabled);
+    assert_eq!(recovered.get_privacy_stats().unwrap().blocked_total, 0);
+    assert!(recovered
+        .check_privacy_url("https://ads.doubleclick.net/px")
+        .unwrap());
+    assert_eq!(recovered.get_privacy_stats().unwrap().blocked_total, 1);
     recovered.shutdown().await;
 }
 
