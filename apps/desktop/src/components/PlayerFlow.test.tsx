@@ -638,6 +638,8 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
         expect.objectContaining({
           details: "Frieren: Beyond Journey's End",
           state: "S1 E1 - The Journey's End",
+          large_image:
+            "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png",
         }),
       );
     });
@@ -1538,6 +1540,119 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     fireEvent.keyDown(volumeSlider, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
     rectSpy.mockRestore();
+  });
+
+  it("updates Discord Rich Presence with Vhierly icon when launching external player from StreamSourceModal", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([]);
+    const launchSpy = vi.spyOn(api, "launchExternalPlayer").mockResolvedValue(undefined);
+    const updateDiscordSpy = vi.spyOn(api, "updateDiscordActivity");
+
+    render(
+      <StreamSourceModal
+        open={true}
+        onOpenChange={vi.fn()}
+        title="Spirited Away"
+        mediaKind="Movie"
+        tmdbId={129}
+        externalPlayers={[{ kind: "mpv", name: "MPV", executable_path: "mpv" }]}
+        onPlayStream={vi.fn()}
+      />,
+    );
+
+    const sourceDialog = await screen.findByRole("dialog");
+    const directTab = within(sourceDialog).getByRole("tab", { name: /Direct URL/i });
+    fireEvent.mouseDown(directTab);
+    fireEvent.click(directTab);
+    const urlInput = await within(sourceDialog).findByLabelText(/Direct stream URL/i);
+    fireEvent.change(urlInput, {
+      target: { value: "https://cdn.example.invalid/spirited.mp4" },
+    });
+    fireEvent.click(within(sourceDialog).getByRole("button", { name: /Open in MPV/i }));
+
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith(
+        "mpv",
+        "https://cdn.example.invalid/spirited.mp4",
+        0,
+        "Spirited Away",
+        null,
+      );
+    });
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Spirited Away",
+          state: "Watching Movie • MPV",
+          large_image:
+            "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png",
+        }),
+      );
+    });
+  });
+
+  it("preserves Discord Rich Presence on close after launching external player from VideoPlayerModal", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const launchSpy = vi.spyOn(api, "launchExternalPlayer").mockResolvedValue(undefined);
+    const updateDiscordSpy = vi.spyOn(api, "updateDiscordActivity");
+    const clearDiscordSpy = vi.spyOn(api, "clearDiscordActivity");
+    const onClose = vi.fn();
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Frieren: Beyond Journey's End",
+          streamUrl: "https://cdn.example.invalid/frieren-ep2.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 2,
+          episodeName: "Beyond",
+        }}
+        externalPlayers={[{ kind: "vlc", name: "VLC", executable_path: "vlc" }]}
+        onClose={onClose}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Frieren: Beyond Journey's End",
+          state: "S1 E2 - Beyond",
+        }),
+      );
+    });
+
+    const playerDialog = screen.getByRole("dialog", {
+      name: /Playing Frieren: Beyond Journey's End/i,
+    });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Open in VLC/i }));
+
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith(
+        "vlc",
+        "https://cdn.example.invalid/frieren-ep2.mp4",
+        0,
+        "Frieren: Beyond Journey's End",
+        null,
+      );
+    });
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Frieren: Beyond Journey's End",
+          state: "S1 E2 - Beyond • VLC",
+          large_image:
+            "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png",
+        }),
+      );
+    });
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(clearDiscordSpy).not.toHaveBeenCalled();
   });
 });
 

@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api, isTauriRuntime } from "@/lib/ipc";
 import {
   clampSeekTarget,
@@ -32,7 +33,6 @@ import {
   type SubtitleCoverageRange,
 } from "@/lib/skipSafety";
 import { mergeVttTracks, parseVttCues, shiftVttClient } from "@/lib/subtitles";
-import { resolveMediaImageUrl } from "@/types/catalog";
 import type {
   ExternalPlayerInfo,
   LoadedSubtitleTrack,
@@ -163,6 +163,8 @@ export function VideoPlayerModal({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const isFullscreenRef = useRef(false);
   const isPipRef = useRef(false);
+  const handedOffToExternalRef = useRef(false);
+  const discordClearedRef = useRef(false);
   const resumeHydratedRef = useRef<boolean>(session.tmdbId <= 0);
   const pendingHydratedRemuxOffsetRef = useRef<number | null>(null);
   const useRemuxRef = useRef<boolean>(false);
@@ -1068,7 +1070,10 @@ export function VideoPlayerModal({
     } else if (document.fullscreenElement) {
       void document.exitFullscreen?.()?.catch?.(() => {});
     }
-    void api.clearDiscordActivity().catch(() => {});
+    if (!handedOffToExternalRef.current && !discordClearedRef.current) {
+      discordClearedRef.current = true;
+      void api.clearDiscordActivity().catch(() => {});
+    }
   }, []);
 
   const handleClose = useCallback(() => {
@@ -1083,33 +1088,38 @@ export function VideoPlayerModal({
   }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, cleanupOverlays, onClose]);
 
   useEffect(() => {
-    const baseState =
-      session.subtitleLabel ??
-      (session.mediaKind === "Movie" ? "Watching Movie" : "Watching Series");
-    const appIconUrl =
-      "https://raw.githubusercontent.com/truelockmc/streambert/main/public/icon.png";
-    const posterUrl = session.posterPath
-      ? resolveMediaImageUrl(session.posterPath, "w500")
-      : null;
-    const hasHttpsPoster = Boolean(posterUrl && posterUrl.startsWith("https://"));
-
+    discordClearedRef.current = false;
     void api
-      .updateDiscordActivity({
-        details: session.title,
-        state: baseState,
-        large_text: session.title || "Streambert-RS",
-        large_image: hasHttpsPoster ? posterUrl : appIconUrl,
-        small_image: hasHttpsPoster ? appIconUrl : null,
-        small_text: hasHttpsPoster ? "Streambert-RS" : null,
-        start_timestamp: Math.floor(Date.now() / 1000),
-        end_timestamp: null,
-      })
+      .updateDiscordActivity(
+        buildPlaybackDiscordActivity({
+          title: session.title,
+          subtitleLabel: session.subtitleLabel,
+          mediaKind: session.mediaKind,
+          season: session.season,
+          episode: session.episode,
+          episodeName: session.episodeName,
+          posterPath: session.posterPath,
+        }),
+      )
       .catch(() => {});
+  }, [
+    session.title,
+    session.subtitleLabel,
+    session.mediaKind,
+    session.posterPath,
+    session.season,
+    session.episode,
+    session.episodeName,
+  ]);
 
+  useEffect(() => {
     return () => {
-      void api.clearDiscordActivity().catch(() => {});
+      if (!handedOffToExternalRef.current && !discordClearedRef.current) {
+        discordClearedRef.current = true;
+        void api.clearDiscordActivity().catch(() => {});
+      }
     };
-  }, [session.title, session.subtitleLabel, session.mediaKind, session.posterPath]);
+  }, []);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -1718,6 +1728,23 @@ export function VideoPlayerModal({
                     session.title,
                     session.referer ?? null,
                   )
+                  .then(() => {
+                    handedOffToExternalRef.current = true;
+                    void api
+                      .updateDiscordActivity(
+                        buildPlaybackDiscordActivity({
+                          title: session.title,
+                          subtitleLabel: session.subtitleLabel,
+                          mediaKind: session.mediaKind,
+                          season: session.season,
+                          episode: session.episode,
+                          episodeName: session.episodeName,
+                          posterPath: session.posterPath,
+                          externalPlayerName: player.name,
+                        }),
+                      )
+                      .catch(() => {});
+                  })
                   .catch((err) => setError(err instanceof Error ? err.message : String(err)));
               }}
             >
@@ -1769,6 +1796,23 @@ export function VideoPlayerModal({
                         session.title,
                         session.referer ?? null,
                       )
+                      .then(() => {
+                        handedOffToExternalRef.current = true;
+                        void api
+                          .updateDiscordActivity(
+                            buildPlaybackDiscordActivity({
+                              title: session.title,
+                              subtitleLabel: session.subtitleLabel,
+                              mediaKind: session.mediaKind,
+                              season: session.season,
+                              episode: session.episode,
+                              episodeName: session.episodeName,
+                              posterPath: session.posterPath,
+                              externalPlayerName: player.name,
+                            }),
+                          )
+                          .catch(() => {});
+                      })
                       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
                   }}
                 >

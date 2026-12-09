@@ -3,6 +3,7 @@ import { Check, Copy, Download, ExternalLink, FileVideo, Link2, Play, Plus, Puzz
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api } from "@/lib/ipc";
 import type { MediaKind } from "@/types/catalog";
 import type {
@@ -166,6 +167,23 @@ export function StreamSourceModal({
     }
   }
 
+  function notifyExternalPlaybackDiscord(playerName: string) {
+    void api
+      .updateDiscordActivity(
+        buildPlaybackDiscordActivity({
+          title,
+          subtitleLabel,
+          mediaKind,
+          season,
+          episode,
+          episodeName,
+          posterPath,
+          externalPlayerName: playerName,
+        }),
+      )
+      .catch(() => {});
+  }
+
   function handlePlayResolved(stream: ResolvedStream) {
     if (!stream.url) {
       return;
@@ -254,6 +272,7 @@ export function StreamSourceModal({
         return;
       }
       await api.launchExternalPlayer(player.kind, info.stream_url, 0, title, null);
+      notifyExternalPlaybackDiscord(player.name);
     } catch (err) {
       if (openRef.current && reqId === reqIdRef.current) {
         setAddonError(err instanceof Error ? err.message : String(err));
@@ -670,6 +689,7 @@ export function StreamSourceModal({
                                   title,
                                   stream.headers?.Referer ?? null,
                                 )
+                                .then(() => notifyExternalPlaybackDiscord(player.name))
                                 .catch((err) =>
                                   setAddonError(err instanceof Error ? err.message : String(err)),
                                 )
@@ -766,6 +786,7 @@ export function StreamSourceModal({
                           title,
                           directReferer.trim() || null,
                         )
+                        .then(() => notifyExternalPlaybackDiscord(player.name))
                         .catch((err) =>
                           setSourceError(err instanceof Error ? err.message : String(err)),
                         );
@@ -835,6 +856,7 @@ export function StreamSourceModal({
                       }
                       void api
                         .launchExternalPlayer(player.kind, localFilePath.trim(), 0, title, null)
+                        .then(() => notifyExternalPlaybackDiscord(player.name))
                         .catch((err) =>
                           setSourceError(err instanceof Error ? err.message : String(err)),
                         );
