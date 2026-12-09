@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,8 @@ const MAX_FFMPEG_PROCESSES: usize = 6;
 const MAX_MULTI_RANGES: usize = 16;
 const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_REQUESTS_PER_CONNECTION: usize = 100;
 const STREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -37,6 +39,13 @@ const FFMPEG_SUBTITLE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const REMUX_CHUNK_BYTES: usize = 16 * 1024;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Maximum retained local media tokens before oldest unused tokens are evicted.
+pub const MAX_REGISTERED_MEDIA_FILES: usize = 256;
+/// Maximum retained WebVTT subtitle tokens before oldest unused tokens are evicted.
+pub const MAX_REGISTERED_SUBTITLES: usize = 256;
+/// Maximum retained video codec hint entries before oldest unused entries are evicted.
+pub const MAX_REGISTERED_VIDEO_CODECS: usize = 512;
 
 /// Registered local video asset served on `127.0.0.1` via opaque token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,12 +85,106 @@ struct RegisteredTorrentStream {
     size_bytes: u64,
 }
 
+struct BoundedLruMap<V> {
+    max_entries: usize,
+    next_seq: u64,
+    entries: HashMap<String, (u64, V)>,
+    order: VecDeque<(u64, String)>,
+}
+
+impl<V> BoundedLruMap<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            next_seq: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > self.max_entries.saturating_mul(2) {
+            self.order.retain(|(seq, key)| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|(cur_seq, _)| *cur_seq == *seq)
+            });
+        }
+    }
+
+    fn insert(&mut self, key: String, value: V) -> Option<String> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(key.clone(), (seq, value));
+        self.order.push_back((seq, key));
+
+        let mut evicted = None;
+        while self.entries.len() > self.max_entries {
+            let Some((entry_seq, candidate)) = self.order.pop_front() else {
+                break;
+            };
+            let is_live = self
+                .entries
+                .get(&candidate)
+                .is_some_and(|(cur_seq, _)| *cur_seq == entry_seq);
+            if is_live {
+                self.entries.remove(&candidate);
+                evicted = Some(candidate);
+            }
+        }
+        self.compact_order();
+        evicted
+    }
+
+    fn get_cloned(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        let seq = self.next_seq;
+        let (entry_seq, value) = self.entries.get_mut(key)?;
+        self.next_seq += 1;
+        *entry_seq = seq;
+        let cloned = value.clone();
+        self.order.push_back((seq, key.to_owned()));
+        self.compact_order();
+        Some(cloned)
+    }
+
+    fn peek_cloned(&self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.entries.get(key).map(|(_, v)| v.clone())
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        self.entries.remove(key).map(|(_, v)| v)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct ServerRegistry {
     port: RwLock<u16>,
-    media_files: RwLock<HashMap<String, PathBuf>>,
-    subtitles: RwLock<HashMap<String, String>>,
+    media_files: RwLock<BoundedLruMap<PathBuf>>,
+    subtitles: RwLock<BoundedLruMap<String>>,
     torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
-    video_codecs: RwLock<HashMap<String, String>>,
+    video_codecs: RwLock<BoundedLruMap<String>>,
     ffmpeg_bin: RwLock<Option<PathBuf>>,
     ffmpeg_sem: Arc<Semaphore>,
     next_conn_id: AtomicU64,
@@ -92,10 +195,10 @@ impl Default for ServerRegistry {
     fn default() -> Self {
         Self {
             port: RwLock::new(0),
-            media_files: RwLock::new(HashMap::new()),
-            subtitles: RwLock::new(HashMap::new()),
+            media_files: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_MEDIA_FILES)),
+            subtitles: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_SUBTITLES)),
             torrent_streams: RwLock::new(HashMap::new()),
-            video_codecs: RwLock::new(HashMap::new()),
+            video_codecs: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
             ffmpeg_bin: RwLock::new(None),
             ffmpeg_sem: Arc::new(Semaphore::new(MAX_FFMPEG_PROCESSES)),
             next_conn_id: AtomicU64::new(1),
@@ -409,11 +512,19 @@ impl LocalMediaServer {
             .to_owned();
         let token = Uuid::new_v4().simple().to_string();
 
-        self.registry
+        let evicted = self
+            .registry
             .media_files
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(token.clone(), canonical);
+        if let Some(old_token) = evicted {
+            self.registry
+                .video_codecs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_token);
+        }
 
         let url = format!("{}/media/{token}", self.base_url());
         let remux_url = Some(format!("{}/remux/{token}", self.base_url()));
@@ -486,6 +597,29 @@ impl LocalMediaServer {
         }
     }
 
+    /// Unregisters a local media file token and its cached video codec hint.
+    pub fn unregister_media_file(&self, token: &str) {
+        self.registry
+            .media_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        self.registry
+            .video_codecs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+    }
+
+    /// Unregisters an in-memory WebVTT subtitle token.
+    pub fn unregister_subtitle(&self, token: &str) {
+        self.registry
+            .subtitles
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+    }
+
     /// Unregisters a sequential P2P torrent file stream token.
     pub fn unregister_torrent_stream(&self, token: &str) {
         self.registry
@@ -527,209 +661,337 @@ pub fn mime_for_media_path(path: &Path) -> Result<&'static str> {
 }
 
 async fn handle_connection(
+    stream: TcpStream,
+    registry: Arc<ServerRegistry>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    handle_connection_with_limits(
+        stream,
+        registry,
+        shutdown_rx,
+        KEEP_ALIVE_IDLE_TIMEOUT,
+        MAX_REQUESTS_PER_CONNECTION,
+    )
+    .await
+}
+
+async fn handle_connection_with_limits(
     mut stream: TcpStream,
     registry: Arc<ServerRegistry>,
     mut shutdown_rx: watch::Receiver<bool>,
+    keep_alive_idle_timeout: Duration,
+    max_requests: usize,
 ) -> Result<()> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut temp = [0u8; 1024];
 
-    let header_end = loop {
-        let read_res = tokio::select! {
-            _ = wait_for_shutdown(&mut shutdown_rx) => {
-                return Ok(());
+    for req_idx in 0..max_requests {
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&header_buf) {
+                if pos > MAX_REQUEST_HEADER_BYTES {
+                    write_simple_response(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        b"",
+                        None,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                break pos;
             }
-            res = tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read(&mut temp)) => res,
-        };
-        let Ok(read_io) = read_res else {
-            write_simple_response(
-                &mut stream,
-                408,
-                "Request Timeout",
-                b"Request Timeout",
-                None,
-            )
-            .await?;
-            return Ok(());
-        };
-        let read = read_io?;
-        if read == 0 {
-            return Ok(());
-        }
-        header_buf.extend_from_slice(&temp[..read]);
-        if let Some(pos) = find_header_end(&header_buf) {
-            break pos;
-        }
-        if header_buf.len() > MAX_REQUEST_HEADER_BYTES {
-            write_simple_response(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                b"",
-                None,
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-
-    let raw_head = String::from_utf8_lossy(&header_buf[..header_end]);
-    let mut lines = raw_head.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("/");
-    let (path, query) = raw_target
-        .split_once('?')
-        .map_or((raw_target, ""), |(p, q)| (p, q));
-
-    let mut host_header: Option<String> = None;
-    let mut origin_header: Option<String> = None;
-    let mut range_header: Option<String> = None;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let clean_name = name.trim();
-            let clean_val = val.trim();
-            if clean_name.eq_ignore_ascii_case("host") {
-                host_header = Some(clean_val.to_owned());
-            } else if clean_name.eq_ignore_ascii_case("origin") {
-                origin_header = Some(clean_val.to_owned());
-            } else if clean_name.eq_ignore_ascii_case("range") {
-                range_header = Some(clean_val.to_owned());
-            }
-        }
-    }
-
-    let port = *registry.port.read().unwrap_or_else(|e| e.into_inner());
-    let Some(ref host) = host_header else {
-        write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
-        return Ok(());
-    };
-    if !is_valid_loopback_host(host, port) {
-        write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
-        return Ok(());
-    }
-
-    let allowed_origin = match origin_header.as_deref() {
-        Some(origin) => {
-            if let Some(valid) = match_allowed_origin(origin, port) {
-                Some(valid)
-            } else {
-                write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
-                return Ok(());
-            }
-        }
-        None => None,
-    };
-
-    if method == "OPTIONS" {
-        let cors = format_cors_headers(allowed_origin.as_deref(), true);
-        let resp = format!(
-            "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).await?;
-        return Ok(());
-    }
-
-    if method != "GET" && method != "HEAD" {
-        write_simple_response(
-            &mut stream,
-            405,
-            "Method Not Allowed",
-            b"Method Not Allowed",
-            allowed_origin.as_deref(),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    if let Some(token) = path.strip_prefix("/media/") {
-        serve_media(
-            &mut stream,
-            &registry,
-            token,
-            method == "HEAD",
-            range_header.as_deref(),
-            allowed_origin.as_deref(),
-            &mut shutdown_rx,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    if let Some(token) = path.strip_prefix("/torrent/") {
-        serve_torrent(
-            &mut stream,
-            &registry,
-            token,
-            method == "HEAD",
-            range_header.as_deref(),
-            allowed_origin.as_deref(),
-            &mut shutdown_rx,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    if let Some(token) = path.strip_prefix("/remux/") {
-        serve_remux(
-            &mut stream,
-            &registry,
-            token,
-            query,
-            method == "HEAD",
-            allowed_origin.as_deref(),
-            &mut shutdown_rx,
-        )
-        .await?;
-        return Ok(());
-    }
-
-    if let Some(sub_path) = path.strip_prefix("/extract-sub/") {
-        if let Some((token, idx_str)) = sub_path.split_once('/') {
-            let clean_idx = idx_str.strip_suffix(".vtt").unwrap_or(idx_str);
-            if let Ok(sub_idx) = clean_idx.parse::<usize>() {
-                serve_extracted_subtitle(
+            if header_buf.len() > MAX_REQUEST_HEADER_BYTES {
+                write_simple_response(
                     &mut stream,
-                    &registry,
-                    token,
-                    sub_idx,
-                    query,
-                    method == "HEAD",
-                    allowed_origin.as_deref(),
-                    &mut shutdown_rx,
+                    431,
+                    "Request Header Fields Too Large",
+                    b"",
+                    None,
                 )
                 .await?;
                 return Ok(());
             }
-        }
-    }
 
-    if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
-        if let Some(token) = sub_rest.strip_suffix(".vtt") {
-            serve_subtitle(
+            let waiting_for_next_idle = req_idx > 0 && header_buf.is_empty();
+            let timeout = if waiting_for_next_idle {
+                keep_alive_idle_timeout
+            } else {
+                HEADER_READ_TIMEOUT
+            };
+            let read_res = tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    return Ok(());
+                }
+                res = tokio::time::timeout(timeout, stream.read(&mut temp)) => res,
+            };
+            let Ok(read_io) = read_res else {
+                if waiting_for_next_idle {
+                    return Ok(());
+                }
+                write_simple_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    b"Request Timeout",
+                    None,
+                )
+                .await?;
+                return Ok(());
+            };
+            let read = read_io?;
+            if read == 0 {
+                return Ok(());
+            }
+            header_buf.extend_from_slice(&temp[..read]);
+        };
+
+        let raw_head = String::from_utf8_lossy(&header_buf[..header_end]);
+        let mut lines = raw_head.split("\r\n");
+        let request_line = lines.next().unwrap_or("");
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let raw_target = parts.next().unwrap_or("/");
+        let version = parts.next().unwrap_or("").to_owned();
+        let extra_request_line_tokens = parts.next().is_some();
+        let (path, query) = raw_target
+            .split_once('?')
+            .map_or((raw_target.to_owned(), String::new()), |(p, q)| {
+                (p.to_owned(), q.to_owned())
+            });
+
+        let mut host_header: Option<String> = None;
+        let mut origin_header: Option<String> = None;
+        let mut range_header: Option<String> = None;
+        let mut connection_headers: Vec<String> = Vec::new();
+        let mut has_unhandled_body = false;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let clean_name = name.trim();
+                let clean_val = val.trim();
+                if clean_name.eq_ignore_ascii_case("host") {
+                    host_header = Some(clean_val.to_owned());
+                } else if clean_name.eq_ignore_ascii_case("origin") {
+                    origin_header = Some(clean_val.to_owned());
+                } else if clean_name.eq_ignore_ascii_case("range") {
+                    range_header = Some(clean_val.to_owned());
+                } else if clean_name.eq_ignore_ascii_case("connection") {
+                    connection_headers.push(clean_val.to_owned());
+                } else if clean_name.eq_ignore_ascii_case("content-length") {
+                    if clean_val.parse::<u64>().ok() != Some(0) {
+                        has_unhandled_body = true;
+                    }
+                } else if clean_name.eq_ignore_ascii_case("transfer-encoding") {
+                    has_unhandled_body = true;
+                }
+            }
+        }
+        drop(raw_head);
+        header_buf.drain(..header_end);
+
+        let port = *registry.port.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ref host) = host_header else {
+            write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
+            return Ok(());
+        };
+        if !is_valid_loopback_host(host, port) {
+            write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None).await?;
+            return Ok(());
+        }
+
+        let allowed_origin = match origin_header.as_deref() {
+            Some(origin) => {
+                if let Some(valid) = match_allowed_origin(origin, port) {
+                    Some(valid)
+                } else {
+                    write_simple_response(&mut stream, 403, "Forbidden", b"Forbidden", None)
+                        .await?;
+                    return Ok(());
+                }
+            }
+            None => None,
+        };
+
+        let is_last_allowed_request = req_idx + 1 >= max_requests;
+        let keep_alive = !extra_request_line_tokens
+            && parse_connection_keep_alive(
+                &version,
+                &connection_headers,
+                has_unhandled_body,
+                is_last_allowed_request,
+            );
+
+        if method == "OPTIONS" {
+            let conn_val = connection_header_value(keep_alive);
+            let cors = format_cors_headers(allowed_origin.as_deref(), true);
+            let resp = format!(
+                "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: {conn_val}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            if keep_alive {
+                continue;
+            }
+            return Ok(());
+        }
+
+        if method != "GET" && method != "HEAD" {
+            write_simple_response(
                 &mut stream,
-                &registry,
-                token,
-                method == "HEAD",
+                405,
+                "Method Not Allowed",
+                b"Method Not Allowed",
                 allowed_origin.as_deref(),
             )
             .await?;
             return Ok(());
         }
+
+        let head_only = method == "HEAD";
+
+        if let Some(token) = path.strip_prefix("/media/") {
+            let keep_open = serve_media(
+                &mut stream,
+                &registry,
+                token,
+                head_only,
+                range_header.as_deref(),
+                allowed_origin.as_deref(),
+                keep_alive,
+                &mut shutdown_rx,
+            )
+            .await?;
+            if keep_open {
+                continue;
+            }
+            return Ok(());
+        }
+
+        if let Some(token) = path.strip_prefix("/torrent/") {
+            let keep_open = serve_torrent(
+                &mut stream,
+                &registry,
+                token,
+                head_only,
+                range_header.as_deref(),
+                allowed_origin.as_deref(),
+                keep_alive,
+                &mut shutdown_rx,
+            )
+            .await?;
+            if keep_open {
+                continue;
+            }
+            return Ok(());
+        }
+
+        if let Some(token) = path.strip_prefix("/remux/") {
+            serve_remux(
+                &mut stream,
+                &registry,
+                token,
+                &query,
+                head_only,
+                allowed_origin.as_deref(),
+                &mut shutdown_rx,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        if let Some(sub_path) = path.strip_prefix("/extract-sub/") {
+            if let Some((token, idx_str)) = sub_path.split_once('/') {
+                let clean_idx = idx_str.strip_suffix(".vtt").unwrap_or(idx_str);
+                if let Ok(sub_idx) = clean_idx.parse::<usize>() {
+                    serve_extracted_subtitle(
+                        &mut stream,
+                        &registry,
+                        token,
+                        sub_idx,
+                        &query,
+                        head_only,
+                        allowed_origin.as_deref(),
+                        &mut shutdown_rx,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(sub_rest) = path.strip_prefix("/subtitles/") {
+            if let Some(token) = sub_rest.strip_suffix(".vtt") {
+                let keep_open = serve_subtitle(
+                    &mut stream,
+                    &registry,
+                    token,
+                    head_only,
+                    allowed_origin.as_deref(),
+                    keep_alive,
+                )
+                .await?;
+                if keep_open {
+                    continue;
+                }
+                return Ok(());
+            }
+        }
+
+        write_simple_response(
+            &mut stream,
+            404,
+            "Not Found",
+            b"Not Found",
+            allowed_origin.as_deref(),
+        )
+        .await?;
+        return Ok(());
     }
 
-    write_simple_response(
-        &mut stream,
-        404,
-        "Not Found",
-        b"Not Found",
-        allowed_origin.as_deref(),
-    )
-    .await?;
     Ok(())
 }
 
+fn connection_header_value(keep_alive: bool) -> &'static str {
+    if keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    }
+}
+
+fn parse_connection_keep_alive(
+    version: &str,
+    connection_headers: &[String],
+    has_unhandled_body: bool,
+    is_last_allowed_request: bool,
+) -> bool {
+    if has_unhandled_body || is_last_allowed_request {
+        return false;
+    }
+    let mut wants_close = false;
+    let mut wants_keep_alive = false;
+    for header_val in connection_headers {
+        for token in header_val.split(',') {
+            let tok = token.trim();
+            if tok.eq_ignore_ascii_case("close") {
+                wants_close = true;
+            } else if tok.eq_ignore_ascii_case("keep-alive") {
+                wants_keep_alive = true;
+            }
+        }
+    }
+    if wants_close {
+        return false;
+    }
+    if version.eq_ignore_ascii_case("HTTP/1.1") {
+        true
+    } else if version.eq_ignore_ascii_case("HTTP/1.0") {
+        wants_keep_alive
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_media(
     stream: &mut TcpStream,
     registry: &ServerRegistry,
@@ -737,30 +999,30 @@ async fn serve_media(
     head_only: bool,
     range_header: Option<&str>,
     allowed_origin: Option<&str>,
+    keep_alive: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     let path_opt = registry
         .media_files
-        .read()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .cloned();
+        .get_cloned(token);
 
     let Some(file_path) = path_opt else {
         write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
-        return Ok(());
+        return Ok(false);
     };
 
     let Ok(mime) = mime_for_media_path(&file_path) else {
         write_simple_response(stream, 415, "Unsupported Media Type", b"", allowed_origin).await?;
-        return Ok(());
+        return Ok(false);
     };
 
     let mut file = match File::open(&file_path).await {
         Ok(f) => f,
         Err(_) => {
             write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let size = file.metadata().await?.len();
@@ -773,11 +1035,13 @@ async fn serve_media(
         head_only,
         range_header,
         allowed_origin,
+        keep_alive,
         shutdown_rx,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_torrent(
     stream: &mut TcpStream,
     registry: &ServerRegistry,
@@ -785,8 +1049,9 @@ async fn serve_torrent(
     head_only: bool,
     range_header: Option<&str>,
     allowed_origin: Option<&str>,
+    keep_alive: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     let entry_opt = registry
         .torrent_streams
         .read()
@@ -796,7 +1061,7 @@ async fn serve_torrent(
 
     let Some(entry) = entry_opt else {
         write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
-        return Ok(());
+        return Ok(false);
     };
 
     if head_only {
@@ -809,6 +1074,7 @@ async fn serve_torrent(
             true,
             range_header,
             allowed_origin,
+            keep_alive,
             shutdown_rx,
         )
         .await;
@@ -825,7 +1091,7 @@ async fn serve_torrent(
                 allowed_origin,
             )
             .await?;
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -837,6 +1103,7 @@ async fn serve_torrent(
         false,
         range_header,
         allowed_origin,
+        keep_alive,
         shutdown_rx,
     )
     .await
@@ -851,34 +1118,36 @@ async fn serve_seekable_response<R>(
     head_only: bool,
     range_header: Option<&str>,
     allowed_origin: Option<&str>,
+    keep_alive: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()>
+) -> Result<bool>
 where
     R: AsyncRead + AsyncSeek + Unpin,
 {
     let cors = format_cors_headers(allowed_origin, true);
+    let conn_val = connection_header_value(keep_alive);
 
     if let Some(raw_range) = range_header {
         let Some(ranges) = parse_byte_ranges(raw_range, size) else {
             let headers = format!(
-                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n{cors}Connection: close\r\n\r\n"
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n{cors}Connection: {conn_val}\r\n\r\n"
             );
             stream.write_all(headers.as_bytes()).await?;
-            return Ok(());
+            return Ok(keep_alive);
         };
 
         if ranges.len() == 1 {
             let (start, end) = ranges[0];
             let chunk_len = end - start + 1;
             let headers = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{end}/{size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: {conn_val}\r\n\r\n"
             );
             stream.write_all(headers.as_bytes()).await?;
             if !head_only {
                 reader.seek(SeekFrom::Start(start)).await?;
                 stream_file_range(stream, reader, chunk_len, shutdown_rx).await?;
             }
-            return Ok(());
+            return Ok(keep_alive);
         }
 
         let boundary = format!("streambert-range-{}", Uuid::new_v4().simple());
@@ -895,7 +1164,7 @@ where
         total_len += closing.len() as u64;
 
         let headers = format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {total_len}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: {conn_val}\r\n\r\n"
         );
         stream.write_all(headers.as_bytes()).await?;
         if !head_only {
@@ -907,17 +1176,17 @@ where
             }
             stream.write_all(closing.as_bytes()).await?;
         }
-        return Ok(());
+        return Ok(keep_alive);
     }
 
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\n{cors}Cache-Control: no-store\r\nConnection: {conn_val}\r\n\r\n"
     );
     stream.write_all(headers.as_bytes()).await?;
     if !head_only && size > 0 {
         stream_file_range(stream, reader, size, shutdown_rx).await?;
     }
-    Ok(())
+    Ok(keep_alive)
 }
 
 async fn serve_subtitle(
@@ -926,28 +1195,29 @@ async fn serve_subtitle(
     token: &str,
     head_only: bool,
     allowed_origin: Option<&str>,
-) -> Result<()> {
+    keep_alive: bool,
+) -> Result<bool> {
     let vtt_opt = registry
         .subtitles
-        .read()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .cloned();
+        .get_cloned(token);
     let Some(vtt) = vtt_opt else {
         write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
-        return Ok(());
+        return Ok(false);
     };
     let body = vtt.into_bytes();
     let cors = format_cors_headers(allowed_origin, false);
+    let conn_val = connection_header_value(keep_alive);
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: {}\r\n{cors}Cache-Control: no-store\r\nConnection: {conn_val}\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes()).await?;
     if !head_only {
         stream.write_all(&body).await?;
     }
-    Ok(())
+    Ok(keep_alive)
 }
 
 async fn serve_remux(
@@ -1038,10 +1308,9 @@ async fn serve_remux(
 
     let probed_codec = registry
         .video_codecs
-        .read()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .cloned();
+        .get_cloned(token);
     let is_hevc = hevc_hint
         || match probed_codec.as_deref() {
             Some(codec) => codec == "hevc",
@@ -1056,9 +1325,9 @@ async fn serve_remux(
                         .media_files
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(token)
-                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
-                        .is_some_and(filename_suggests_hevc)
+                        .peek_cloned(token)
+                        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                        .is_some_and(|name| filename_suggests_hevc(&name))
             }
         };
 
@@ -1467,7 +1736,7 @@ fn resolve_ffmpeg_input_for_token(registry: &ServerRegistry, token: &str) -> Opt
         .media_files
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
+        .peek_cloned(token)
     {
         return Some(path.to_string_lossy().into_owned());
     }
@@ -1903,6 +2172,7 @@ mod tests {
                             "bytes=100-200"
                         }),
                         None,
+                        false,
                         &mut rx,
                     )
                     .await;
@@ -2255,5 +2525,121 @@ mod tests {
             verify_mpeg_ts_magic(&empty_ts),
             Err(MediaError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn test_bounded_lru_map_evicts_oldest_unused_and_retains_recently_accessed() {
+        let mut map = BoundedLruMap::new(3);
+        assert_eq!(map.insert("a".to_owned(), 1), None);
+        assert_eq!(map.insert("b".to_owned(), 2), None);
+        assert_eq!(map.insert("c".to_owned(), 3), None);
+        assert_eq!(map.len(), 3);
+
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(map.get_cloned("a"), Some(1));
+        assert_eq!(map.insert("d".to_owned(), 4), Some("b".to_owned()));
+        assert_eq!(map.len(), 3);
+        assert!(!map.contains_key("b"));
+        assert!(map.contains_key("a"));
+        assert!(map.contains_key("c"));
+        assert!(map.contains_key("d"));
+    }
+
+    #[test]
+    fn test_parse_connection_keep_alive_rules() {
+        assert!(parse_connection_keep_alive("HTTP/1.1", &[], false, false));
+        assert!(!parse_connection_keep_alive(
+            "HTTP/1.1",
+            &["close".to_owned()],
+            false,
+            false
+        ));
+        assert!(!parse_connection_keep_alive(
+            "HTTP/1.1",
+            &["keep-alive, close".to_owned()],
+            false,
+            false
+        ));
+        assert!(!parse_connection_keep_alive("HTTP/1.1", &[], true, false));
+        assert!(!parse_connection_keep_alive("HTTP/1.1", &[], false, true));
+        assert!(!parse_connection_keep_alive("HTTP/1.0", &[], false, false));
+        assert!(parse_connection_keep_alive(
+            "HTTP/1.0",
+            &["Keep-Alive".to_owned()],
+            false,
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_handle_connection_keep_alive_idle_timeout_and_max_requests() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let registry = Arc::new(ServerRegistry::default());
+        *registry.port.write().unwrap() = addr.port();
+        let sub_tok = "subtok".to_owned();
+        registry.subtitles.write().unwrap().insert(
+            sub_tok.clone(),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi\n".to_owned(),
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 1. Idle timeout closes cleanly without sending 408.
+        let reg1 = Arc::clone(&registry);
+        let rx1 = shutdown_rx.clone();
+        let l1 = Arc::clone(&listener);
+        let srv1 = tokio::spawn(async move {
+            let (stream, _) = l1.accept().await.unwrap();
+            handle_connection_with_limits(stream, reg1, rx1, Duration::from_millis(60), 10)
+                .await
+                .unwrap();
+        });
+        let mut client1 = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET /subtitles/{sub_tok}.vtt HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        client1.write_all(req.as_bytes()).await.unwrap();
+        let mut first = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&first)
+            .contains("\r\n\r\nWEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHi\n")
+        {
+            let n = tokio::time::timeout(Duration::from_secs(2), client1.read(&mut tmp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            first.extend_from_slice(&tmp[..n]);
+        }
+        let first_str = String::from_utf8_lossy(&first);
+        assert!(first_str.contains("Connection: keep-alive"));
+        let mut rest = Vec::new();
+        client1.read_to_end(&mut rest).await.unwrap();
+        assert!(
+            rest.is_empty(),
+            "idle keep-alive should close without 408: {rest:?}"
+        );
+        srv1.await.unwrap();
+
+        // 2. Max requests caps connection and emits Connection: close on final request.
+        let reg2 = Arc::clone(&registry);
+        let rx2 = shutdown_rx.clone();
+        let l2 = Arc::clone(&listener);
+        let srv2 = tokio::spawn(async move {
+            let (stream, _) = l2.accept().await.unwrap();
+            handle_connection_with_limits(stream, reg2, rx2, Duration::from_secs(5), 2)
+                .await
+                .unwrap();
+        });
+        let mut client2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET /subtitles/{sub_tok}.vtt HTTP/1.1\r\nHost: {addr}\r\n\r\nGET /subtitles/{sub_tok}.vtt HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        );
+        client2.write_all(req2.as_bytes()).await.unwrap();
+        let mut all = Vec::new();
+        client2.read_to_end(&mut all).await.unwrap();
+        let all_str = String::from_utf8_lossy(&all);
+        assert_eq!(all_str.matches("HTTP/1.1 200 OK").count(), 2);
+        assert_eq!(all_str.matches("Connection: keep-alive").count(), 1);
+        assert_eq!(all_str.matches("Connection: close").count(), 1);
+        srv2.await.unwrap();
     }
 }

@@ -18,7 +18,9 @@ use streambert_media::progress::{
     clear_watch_progress, get_watch_progress, list_watch_progress, progress_key,
     remove_watch_progress, save_watch_progress, WatchProgress,
 };
-use streambert_media::server::LocalMediaServer;
+use streambert_media::server::{
+    LocalMediaServer, MAX_REGISTERED_MEDIA_FILES, MAX_REGISTERED_SUBTITLES,
+};
 use streambert_media::skip::{SkipClient, SkipKind};
 use streambert_media::stremio::{
     build_magnet_uri, build_stream_url, detect_stream_quality, load_addons, normalize_addon_url,
@@ -311,7 +313,7 @@ async fn test_local_media_server_range_requests_subtitles_and_404() {
     let addr = server.base_url().replace("http://", "");
     let mut raw = TcpStream::connect(&addr).await.unwrap();
     let head_req = format!(
-        "HEAD /media/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        "HEAD /media/{} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
         media.token
     );
     raw.write_all(head_req.as_bytes()).await.unwrap();
@@ -1900,13 +1902,331 @@ async fn test_local_media_server_reaps_active_conns_after_rapid_requests() {
     // Server must remain responsive after the rapid connection burst.
     let mut ok_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
     let path = media.url.strip_prefix(&server.base_url()).unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     ok_stream.write_all(req.as_bytes()).await.unwrap();
     let mut body = Vec::new();
     ok_stream.read_to_end(&mut body).await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(text.contains("200 OK"));
     assert!(text.ends_with("hello-media-server"));
+
+    server.shutdown().await;
+}
+
+async fn read_http_response_on_persistent_conn(stream: &mut TcpStream, has_body: bool) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+            .await
+            .expect("timed out reading HTTP response headers")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF while reading headers");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_len = if has_body {
+        head.split("\r\n")
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    val.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    while buf.len() < header_end + content_len {
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+            .await
+            .expect("timed out reading HTTP response body")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF while reading body");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    String::from_utf8_lossy(&buf[..header_end + content_len]).into_owned()
+}
+
+#[tokio::test]
+async fn test_local_media_server_http_keep_alive_and_close_semantics() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("keepalive.mp4");
+    std::fs::write(&video_path, b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").unwrap();
+
+    let fake_ffmpeg = if cfg!(target_os = "windows") {
+        let p = dir.path().join("remux_echo.cmd");
+        std::fs::write(&p, "@echo off\r\necho ftyp-remux\r\n").unwrap();
+        p
+    } else {
+        let p = dir.path().join("remux_echo.sh");
+        std::fs::write(&p, "#!/bin/sh\necho ftyp-remux\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    let server = LocalMediaServer::start().await.unwrap();
+    server.set_ffmpeg_bin(fake_ffmpeg);
+    let media = server.register_media_file(&video_path).unwrap();
+    let sub = server
+        .register_subtitle_content("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nKeep\n".to_owned());
+    let addr = server.base_url().replace("http://", "");
+
+    // 1. Reuse one HTTP/1.1 TCP connection across OPTIONS, HEAD, 206 single/multi, 416, subtitle, 200, then Connection: close.
+    let mut conn = TcpStream::connect(&addr).await.unwrap();
+
+    let r_opt = format!(
+        "OPTIONS /media/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_opt.as_bytes()).await.unwrap();
+    let resp_opt = read_http_response_on_persistent_conn(&mut conn, false).await;
+    assert!(resp_opt.starts_with("HTTP/1.1 204 No Content"));
+    assert!(resp_opt.contains("Connection: keep-alive"));
+
+    let r_head = format!(
+        "HEAD /media/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_head.as_bytes()).await.unwrap();
+    let resp_head = read_http_response_on_persistent_conn(&mut conn, false).await;
+    assert!(resp_head.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_head.contains("Content-Length: 36"));
+    assert!(resp_head.contains("Connection: keep-alive"));
+
+    let r_range = format!(
+        "GET /media/{} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=0-3\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_range.as_bytes()).await.unwrap();
+    let resp_range = read_http_response_on_persistent_conn(&mut conn, true).await;
+    assert!(resp_range.starts_with("HTTP/1.1 206 Partial Content"));
+    assert!(resp_range.contains("Connection: keep-alive"));
+    assert!(resp_range.ends_with("0123"));
+
+    let r_multi = format!(
+        "GET /media/{} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=0-1, 10-11\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_multi.as_bytes()).await.unwrap();
+    let resp_multi = read_http_response_on_persistent_conn(&mut conn, true).await;
+    assert!(resp_multi.starts_with("HTTP/1.1 206 Partial Content"));
+    assert!(resp_multi.contains("Connection: keep-alive"));
+    assert!(resp_multi.contains("01"));
+    assert!(resp_multi.contains("AB"));
+
+    let r_416 = format!(
+        "GET /media/{} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=999-1000\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_416.as_bytes()).await.unwrap();
+    let resp_416 = read_http_response_on_persistent_conn(&mut conn, true).await;
+    assert!(resp_416.starts_with("HTTP/1.1 416 Range Not Satisfiable"));
+    assert!(resp_416.contains("Connection: keep-alive"));
+
+    let r_sub = format!(
+        "GET /subtitles/{}.vtt HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        sub.token
+    );
+    conn.write_all(r_sub.as_bytes()).await.unwrap();
+    let resp_sub = read_http_response_on_persistent_conn(&mut conn, true).await;
+    assert!(resp_sub.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_sub.contains("Connection: keep-alive"));
+    assert!(resp_sub.ends_with("Keep\n"));
+
+    let r_close = format!(
+        "GET /media/{} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+        media.token
+    );
+    conn.write_all(r_close.as_bytes()).await.unwrap();
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), conn.read_to_end(&mut tail))
+        .await
+        .expect("Connection: close must close socket promptly")
+        .unwrap();
+    let close_str = String::from_utf8_lossy(&tail);
+    assert!(close_str.starts_with("HTTP/1.1 200 OK"));
+    assert!(close_str.contains("Connection: close"));
+    assert!(close_str.ends_with("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+
+    // 2. HTTP/1.0 without Connection: keep-alive closes immediately.
+    let mut http10 = TcpStream::connect(&addr).await.unwrap();
+    let r_10 = format!(
+        "GET /subtitles/{}.vtt HTTP/1.0\r\nHost: {addr}\r\n\r\n",
+        sub.token
+    );
+    http10.write_all(r_10.as_bytes()).await.unwrap();
+    let mut buf10 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), http10.read_to_end(&mut buf10))
+        .await
+        .expect("HTTP/1.0 without keep-alive must close promptly")
+        .unwrap();
+    let str10 = String::from_utf8_lossy(&buf10);
+    assert!(str10.contains("Connection: close"));
+    assert!(str10.ends_with("Keep\n"));
+
+    // 3. Chunked /remux/ stream sends Connection: close and exits loop.
+    let mut remux_conn = TcpStream::connect(&addr).await.unwrap();
+    let r_remux = format!(
+        "GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        media.token
+    );
+    remux_conn.write_all(r_remux.as_bytes()).await.unwrap();
+    let mut remux_buf = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        remux_conn.read_to_end(&mut remux_buf),
+    )
+    .await
+    .expect("chunked remux stream must close connection after completion")
+    .unwrap();
+    let remux_str = String::from_utf8_lossy(&remux_buf);
+    assert!(remux_str.starts_with("HTTP/1.1 200 OK"));
+    assert!(remux_str.contains("Transfer-Encoding: chunked"));
+    assert!(remux_str.contains("Connection: close"));
+    assert!(remux_str.contains("ftyp-remux"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_local_media_server_unregister_and_bounded_eviction_caps() {
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("cap.mp4");
+    std::fs::write(&video_path, b"payload").unwrap();
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Explicit unregister_media_file and unregister_subtitle invalidate tokens immediately.
+    let media = server.register_media_file(&video_path).unwrap();
+    server.set_token_video_codec(&media.token, "hevc");
+    assert!(server.resolve_token_loopback_url(&media.token).is_some());
+    assert_eq!(
+        client
+            .get(&media.url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    server.unregister_media_file(&media.token);
+    assert!(server.resolve_token_loopback_url(&media.token).is_none());
+    assert_eq!(
+        client
+            .get(&media.url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+
+    let sub = server
+        .register_subtitle_content("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nSub\n".to_owned());
+    assert_eq!(
+        client.get(&sub.url).send().await.unwrap().status().as_u16(),
+        200
+    );
+    server.unregister_subtitle(&sub.token);
+    assert_eq!(
+        client.get(&sub.url).send().await.unwrap().status().as_u16(),
+        404
+    );
+
+    // 2. Media registry enforces MAX_REGISTERED_MEDIA_FILES LRU cap (touching first keeps it alive).
+    let mut media_tokens = Vec::with_capacity(MAX_REGISTERED_MEDIA_FILES + 1);
+    for _ in 0..MAX_REGISTERED_MEDIA_FILES {
+        media_tokens.push(server.register_media_file(&video_path).unwrap());
+    }
+    // Touch index 0 so index 1 becomes the least recently used entry.
+    assert_eq!(
+        client
+            .head(&media_tokens[0].url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let newest_media = server.register_media_file(&video_path).unwrap();
+    assert!(server
+        .resolve_token_loopback_url(&media_tokens[0].token)
+        .is_some());
+    assert!(server
+        .resolve_token_loopback_url(&media_tokens[1].token)
+        .is_none());
+    assert!(server
+        .resolve_token_loopback_url(&newest_media.token)
+        .is_some());
+
+    // 3. Subtitle registry enforces MAX_REGISTERED_SUBTITLES LRU cap.
+    let mut sub_tokens = Vec::with_capacity(MAX_REGISTERED_SUBTITLES + 1);
+    for i in 0..MAX_REGISTERED_SUBTITLES {
+        sub_tokens.push(
+            server.register_subtitle_content(format!(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nS{i}\n"
+            )),
+        );
+    }
+    assert_eq!(
+        client
+            .get(&sub_tokens[0].url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let newest_sub = server
+        .register_subtitle_content("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nLast\n".to_owned());
+    assert_eq!(
+        client
+            .get(&sub_tokens[0].url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&sub_tokens[1].url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        client
+            .get(&newest_sub.url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
 
     server.shutdown().await;
 }
