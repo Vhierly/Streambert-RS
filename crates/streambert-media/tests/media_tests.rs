@@ -1842,3 +1842,71 @@ async fn test_skip_client_rejects_imdb_injection_and_oversized_bodies() {
     assert!(bounded_skip.fetch_introdb(209867, 1, 2).await.is_empty());
     assert!(bounded_skip.fetch_aniskip(52991, 1, None).await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_local_media_server_reaps_active_conns_after_rapid_requests() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempdir().unwrap();
+    let video_path = dir.path().join("sample.mp4");
+    std::fs::write(&video_path, b"hello-media-server").unwrap();
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&video_path).unwrap();
+    let addr = server
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_owned();
+
+    let mut clients = tokio::task::JoinSet::new();
+    for i in 0..128usize {
+        let target = addr.clone();
+        clients.spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(&target).await.unwrap();
+            match i % 3 {
+                0 => {
+                    let req = format!("OPTIONS /media/missing HTTP/1.1\r\nHost: {target}\r\n\r\n");
+                    let _ = stream.write_all(req.as_bytes()).await;
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                }
+                1 => {
+                    let req = format!("GET /media/nonexistent HTTP/1.1\r\nHost: {target}\r\n\r\n");
+                    let _ = stream.write_all(req.as_bytes()).await;
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                }
+                _ => {
+                    // Immediate client drop before sending request headers.
+                    drop(stream);
+                }
+            }
+        });
+    }
+    while let Some(res) = clients.join_next().await {
+        res.unwrap();
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while server.active_connection_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active_conns must drain to zero after rapid requests complete");
+    assert_eq!(server.active_connection_count(), 0);
+
+    // Server must remain responsive after the rapid connection burst.
+    let mut ok_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let path = media.url.strip_prefix(&server.base_url()).unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    ok_stream.write_all(req.as_bytes()).await.unwrap();
+    let mut body = Vec::new();
+    ok_stream.read_to_end(&mut body).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("200 OK"));
+    assert!(text.ends_with("hello-media-server"));
+
+    server.shutdown().await;
+}
