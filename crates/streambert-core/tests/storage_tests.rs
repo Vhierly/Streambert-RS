@@ -1,9 +1,11 @@
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use streambert_core::discover::MediaKind;
 use streambert_core::error::CoreError;
 use streambert_core::storage::{
-    perform_backup, restore_backup, sha256_hex, verify_sha256_hex, Storage,
+    perform_backup, restore_backup, sha256_hex, verify_sha256_hex, Storage, WatchProgressRow,
+    LEGACY_WATCH_PROGRESS_SETTING_KEY,
 };
 use tempfile::tempdir;
 
@@ -18,12 +20,12 @@ fn test_open_file_enables_wal_and_idempotent_migrations() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("streambert.db");
     let storage = Storage::open(&db_path).unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 1);
+    assert_eq!(storage.schema_version().unwrap(), 2);
     assert_eq!(storage.journal_mode().unwrap().to_lowercase(), "wal");
     drop(storage);
 
     let reopened = Storage::open(&db_path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 1);
+    assert_eq!(reopened.schema_version().unwrap(), 2);
     assert_eq!(reopened.journal_mode().unwrap().to_lowercase(), "wal");
 }
 
@@ -262,4 +264,105 @@ async fn test_storage_clone_spawn_blocking_stress_and_restore_modes() {
         storage.get_setting::<u64>("shared_counter").unwrap(),
         Some(16 * 15)
     );
+}
+
+#[test]
+fn test_v1_watch_progress_blob_migrates_to_v2_indexed_table() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v1.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE cache_entries (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1700000000);",
+        )
+        .unwrap();
+        let legacy_blob = serde_json::json!([
+            {
+                "key": "movie:693134",
+                "media_kind": "Movie",
+                "tmdb_id": 693134,
+                "season": null,
+                "episode": null,
+                "position_secs": 312.5,
+                "duration_secs": 9900.0,
+                "updated_at": 1700000200,
+                "title": "Dune: Part Two",
+                "poster_path": "/dune.jpg",
+                "backdrop_path": null,
+                "episode_name": null
+            },
+            {
+                "key": "tv:209867:s1e3",
+                "media_kind": "Tv",
+                "tmdb_id": 209867,
+                "season": 1,
+                "episode": 3,
+                "position_secs": 120.0,
+                "duration_secs": 1440.0,
+                "updated_at": 1700000100,
+                "title": "Frieren"
+            },
+            { "corrupt": true }
+        ]);
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, 1700000200)",
+            rusqlite::params![LEGACY_WATCH_PROGRESS_SETTING_KEY, legacy_blob.to_string()],
+        )
+        .unwrap();
+    }
+
+    let storage = Storage::open(&db_path).unwrap();
+    assert_eq!(storage.schema_version().unwrap(), 2);
+    assert_eq!(
+        storage
+            .get_setting::<serde_json::Value>(LEGACY_WATCH_PROGRESS_SETTING_KEY)
+            .unwrap(),
+        None
+    );
+
+    let rows = storage.list_watch_progress_rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].key, "movie:693134");
+    assert_eq!(rows[1].key, "tv:209867:s1e3");
+
+    let one = storage
+        .get_watch_progress_row("tv:209867:s1e3")
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.media_kind, MediaKind::Tv);
+    assert_eq!(one.episode, Some(3));
+
+    // Verify 200-row cap pruning works on upsert_watch_progress_row.
+    for idx in 1..=205_i64 {
+        storage
+            .upsert_watch_progress_row(
+                &WatchProgressRow {
+                    key: format!("movie:{idx}"),
+                    media_kind: MediaKind::Movie,
+                    tmdb_id: idx as u64,
+                    season: None,
+                    episode: None,
+                    position_secs: 10.0,
+                    duration_secs: 100.0,
+                    updated_at: 2_000_000_000 + idx,
+                    title: format!("Title {idx}"),
+                    poster_path: None,
+                    backdrop_path: None,
+                    episode_name: None,
+                },
+                200,
+            )
+            .unwrap();
+    }
+    let capped = storage.list_watch_progress_rows().unwrap();
+    assert_eq!(capped.len(), 200);
+    assert_eq!(capped[0].key, "movie:205");
+    assert!(storage
+        .get_watch_progress_row("tv:209867:s1e3")
+        .unwrap()
+        .is_none());
 }

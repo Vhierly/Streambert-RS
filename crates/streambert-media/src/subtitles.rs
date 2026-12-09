@@ -5,7 +5,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streambert_core::discover::MediaKind;
-use streambert_core::url_guard::{read_bounded_bytes, validate_http_url, UrlPolicy};
+use streambert_core::url_guard::{
+    read_bounded_bytes, read_bounded_text, validate_http_url, UrlPolicy,
+};
 use tokio::task::JoinSet;
 use url::form_urlencoded;
 
@@ -16,6 +18,7 @@ pub const DEFAULT_OPENSUBTITLES_STREMIO_BASE: &str = "https://opensubtitles-v3.s
 
 const SUBTITLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SUBTITLE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_ERROR_BYTES: usize = 16 * 1024;
 
 /// Online subtitle candidate returned from Stremio subtitle endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,7 +154,9 @@ impl SubtitleSearchClient {
 
         let status = resp.status().as_u16();
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_text(resp, MAX_HTTP_ERROR_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(MediaError::HttpStatus { status, body });
         }
 

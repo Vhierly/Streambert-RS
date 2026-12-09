@@ -37,8 +37,9 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
   const pendingUpdateRef = useRef<Update | null>(null);
   const statusRef = useRef<AppUpdateState["status"]>(INITIAL_STATE.status);
   const mountedRef = useRef(true);
-
-  statusRef.current = state.status;
+  const checkInFlightRef = useRef(false);
+  const installInFlightRef = useRef(false);
+  const checkSeqRef = useRef(0);
 
   const replacePendingUpdate = useCallback((next: Update | null) => {
     const prev = pendingUpdateRef.current;
@@ -60,19 +61,29 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
     };
   }, []);
 
+  const isCheckAborted = useCallback(
+    (seq: number) =>
+      !mountedRef.current ||
+      installInFlightRef.current ||
+      statusRef.current === "ready-to-restart" ||
+      seq !== checkSeqRef.current,
+    [],
+  );
+
   const checkNow = useCallback(
     async (checkOptions?: { silent?: boolean }) => {
       const silent = checkOptions?.silent ?? false;
       if (
-        statusRef.current === "checking" ||
-        statusRef.current === "downloading" ||
-        statusRef.current === "installing"
+        checkInFlightRef.current ||
+        installInFlightRef.current ||
+        statusRef.current === "ready-to-restart"
       ) {
         return;
       }
 
       if (!isTauriRuntime()) {
         if (!silent) {
+          statusRef.current = "unsupported";
           setState((prev) => ({
             ...prev,
             status: "unsupported",
@@ -83,7 +94,11 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
         return;
       }
 
+      checkInFlightRef.current = true;
+      const seq = ++checkSeqRef.current;
+
       if (!silent) {
+        statusRef.current = "checking";
         setState((prev) => ({
           ...prev,
           status: "checking",
@@ -94,7 +109,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
 
       try {
         const result = await checkForAppUpdate();
-        if (!mountedRef.current) {
+        if (isCheckAborted(seq)) {
           if (result.update) {
             void result.update.close().catch(() => {});
           }
@@ -104,6 +119,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
         const checkedAt = new Date().toISOString();
         if (!result.supported) {
           if (!silent) {
+            statusRef.current = "unsupported";
             setState((prev) => ({
               ...prev,
               status: "unsupported",
@@ -119,6 +135,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
           if (!silent) {
             setDismissedVersion(null);
           }
+          statusRef.current = "available";
           setState({
             status: "available",
             info: result.info,
@@ -130,6 +147,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
         }
 
         replacePendingUpdate(null);
+        statusRef.current = "up-to-date";
         setState({
           status: "up-to-date",
           info: null,
@@ -138,33 +156,41 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
           lastCheckedAt: checkedAt,
         });
       } catch (err) {
-        if (!mountedRef.current) {
+        if (isCheckAborted(seq)) {
           return;
         }
         if (silent) {
           return;
         }
+        statusRef.current = "error";
         setState((prev) => ({
           ...prev,
           status: "error",
           error: formatUpdaterError(err),
           progress: null,
         }));
+      } finally {
+        checkInFlightRef.current = false;
       }
     },
-    [replacePendingUpdate],
+    [isCheckAborted, replacePendingUpdate],
   );
 
   const installUpdate = useCallback(async () => {
     const update = pendingUpdateRef.current;
     if (
       !update ||
+      installInFlightRef.current ||
       statusRef.current === "downloading" ||
-      statusRef.current === "installing"
+      statusRef.current === "installing" ||
+      statusRef.current === "ready-to-restart"
     ) {
       return;
     }
 
+    installInFlightRef.current = true;
+    ++checkSeqRef.current;
+    statusRef.current = "downloading";
     setState((prev) => ({
       ...prev,
       status: "downloading",
@@ -181,6 +207,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
         if (!mountedRef.current) {
           return;
         }
+        statusRef.current = phase;
         setState((prev) => ({
           ...prev,
           status: phase,
@@ -193,6 +220,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
       }
 
       replacePendingUpdate(null);
+      statusRef.current = "ready-to-restart";
       setState((prev) => ({
         ...prev,
         status: "ready-to-restart",
@@ -213,11 +241,14 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
       if (!mountedRef.current) {
         return;
       }
+      statusRef.current = "error";
       setState((prev) => ({
         ...prev,
         status: "error",
         error: formatUpdaterError(err),
       }));
+    } finally {
+      installInFlightRef.current = false;
     }
   }, [replacePendingUpdate]);
 
@@ -228,6 +259,7 @@ export function useAppUpdater(options: UseAppUpdaterOptions = {}): UseAppUpdater
       if (!mountedRef.current) {
         return;
       }
+      statusRef.current = "error";
       setState((prev) => ({
         ...prev,
         status: "error",
