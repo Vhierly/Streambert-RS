@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api, isTauriRuntime } from "@/lib/ipc";
+import { loadPlayerPreferences, savePlayerPreferences } from "@/lib/playerPrefs";
 import {
   clampSeekTarget,
   computeSafeSkipAction,
@@ -179,14 +180,15 @@ export function VideoPlayerModal({
     Boolean(session.needsVideoTranscode),
   );
 
+  const [initialPrefs] = useState(() => loadPlayerPreferences());
   const [playing, setPlaying] = useState(false);
   const [buffering, setBuffering] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState(1);
+  const [volume, setVolume] = useState(initialPrefs.volume);
+  const [muted, setMuted] = useState(initialPrefs.muted);
+  const [playbackRate, setPlaybackRate] = useState(initialPrefs.playbackRate);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
@@ -209,13 +211,13 @@ export function VideoPlayerModal({
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
   const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleItem[]>([]);
   const [loadingOnlineSubs, setLoadingOnlineSubs] = useState(false);
-  const [subLangFilter, setSubLangFilter] = useState<string>("all");
+  const [subLangFilter, setSubLangFilter] = useState<string>(initialPrefs.subLangFilter);
   const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
   const [embeddedStreaming, setEmbeddedStreaming] = useState<boolean>(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
   const [subOffsetSecs, setSubOffsetSecs] = useState(0);
-  const [subSizePx, setSubSizePx] = useState(21);
+  const [subSizePx, setSubSizePx] = useState(initialPrefs.subSizePx);
 
   const useRemux = Boolean(session.remuxUrl && remuxEnabled);
   useRemuxRef.current = useRemux;
@@ -229,6 +231,26 @@ export function VideoPlayerModal({
       forceVideoTranscode ? 1 : 0
     }`;
   }, [useRemux, session.remuxUrl, session.streamUrl, remuxOffsetSecs, remuxAudioIdx, forceVideoTranscode]);
+
+  useEffect(() => {
+    savePlayerPreferences({
+      volume,
+      muted,
+      playbackRate,
+      subLangFilter,
+      subSizePx,
+    });
+  }, [volume, muted, playbackRate, subLangFilter, subSizePx]);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) {
+      return;
+    }
+    vid.volume = volume;
+    vid.muted = muted;
+    vid.playbackRate = playbackRate;
+  }, [volume, muted, playbackRate, activeStreamUrl]);
 
   const effectiveDuration =
     Number.isFinite(duration) && duration > 0 ? duration : (session.durationHintSecs ?? 0);
@@ -1590,6 +1612,8 @@ export function VideoPlayerModal({
             resumeTargetRef.current = null;
           }
           syncNativeAudioTracks(vid, currentNativeAudio);
+          vid.volume = volume;
+          vid.muted = muted;
           vid.playbackRate = playbackRate;
           setBuffering(false);
         }}

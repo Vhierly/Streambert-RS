@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#85 — Persist `VideoPlayerModal` user preferences across episodes and sessions** (`apps/desktop/src/lib/playerPrefs.ts`, `apps/desktop/src/lib/playerPrefs.test.ts`, `apps/desktop/src/components/VideoPlayerModal.tsx`): Persisted player `volume`, `muted`, `playbackRate`, `subLangFilter`, and `subSizePx` to `localStorage` with bounded sanitization and applied hydrated values to the `<video>` element across episode/source transitions.
+
 ### Changed
 - **#87 — Tune Cargo `[profile.release]` and harden CI/release workflows** (`Cargo.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`): Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), enabled pull-request concurrency cancellation in `ci.yml`, pinned all external GitHub Actions in both workflows to immutable commit SHAs, and added a pre-build version parity check in `release.yml` across `package.json`, `tauri.conf.json`, `Cargo.toml`, and `v*` tags.
 
