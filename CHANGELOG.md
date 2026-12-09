@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **#87 — Tune Cargo `[profile.release]` and harden CI/release workflows** (`Cargo.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`): Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), enabled pull-request concurrency cancellation in `ci.yml`, pinned all external GitHub Actions in both workflows to immutable commit SHAs, and added a pre-build version parity check in `release.yml` across `package.json`, `tauri.conf.json`, `Cargo.toml`, and `v*` tags.
+
 ---
 
 ## [0.5.3] - 2026-12-09
