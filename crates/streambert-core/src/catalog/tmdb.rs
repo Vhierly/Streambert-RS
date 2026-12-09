@@ -1,10 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use chrono::Utc;
+use tokio::sync::{broadcast, Semaphore};
 use url::form_urlencoded::Serializer;
 
 use crate::catalog::parse_retry_after;
@@ -29,10 +30,62 @@ pub const TMDB_CACHE_TTL_SECS: u64 = 300;
 /// Persistent SQLite TTL in seconds for TMDB TV episode groups (7 days).
 pub const EPISODE_GROUP_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// Key prefix used for persistent SQLite TMDB response cache entries.
+pub const TMDB_CACHE_KEY_PREFIX: &str = "tmdb:resp:";
+
 const MAX_CACHE_ENTRIES: usize = 80;
 const MAX_TMDB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_RETRY_ATTEMPTS: usize = 2;
+
+#[derive(Clone)]
+enum SharedFetchError {
+    Unauthorized(u16),
+    HttpStatus { status: u16, body: String },
+    Network(String),
+    Storage(String),
+    Parse(String),
+    Dns(String),
+    InvalidConfig(String),
+    SecretStore(String),
+    Io(std::io::ErrorKind, String),
+}
+
+impl SharedFetchError {
+    fn from_core(err: &CoreError) -> Self {
+        match err {
+            CoreError::Unauthorized(code) => Self::Unauthorized(*code),
+            CoreError::HttpStatus { status, body } => Self::HttpStatus {
+                status: *status,
+                body: body.clone(),
+            },
+            CoreError::Network(msg) => Self::Network(msg.clone()),
+            CoreError::Storage(msg) => Self::Storage(msg.clone()),
+            CoreError::Parse(msg) => Self::Parse(msg.clone()),
+            CoreError::Dns(msg) => Self::Dns(msg.clone()),
+            CoreError::InvalidConfig(msg) => Self::InvalidConfig(msg.clone()),
+            CoreError::SecretStore(msg) => Self::SecretStore(msg.clone()),
+            CoreError::Io(io_err) => Self::Io(io_err.kind(), io_err.to_string()),
+        }
+    }
+
+    fn into_core(self) -> CoreError {
+        match self {
+            Self::Unauthorized(code) => CoreError::Unauthorized(code),
+            Self::HttpStatus { status, body } => CoreError::HttpStatus { status, body },
+            Self::Network(msg) => CoreError::Network(msg),
+            Self::Storage(msg) => CoreError::Storage(msg),
+            Self::Parse(msg) => CoreError::Parse(msg),
+            Self::Dns(msg) => CoreError::Dns(msg),
+            Self::InvalidConfig(msg) => CoreError::InvalidConfig(msg),
+            Self::SecretStore(msg) => CoreError::SecretStore(msg),
+            Self::Io(kind, msg) => CoreError::Io(std::io::Error::new(kind, msg)),
+        }
+    }
+}
+
+type InFlightMap =
+    HashMap<String, broadcast::Sender<std::result::Result<serde_json::Value, SharedFetchError>>>;
 
 /// Builds a full TMDB image URL for the given path and size segment.
 pub fn img_url(path: Option<&str>, size: &str) -> Option<String> {
@@ -47,13 +100,15 @@ pub fn img_url(path: Option<&str>, size: &str) -> Option<String> {
     }
 }
 
-/// Async TMDB API v3 client with concurrency limiting and in-memory TTL caching.
+/// Async TMDB API v3 client with concurrency limiting, singleflight dedup, and TTL caching.
 pub struct TmdbClient {
     http: reqwest::Client,
     base_url: String,
     token: SecretString,
     language: RwLock<String>,
     cache: RwLock<HashMap<String, (serde_json::Value, Instant)>>,
+    in_flight: Arc<Mutex<InFlightMap>>,
+    storage: Option<Storage>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -80,8 +135,16 @@ impl TmdbClient {
             token,
             language: RwLock::new(language.into()),
             cache: RwLock::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            storage: None,
             semaphore: Arc::new(Semaphore::new(TMDB_MAX_INFLIGHT)),
         }
+    }
+
+    /// Attaches persistent SQLite [`Storage`] for TTL-backed TMDB response caching.
+    pub fn with_storage(mut self, storage: Storage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     /// Updates the active TMDB language tag and clears the in-memory response cache.
@@ -123,17 +186,124 @@ impl TmdbClient {
         format!("{normalized_path}{sep}{lang_param}")
     }
 
+    fn get_cached(&self, key: &str) -> Option<serde_json::Value> {
+        let ttl = Duration::from_secs(TMDB_CACHE_TTL_SECS);
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let (cached, inserted_at) = guard.get(key)?;
+        if inserted_at.elapsed() < ttl {
+            Some(cached.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_cache(&self, key: String, value: serde_json::Value) {
+        let ttl = Duration::from_secs(TMDB_CACHE_TTL_SECS);
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (_, inserted_at)| inserted_at.elapsed() < ttl);
+        while guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, inserted_at))| *inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(key, (value, Instant::now()));
+    }
+
     /// Fetches a TMDB JSON endpoint, appending the active `language` parameter and caching for [`TMDB_CACHE_TTL_SECS`].
     pub async fn fetch_value(&self, path: &str) -> Result<serde_json::Value> {
         let localized_path = self.localized_path(path);
+        if let Some(cached) = self.get_cached(&localized_path) {
+            return Ok(cached);
+        }
 
-        let ttl = Duration::from_secs(TMDB_CACHE_TTL_SECS);
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached, inserted_at)) = guard.get(&localized_path) {
-                if inserted_at.elapsed() < ttl {
-                    return Ok(cached.clone());
+        enum Role {
+            Leader(broadcast::Sender<std::result::Result<serde_json::Value, SharedFetchError>>),
+            Follower(broadcast::Receiver<std::result::Result<serde_json::Value, SharedFetchError>>),
+        }
+
+        struct InFlightGuard {
+            in_flight: Arc<Mutex<InFlightMap>>,
+            key: String,
+        }
+
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.in_flight.lock() {
+                    guard.remove(&self.key);
                 }
+            }
+        }
+
+        let role = {
+            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.get(&localized_path) {
+                Role::Follower(tx.subscribe())
+            } else {
+                let (tx, _rx) = broadcast::channel(1);
+                guard.insert(localized_path.clone(), tx.clone());
+                Role::Leader(tx)
+            }
+        };
+
+        let tx = match role {
+            Role::Follower(mut rx) => match rx.recv().await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(err)) => return Err(err.into_core()),
+                Err(_) => {
+                    if let Some(cached) = self.get_cached(&localized_path) {
+                        return Ok(cached);
+                    }
+                    return Err(CoreError::Network(format!(
+                        "TMDB request cancelled for {localized_path}"
+                    )));
+                }
+            },
+            Role::Leader(tx) => tx,
+        };
+
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            key: localized_path.clone(),
+        };
+        let res = self.fetch_value_uncached(&localized_path).await;
+        drop(in_flight_guard);
+        let _ = tx.send(res.as_ref().cloned().map_err(SharedFetchError::from_core));
+        res
+    }
+
+    async fn fetch_value_uncached(&self, localized_path: &str) -> Result<serde_json::Value> {
+        let persistent_key = format!("{TMDB_CACHE_KEY_PREFIX}{localized_path}");
+        if let Some(ref storage) = self.storage {
+            let storage_read = storage.clone();
+            let key_read = persistent_key.clone();
+            let now_secs = Utc::now().timestamp();
+            let cached_opt =
+                tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>> {
+                    let Some(raw) = storage_read.get_cache(&key_read, now_secs)? else {
+                        return Ok(None);
+                    };
+                    match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(val) => Ok(Some(val)),
+                        Err(_) => {
+                            let _ = storage_read.delete_cache(&key_read);
+                            Ok(None)
+                        }
+                    }
+                })
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("storage cache read task failed: {err}"))
+                })??;
+
+            if let Some(value) = cached_opt {
+                self.insert_cache(localized_path.to_owned(), value.clone());
+                return Ok(value);
             }
         }
 
@@ -145,17 +315,29 @@ impl TmdbClient {
                     CoreError::Network("TMDB concurrency semaphore closed".to_owned())
                 })?;
 
-            let resp = self
+            let send_res = self
                 .http
                 .get(&url)
                 .bearer_auth(self.token.expose())
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
-                .await
-                .map_err(|err| CoreError::Network(err.to_string()))?;
+                .await;
 
             // Release concurrency slot before reading, sleeping, or parsing.
             drop(permit);
+
+            let resp = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if (err.is_connect() || err.is_timeout()) && attempt < MAX_RETRY_ATTEMPTS {
+                        let delay = Duration::from_millis(250 * (attempt as u64 + 1));
+                        attempt += 1;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(CoreError::Network(err.to_string()));
+                }
+            };
 
             let status = resp.status().as_u16();
             let retryable = status == 429 || matches!(status, 502..=504);
@@ -183,22 +365,22 @@ impl TmdbClient {
         let bytes = read_bounded_bytes(response, MAX_TMDB_RESPONSE_BYTES).await?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
 
-        {
-            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, (_, inserted_at)| inserted_at.elapsed() < ttl);
-            while guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&localized_path) {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, (_, inserted_at))| *inserted_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                } else {
-                    break;
-                }
-            }
-            guard.insert(localized_path, (value.clone(), Instant::now()));
+        if let Some(ref storage) = self.storage {
+            let storage_write = storage.clone();
+            let serialized = serde_json::to_string(&value)?;
+            let expires_at = Utc::now()
+                .timestamp()
+                .saturating_add(TMDB_CACHE_TTL_SECS as i64);
+            tokio::task::spawn_blocking(move || {
+                storage_write.set_cache(&persistent_key, &serialized, expires_at)
+            })
+            .await
+            .map_err(|err| {
+                CoreError::Storage(format!("storage cache write task failed: {err}"))
+            })??;
         }
+
+        self.insert_cache(localized_path.to_owned(), value.clone());
 
         Ok(value)
     }

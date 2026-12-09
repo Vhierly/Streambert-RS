@@ -7,7 +7,8 @@ use streambert_core::catalog::anilist::{
     ANILIST_CACHE_TTL_SECS, ANILIST_RELEASING_CACHE_TTL_SECS,
 };
 use streambert_core::catalog::tmdb::{
-    img_url, TmdbClient, EPISODE_GROUP_TTL_SECS, TMDB_IMG_BASE, TMDB_MAX_INFLIGHT,
+    img_url, TmdbClient, EPISODE_GROUP_TTL_SECS, TMDB_CACHE_KEY_PREFIX, TMDB_IMG_BASE,
+    TMDB_MAX_INFLIGHT,
 };
 use streambert_core::discover::{DiscoverMode, ExploreFilters, MediaKind};
 use streambert_core::error::CoreError;
@@ -1360,4 +1361,178 @@ async fn test_anilist_fallback_continues_on_http_404_and_graphql_not_found() {
         .await
         .is_err());
     server_err.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_singleflight_coalesces_concurrent_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/movie/550"))
+        .and(query_param("language", "en-US"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 550, "title": "Fight Club" }))
+                .set_delay(Duration::from_millis(80)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/401"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(401).set_delay(Duration::from_millis(60)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    ));
+
+    let mut set = JoinSet::new();
+    for _ in 0..8 {
+        let c = Arc::clone(&client);
+        set.spawn(async move { c.fetch_value("/movie/550").await });
+    }
+    while let Some(res) = set.join_next().await {
+        let val = res.unwrap().unwrap();
+        assert_eq!(val["id"], 550);
+    }
+
+    let mut err_set = JoinSet::new();
+    for _ in 0..4 {
+        let c = Arc::clone(&client);
+        err_set.spawn(async move { c.fetch_value("/movie/401").await });
+    }
+    while let Some(res) = err_set.join_next().await {
+        assert!(matches!(res.unwrap(), Err(CoreError::Unauthorized(401))));
+    }
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_transient_transport_retry_and_bounded_failure() {
+    let server = MockServer::start().await;
+
+    // First attempt times out; second attempt succeeds immediately.
+    Mock::given(method("GET"))
+        .and(path("/movie/timeout-recover"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "ok": "slow" }))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/movie/timeout-recover"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "recovered" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Always times out -> bounded to 3 attempts (1 initial + 2 retries).
+    Mock::given(method("GET"))
+        .and(path("/movie/timeout-fail"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "ok": false }))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(75))
+        .build()
+        .unwrap();
+    let client = TmdbClient::new(http, server.uri(), SecretString::from("tmdb-tok"), "en-US");
+
+    let recovered = client.fetch_value("/movie/timeout-recover").await.unwrap();
+    assert_eq!(recovered["ok"], "recovered");
+
+    let failed = client
+        .fetch_value("/movie/timeout-fail")
+        .await
+        .expect_err("persistent timeout must fail after bounded retries");
+    assert!(matches!(failed, CoreError::Network(_)));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_sqlite_persistent_cache_survives_rebuild_and_expires() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/movie/777"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 777, "lang": "en" })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/movie/777"))
+        .and(query_param("language", "ja-JP"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 777, "lang": "ja" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client1 = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    )
+    .with_storage(storage.clone());
+    let first = client1.fetch_value("/movie/777").await.unwrap();
+    assert_eq!(first["lang"], "en");
+
+    // Fresh TmdbClient with empty in-memory cache reads from SQLite Storage without HTTP.
+    let client2 = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    )
+    .with_storage(storage.clone());
+    let second = client2.fetch_value("/movie/777").await.unwrap();
+    assert_eq!(second, first);
+
+    // Different language uses a distinct SQLite cache key.
+    client2.set_language("ja-JP");
+    let ja = client2.fetch_value("/movie/777").await.unwrap();
+    assert_eq!(ja["lang"], "ja");
+
+    // Expire en-US SQLite entry and verify a new TmdbClient refetches from upstream.
+    let en_key = format!("{TMDB_CACHE_KEY_PREFIX}/movie/777?language=en-US");
+    let (raw, _) = storage
+        .get_cache_entry(&en_key)
+        .unwrap()
+        .expect("en-US entry should be persisted in SQLite");
+    storage
+        .set_cache(&en_key, &raw, chrono::Utc::now().timestamp() - 5)
+        .unwrap();
+
+    let client3 = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    )
+    .with_storage(storage);
+    let refreshed = client3.fetch_value("/movie/777").await.unwrap();
+    assert_eq!(refreshed["lang"], "en");
+
+    server.verify().await;
 }
