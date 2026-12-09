@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use streambert_core::doh::resolver::{
-    build_download_http_client_with_policy, build_http_client, probe_doh_connection, DohResolver,
-    DEFAULT_PROBE_URL,
+    build_doh_resolver_with_policy, build_download_http_client_with_policy,
+    build_download_http_client_with_resolver, build_http_client, build_http_client_with_resolver,
+    probe_doh_connection, DohResolver, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::wire::{decode_response, encode_query, DnsAnswer, RecordType};
 use streambert_core::doh::{DohProvider, DohSettings};
@@ -923,4 +924,109 @@ async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_
         .bytes()
         .await;
     assert!(stalled_res.is_err(), "stalled stream must time out");
+}
+
+#[tokio::test]
+async fn test_shared_doh_resolver_shares_dns_cache_between_http_and_download_clients() {
+    use streambert_core::url_guard::UrlPolicy;
+
+    let disabled_resolver = build_doh_resolver_with_policy(
+        &DohSettings::default(),
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    assert!(disabled_resolver.is_none());
+
+    let enabled_resolver = build_doh_resolver_with_policy(
+        &DohSettings {
+            enabled: true,
+            provider: DohProvider::Cloudflare,
+            custom_url: String::new(),
+        },
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    assert!(enabled_resolver.is_some());
+
+    let doh_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 60,
+            rdata: vec![127, 0, 0, 1],
+        })
+        .expect(1)
+        .mount(&doh_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&doh_server)
+        .await;
+
+    let api_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/item"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("meta"))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/file"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("payload"))
+        .expect(1)
+        .mount(&api_server)
+        .await;
+
+    let shared_resolver = Arc::new(
+        DohResolver::new(
+            Url::parse(&format!("{}/dns-query", doh_server.uri())).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap(),
+    );
+    let http = build_http_client_with_resolver(
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+        Some(Arc::clone(&shared_resolver)),
+    )
+    .unwrap();
+    let download_http = build_download_http_client_with_resolver(
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        UrlPolicy::AllowLoopbackForTests,
+        Some(shared_resolver),
+    )
+    .unwrap();
+
+    let api_port = Url::parse(&api_server.uri()).unwrap().port().unwrap();
+    let item_body = http
+        .get(format!("http://shared-doh.test:{api_port}/item"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(item_body, "meta");
+
+    // Second request via download_http reuses cached DNS entry without hitting DoH server again.
+    let file_body = download_http
+        .get(format!("http://shared-doh.test:{api_port}/file"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(file_body, "payload");
+
+    doh_server.verify().await;
+    api_server.verify().await;
 }

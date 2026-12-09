@@ -279,6 +279,8 @@ pub struct SyncProviderStatus {
     pub connected: bool,
     pub last_synced_at: Option<i64>,
     pub last_summary: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// Authorize URL & loopback callback info returned to start OAuth 2.0 PKCE.

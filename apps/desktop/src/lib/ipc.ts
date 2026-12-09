@@ -256,8 +256,8 @@ function createInitialDemoState(): DemoRuntimeState {
       : [],
     collections: [],
     syncStatuses: [
-      { provider: "anilist", connected: false, last_synced_at: null, last_summary: null },
-      { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
+      { provider: "anilist", connected: false, last_synced_at: null, last_summary: null, client_id: null },
+      { provider: "trakt", connected: false, last_synced_at: null, last_summary: null, client_id: null },
     ],
     privacyStats: {
       enabled: true,
@@ -2012,6 +2012,7 @@ export const api = {
     const found = demoState.syncStatuses.find((s) => s.provider === provider);
     if (found) {
       found.connected = true;
+      found.client_id = clientId.trim() || null;
     }
     return {
       provider,
@@ -2035,10 +2036,15 @@ export const api = {
     if (!isDemoMode()) {
       return invoke<SyncRunResult>("sync_cloud_provider", { provider, clientId });
     }
-    const now = Math.floor(Date.now() / 1000);
     const found = demoState.syncStatuses.find((s) => s.provider === provider);
+    const effectiveClientId = clientId.trim() || found?.client_id?.trim() || "";
+    if (!effectiveClientId) {
+      throw new Error("OAuth client ID is required; reconnect or provide a client ID");
+    }
+    const now = Math.floor(Date.now() / 1000);
     if (found) {
       found.connected = true;
+      found.client_id = effectiveClientId;
       found.last_synced_at = now;
       found.last_summary = "1 imported, 0 updated";
     }
@@ -2054,6 +2060,7 @@ export const api = {
       found.connected = false;
       found.last_synced_at = null;
       found.last_summary = null;
+      found.client_id = null;
     }
   },
 

@@ -7,16 +7,186 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::discover::MediaKind;
 use crate::error::{CoreError, Result};
 
 const SCHEMA_VERSION_V1: i64 = 1;
+const SCHEMA_VERSION_V2: i64 = 2;
+pub const LEGACY_WATCH_PROGRESS_SETTING_KEY: &str = "watch_progress_v1";
+const MAX_MIGRATED_WATCH_PROGRESS_ENTRIES: usize = 200;
 const BACKUP_PREFIX: &str = "streambert-backup-";
 const BACKUP_SUFFIX: &str = ".json";
 const MAX_RESTORE_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 static BACKUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Persisted playback position and card metadata row stored in the indexed `watch_progress` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchProgressRow {
+    pub key: String,
+    pub media_kind: MediaKind,
+    pub tmdb_id: u64,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub poster_path: Option<String>,
+    #[serde(default)]
+    pub backdrop_path: Option<String>,
+    #[serde(default)]
+    pub episode_name: Option<String>,
+}
+
+fn sanitize_watch_progress_row(mut row: WatchProgressRow) -> WatchProgressRow {
+    if row.key.trim().is_empty() {
+        row.key = match row.media_kind {
+            MediaKind::Movie => format!("movie:{}", row.tmdb_id),
+            MediaKind::Tv => format!(
+                "tv:{}:s{}e{}",
+                row.tmdb_id,
+                row.season.unwrap_or(1),
+                row.episode.unwrap_or(1)
+            ),
+        };
+    }
+    if !row.position_secs.is_finite() || row.position_secs < 0.0 {
+        row.position_secs = 0.0;
+    }
+    if !row.duration_secs.is_finite() || row.duration_secs < 0.0 {
+        row.duration_secs = 0.0;
+    }
+    row
+}
+
+fn media_kind_to_db(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Movie => "Movie",
+        MediaKind::Tv => "Tv",
+    }
+}
+
+fn media_kind_from_db(raw: &str) -> rusqlite::Result<MediaKind> {
+    match raw {
+        "Movie" | "movie" => Ok(MediaKind::Movie),
+        "Tv" | "tv" => Ok(MediaKind::Tv),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            format!("unknown watch_progress media_kind: {other}").into(),
+        )),
+    }
+}
+
+fn map_watch_progress_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchProgressRow> {
+    let kind_raw: String = row.get(1)?;
+    let media_kind = media_kind_from_db(&kind_raw)?;
+    let tmdb_id_raw: i64 = row.get(2)?;
+    let season_raw: Option<i64> = row.get(3)?;
+    let episode_raw: Option<i64> = row.get(4)?;
+    Ok(WatchProgressRow {
+        key: row.get(0)?,
+        media_kind,
+        tmdb_id: u64::try_from(tmdb_id_raw.max(0)).unwrap_or(0),
+        season: season_raw.and_then(|v| u32::try_from(v).ok()),
+        episode: episode_raw.and_then(|v| u32::try_from(v).ok()),
+        position_secs: row.get(5)?,
+        duration_secs: row.get(6)?,
+        updated_at: row.get(7)?,
+        title: row.get(8)?,
+        poster_path: row.get(9)?,
+        backdrop_path: row.get(10)?,
+        episode_name: row.get(11)?,
+    })
+}
+
+fn insert_watch_progress_stmt(
+    tx: &rusqlite::Transaction<'_>,
+    row: &WatchProgressRow,
+    only_if_newer: bool,
+) -> Result<()> {
+    let clean = sanitize_watch_progress_row(row.clone());
+    let tmdb_id = i64::try_from(clean.tmdb_id).unwrap_or(i64::MAX);
+    let season = clean.season.map(i64::from);
+    let episode = clean.episode.map(i64::from);
+    let sql = if only_if_newer {
+        "INSERT INTO watch_progress (
+            key, media_kind, tmdb_id, season, episode, position_secs, duration_secs,
+            updated_at, title, poster_path, backdrop_path, episode_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(key) DO UPDATE SET
+            media_kind = excluded.media_kind,
+            tmdb_id = excluded.tmdb_id,
+            season = excluded.season,
+            episode = excluded.episode,
+            position_secs = excluded.position_secs,
+            duration_secs = excluded.duration_secs,
+            updated_at = excluded.updated_at,
+            title = excluded.title,
+            poster_path = excluded.poster_path,
+            backdrop_path = excluded.backdrop_path,
+            episode_name = excluded.episode_name
+         WHERE excluded.updated_at >= watch_progress.updated_at"
+    } else {
+        "INSERT INTO watch_progress (
+            key, media_kind, tmdb_id, season, episode, position_secs, duration_secs,
+            updated_at, title, poster_path, backdrop_path, episode_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(key) DO UPDATE SET
+            media_kind = excluded.media_kind,
+            tmdb_id = excluded.tmdb_id,
+            season = excluded.season,
+            episode = excluded.episode,
+            position_secs = excluded.position_secs,
+            duration_secs = excluded.duration_secs,
+            updated_at = excluded.updated_at,
+            title = excluded.title,
+            poster_path = excluded.poster_path,
+            backdrop_path = excluded.backdrop_path,
+            episode_name = excluded.episode_name"
+    };
+    tx.execute(
+        sql,
+        params![
+            clean.key,
+            media_kind_to_db(clean.media_kind),
+            tmdb_id,
+            season,
+            episode,
+            clean.position_secs,
+            clean.duration_secs,
+            clean.updated_at,
+            clean.title,
+            clean.poster_path,
+            clean.backdrop_path,
+            clean.episode_name,
+        ],
+    )?;
+    Ok(())
+}
+
+fn prune_watch_progress_tx(tx: &rusqlite::Transaction<'_>, max_entries: usize) -> Result<()> {
+    if max_entries == 0 {
+        tx.execute("DELETE FROM watch_progress", [])?;
+        return Ok(());
+    }
+    let limit = i64::try_from(max_entries).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM watch_progress
+         WHERE key NOT IN (
+             SELECT key FROM watch_progress
+             ORDER BY updated_at DESC, key ASC
+             LIMIT ?1
+         )",
+        params![limit],
+    )?;
+    Ok(())
+}
 
 /// SQLite-backed persistence for settings and TTL cache entries.
 #[derive(Clone)]
@@ -315,6 +485,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Deletes all cache entries whose keys start with `prefix` and returns the count removed.
+    pub fn delete_cache_prefix(&self, prefix: &str) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let removed = conn.execute(
+            "DELETE FROM cache_entries WHERE substr(key, 1, length(?1)) = ?1",
+            params![prefix],
+        )?;
+        Ok(removed)
+    }
+
     /// Deletes all expired cache entries (`expires_at <= now_unix_secs`) and returns the count removed.
     pub fn prune_expired_cache(&self, now_unix_secs: i64) -> Result<usize> {
         let conn = self.lock_conn()?;
@@ -323,6 +503,115 @@ impl Storage {
             params![now_unix_secs],
         )?;
         Ok(removed)
+    }
+
+    /// Lists all persisted watch progress rows ordered most-recent first.
+    pub fn list_watch_progress_rows(&self) -> Result<Vec<WatchProgressRow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, media_kind, tmdb_id, season, episode, position_secs, duration_secs,
+                    updated_at, title, poster_path, backdrop_path, episode_name
+             FROM watch_progress
+             ORDER BY updated_at DESC, key ASC",
+        )?;
+        let rows = stmt.query_map([], map_watch_progress_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Retrieves a single watch progress row by key.
+    pub fn get_watch_progress_row(&self, key: &str) -> Result<Option<WatchProgressRow>> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT key, media_kind, tmdb_id, season, episode, position_secs, duration_secs,
+                        updated_at, title, poster_path, backdrop_path, episode_name
+                 FROM watch_progress
+                 WHERE key = ?1",
+                params![key],
+                map_watch_progress_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates a watch progress row and prunes history beyond `max_entries`.
+    pub fn upsert_watch_progress_row(
+        &self,
+        row: &WatchProgressRow,
+        max_entries: usize,
+    ) -> Result<WatchProgressRow> {
+        let clean = sanitize_watch_progress_row(row.clone());
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_watch_progress_stmt(&tx, &clean, false)?;
+        prune_watch_progress_tx(&tx, max_entries)?;
+        tx.commit()?;
+        Ok(clean)
+    }
+
+    /// Deletes a watch progress row by key and returns remaining rows ordered most-recent first.
+    pub fn delete_watch_progress_row(&self, key: &str) -> Result<Vec<WatchProgressRow>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM watch_progress WHERE key = ?1", params![key])?;
+        let mut stmt = tx.prepare(
+            "SELECT key, media_kind, tmdb_id, season, episode, position_secs, duration_secs,
+                    updated_at, title, poster_path, backdrop_path, episode_name
+             FROM watch_progress
+             ORDER BY updated_at DESC, key ASC",
+        )?;
+        let rows = stmt.query_map([], map_watch_progress_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Clears all persisted watch progress rows.
+    pub fn clear_watch_progress_rows(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM watch_progress", [])?;
+        Ok(())
+    }
+
+    /// Replaces all watch progress rows inside one transaction (used by Full Replace backup restore).
+    pub fn replace_watch_progress_rows(
+        &self,
+        rows: &[WatchProgressRow],
+        max_entries: usize,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM watch_progress", [])?;
+        for row in rows {
+            insert_watch_progress_stmt(&tx, row, false)?;
+        }
+        prune_watch_progress_tx(&tx, max_entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Merges watch progress rows inside one transaction, keeping newer `updated_at` timestamps.
+    pub fn merge_watch_progress_rows(
+        &self,
+        rows: &[WatchProgressRow],
+        max_entries: usize,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows {
+            insert_watch_progress_stmt(&tx, row, true)?;
+        }
+        prune_watch_progress_tx(&tx, max_entries)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -359,6 +648,67 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![SCHEMA_VERSION_V1, Utc::now().timestamp()],
+        )?;
+    }
+
+    let v2_applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        params![SCHEMA_VERSION_V2],
+        |row| row.get(0),
+    )?;
+
+    if !v2_applied {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS watch_progress (
+                key TEXT PRIMARY KEY,
+                media_kind TEXT NOT NULL,
+                tmdb_id INTEGER NOT NULL,
+                season INTEGER,
+                episode INTEGER,
+                position_secs REAL NOT NULL,
+                duration_secs REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                poster_path TEXT,
+                backdrop_path TEXT,
+                episode_name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_watch_progress_updated_at
+                ON watch_progress (updated_at DESC);",
+        )?;
+
+        let legacy_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![LEGACY_WATCH_PROGRESS_SETTING_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(raw_json) = legacy_raw {
+            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw_json) {
+                let mut parsed_rows: Vec<WatchProgressRow> = items
+                    .into_iter()
+                    .filter_map(|val| serde_json::from_value::<WatchProgressRow>(val).ok())
+                    .map(sanitize_watch_progress_row)
+                    .collect();
+                parsed_rows.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+                for row in parsed_rows
+                    .into_iter()
+                    .take(MAX_MIGRATED_WATCH_PROGRESS_ENTRIES)
+                {
+                    insert_watch_progress_stmt(&tx, &row, true)?;
+                }
+                prune_watch_progress_tx(&tx, MAX_MIGRATED_WATCH_PROGRESS_ENTRIES)?;
+            }
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![LEGACY_WATCH_PROGRESS_SETTING_KEY],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![SCHEMA_VERSION_V2, Utc::now().timestamp()],
         )?;
     }
 
