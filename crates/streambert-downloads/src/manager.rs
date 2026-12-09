@@ -161,6 +161,11 @@ impl DownloadManager {
         }
     }
 
+    /// Returns the persisted download settings (download directory, concurrency, and disk quota).
+    pub fn settings(&self) -> Result<DownloadSettings> {
+        self.store.get_settings(&self.data_dir)
+    }
+
     /// Returns the complete queue snapshot, disk usage metrics, and detected external tools.
     pub fn snapshot(&self) -> Result<DownloadQueueSnapshot> {
         let settings = self.store.get_settings(&self.data_dir)?;
@@ -1184,16 +1189,22 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
     Ok(strip_windows_verbatim_prefix(canonical))
 }
 
-fn normalize_for_prefix_cmp(path: &Path) -> PathBuf {
+/// Normalizes a path for prefix comparison (stripping verbatim prefixes and lowercasing on Windows).
+pub fn normalize_for_prefix_cmp(path: &Path) -> PathBuf {
     let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
     #[cfg(windows)]
     {
-        PathBuf::from(
-            cleaned
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase(),
-        )
+        let raw = cleaned.to_string_lossy().replace('/', "\\");
+        let normalized = if raw
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+        {
+            format!(r"\\{}", &raw[8..])
+        } else {
+            raw
+        };
+        PathBuf::from(normalized.to_ascii_lowercase())
     }
     #[cfg(not(windows))]
     {
