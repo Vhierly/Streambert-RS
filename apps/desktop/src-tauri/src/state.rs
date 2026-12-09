@@ -1191,6 +1191,7 @@ impl AppState {
                 "media stream token not found: {token}"
             )));
         };
+        let _ffmpeg_permit = server.acquire_ffmpeg_permit().await?;
         extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
     }
 
