@@ -113,6 +113,18 @@ export function LibraryPage({
       setCalendar(calItems);
       setStats(libStats);
       setSyncStatuses(statuses);
+      setClientIds((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const st of statuses) {
+          const stored = st.client_id?.trim();
+          if (stored && !prev[st.provider].trim()) {
+            next[st.provider] = stored;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       setError(null);
       setPendingOAuthProvider((prev) =>
         prev && statuses.find((s) => s.provider === prev)?.connected ? null : prev,
@@ -359,7 +371,15 @@ export function LibraryPage({
   }
 
   async function handleSyncProvider(provider: SyncProvider) {
-    const clientId = clientIds[provider].trim() || "streambert-client";
+    const storedClientId =
+      syncStatuses.find((s) => s.provider === provider)?.client_id?.trim() ?? "";
+    const clientId = clientIds[provider].trim() || storedClientId;
+    if (!clientId) {
+      setError(
+        `Enter your ${provider === "anilist" ? "AniList" : "Trakt"} OAuth Client ID first.`,
+      );
+      return;
+    }
     setBusyProvider(provider);
     setError(null);
     setSyncNotice(null);
@@ -984,6 +1004,7 @@ export function LibraryPage({
                   connected: false,
                   last_synced_at: null,
                   last_summary: null,
+                  client_id: null,
                 };
                 const label = provider === "anilist" ? "AniList" : "Trakt.tv";
                 return (

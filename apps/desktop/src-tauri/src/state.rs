@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use streambert_core::catalog::anilist::{
     build_anilist_seasons, AniListClient, DEFAULT_ANILIST_URL,
 };
-use streambert_core::catalog::tmdb::{TmdbClient, DEFAULT_TMDB_BASE};
+use streambert_core::catalog::tmdb::{TmdbClient, DEFAULT_TMDB_BASE, TMDB_CACHE_KEY_PREFIX};
 use streambert_core::discord_rpc::{
     DiscordActivity, DiscordRpcManager, DiscordRpcSettings, DiscordRpcStatus,
     DEFAULT_DISCORD_APP_ICON_URL,
@@ -22,8 +22,9 @@ use streambert_core::discover::{
     SearchResultItem, SearchTab,
 };
 use streambert_core::doh::resolver::{
-    build_download_http_client_with_policy, build_http_client_with_policy, probe_doh_connection,
-    DohProbeResult, DEFAULT_PROBE_URL,
+    build_doh_resolver_with_policy, build_download_http_client_with_resolver,
+    build_http_client_with_policy, build_http_client_with_resolver, probe_doh_connection,
+    DohProbeResult, DohResolver, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
@@ -233,6 +234,7 @@ pub struct SmartSearchResponse {
 pub struct AppState {
     storage: Storage,
     secrets: Arc<dyn SecretStore>,
+    doh_resolver: Arc<RwLock<Option<Arc<DohResolver>>>>,
     http: Arc<RwLock<reqwest::Client>>,
     tmdb: Arc<RwLock<Option<Arc<TmdbClient>>>>,
     anilist: Arc<RwLock<AniListClient>>,
@@ -315,47 +317,68 @@ impl AppState {
         let anilist_url = anilist_url.into();
         let probe_url = probe_url.into();
 
+        crate::logging::init_logging(&data_dir.join("logs"));
+
         let language = match read_tmdb_language(&storage) {
             Ok(lang) => lang,
             Err(err) => {
-                eprintln!(
-                    "[settings] invalid persisted tmdb_language on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "invalid persisted tmdb_language on startup, falling back to default"
                 );
                 DEFAULT_TMDB_LANGUAGE.to_owned()
             }
         };
-        let (http, effective_doh) = match DohSettings::load(&storage) {
-            Ok(loaded) => match build_http_client_with_policy(&loaded, HTTP_TIMEOUT, url_policy) {
-                Ok(client) => (client, loaded),
+        let (doh_resolver, http) = match DohSettings::load(&storage) {
+            Ok(loaded) => match build_doh_resolver_with_policy(&loaded, HTTP_TIMEOUT, url_policy)
+                .and_then(|resolver| {
+                    let client = build_http_client_with_resolver(
+                        HTTP_TIMEOUT,
+                        url_policy,
+                        resolver.clone(),
+                    )?;
+                    Ok((resolver, client))
+                }) {
+                Ok(pair) => pair,
                 Err(err) => {
-                    eprintln!(
-                        "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
+                    tracing::warn!(
+                        error = %err,
+                        "invalid persisted DoH config on startup, falling back to default"
                     );
                     let fallback_doh = DohSettings::default();
-                    let client =
-                        build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
-                    (client, fallback_doh)
+                    let resolver =
+                        build_doh_resolver_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
+                    let client = build_http_client_with_resolver(
+                        HTTP_TIMEOUT,
+                        url_policy,
+                        resolver.clone(),
+                    )?;
+                    (resolver, client)
                 }
             },
             Err(err) => {
-                eprintln!(
-                    "[doh] failed reading persisted DoH config on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "failed reading persisted DoH config on startup, falling back to default"
                 );
                 let fallback_doh = DohSettings::default();
+                let resolver =
+                    build_doh_resolver_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
                 let client =
-                    build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
-                (client, fallback_doh)
+                    build_http_client_with_resolver(HTTP_TIMEOUT, url_policy, resolver.clone())?;
+                (resolver, client)
             }
         };
-        let download_http = build_download_http_client_with_policy(
-            &effective_doh,
+        let download_http = build_download_http_client_with_resolver(
             DOWNLOAD_CONNECT_TIMEOUT,
             DOWNLOAD_READ_TIMEOUT,
             url_policy,
+            doh_resolver.clone(),
         )?;
         let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
             Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
-                TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
+                TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language)
+                    .with_storage(storage.clone()),
             )),
             Ok(_) | Err(_) => None,
         };
@@ -373,8 +396,9 @@ impl AppState {
         let discord_settings = match DiscordRpcSettings::load(&storage) {
             Ok(loaded) => loaded,
             Err(err) => {
-                eprintln!(
-                    "[discord] invalid persisted discord_rpc_settings on startup, falling back to default: {err}"
+                tracing::warn!(
+                    error = %err,
+                    "invalid persisted discord_rpc_settings on startup, falling back to default"
                 );
                 DiscordRpcSettings::default()
             }
@@ -393,6 +417,7 @@ impl AppState {
         Ok(Self {
             storage,
             secrets,
+            doh_resolver: Arc::new(RwLock::new(doh_resolver)),
             http: Arc::new(RwLock::new(http)),
             tmdb: Arc::new(RwLock::new(tmdb_client)),
             anilist: Arc::new(RwLock::new(anilist_client)),
@@ -485,6 +510,14 @@ impl AppState {
         &self.data_dir
     }
 
+    /// Returns the active shared [`DohResolver`] when DNS-over-HTTPS is enabled.
+    pub fn doh_resolver(&self) -> Option<Arc<DohResolver>> {
+        self.doh_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Gracefully shuts down Discord RPC, OAuth listeners, downloads, P2P streamer, and media server.
     pub async fn shutdown(&self) {
         let _ = self.discord_rpc.shutdown();
@@ -539,16 +572,21 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
+        self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
-        let client = Arc::new(TmdbClient::new(
-            http,
-            self.tmdb_base_url.clone(),
-            SecretString::from(trimmed),
-            language,
-        ));
+        let client = Arc::new(
+            TmdbClient::new(
+                http,
+                self.tmdb_base_url.clone(),
+                SecretString::from(trimmed),
+                language,
+            )
+            .with_storage(self.storage.clone()),
+        );
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = Some(client);
+        self.invalidate_new_episodes_cache();
 
         self.bootstrap()
     }
@@ -560,7 +598,9 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.delete(TMDB_TOKEN_KEY)?;
+        self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.invalidate_new_episodes_cache();
         self.bootstrap()
     }
 
@@ -582,6 +622,7 @@ impl AppState {
         if let Some(client) = self.tmdb.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             client.set_language(trimmed);
         }
+        self.invalidate_new_episodes_cache();
         Ok(trimmed.to_owned())
     }
 
@@ -597,22 +638,28 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let endpoint = settings.resolve_endpoint()?;
-        let new_http = build_http_client_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
-        let new_download_http = build_download_http_client_with_policy(
-            &settings,
+        let new_resolver =
+            build_doh_resolver_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
+        let new_http =
+            build_http_client_with_resolver(HTTP_TIMEOUT, self.url_policy, new_resolver.clone())?;
+        let new_download_http = build_download_http_client_with_resolver(
             DOWNLOAD_CONNECT_TIMEOUT,
             DOWNLOAD_READ_TIMEOUT,
             self.url_policy,
+            new_resolver.clone(),
         )?;
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
         let rebuilt_tmdb = match self.secrets.get(TMDB_TOKEN_KEY)? {
-            Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(TmdbClient::new(
-                new_http.clone(),
-                self.tmdb_base_url.clone(),
-                token,
-                language,
-            ))),
+            Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(
+                TmdbClient::new(
+                    new_http.clone(),
+                    self.tmdb_base_url.clone(),
+                    token,
+                    language,
+                )
+                .with_storage(self.storage.clone()),
+            )),
             _ => None,
         };
         let new_anilist = AniListClient::new(new_http.clone(), self.anilist_url.clone());
@@ -624,6 +671,7 @@ impl AppState {
         settings.save(&self.storage)?;
         let normalized = DohSettings::load(&self.storage)?;
 
+        *self.doh_resolver.write().unwrap_or_else(|e| e.into_inner()) = new_resolver;
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
         *self.anilist.write().unwrap_or_else(|e| e.into_inner()) = new_anilist;
         *self.stremio.write().unwrap_or_else(|e| e.into_inner()) = new_stremio;
@@ -697,7 +745,7 @@ impl AppState {
                 }
                 Err(CoreError::Unauthorized(code)) => Err(CoreError::Unauthorized(code)),
                 Err(err) => {
-                    eprintln!("[tmdb] trending feed '{name}' failed: {err}");
+                    tracing::warn!(feed = name, error = %err, "TMDB trending feed failed");
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -842,8 +890,11 @@ impl AppState {
                 {
                     Ok(opt) => opt,
                     Err(err) => {
-                        eprintln!(
-                            "[anilist] metadata enrichment failed for tmdb:{id} ({primary_title}): {err}"
+                        tracing::warn!(
+                            tmdb_id = id,
+                            title = primary_title,
+                            error = %err,
+                            "AniList metadata enrichment failed"
                         );
                         None
                     }
@@ -1317,6 +1368,7 @@ impl AppState {
                 "media stream token not found: {token}"
             )));
         };
+        let _ffmpeg_permit = server.acquire_ffmpeg_permit().await?;
         extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
     }
 
@@ -1378,13 +1430,23 @@ impl AppState {
         &self,
         key: &str,
     ) -> std::result::Result<Vec<WatchProgress>, MediaError> {
-        delete_watch_progress(&self.storage, key)
+        let remaining = delete_watch_progress(&self.storage, key)?;
+        self.invalidate_new_episodes_cache();
+        Ok(remaining)
     }
 
     /// Clears all persisted watch progress entries.
     pub fn clear_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
         wipe_watch_progress(&self.storage)?;
+        self.invalidate_new_episodes_cache();
         Ok(Vec::new())
+    }
+
+    fn invalidate_new_episodes_cache(&self) {
+        *self
+            .new_episodes_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Checks Library Watching/On-Hold series and Continue Watching shows for newly aired episodes.
@@ -1685,7 +1747,9 @@ impl AppState {
             backdrop_path,
             episode_name,
         };
-        write_watch_progress(&self.storage, entry)
+        let saved = write_watch_progress(&self.storage, entry)?;
+        self.invalidate_new_episodes_cache();
+        Ok(saved)
     }
 
     /// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
@@ -1778,12 +1842,16 @@ impl AppState {
         &self,
         req: UpsertLibraryEntryRequest,
     ) -> std::result::Result<LibraryEntry, LibraryError> {
-        self.library.upsert_entry(req)
+        let entry = self.library.upsert_entry(req)?;
+        self.invalidate_new_episodes_cache();
+        Ok(entry)
     }
 
     /// Deletes a Library 2.0 entry and cascades out of custom collections.
     pub fn delete_library_entry(&self, id: &str) -> std::result::Result<(), LibraryError> {
-        self.library.delete_entry(id)
+        self.library.delete_entry(id)?;
+        self.invalidate_new_episodes_cache();
+        Ok(())
     }
 
     /// Lists all user-created custom collections.
@@ -1850,7 +1918,9 @@ impl AppState {
         format: ImportFormat,
         content: &str,
     ) -> std::result::Result<ImportSummary, LibraryError> {
-        import_into_store(&self.library, format, content)
+        let summary = import_into_store(&self.library, format, content)?;
+        self.invalidate_new_episodes_cache();
+        Ok(summary)
     }
 
     /// Returns cloud sync connection status without exposing tokens.
@@ -1872,7 +1942,7 @@ impl AppState {
         .await
     }
 
-    /// Starts a local loopback OAuth 2.0 PKCE session against explicit endpoints.
+    /// Starts a local loopback OAuth 2.0 PKCE session against explicit [`OAuthEndpoints`].
     pub async fn start_oauth_pkce_with_endpoints(
         &self,
         provider: SyncProvider,
@@ -1894,10 +1964,33 @@ impl AppState {
         let session = started.session;
         let result = started.result;
         let completion = started.completion;
+        let completed_state = session.state.clone();
+
+        {
+            let mut guard = match self.oauth_sessions.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    abort_handle.abort();
+                    return Err(LibraryError::InvalidInput(
+                        "oauth session mutex poisoned".to_owned(),
+                    ));
+                }
+            };
+            prune_expired_oauth_sessions(&mut guard);
+            if let Some(previous) = guard.insert(
+                provider,
+                TrackedOAuthSession {
+                    session,
+                    abort_handle,
+                    created_at: Instant::now(),
+                },
+            ) {
+                previous.abort_handle.abort();
+            }
+        }
 
         let oauth_sessions = Arc::clone(&self.oauth_sessions);
         let event_emitter = Arc::clone(&self.event_emitter);
-        let completed_state = session.state.clone();
         tokio::spawn(async move {
             let outcome = completion.await;
             let event = match outcome {
@@ -1917,7 +2010,11 @@ impl AppState {
                     })
                 }
                 Ok(Err(err)) => {
-                    eprintln!("[oauth] loopback completion failed for {provider:?}: {err}");
+                    tracing::warn!(
+                        provider = ?provider,
+                        error = %err,
+                        "OAuth loopback completion failed"
+                    );
                     Some(OAuthCompletedEvent {
                         provider,
                         ok: false,
@@ -1925,7 +2022,11 @@ impl AppState {
                     })
                 }
                 Err(join_err) if !join_err.is_cancelled() => {
-                    eprintln!("[oauth] loopback listener panicked for {provider:?}: {join_err}");
+                    tracing::error!(
+                        provider = ?provider,
+                        error = %join_err,
+                        "OAuth loopback listener panicked"
+                    );
                     Some(OAuthCompletedEvent {
                         provider,
                         ok: false,
@@ -1947,22 +2048,17 @@ impl AppState {
             }
         });
 
-        let mut guard = self
-            .oauth_sessions
-            .lock()
-            .map_err(|_| LibraryError::InvalidInput("oauth session mutex poisoned".to_owned()))?;
-        prune_expired_oauth_sessions(&mut guard);
-        if let Some(previous) = guard.insert(
-            provider,
-            TrackedOAuthSession {
-                session,
-                abort_handle,
-                created_at: Instant::now(),
-            },
-        ) {
-            previous.abort_handle.abort();
-        }
         Ok(result)
+    }
+
+    /// Returns whether an unexpired pending OAuth PKCE session is tracked for `provider`.
+    #[doc(hidden)]
+    pub fn has_pending_oauth_session(&self, provider: SyncProvider) -> bool {
+        let Ok(mut guard) = self.oauth_sessions.lock() else {
+            return false;
+        };
+        prune_expired_oauth_sessions(&mut guard);
+        guard.contains_key(&provider)
     }
 
     /// Completes a pending OAuth PKCE session manually from an authorization code.
@@ -2023,7 +2119,7 @@ impl AppState {
     ) -> std::result::Result<SyncRunResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let endpoints = OAuthEndpoints::production(provider);
-        sync_provider_from_endpoints_with_arc(
+        let result = sync_provider_from_endpoints_with_arc(
             provider,
             client_id,
             &endpoints.api_url,
@@ -2032,7 +2128,9 @@ impl AppState {
             &http,
             self.url_policy,
         )
-        .await
+        .await?;
+        self.invalidate_new_episodes_cache();
+        Ok(result)
     }
 
     /// Removes stored OAuth credentials and sync metadata for a cloud provider.
@@ -2040,6 +2138,14 @@ impl AppState {
         &self,
         provider: SyncProvider,
     ) -> std::result::Result<(), LibraryError> {
+        {
+            let mut guard = self.oauth_sessions.lock().map_err(|_| {
+                LibraryError::InvalidInput("oauth session mutex poisoned".to_owned())
+            })?;
+            if let Some(removed) = guard.remove(&provider) {
+                removed.abort_handle.abort();
+            }
+        }
         disconnect_provider(provider, &self.library, self.secrets.as_ref())
     }
 
@@ -2167,6 +2273,18 @@ impl AppState {
         .map_err(|err| CoreError::Storage(format!("local backup restore task failed: {err}")))?
     }
 
+    /// Exports redacted diagnostic logs from `data_dir/logs` and writes a snapshot file.
+    pub async fn export_diagnostic_logs(&self) -> Result<crate::logging::DiagnosticLogExport> {
+        let logs_dir = self.data_dir.join("logs");
+        tokio::task::spawn_blocking(move || {
+            crate::logging::export_diagnostic_logs(&logs_dir, env!("CARGO_PKG_VERSION")).map_err(
+                |err| CoreError::Storage(format!("failed exporting diagnostic logs: {err}")),
+            )
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("diagnostic log export task failed: {err}")))?
+    }
+
     fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }
@@ -2175,7 +2293,16 @@ impl AppState {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(String, String, usize, usize, usize)> {
-        let settings = self.storage.export_settings_snapshot()?;
+        let mut settings = self.storage.export_settings_snapshot()?;
+        let watch_progress = self.storage.list_watch_progress_rows()?;
+        if !watch_progress.is_empty() {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.insert(
+                    WATCH_PROGRESS_KEY.to_owned(),
+                    serde_json::to_value(&watch_progress)?,
+                );
+            }
+        }
         let settings_count = settings.as_object().map_or(0, |m| m.len());
         let library = self
             .library
@@ -2254,6 +2381,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
 
         let pre_restore_settings = self.storage.export_settings_snapshot()?;
+        let pre_restore_watch_progress = self.storage.list_watch_progress_rows()?;
         let pre_restore_library = self
             .library
             .export_snapshot()
@@ -2282,14 +2410,35 @@ impl AppState {
         self.storage
             .backup_sqlite_to(backups_dir.join("streambert-pre-restore.sqlite.bak"))?;
 
-        let settings_restored = self
+        let mut settings_to_restore = parsed.settings.clone();
+        let watch_progress_rows: Option<Vec<WatchProgress>> = settings_to_restore
+            .as_object_mut()
+            .and_then(|obj| obj.remove(WATCH_PROGRESS_KEY))
+            .map(serde_json::from_value)
+            .transpose()?;
+
+        let mut settings_restored = self
             .storage
-            .restore_settings_snapshot_with_mode(&parsed.settings, replace_existing)?;
+            .restore_settings_snapshot_with_mode(&settings_to_restore, replace_existing)?;
+
+        if let Some(ref rows) = watch_progress_rows {
+            if replace_existing {
+                self.storage.replace_watch_progress_rows(rows, 200)?;
+            } else {
+                self.storage.merge_watch_progress_rows(rows, 200)?;
+            }
+            settings_restored += 1;
+        } else if replace_existing {
+            self.storage.clear_watch_progress_rows()?;
+        }
 
         let rollback_storage_and_library = || {
             let _ = self
                 .storage
                 .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+            let _ = self
+                .storage
+                .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
             let _ = self.library.restore_snapshot(&pre_restore_library, true);
         };
 
@@ -2304,6 +2453,9 @@ impl AppState {
                         let _ = self
                             .storage
                             .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+                        let _ = self
+                            .storage
+                            .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
                         return Err(CoreError::Storage(format!(
                             "library restore failed (settings rolled back): {err}"
                         )));
@@ -2354,6 +2506,7 @@ impl AppState {
             }
         };
         let _ = self.discord_rpc.apply_settings(discord);
+        self.invalidate_new_episodes_cache();
 
         Ok(AppBackupRestoreResult {
             settings_restored,

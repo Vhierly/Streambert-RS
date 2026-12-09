@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +9,8 @@ use reqwest::StatusCode;
 use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::error::{DownloadError, Result};
@@ -25,9 +27,12 @@ const HLS_PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_HLS_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HLS_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HLS_FULL_FALLBACK_BYTES: u64 = 128 * 1024 * 1024;
+const HLS_PREFETCH_WINDOW: usize = 4;
+const MAX_HLS_INIT_MAP_CACHE_ENTRIES: usize = 16;
+const MAX_HLS_INIT_MAP_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Byte range (`offset..offset + length`) within an HLS resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HlsByteRange {
     pub offset: u64,
     pub length: u64,
@@ -383,170 +388,195 @@ pub(crate) async fn download_hls_job_with_aligner(
     job.updated_at = Utc::now().timestamp();
     let _ = store.update_job_async(job.clone()).await;
 
-    let mut written_map: Option<HlsInitMap> = if resume_idx > 0 {
-        segments
-            .get(resume_idx - 1)
-            .and_then(|s| s.init_map.clone())
-    } else {
-        None
-    };
-
     let mut bytes_since_quota_check = 0u64;
     let mut bytes_since_flush = 0u64;
     let mut last_flush = Instant::now();
     let mut speed_window_start = Instant::now();
     let mut speed_window_bytes = 0u64;
 
-    for (idx, seg) in segments.iter().enumerate().skip(resume_idx) {
+    let init_cache = Arc::new(InitMapCache::new());
+    let mut join_set: JoinSet<PrefetchTaskOutput> = JoinSet::new();
+    let mut completed: BTreeMap<usize, Result<PrefetchedSegment>> = BTreeMap::new();
+    let mut write_cursor = resume_idx;
+    let mut next_spawn = resume_idx;
+    let mut signal_open = true;
+
+    while write_cursor < segments.len() {
         if let Some(sig) = check_signal_nonblocking(&signal_rx) {
+            join_set.abort_all();
             return finish_signal(sig, file, &part_path, store, &mut job, written).await;
         }
 
-        let remaining_quota = if let Some(limit) = quota_bytes {
-            let current_used = if bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
-                calculate_dir_usage_async(download_dir.to_path_buf()).await
-            } else {
-                baseline_other_bytes.saturating_add(written)
-            };
-            Some(limit.saturating_sub(current_used))
-        } else {
-            None
-        };
-
-        // Fetch optional #EXT-X-MAP init segment and media segment first so an interrupted
-        // or failed segment fetch never leaves a duplicate init block stranded in .part.
-        let need_init_map = match (&seg.init_map, &written_map) {
-            (Some(curr), Some(prev)) => curr != prev || seg.discontinuity_before,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        let pending_init_bytes = if need_init_map {
-            if let Some(init_map) = &seg.init_map {
-                match fetch_bytes_with_retry(
-                    http,
-                    &init_map.url,
-                    referer.as_deref(),
-                    init_map.byte_range,
-                    remaining_quota,
-                    &mut signal_rx,
-                    url_policy,
-                )
-                .await
-                {
-                    Ok(FetchOutcome::Data(b)) => Some(b),
-                    Ok(FetchOutcome::Signal(sig)) => {
-                        return finish_signal(sig, file, &part_path, store, &mut job, written)
-                            .await;
-                    }
-                    Err(err) => {
-                        persist_hls_error_checkpoint(
-                            file,
-                            &part_path,
-                            store,
-                            &mut job,
-                            written,
-                            matches!(err, DownloadError::QuotaExceeded { .. }),
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                }
+        if next_spawn < segments.len()
+            && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+        {
+            let remaining_quota = if let Some(limit) = quota_bytes {
+                let current_used = if bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
+                    calculate_dir_usage_async(download_dir.to_path_buf()).await
+                } else {
+                    baseline_other_bytes.saturating_add(written)
+                };
+                Some(limit.saturating_sub(current_used))
             } else {
                 None
+            };
+
+            while next_spawn < segments.len()
+                && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+            {
+                let idx = next_spawn;
+                next_spawn += 1;
+                let seg = segments[idx].clone();
+                let need_init_map = segment_needs_init_map(&segments, idx);
+                let http = http.clone();
+                let referer = referer.clone();
+                let mut task_signal_rx = signal_rx.clone();
+                let task_cache = Arc::clone(&init_cache);
+
+                join_set.spawn(async move {
+                    let outcome = fetch_segment_with_init(
+                        &http,
+                        &seg,
+                        need_init_map,
+                        referer.as_deref(),
+                        remaining_quota,
+                        &mut task_signal_rx,
+                        url_policy,
+                        &task_cache,
+                    )
+                    .await;
+                    PrefetchTaskOutput { idx, outcome }
+                });
             }
-        } else {
-            None
-        };
+        }
 
-        let init_len = pending_init_bytes.as_ref().map_or(0u64, |b| b.len() as u64);
-        let seg_remaining_quota = remaining_quota.map(|avail| avail.saturating_sub(init_len));
+        tokio::select! {
+            biased;
+            res = signal_rx.changed(), if signal_open => {
+                if res.is_err() {
+                    signal_open = false;
+                }
+                if let Some(sig) = check_signal_nonblocking(&signal_rx) {
+                    join_set.abort_all();
+                    return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                }
+            }
+            maybe_joined = join_set.join_next(), if !join_set.is_empty() => {
+                match maybe_joined {
+                    Some(Ok(PrefetchTaskOutput { idx, outcome })) => {
+                        match outcome {
+                            Ok(FetchOutcome::Data(seg_data)) => {
+                                completed.insert(idx, Ok(seg_data));
+                            }
+                            Ok(FetchOutcome::Signal(sig)) => {
+                                join_set.abort_all();
+                                return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                            }
+                            Err(err) => {
+                                completed.insert(idx, Err(err));
+                            }
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        join_set.abort_all();
+                        persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false).await;
+                        return Err(DownloadError::Http(format!(
+                            "HLS segment prefetch task failed: {join_err}"
+                        )));
+                    }
+                    None => {}
+                }
+            }
+        }
 
-        let bytes = match fetch_bytes_with_retry(
-            http,
-            &seg.url,
-            referer.as_deref(),
-            seg.byte_range,
-            seg_remaining_quota,
-            &mut signal_rx,
-            url_policy,
-        )
-        .await
-        {
-            Ok(FetchOutcome::Data(b)) => b,
-            Ok(FetchOutcome::Signal(sig)) => {
+        while let Some(entry) = completed.remove(&write_cursor) {
+            if let Some(sig) = check_signal_nonblocking(&signal_rx) {
+                join_set.abort_all();
                 return finish_signal(sig, file, &part_path, store, &mut job, written).await;
             }
-            Err(err) => {
-                persist_hls_error_checkpoint(
-                    file,
-                    &part_path,
-                    store,
-                    &mut job,
-                    written,
-                    matches!(err, DownloadError::QuotaExceeded { .. }),
-                )
-                .await;
+
+            let prefetched = match entry {
+                Ok(data) => data,
+                Err(err) => {
+                    join_set.abort_all();
+                    persist_hls_error_checkpoint(
+                        file,
+                        &part_path,
+                        store,
+                        &mut job,
+                        written,
+                        matches!(err, DownloadError::QuotaExceeded { .. }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            let init_len = prefetched
+                .init_bytes
+                .as_ref()
+                .map_or(0u64, |b| b.len() as u64);
+            let combined_len = init_len.saturating_add(prefetched.segment_bytes.len() as u64);
+            if let Err(err) = check_hls_quota(
+                download_dir,
+                baseline_other_bytes,
+                written,
+                combined_len,
+                quota_bytes,
+                &mut bytes_since_quota_check,
+            )
+            .await
+            {
+                join_set.abort_all();
+                persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true)
+                    .await;
                 return Err(err);
             }
-        };
 
-        let combined_len = init_len.saturating_add(bytes.len() as u64);
-        if let Err(err) = check_hls_quota(
-            download_dir,
-            baseline_other_bytes,
-            written,
-            combined_len,
-            quota_bytes,
-            &mut bytes_since_quota_check,
-        )
-        .await
-        {
-            persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true).await;
-            return Err(err);
-        }
-
-        let prev_written = written;
-        if let Err(err) = write_hls_segment_atomic(
-            &mut file,
-            prev_written,
-            pending_init_bytes.as_deref(),
-            &bytes,
-        )
-        .await
-        {
-            persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false).await;
-            return Err(err.into());
-        }
-        if need_init_map {
-            written_map = seg.init_map.clone();
-        } else if seg.init_map.is_none() {
-            written_map = None;
-        }
-
-        written = written.saturating_add(combined_len);
-        bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
-        bytes_since_quota_check = bytes_since_quota_check.saturating_add(combined_len);
-        speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
-
-        let elapsed = speed_window_start.elapsed().as_secs_f64();
-        if elapsed >= 0.05 {
-            job.speed_bps = (speed_window_bytes as f64 / elapsed) as u64;
-            if elapsed >= 0.5 {
-                speed_window_start = Instant::now();
-                speed_window_bytes = 0;
+            // Write optional #EXT-X-MAP init segment and media segment together so an I/O
+            // failure never leaves a duplicate init block stranded in .part.
+            let prev_written = written;
+            if let Err(err) = write_hls_segment_atomic(
+                &mut file,
+                prev_written,
+                prefetched.init_bytes.as_deref().map(Vec::as_slice),
+                &prefetched.segment_bytes,
+            )
+            .await
+            {
+                join_set.abort_all();
+                persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false)
+                    .await;
+                return Err(err.into());
             }
-        }
-        job.bytes_downloaded = written;
-        job.segments_done = u32::try_from(idx + 1).unwrap_or(total_segments);
-        job.updated_at = Utc::now().timestamp();
-        if idx == resume_idx
-            || bytes_since_flush >= HLS_PROGRESS_FLUSH_BYTES
-            || last_flush.elapsed() >= HLS_PROGRESS_FLUSH_INTERVAL
-            || idx + 1 == total_segments as usize
-        {
-            let _ = store.update_job_progress_async(job.clone()).await;
-            bytes_since_flush = 0;
-            last_flush = Instant::now();
+
+            written = written.saturating_add(combined_len);
+            bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
+            bytes_since_quota_check = bytes_since_quota_check.saturating_add(combined_len);
+            speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
+
+            let elapsed = speed_window_start.elapsed().as_secs_f64();
+            if elapsed >= 0.05 {
+                job.speed_bps = (speed_window_bytes as f64 / elapsed) as u64;
+                if elapsed >= 0.5 {
+                    speed_window_start = Instant::now();
+                    speed_window_bytes = 0;
+                }
+            }
+            job.bytes_downloaded = written;
+            job.segments_done = u32::try_from(write_cursor + 1).unwrap_or(total_segments);
+            job.updated_at = Utc::now().timestamp();
+            if write_cursor == resume_idx
+                || bytes_since_flush >= HLS_PROGRESS_FLUSH_BYTES
+                || last_flush.elapsed() >= HLS_PROGRESS_FLUSH_INTERVAL
+                || write_cursor + 1 == segments.len()
+            {
+                let _ = store.update_job_progress_async(job.clone()).await;
+                bytes_since_flush = 0;
+                last_flush = Instant::now();
+            }
+
+            write_cursor += 1;
         }
     }
 
@@ -580,6 +610,254 @@ pub(crate) async fn download_hls_job_with_aligner(
     job.updated_at = Utc::now().timestamp();
     store.update_job_async(job.clone()).await?;
     Ok(DownloadStatus::Completed)
+}
+
+type InitMapKey = (Url, Option<HlsByteRange>);
+
+struct InitMapCacheState {
+    entries: VecDeque<(InitMapKey, Arc<Vec<u8>>)>,
+    total_bytes: usize,
+    in_flight: HashMap<InitMapKey, Arc<Mutex<()>>>,
+}
+
+impl InitMapCacheState {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn get_lru(&mut self, key: &InitMapKey) -> Option<Arc<Vec<u8>>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let item = self.entries.remove(pos)?;
+        let bytes = Arc::clone(&item.1);
+        self.entries.push_back(item);
+        Some(bytes)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: InitMapKey,
+        bytes: Arc<Vec<u8>>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        let len = bytes.len();
+        if len > max_bytes || max_entries == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        while self.entries.len() >= max_entries || self.total_bytes.saturating_add(len) > max_bytes
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back((key, bytes));
+    }
+}
+
+struct InitMapCache {
+    state: Mutex<InitMapCacheState>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl InitMapCache {
+    fn new() -> Self {
+        Self::with_limits(MAX_HLS_INIT_MAP_CACHE_ENTRIES, MAX_HLS_INIT_MAP_CACHE_BYTES)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(InitMapCacheState::new()),
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    async fn get_or_fetch(
+        &self,
+        http: &reqwest::Client,
+        init_map: &HlsInitMap,
+        referer: Option<&str>,
+        remaining_quota: Option<u64>,
+        signal_rx: &mut watch::Receiver<ControlSignal>,
+        url_policy: UrlPolicy,
+    ) -> Result<FetchOutcome<Arc<Vec<u8>>>> {
+        let key = (init_map.url.clone(), init_map.byte_range);
+
+        let key_lock = {
+            let mut state = self.state.lock().await;
+            if let Some(cached) = state.get_lru(&key) {
+                return check_cached_init_quota(cached, remaining_quota).map(FetchOutcome::Data);
+            }
+            state
+                .in_flight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+
+        if let Some(sig) = check_signal_nonblocking(signal_rx) {
+            return Ok(FetchOutcome::Signal(sig));
+        }
+
+        let _guard = loop {
+            tokio::select! {
+                biased;
+                res = signal_rx.changed() => {
+                    if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                        return Ok(FetchOutcome::Signal(sig));
+                    }
+                    if res.is_err() {
+                        break key_lock.lock().await;
+                    }
+                }
+                guard = key_lock.lock() => break guard,
+            }
+        };
+
+        {
+            let mut state = self.state.lock().await;
+            if let Some(cached) = state.get_lru(&key) {
+                return check_cached_init_quota(cached, remaining_quota).map(FetchOutcome::Data);
+            }
+        }
+
+        let fetch_res = fetch_bytes_with_retry(
+            http,
+            &init_map.url,
+            referer,
+            init_map.byte_range,
+            remaining_quota,
+            signal_rx,
+            url_policy,
+        )
+        .await;
+
+        let mut state = self.state.lock().await;
+        state.in_flight.remove(&key);
+        match fetch_res {
+            Ok(FetchOutcome::Data(bytes)) => {
+                let arc_bytes = Arc::new(bytes);
+                state.insert_bounded(
+                    key,
+                    Arc::clone(&arc_bytes),
+                    self.max_entries,
+                    self.max_bytes,
+                );
+                Ok(FetchOutcome::Data(arc_bytes))
+            }
+            Ok(FetchOutcome::Signal(sig)) => Ok(FetchOutcome::Signal(sig)),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn check_cached_init_quota(
+    bytes: Arc<Vec<u8>>,
+    remaining_quota: Option<u64>,
+) -> Result<Arc<Vec<u8>>> {
+    if let Some(avail) = remaining_quota {
+        let len = bytes.len() as u64;
+        if len > avail {
+            return Err(DownloadError::QuotaExceeded {
+                required_bytes: len,
+                available_bytes: avail,
+            });
+        }
+    }
+    Ok(bytes)
+}
+
+fn segment_needs_init_map(segments: &[HlsSegment], idx: usize) -> bool {
+    let seg = &segments[idx];
+    let prev_map = idx
+        .checked_sub(1)
+        .and_then(|prev| segments.get(prev))
+        .and_then(|s| s.init_map.as_ref());
+    match (&seg.init_map, prev_map) {
+        (Some(curr), Some(prev)) => curr != prev || seg.discontinuity_before,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+struct PrefetchedSegment {
+    init_bytes: Option<Arc<Vec<u8>>>,
+    segment_bytes: Vec<u8>,
+}
+
+struct PrefetchTaskOutput {
+    idx: usize,
+    outcome: Result<FetchOutcome<PrefetchedSegment>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_with_init(
+    http: &reqwest::Client,
+    seg: &HlsSegment,
+    need_init_map: bool,
+    referer: Option<&str>,
+    remaining_quota: Option<u64>,
+    signal_rx: &mut watch::Receiver<ControlSignal>,
+    url_policy: UrlPolicy,
+    init_cache: &InitMapCache,
+) -> Result<FetchOutcome<PrefetchedSegment>> {
+    let init_bytes = if need_init_map {
+        if let Some(init_map) = &seg.init_map {
+            match init_cache
+                .get_or_fetch(
+                    http,
+                    init_map,
+                    referer,
+                    remaining_quota,
+                    signal_rx,
+                    url_policy,
+                )
+                .await?
+            {
+                FetchOutcome::Data(bytes) => Some(bytes),
+                FetchOutcome::Signal(sig) => return Ok(FetchOutcome::Signal(sig)),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let init_len = init_bytes.as_ref().map_or(0u64, |b| b.len() as u64);
+    let seg_remaining_quota = remaining_quota.map(|avail| avail.saturating_sub(init_len));
+    let segment_bytes = match fetch_bytes_with_retry(
+        http,
+        &seg.url,
+        referer,
+        seg.byte_range,
+        seg_remaining_quota,
+        signal_rx,
+        url_policy,
+    )
+    .await?
+    {
+        FetchOutcome::Data(bytes) => bytes,
+        FetchOutcome::Signal(sig) => return Ok(FetchOutcome::Signal(sig)),
+    };
+
+    Ok(FetchOutcome::Data(PrefetchedSegment {
+        init_bytes,
+        segment_bytes,
+    }))
 }
 
 async fn check_hls_quota(
@@ -1579,5 +1857,42 @@ mod tests {
         .unwrap();
         assert_eq!(aligned, dir.path().join("show_2.mp4"));
         assert_eq!(std::fs::read(&existing_mp4).unwrap(), b"EXISTING");
+    }
+
+    #[test]
+    fn test_init_map_cache_respects_lru_and_byte_limits() {
+        use std::sync::Arc;
+        use url::Url;
+
+        use super::{HlsByteRange, InitMapCacheState};
+
+        let mut cache = InitMapCacheState::new();
+        let k1 = (
+            Url::parse("https://cdn.example.com/init1.mp4").unwrap(),
+            None,
+        );
+        let k2 = (
+            Url::parse("https://cdn.example.com/init1.mp4").unwrap(),
+            Some(HlsByteRange {
+                offset: 0,
+                length: 4,
+            }),
+        );
+        let k3 = (
+            Url::parse("https://cdn.example.com/init2.mp4").unwrap(),
+            None,
+        );
+
+        cache.insert_bounded(k1.clone(), Arc::new(vec![1, 2, 3, 4]), 2, 10);
+        cache.insert_bounded(k2.clone(), Arc::new(vec![5, 6, 7, 8]), 2, 10);
+        // Touch k1 so k2 becomes least-recently used.
+        assert!(cache.get_lru(&k1).is_some());
+        // Inserting k3 (4 bytes) exceeds 10-byte limit if both k1 and k2 stay, so k2 is evicted.
+        cache.insert_bounded(k3.clone(), Arc::new(vec![9, 10, 11, 12]), 2, 10);
+
+        assert!(cache.get_lru(&k1).is_some());
+        assert!(cache.get_lru(&k2).is_none());
+        assert!(cache.get_lru(&k3).is_some());
+        assert_eq!(cache.total_bytes, 8);
     }
 }

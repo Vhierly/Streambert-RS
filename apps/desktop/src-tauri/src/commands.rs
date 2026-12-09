@@ -22,6 +22,7 @@ use streambert_media::subtitles::OnlineSubtitleItem;
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
 use tauri::State;
 
+use crate::logging::DiagnosticLogExport;
 use crate::state::{
     AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, BootstrapStatus,
     DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse, LocalBackupEntry,
@@ -1016,7 +1017,7 @@ pub async fn sync_cloud_provider(
     provider: SyncProvider,
     client_id: String,
 ) -> Result<SyncRunResult, String> {
-    validate_non_empty_bounded(&client_id, "OAuth client ID", MAX_ID_LEN)?;
+    validate_optional_bounded(Some(&client_id), "OAuth client ID", MAX_ID_LEN)?;
     state
         .sync_cloud_provider(provider, &client_id)
         .await
@@ -1184,6 +1185,17 @@ pub async fn restore_local_backup(
     validate_backup_filename(&file_name)?;
     state
         .restore_local_backup(&file_name, replace_existing)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Exports redacted diagnostic logs from the application logs directory.
+#[tauri::command]
+pub async fn export_diagnostic_logs(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticLogExport, String> {
+    state
+        .export_diagnostic_logs()
         .await
         .map_err(sanitize_ipc_error)
 }

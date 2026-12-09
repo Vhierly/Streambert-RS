@@ -1081,5 +1081,35 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dismiss update notification" }));
     expect(screen.queryByText(/Update available: Streambert-RS v0\.6\.0/i)).not.toBeInTheDocument();
   });
+
+  it("exports redacted diagnostic logs from SettingsPage", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.3",
+    };
+
+    const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const exportBtn = screen.getByRole("button", { name: /Export Diagnostic Logs/i });
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => {
+      expect(exportLogsSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
+    expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
+  });
 });
 

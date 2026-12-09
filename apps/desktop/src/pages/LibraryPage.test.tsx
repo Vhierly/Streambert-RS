@@ -322,4 +322,72 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     unmount();
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("prefills persisted client_id from sync status and reuses it on Sync Now", async () => {
+    vi.spyOn(api, "getSyncStatuses").mockResolvedValue([
+      {
+        provider: "anilist",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+      },
+      {
+        provider: "trakt",
+        connected: true,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: "persisted-trakt-123",
+      },
+    ]);
+    const syncSpy = vi.spyOn(api, "syncCloudProvider").mockResolvedValue({
+      provider: "trakt",
+      imported: 2,
+      updated: 0,
+      synced_at: 1_700_000_100,
+    });
+
+    render(<LibraryPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    const clientInput = within(traktCard).getByLabelText("Client ID");
+    expect(clientInput).toHaveValue("persisted-trakt-123");
+
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Sync Now" }));
+    await waitFor(() => {
+      expect(syncSpy).toHaveBeenCalledWith("trakt", "persisted-trakt-123");
+    });
+  });
+
+  it("shows validation error instead of falling back to streambert-client when client_id is missing", async () => {
+    vi.spyOn(api, "getSyncStatuses").mockResolvedValue([
+      {
+        provider: "anilist",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+      },
+      {
+        provider: "trakt",
+        connected: true,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+      },
+    ]);
+    const syncSpy = vi.spyOn(api, "syncCloudProvider");
+
+    render(<LibraryPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Sync Now" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Enter your Trakt OAuth Client ID first/i,
+    );
+    expect(syncSpy).not.toHaveBeenCalled();
+  });
 });

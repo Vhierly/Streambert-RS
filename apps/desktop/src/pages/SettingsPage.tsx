@@ -3,7 +3,7 @@ import { Download, ExternalLink, RefreshCw, RotateCcw, Trash2 } from "lucide-rea
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { DISCORD_APP_ICON_URL } from "@/lib/discord";
-import { api } from "@/lib/ipc";
+import { api, type DiagnosticLogExport } from "@/lib/ipc";
 import { GITHUB_RELEASES_URL } from "@/lib/updater";
 import { useAppUpdater, type UseAppUpdaterResult } from "@/lib/useAppUpdater";
 import type {
@@ -163,6 +163,9 @@ export function SettingsPage({
   const [confirmLocalFile, setConfirmLocalFile] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<AppBackupRestoreResult | null>(null);
   const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [diagResult, setDiagResult] = useState<DiagnosticLogExport | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -638,6 +641,30 @@ export function SettingsPage({
       setBackupError(err instanceof Error ? err.message : String(err));
     } finally {
       setBackupBusy(false);
+    }
+  }
+
+  async function handleExportDiagnosticLogs() {
+    setDiagBusy(true);
+    setDiagError(null);
+    try {
+      const exported = await api.exportDiagnosticLogs();
+      setDiagResult(exported);
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([exported.logs_text], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = exported.file_name;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      }
+    } catch (err) {
+      setDiagError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiagBusy(false);
     }
   }
 
@@ -1693,6 +1720,55 @@ export function SettingsPage({
                   <span>GitHub Releases</span>
                   <ExternalLink size={12} aria-hidden="true" />
                 </a>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="space-y-3 rounded-[4px] border border-white/[0.08] bg-surface/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[15px] font-medium text-ink">Diagnostic Logs</div>
+                <div className="text-[12.5px] text-ink-muted">
+                  Export redacted rotating logs for troubleshooting. Tokens and API keys are
+                  stripped automatically.
+                </div>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={diagBusy}
+                onClick={() => void handleExportDiagnosticLogs()}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>{diagBusy ? "Exporting..." : "Export Diagnostic Logs"}</span>
+              </Button>
+            </div>
+
+            {diagError ? (
+              <div
+                role="alert"
+                className="rounded-[4px] border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12.5px] text-red-300"
+              >
+                {diagError}
+              </div>
+            ) : null}
+
+            {diagResult ? (
+              <div className="space-y-2 border-t border-white/[0.06] pt-3 text-[12px]">
+                <div className="font-medium text-emerald-300">
+                  Exported {diagResult.file_name} ({diagResult.line_count} lines across{" "}
+                  {diagResult.file_count} {diagResult.file_count === 1 ? "file" : "files"})
+                </div>
+                <div className="text-ink-muted break-all">
+                  Logs folder: {diagResult.logs_dir}
+                </div>
+                <div className="text-ink-muted break-all">
+                  Saved to: {diagResult.saved_path}
+                </div>
+                <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-[4px] border border-white/[0.06] bg-void/60 p-3 text-[11.5px] leading-relaxed text-ink-muted">
+                  {diagResult.logs_text}
+                </pre>
               </div>
             ) : null}
           </div>
