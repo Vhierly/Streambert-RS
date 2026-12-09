@@ -108,6 +108,7 @@ export interface SyncProviderStatus {
   connected: boolean;
   last_synced_at: number | null;
   last_summary: string | null;
+  client_id?: string | null;
 }
 
 export interface OAuthStartResult {
