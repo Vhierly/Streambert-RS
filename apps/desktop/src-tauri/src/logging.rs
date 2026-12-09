@@ -675,7 +675,7 @@ mod tests {
         assert!(rot2.is_file());
         assert!(!logs_dir.join(format!("{LOG_FILE_NAME}.4")).exists());
 
-        let exported = export_diagnostic_logs(&logs_dir, "0.5.3").unwrap();
+        let exported = export_diagnostic_logs(&logs_dir, "0.5.4").unwrap();
         assert!(exported.file_count >= 2);
         assert!(exported.line_count > 0);
         assert!(!exported.logs_text.contains("secret-token-"));
