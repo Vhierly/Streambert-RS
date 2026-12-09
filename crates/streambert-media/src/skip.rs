@@ -3,6 +3,8 @@ use std::time::Duration;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use streambert_core::url_guard::read_bounded_bytes;
+use url::Url;
 
 /// Default AniSkip API v2 base URL.
 pub const DEFAULT_ANISKIP_BASE: &str = "https://api.aniskip.com/v2";
@@ -14,6 +16,7 @@ pub const DEFAULT_INTRODB_BASE: &str = "https://api.theintrodb.org/v1";
 pub const DEFAULT_SKIPDB_BASE: &str = "https://api.skipdb.tv/api";
 
 const SKIP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SKIP_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Classification of a skippable episode timestamp segment.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,32 +88,12 @@ impl SkipClient {
         episode: u32,
         duration_secs: Option<u32>,
     ) -> Vec<SkipSegment> {
-        let trimmed = imdb_id.trim();
-        if trimmed.is_empty() || !trimmed.starts_with("tt") {
-            return Vec::new();
-        }
-
-        let mut url = format!(
-            "{}/segments?imdb_id={}&season={season}&episode={episode}",
-            self.skipdb_base, trimmed
-        );
-        if let Some(dur) = duration_secs.filter(|d| *d > 0) {
-            url.push_str(&format!("&duration={dur}"));
-        }
-
-        let Ok(resp) = self
-            .http
-            .get(&url)
-            .timeout(SKIP_REQUEST_TIMEOUT)
-            .send()
-            .await
+        let Some(url) =
+            build_skipdb_url(&self.skipdb_base, imdb_id, season, episode, duration_secs)
         else {
             return Vec::new();
         };
-        if !resp.status().is_success() {
-            return Vec::new();
-        }
-        let Ok(json) = resp.json::<Value>().await else {
+        let Some(json) = self.fetch_bounded_json(url).await else {
             return Vec::new();
         };
         normalize_skipdb_response(&json)
@@ -118,23 +101,13 @@ impl SkipClient {
 
     /// Fetches TV intro/outro timestamps from TheIntroDB for a TMDB TV episode.
     pub async fn fetch_introdb(&self, tmdb_id: u64, season: u32, episode: u32) -> Vec<SkipSegment> {
-        let url = format!(
+        let Ok(url) = Url::parse(&format!(
             "{}/media?tmdb_id={tmdb_id}&season={season}&episode={episode}",
             self.introdb_base
-        );
-        let Ok(resp) = self
-            .http
-            .get(&url)
-            .timeout(SKIP_REQUEST_TIMEOUT)
-            .send()
-            .await
-        else {
+        )) else {
             return Vec::new();
         };
-        if !resp.status().is_success() {
-            return Vec::new();
-        }
-        let Ok(json) = resp.json::<Value>().await else {
+        let Some(json) = self.fetch_bounded_json(url).await else {
             return Vec::new();
         };
         normalize_introdb_response(&json)
@@ -148,27 +121,64 @@ impl SkipClient {
         episode_length_secs: Option<u32>,
     ) -> Vec<SkipSegment> {
         let len = episode_length_secs.unwrap_or(0);
-        let url = format!(
+        let Ok(url) = Url::parse(&format!(
             "{}/skip-times/{mal_id}/{episode}?types=op&types=ed&types=recap&episodeLength={len}",
             self.aniskip_base
-        );
-        let Ok(resp) = self
-            .http
-            .get(&url)
-            .timeout(SKIP_REQUEST_TIMEOUT)
-            .send()
-            .await
-        else {
+        )) else {
             return Vec::new();
         };
-        if !resp.status().is_success() {
-            return Vec::new();
-        }
-        let Ok(json) = resp.json::<Value>().await else {
+        let Some(json) = self.fetch_bounded_json(url).await else {
             return Vec::new();
         };
         normalize_aniskip_response(&json)
     }
+
+    async fn fetch_bounded_json(&self, url: Url) -> Option<Value> {
+        let resp = self
+            .http
+            .get(url)
+            .timeout(SKIP_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = read_bounded_bytes(resp, MAX_SKIP_RESPONSE_BYTES)
+            .await
+            .ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+fn is_valid_imdb_id(imdb_id: &str) -> bool {
+    imdb_id
+        .strip_prefix("tt")
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn build_skipdb_url(
+    skipdb_base: &str,
+    imdb_id: &str,
+    season: u32,
+    episode: u32,
+    duration_secs: Option<u32>,
+) -> Option<Url> {
+    let trimmed = imdb_id.trim();
+    if !is_valid_imdb_id(trimmed) {
+        return None;
+    }
+    let mut url = Url::parse(&format!("{skipdb_base}/segments")).ok()?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("imdb_id", trimmed);
+        pairs.append_pair("season", &season.to_string());
+        pairs.append_pair("episode", &episode.to_string());
+        if let Some(dur) = duration_secs.filter(|d| *d > 0) {
+            pairs.append_pair("duration", &dur.to_string());
+        }
+    }
+    Some(url)
 }
 
 fn normalize_introdb_response(json: &Value) -> Vec<SkipSegment> {
@@ -288,4 +298,65 @@ fn normalize_skipdb_response(json: &Value) -> Vec<SkipSegment> {
     }
     out.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_skipdb_url, SkipClient};
+
+    #[test]
+    fn test_build_skipdb_url_validates_imdb_id_and_blocks_query_injection() {
+        let with_dur = build_skipdb_url("https://api.skipdb.tv/api", "tt0903747", 1, 2, Some(2880))
+            .expect("valid IMDb ID builds URL");
+        assert_eq!(
+            with_dur.as_str(),
+            "https://api.skipdb.tv/api/segments?imdb_id=tt0903747&season=1&episode=2&duration=2880"
+        );
+
+        let trimmed_zero_dur =
+            build_skipdb_url("https://api.skipdb.tv/api", " tt12345 ", 3, 4, Some(0))
+                .expect("trimmed valid IMDb ID builds URL");
+        assert_eq!(
+            trimmed_zero_dur.as_str(),
+            "https://api.skipdb.tv/api/segments?imdb_id=tt12345&season=3&episode=4"
+        );
+
+        let no_dur = build_skipdb_url("https://api.skipdb.tv/api", "tt12345", 1, 1, None)
+            .expect("valid IMDb ID without duration builds URL");
+        assert_eq!(
+            no_dur.as_str(),
+            "https://api.skipdb.tv/api/segments?imdb_id=tt12345&season=1&episode=1"
+        );
+
+        for invalid in [
+            "",
+            "tt",
+            "tt0903747&season=99",
+            "tt0903747#frag",
+            "tt0903747/admin",
+            "tt12a34",
+            "0903747",
+            "TT0903747",
+        ] {
+            assert!(
+                build_skipdb_url("https://api.skipdb.tv/api", invalid, 1, 2, Some(100)).is_none(),
+                "expected invalid IMDb ID {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_skipdb_rejects_injected_imdb_id_without_network() {
+        let client = SkipClient::with_all_bases(
+            reqwest::Client::new(),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        );
+        assert!(client
+            .fetch_skipdb("tt0903747&season=99", 1, 2, Some(1200))
+            .await
+            .is_empty());
+        assert!(client.fetch_skipdb("tt", 1, 2, None).await.is_empty());
+    }
 }
