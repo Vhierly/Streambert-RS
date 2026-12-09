@@ -1956,3 +1956,181 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .iter()
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
+
+#[tokio::test]
+async fn test_disconnect_cloud_provider_aborts_inflight_oauth_session_and_stops_listener() {
+    use std::time::Duration;
+    use streambert_core::secrets::SecretStore;
+    use streambert_library::oauth::secret_key_for_provider;
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+
+    let token_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "should-never-be-stored",
+            "expires_in": 3600
+        })))
+        .expect(0)
+        .mount(&token_server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", token_server.uri()),
+        token_url: format!("{}/oauth/token", token_server.uri()),
+        api_url: token_server.uri(),
+    };
+    let started = state
+        .start_oauth_pkce_with_endpoints(SyncProvider::AniList, "client-id", endpoints)
+        .await
+        .unwrap();
+    assert!(state.has_pending_oauth_session(SyncProvider::AniList));
+
+    state
+        .disconnect_cloud_provider(SyncProvider::AniList)
+        .unwrap();
+    assert!(!state.has_pending_oauth_session(SyncProvider::AniList));
+
+    let manual_err = state
+        .complete_oauth_code(SyncProvider::AniList, "manual-code")
+        .await
+        .expect_err("disconnected provider must not keep a pending OAuth session");
+    assert!(
+        manual_err
+            .to_string()
+            .contains("no active OAuth PKCE session"),
+        "unexpected error after disconnect: {manual_err}"
+    );
+
+    let client = reqwest::Client::new();
+    let callback_url = format!(
+        "{}?code=late-code&state={}",
+        started.redirect_uri, started.state
+    );
+    let mut listener_closed = false;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        if client.get(&callback_url).send().await.is_err() {
+            listener_closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        listener_closed,
+        "loopback listener must stop accepting callbacks after disconnect"
+    );
+
+    assert!(secrets
+        .get(secret_key_for_provider(SyncProvider::AniList))
+        .unwrap()
+        .is_none());
+    let statuses = state.get_sync_statuses().unwrap();
+    assert!(statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .is_some_and(|s| !s.connected));
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_start_oauth_pkce_fast_completion_does_not_strand_session() {
+    use std::time::Duration;
+    use streambert_core::secrets::SecretStore;
+    use streambert_library::oauth::secret_key_for_provider;
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+
+    let token_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "fast-complete-token",
+            "expires_in": 3600
+        })))
+        .expect(5)
+        .mount(&token_server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", token_server.uri()),
+        token_url: format!("{}/oauth/token", token_server.uri()),
+        api_url: token_server.uri(),
+    };
+    let client = reqwest::Client::new();
+
+    for _ in 0..5 {
+        let started = state
+            .start_oauth_pkce_with_endpoints(SyncProvider::AniList, "client-id", endpoints.clone())
+            .await
+            .unwrap();
+
+        let callback_url = format!(
+            "{}?code=fast-code&state={}",
+            started.redirect_uri, started.state
+        );
+        let resp = client.get(&callback_url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let mut cleaned_up = false;
+        for _ in 0..100 {
+            let stored = secrets
+                .get(secret_key_for_provider(SyncProvider::AniList))
+                .unwrap();
+            if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
+                cleaned_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cleaned_up,
+            "completed OAuth session must be removed from oauth_sessions"
+        );
+
+        let stored = secrets
+            .get(secret_key_for_provider(SyncProvider::AniList))
+            .unwrap()
+            .expect("access token should be stored");
+        assert_eq!(stored.expose(), "fast-complete-token");
+
+        let manual_err = state
+            .complete_oauth_code(SyncProvider::AniList, "manual-code")
+            .await
+            .expect_err("completed OAuth session must not remain active");
+        assert!(
+            manual_err
+                .to_string()
+                .contains("no active OAuth PKCE session"),
+            "unexpected error after completion: {manual_err}"
+        );
+
+        secrets
+            .delete(secret_key_for_provider(SyncProvider::AniList))
+            .unwrap();
+    }
+
+    state.shutdown().await;
+}
