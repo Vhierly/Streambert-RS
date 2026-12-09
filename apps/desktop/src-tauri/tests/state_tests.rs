@@ -1956,3 +1956,95 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .iter()
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
+
+#[tokio::test]
+async fn test_app_state_shared_doh_resolver_rebuilds_and_tmdb_sqlite_cache_persists() {
+    let tmdb_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/trending/all/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 101, "media_type": "movie", "backdrop_path": "/hero.jpg" }]
+        })))
+        .expect(1)
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/movie/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .expect(1)
+        .mount(&tmdb_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trending/tv/day"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .expect(1)
+        .mount(&tmdb_server)
+        .await;
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let db_path = app_dir.path().join("streambert.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+
+    let state = AppState::new(
+        Storage::open(&db_path).unwrap(),
+        Arc::clone(&secrets) as Arc<dyn streambert_core::secrets::SecretStore>,
+        tmdb_server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    // DoH disabled initially -> no shared DohResolver active.
+    assert!(state.doh_resolver().is_none());
+
+    // Enabling DoH creates a shared DohResolver.
+    state
+        .set_doh_settings(DohSettings {
+            enabled: true,
+            provider: DohProvider::Cloudflare,
+            custom_url: String::new(),
+        })
+        .unwrap();
+    let resolver_1 = state.doh_resolver().expect("DoH resolver should exist");
+
+    // Populate TMDB SQLite cache.
+    state.set_tmdb_token("tmdb-shared-tok").unwrap();
+    let home_1 = state.fetch_home_trending().await.unwrap();
+    assert_eq!(home_1.trending_all.len(), 1);
+
+    // Changing DoH settings rebuilds the shared DohResolver and TmdbClient while preserving SQLite cache.
+    state
+        .set_doh_settings(DohSettings {
+            enabled: true,
+            provider: DohProvider::Quad9,
+            custom_url: String::new(),
+        })
+        .unwrap();
+    let resolver_2 = state
+        .doh_resolver()
+        .expect("rebuilt DoH resolver should exist");
+    assert!(!Arc::ptr_eq(&resolver_1, &resolver_2));
+
+    let home_2 = state.fetch_home_trending().await.unwrap();
+    assert_eq!(home_2.trending_all.len(), 1);
+
+    // A fresh AppState opening the same SQLite DB & token reuses the persisted TMDB cache.
+    let restarted = AppState::new(
+        Storage::open(&db_path).unwrap(),
+        secrets,
+        tmdb_server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let home_3 = restarted.fetch_home_trending().await.unwrap();
+    assert_eq!(home_3.trending_all.len(), 1);
+
+    // Disabling DoH clears the active shared DohResolver.
+    state.set_doh_settings(DohSettings::default()).unwrap();
+    assert!(state.doh_resolver().is_none());
+
+    tmdb_server.verify().await;
+    restarted.shutdown().await;
+    state.shutdown().await;
+}

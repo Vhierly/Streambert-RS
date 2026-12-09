@@ -315,6 +315,16 @@ impl Storage {
         Ok(())
     }
 
+    /// Deletes all cache entries whose keys start with `prefix` and returns the count removed.
+    pub fn delete_cache_prefix(&self, prefix: &str) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let removed = conn.execute(
+            "DELETE FROM cache_entries WHERE substr(key, 1, length(?1)) = ?1",
+            params![prefix],
+        )?;
+        Ok(removed)
+    }
+
     /// Deletes all expired cache entries (`expires_at <= now_unix_secs`) and returns the count removed.
     pub fn prune_expired_cache(&self, now_unix_secs: i64) -> Result<usize> {
         let conn = self.lock_conn()?;

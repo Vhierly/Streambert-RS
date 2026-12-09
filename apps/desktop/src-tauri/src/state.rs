@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use streambert_core::catalog::anilist::{
     build_anilist_seasons, AniListClient, DEFAULT_ANILIST_URL,
 };
-use streambert_core::catalog::tmdb::{TmdbClient, DEFAULT_TMDB_BASE};
+use streambert_core::catalog::tmdb::{TmdbClient, DEFAULT_TMDB_BASE, TMDB_CACHE_KEY_PREFIX};
 use streambert_core::discord_rpc::{
     DiscordActivity, DiscordRpcManager, DiscordRpcSettings, DiscordRpcStatus,
     DEFAULT_DISCORD_APP_ICON_URL,
@@ -22,8 +22,9 @@ use streambert_core::discover::{
     SearchResultItem, SearchTab,
 };
 use streambert_core::doh::resolver::{
-    build_download_http_client_with_policy, build_http_client_with_policy, probe_doh_connection,
-    DohProbeResult, DEFAULT_PROBE_URL,
+    build_doh_resolver_with_policy, build_download_http_client_with_resolver,
+    build_http_client_with_policy, build_http_client_with_resolver, probe_doh_connection,
+    DohProbeResult, DohResolver, DEFAULT_PROBE_URL,
 };
 use streambert_core::doh::DohSettings;
 use streambert_core::error::{CoreError, Result};
@@ -222,6 +223,7 @@ pub struct SmartSearchResponse {
 pub struct AppState {
     storage: Storage,
     secrets: Arc<dyn SecretStore>,
+    doh_resolver: Arc<RwLock<Option<Arc<DohResolver>>>>,
     http: Arc<RwLock<reqwest::Client>>,
     tmdb: Arc<RwLock<Option<Arc<TmdbClient>>>>,
     anilist: Arc<RwLock<AniListClient>>,
@@ -311,17 +313,30 @@ impl AppState {
                 DEFAULT_TMDB_LANGUAGE.to_owned()
             }
         };
-        let (http, effective_doh) = match DohSettings::load(&storage) {
-            Ok(loaded) => match build_http_client_with_policy(&loaded, HTTP_TIMEOUT, url_policy) {
-                Ok(client) => (client, loaded),
+        let (doh_resolver, http) = match DohSettings::load(&storage) {
+            Ok(loaded) => match build_doh_resolver_with_policy(&loaded, HTTP_TIMEOUT, url_policy)
+                .and_then(|resolver| {
+                    let client = build_http_client_with_resolver(
+                        HTTP_TIMEOUT,
+                        url_policy,
+                        resolver.clone(),
+                    )?;
+                    Ok((resolver, client))
+                }) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!(
                         "[doh] invalid persisted DoH config on startup, falling back to default: {err}"
                     );
                     let fallback_doh = DohSettings::default();
-                    let client =
-                        build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
-                    (client, fallback_doh)
+                    let resolver =
+                        build_doh_resolver_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
+                    let client = build_http_client_with_resolver(
+                        HTTP_TIMEOUT,
+                        url_policy,
+                        resolver.clone(),
+                    )?;
+                    (resolver, client)
                 }
             },
             Err(err) => {
@@ -329,20 +344,23 @@ impl AppState {
                     "[doh] failed reading persisted DoH config on startup, falling back to default: {err}"
                 );
                 let fallback_doh = DohSettings::default();
+                let resolver =
+                    build_doh_resolver_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
                 let client =
-                    build_http_client_with_policy(&fallback_doh, HTTP_TIMEOUT, url_policy)?;
-                (client, fallback_doh)
+                    build_http_client_with_resolver(HTTP_TIMEOUT, url_policy, resolver.clone())?;
+                (resolver, client)
             }
         };
-        let download_http = build_download_http_client_with_policy(
-            &effective_doh,
+        let download_http = build_download_http_client_with_resolver(
             DOWNLOAD_CONNECT_TIMEOUT,
             DOWNLOAD_READ_TIMEOUT,
             url_policy,
+            doh_resolver.clone(),
         )?;
         let tmdb_client = match secrets.get(TMDB_TOKEN_KEY) {
             Ok(Some(token)) if !token.expose().trim().is_empty() => Some(Arc::new(
-                TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language),
+                TmdbClient::new(http.clone(), tmdb_base_url.clone(), token, language)
+                    .with_storage(storage.clone()),
             )),
             Ok(_) | Err(_) => None,
         };
@@ -380,6 +398,7 @@ impl AppState {
         Ok(Self {
             storage,
             secrets,
+            doh_resolver: Arc::new(RwLock::new(doh_resolver)),
             http: Arc::new(RwLock::new(http)),
             tmdb: Arc::new(RwLock::new(tmdb_client)),
             anilist: Arc::new(RwLock::new(anilist_client)),
@@ -438,6 +457,14 @@ impl AppState {
         &self.data_dir
     }
 
+    /// Returns the active shared [`DohResolver`] when DNS-over-HTTPS is enabled.
+    pub fn doh_resolver(&self) -> Option<Arc<DohResolver>> {
+        self.doh_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Gracefully shuts down Discord RPC, OAuth listeners, downloads, P2P streamer, and media server.
     pub async fn shutdown(&self) {
         let _ = self.discord_rpc.shutdown();
@@ -487,15 +514,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
+        self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
-        let client = Arc::new(TmdbClient::new(
-            http,
-            self.tmdb_base_url.clone(),
-            SecretString::from(trimmed),
-            language,
-        ));
+        let client = Arc::new(
+            TmdbClient::new(
+                http,
+                self.tmdb_base_url.clone(),
+                SecretString::from(trimmed),
+                language,
+            )
+            .with_storage(self.storage.clone()),
+        );
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = Some(client);
 
         self.bootstrap()
@@ -508,6 +539,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.secrets.delete(TMDB_TOKEN_KEY)?;
+        self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.bootstrap()
     }
@@ -545,22 +577,28 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let endpoint = settings.resolve_endpoint()?;
-        let new_http = build_http_client_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
-        let new_download_http = build_download_http_client_with_policy(
-            &settings,
+        let new_resolver =
+            build_doh_resolver_with_policy(&settings, HTTP_TIMEOUT, self.url_policy)?;
+        let new_http =
+            build_http_client_with_resolver(HTTP_TIMEOUT, self.url_policy, new_resolver.clone())?;
+        let new_download_http = build_download_http_client_with_resolver(
             DOWNLOAD_CONNECT_TIMEOUT,
             DOWNLOAD_READ_TIMEOUT,
             self.url_policy,
+            new_resolver.clone(),
         )?;
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
         let rebuilt_tmdb = match self.secrets.get(TMDB_TOKEN_KEY)? {
-            Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(TmdbClient::new(
-                new_http.clone(),
-                self.tmdb_base_url.clone(),
-                token,
-                language,
-            ))),
+            Some(token) if !token.expose().trim().is_empty() => Some(Arc::new(
+                TmdbClient::new(
+                    new_http.clone(),
+                    self.tmdb_base_url.clone(),
+                    token,
+                    language,
+                )
+                .with_storage(self.storage.clone()),
+            )),
             _ => None,
         };
         let new_anilist = AniListClient::new(new_http.clone(), self.anilist_url.clone());
@@ -572,6 +610,7 @@ impl AppState {
         settings.save(&self.storage)?;
         let normalized = DohSettings::load(&self.storage)?;
 
+        *self.doh_resolver.write().unwrap_or_else(|e| e.into_inner()) = new_resolver;
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_http;
         *self.anilist.write().unwrap_or_else(|e| e.into_inner()) = new_anilist;
         *self.stremio.write().unwrap_or_else(|e| e.into_inner()) = new_stremio;

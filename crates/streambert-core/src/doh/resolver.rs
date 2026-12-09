@@ -282,6 +282,20 @@ impl Resolve for DohResolver {
     }
 }
 
+/// Builds an optional shared [`DohResolver`] when DoH is enabled in `settings`.
+pub fn build_doh_resolver_with_policy(
+    settings: &DohSettings,
+    timeout: Duration,
+    policy: UrlPolicy,
+) -> Result<Option<Arc<DohResolver>>> {
+    match settings.resolve_endpoint()? {
+        Some(endpoint) => Ok(Some(Arc::new(DohResolver::new_with_policy(
+            endpoint, timeout, policy,
+        )?))),
+        None => Ok(None),
+    }
+}
+
 /// Builds a `reqwest::Client` using `rustls-tls`, attaching [`DohResolver`] when enabled
 /// and enforcing [`UrlPolicy::PublicOnly`].
 pub fn build_http_client(settings: &DohSettings, timeout: Duration) -> Result<reqwest::Client> {
@@ -294,18 +308,25 @@ pub fn build_http_client_with_policy(
     timeout: Duration,
     policy: UrlPolicy,
 ) -> Result<reqwest::Client> {
+    let doh_resolver = build_doh_resolver_with_policy(settings, timeout, policy)?;
+    build_http_client_with_resolver(timeout, policy, doh_resolver)
+}
+
+/// Builds a `reqwest::Client` using `rustls-tls` and a pre-built optional shared [`DohResolver`].
+pub fn build_http_client_with_resolver(
+    timeout: Duration,
+    policy: UrlPolicy,
+    doh_resolver: Option<Arc<DohResolver>>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(safe_redirect_policy(policy, 10))
         .timeout(timeout);
 
-    if let Some(endpoint) = settings.resolve_endpoint()? {
-        let resolver = Arc::new(DohResolver::new_with_policy(endpoint, timeout, policy)?);
-        builder = builder.dns_resolver(resolver);
-    } else {
-        let resolver = Arc::new(PolicyDnsResolver::new(policy));
-        builder = builder.dns_resolver(resolver);
-    }
+    builder = match doh_resolver {
+        Some(resolver) => builder.dns_resolver(resolver),
+        None => builder.dns_resolver(Arc::new(PolicyDnsResolver::new(policy))),
+    };
 
     builder
         .build()
@@ -320,23 +341,28 @@ pub fn build_download_http_client_with_policy(
     read_timeout: Duration,
     policy: UrlPolicy,
 ) -> Result<reqwest::Client> {
+    let doh_resolver = build_doh_resolver_with_policy(settings, connect_timeout, policy)?;
+    build_download_http_client_with_resolver(connect_timeout, read_timeout, policy, doh_resolver)
+}
+
+/// Builds a streaming download `reqwest::Client` using `connect_timeout`, per-read `read_timeout`,
+/// and a pre-built optional shared [`DohResolver`].
+pub fn build_download_http_client_with_resolver(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    policy: UrlPolicy,
+    doh_resolver: Option<Arc<DohResolver>>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(safe_redirect_policy(policy, 10))
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout);
 
-    if let Some(endpoint) = settings.resolve_endpoint()? {
-        let resolver = Arc::new(DohResolver::new_with_policy(
-            endpoint,
-            connect_timeout,
-            policy,
-        )?);
-        builder = builder.dns_resolver(resolver);
-    } else {
-        let resolver = Arc::new(PolicyDnsResolver::new(policy));
-        builder = builder.dns_resolver(resolver);
-    }
+    builder = match doh_resolver {
+        Some(resolver) => builder.dns_resolver(resolver),
+        None => builder.dns_resolver(Arc::new(PolicyDnsResolver::new(policy))),
+    };
 
     builder
         .build()
