@@ -1956,3 +1956,58 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .iter()
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
+
+#[tokio::test]
+async fn test_backup_and_restore_preserves_watch_progress_table_across_merge_and_replace() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let state_a = AppState::for_app_data_dir(dir_a.path()).unwrap();
+    state_a
+        .save_watch_progress(
+            MediaKind::Movie,
+            693134,
+            None,
+            None,
+            500.0,
+            9000.0,
+            Some("Dune: Part Two".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let exported = state_a.export_app_backup().await.unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_b = AppState::for_app_data_dir(dir_b.path()).unwrap();
+    state_b
+        .save_watch_progress(
+            MediaKind::Tv,
+            209867,
+            Some(1),
+            Some(1),
+            120.0,
+            1440.0,
+            Some("Frieren".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    state_b
+        .restore_app_backup(&exported.backup_json, false)
+        .await
+        .unwrap();
+    let merged = state_b.list_watch_progress().unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].key, "movie:693134");
+    assert_eq!(merged[1].key, "tv:209867:s1e1");
+
+    state_b
+        .restore_app_backup(&exported.backup_json, true)
+        .await
+        .unwrap();
+    let replaced = state_b.list_watch_progress().unwrap();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].key, "movie:693134");
+}
