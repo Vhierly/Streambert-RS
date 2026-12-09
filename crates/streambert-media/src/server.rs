@@ -36,6 +36,7 @@ const FFMPEG_REMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const FFMPEG_SUBTITLE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const REMUX_CHUNK_BYTES: usize = 16 * 1024;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Registered local video asset served on `127.0.0.1` via opaque token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -118,6 +119,101 @@ impl Drop for ConnTrackGuard {
     }
 }
 
+fn is_immediate_retry_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+trait AcceptSource: Send {
+    type Stream: Send + 'static;
+
+    fn accept(&mut self)
+        -> impl std::future::Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl AcceptSource for TcpListener {
+    type Stream = TcpStream;
+
+    async fn accept(&mut self) -> std::io::Result<Self::Stream> {
+        let (stream, _peer) = TcpListener::accept(self).await?;
+        Ok(stream)
+    }
+}
+
+fn spawn_tracked_connection<F>(
+    registry: &Arc<ServerRegistry>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    task_fut: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let conn_id = registry.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let conn_registry = Arc::clone(registry);
+    // Hold active_conns across spawn+insert so ConnTrackGuard::drop cannot remove before insertion.
+    let mut active = registry
+        .active_conns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let join = tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = ConnTrackGuard {
+            conn_id,
+            registry: conn_registry,
+        };
+        task_fut.await;
+    });
+    active.insert(conn_id, join.abort_handle());
+}
+
+async fn run_accept_loop<S, HandleFn, HandleFut>(
+    mut source: S,
+    mut handle_fn: HandleFn,
+    registry: Arc<ServerRegistry>,
+    conn_sem: Arc<Semaphore>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    error_backoff: Duration,
+) where
+    S: AcceptSource,
+    HandleFn: FnMut(S::Stream, Arc<ServerRegistry>, watch::Receiver<bool>) -> HandleFut + Send,
+    HandleFut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
+            accepted = source.accept() => {
+                match accepted {
+                    Ok(stream) => {
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let fut = handle_fn(stream, Arc::clone(&registry), shutdown_rx.clone());
+                        spawn_tracked_connection(&registry, permit, fut);
+                    }
+                    Err(err) => {
+                        if is_immediate_retry_accept_error(&err) {
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                break;
+                            }
+                            _ = tokio::time::sleep(error_backoff) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Ephemeral loopback HTTP/1.1 Range (`206 Partial Content`) server for local media and WebVTT.
 pub struct LocalMediaServer {
     addr: SocketAddr,
@@ -153,43 +249,22 @@ impl LocalMediaServer {
         let registry = Arc::new(ServerRegistry::default());
         *registry.port.write().unwrap_or_else(|e| e.into_inner()) = addr.port();
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task_registry = Arc::clone(&registry);
         let task_sem = Arc::clone(&conn_sem);
 
         let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut shutdown_rx) => {
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
-                        };
-                        let Ok(permit) = Arc::clone(&task_sem).try_acquire_owned() else {
-                            drop(stream);
-                            continue;
-                        };
-                        let conn_id = task_registry.next_conn_id.fetch_add(1, Ordering::Relaxed);
-                        let conn_registry = Arc::clone(&task_registry);
-                        let conn_shutdown = shutdown_rx.clone();
-                        let join = tokio::spawn(async move {
-                            let _permit = permit;
-                            let _guard = ConnTrackGuard {
-                                conn_id,
-                                registry: Arc::clone(&conn_registry),
-                            };
-                            let _ = handle_connection(stream, conn_registry, conn_shutdown).await;
-                        });
-                        task_registry
-                            .active_conns
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(conn_id, join.abort_handle());
-                    }
-                }
-            }
+            run_accept_loop(
+                listener,
+                |stream, conn_registry, conn_shutdown| async move {
+                    let _ = handle_connection(stream, conn_registry, conn_shutdown).await;
+                },
+                task_registry,
+                task_sem,
+                shutdown_rx,
+                ACCEPT_ERROR_BACKOFF,
+            )
+            .await;
         });
 
         Ok(Self {
@@ -260,6 +335,15 @@ impl LocalMediaServer {
     /// Returns the number of currently available FFmpeg process semaphore permits.
     pub fn available_ffmpeg_permits(&self) -> usize {
         self.registry.ffmpeg_sem.available_permits()
+    }
+
+    /// Returns the count of currently tracked active connection tasks.
+    pub fn active_connection_count(&self) -> usize {
+        self.registry
+            .active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Configures the host FFmpeg executable path used for live AAC audio remuxing.
@@ -1862,5 +1946,148 @@ mod tests {
             match_allowed_origin_with_dev("http://localhost:1420", 48200, true).as_deref(),
             Some("http://localhost:1420")
         );
+    }
+
+    #[tokio::test]
+    async fn test_accept_loop_survives_transient_and_backoff_errors_and_honors_shutdown() {
+        use std::collections::VecDeque;
+
+        struct MockAcceptSource {
+            outcomes: VecDeque<std::io::Result<u64>>,
+            emfile_notified: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl AcceptSource for MockAcceptSource {
+            type Stream = u64;
+
+            async fn accept(&mut self) -> std::io::Result<Self::Stream> {
+                let next = self.outcomes.pop_front();
+                if next.is_none() {
+                    if let Some(tx) = self.emfile_notified.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                match next {
+                    Some(res) => res,
+                    None => Err(std::io::Error::other("EMFILE")),
+                }
+            }
+        }
+
+        let registry = Arc::new(ServerRegistry::default());
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (handled_tx, mut handled_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let source = MockAcceptSource {
+            outcomes: VecDeque::from([
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "aborted",
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "interrupted",
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "wouldblock",
+                )),
+                Ok(1),
+                Err(std::io::Error::other("EMFILE")),
+                Ok(2),
+            ]),
+            emfile_notified: None,
+        };
+
+        let loop_registry = Arc::clone(&registry);
+        let loop_sem = Arc::clone(&conn_sem);
+        let loop_handle = tokio::spawn(async move {
+            run_accept_loop(
+                source,
+                move |item, _reg, _rx| {
+                    let tx = handled_tx.clone();
+                    async move {
+                        let _ = tx.send(item);
+                    }
+                },
+                loop_registry,
+                loop_sem,
+                shutdown_rx,
+                Duration::from_millis(15),
+            )
+            .await;
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(1), handled_rx.recv())
+            .await
+            .expect("first item timed out")
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), handled_rx.recv())
+            .await
+            .expect("second item after backoff timed out")
+            .unwrap();
+        assert_eq!(vec![first, second], vec![1, 2]);
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), loop_handle)
+            .await
+            .expect("accept loop must stop on shutdown")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while conn_sem.available_permits() < MAX_CONCURRENT_CONNECTIONS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("permits must return");
+        assert!(registry.active_conns.lock().unwrap().is_empty());
+
+        // Long backoff on repeated resource exhaustion must cancel promptly on shutdown.
+        let (emfile_tx, emfile_rx) = tokio::sync::oneshot::channel();
+        let (shutdown2_tx, shutdown2_rx) = watch::channel(false);
+        let stall_source = MockAcceptSource {
+            outcomes: VecDeque::new(),
+            emfile_notified: Some(emfile_tx),
+        };
+        let stall_handle = tokio::spawn(run_accept_loop(
+            stall_source,
+            |_, _, _| async {},
+            Arc::new(ServerRegistry::default()),
+            Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            shutdown2_rx,
+            Duration::from_secs(10),
+        ));
+        emfile_rx.await.unwrap();
+        let _ = shutdown2_tx.send(true);
+        tokio::time::timeout(Duration::from_millis(250), stall_handle)
+            .await
+            .expect("shutdown must cancel active accept backoff promptly")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_spawn_tracked_connection_never_leaks_active_conns_under_multithreaded_race() {
+        let registry = Arc::new(ServerRegistry::default());
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+
+        for _ in 0..1_000 {
+            let permit = Arc::clone(&conn_sem).acquire_owned().await.unwrap();
+            spawn_tracked_connection(&registry, permit, async {});
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while conn_sem.available_permits() < MAX_CONCURRENT_CONNECTIONS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all permits must be released after tasks complete");
+
+        assert!(registry.active_conns.lock().unwrap().is_empty());
     }
 }
