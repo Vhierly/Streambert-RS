@@ -2065,7 +2065,16 @@ impl AppState {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(String, String, usize, usize, usize)> {
-        let settings = self.storage.export_settings_snapshot()?;
+        let mut settings = self.storage.export_settings_snapshot()?;
+        let watch_progress = self.storage.list_watch_progress_rows()?;
+        if !watch_progress.is_empty() {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.insert(
+                    WATCH_PROGRESS_KEY.to_owned(),
+                    serde_json::to_value(&watch_progress)?,
+                );
+            }
+        }
         let settings_count = settings.as_object().map_or(0, |m| m.len());
         let library = self
             .library
@@ -2144,6 +2153,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
 
         let pre_restore_settings = self.storage.export_settings_snapshot()?;
+        let pre_restore_watch_progress = self.storage.list_watch_progress_rows()?;
         let pre_restore_library = self
             .library
             .export_snapshot()
@@ -2172,14 +2182,35 @@ impl AppState {
         self.storage
             .backup_sqlite_to(backups_dir.join("streambert-pre-restore.sqlite.bak"))?;
 
-        let settings_restored = self
+        let mut settings_to_restore = parsed.settings.clone();
+        let watch_progress_rows: Option<Vec<WatchProgress>> = settings_to_restore
+            .as_object_mut()
+            .and_then(|obj| obj.remove(WATCH_PROGRESS_KEY))
+            .map(serde_json::from_value)
+            .transpose()?;
+
+        let mut settings_restored = self
             .storage
-            .restore_settings_snapshot_with_mode(&parsed.settings, replace_existing)?;
+            .restore_settings_snapshot_with_mode(&settings_to_restore, replace_existing)?;
+
+        if let Some(ref rows) = watch_progress_rows {
+            if replace_existing {
+                self.storage.replace_watch_progress_rows(rows, 200)?;
+            } else {
+                self.storage.merge_watch_progress_rows(rows, 200)?;
+            }
+            settings_restored += 1;
+        } else if replace_existing {
+            self.storage.clear_watch_progress_rows()?;
+        }
 
         let rollback_storage_and_library = || {
             let _ = self
                 .storage
                 .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+            let _ = self
+                .storage
+                .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
             let _ = self.library.restore_snapshot(&pre_restore_library, true);
         };
 
@@ -2194,6 +2225,9 @@ impl AppState {
                         let _ = self
                             .storage
                             .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+                        let _ = self
+                            .storage
+                            .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
                         return Err(CoreError::Storage(format!(
                             "library restore failed (settings rolled back): {err}"
                         )));

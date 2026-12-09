@@ -2525,3 +2525,60 @@ async fn test_new_episodes_cache_invalidated_on_tmdb_token_language_and_backup_r
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_backup_and_restore_preserves_watch_progress_table_across_merge_and_replace() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let state_a = AppState::for_app_data_dir(dir_a.path()).unwrap();
+    state_a
+        .save_watch_progress(
+            MediaKind::Movie,
+            693134,
+            None,
+            None,
+            500.0,
+            9000.0,
+            Some("Dune: Part Two".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let exported = state_a.export_app_backup().await.unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_b = AppState::for_app_data_dir(dir_b.path()).unwrap();
+    state_b
+        .save_watch_progress(
+            MediaKind::Tv,
+            209867,
+            Some(1),
+            Some(1),
+            120.0,
+            1440.0,
+            Some("Frieren".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    state_b
+        .restore_app_backup(&exported.backup_json, false)
+        .await
+        .unwrap();
+    let merged = state_b.list_watch_progress().unwrap();
+    assert_eq!(merged.len(), 2);
+    assert!(merged[0].updated_at >= merged[1].updated_at);
+    let mut merged_keys: Vec<&str> = merged.iter().map(|entry| entry.key.as_str()).collect();
+    merged_keys.sort_unstable();
+    assert_eq!(merged_keys, vec!["movie:693134", "tv:209867:s1e1"]);
+
+    state_b
+        .restore_app_backup(&exported.backup_json, true)
+        .await
+        .unwrap();
+    let replaced = state_b.list_watch_progress().unwrap();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].key, "movie:693134");
+}
