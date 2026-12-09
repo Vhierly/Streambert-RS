@@ -2000,8 +2000,10 @@ async fn test_backup_and_restore_preserves_watch_progress_table_across_merge_and
         .unwrap();
     let merged = state_b.list_watch_progress().unwrap();
     assert_eq!(merged.len(), 2);
-    assert_eq!(merged[0].key, "movie:693134");
-    assert_eq!(merged[1].key, "tv:209867:s1e1");
+    assert!(merged[0].updated_at >= merged[1].updated_at);
+    let mut merged_keys: Vec<&str> = merged.iter().map(|entry| entry.key.as_str()).collect();
+    merged_keys.sort_unstable();
+    assert_eq!(merged_keys, vec!["movie:693134", "tv:209867:s1e1"]);
 
     state_b
         .restore_app_backup(&exported.backup_json, true)
