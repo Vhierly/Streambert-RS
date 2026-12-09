@@ -1,6 +1,6 @@
 use streambert_core::privacy::{
     check_and_record_url, check_and_record_urls, load_privacy_stats, reset_privacy_stats,
-    FilterDecision, PrivacyFilter, PrivacyFilterSettings, MAX_RECENT_BLOCKED,
+    FilterDecision, PrivacyFilter, PrivacyFilterSettings, MAX_RECENT_BLOCKED, PRIVACY_STATS_KEY,
 };
 use streambert_core::storage::Storage;
 
@@ -179,4 +179,33 @@ fn test_check_and_record_urls_batches_multiple_blocks_accurately() {
     assert_eq!(stats.recent_blocked.len(), 2);
     assert_eq!(stats.recent_blocked[0].domain, "ads.doubleclick.net");
     assert_eq!(stats.recent_blocked[1].domain, "sub.tracker.custom.invalid");
+}
+
+#[test]
+fn test_privacy_stats_recovers_from_corrupt_persisted_row() {
+    let storage = Storage::open_in_memory().expect("in-memory db");
+    let settings = PrivacyFilterSettings::default();
+
+    for corrupt in [serde_json::Value::Null, serde_json::json!("bad")] {
+        storage
+            .set_setting(PRIVACY_STATS_KEY, &corrupt)
+            .expect("seed corrupt privacy_block_stats");
+        let stats = load_privacy_stats(&storage).expect("load recovers from corrupt row");
+        assert_eq!(stats.blocked_total, 0);
+        assert!(stats.recent_blocked.is_empty());
+    }
+
+    let decision = check_and_record_url(
+        &storage,
+        &settings,
+        "https://ads.doubleclick.net/px",
+        1_700_000_600,
+    )
+    .expect("check_and_record_url heals corrupt privacy_block_stats");
+    assert!(matches!(decision, FilterDecision::Blocked { .. }));
+
+    let healed = load_privacy_stats(&storage).expect("load healed stats");
+    assert_eq!(healed.blocked_total, 1);
+    assert_eq!(healed.recent_blocked.len(), 1);
+    assert_eq!(healed.recent_blocked[0].domain, "ads.doubleclick.net");
 }

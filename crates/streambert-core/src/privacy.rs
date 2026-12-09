@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::storage::Storage;
 
 pub const PRIVACY_SETTINGS_KEY: &str = "privacy_filter_settings";
@@ -123,12 +123,13 @@ pub struct BlockedRequestEntry {
     pub blocked_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct StoredPrivacyStats {
+/// Persisted request-level ad/tracker block counters and recent-blocked log.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StoredPrivacyStats {
     #[serde(default)]
-    blocked_total: u64,
+    pub blocked_total: u64,
     #[serde(default)]
-    recent_blocked: Vec<BlockedRequestEntry>,
+    pub recent_blocked: Vec<BlockedRequestEntry>,
 }
 
 /// Privacy filter statistics and active rule state exposed to the UI.
@@ -238,7 +239,9 @@ pub fn check_and_record_urls(
         decisions.push(decision);
     }
     if !blocked_entries.is_empty() {
-        storage.update_setting::<StoredPrivacyStats, _>(PRIVACY_STATS_KEY, |stored| {
+        storage.update_setting::<serde_json::Value, _>(PRIVACY_STATS_KEY, |raw| {
+            let mut stored: StoredPrivacyStats =
+                serde_json::from_value(raw.take()).unwrap_or_default();
             stored.blocked_total = stored
                 .blocked_total
                 .saturating_add(blocked_entries.len() as u64);
@@ -246,6 +249,7 @@ pub fn check_and_record_urls(
                 stored.recent_blocked.insert(0, entry);
             }
             stored.recent_blocked.truncate(MAX_RECENT_BLOCKED);
+            *raw = serde_json::to_value(&stored).unwrap_or_default();
         })?;
     }
     Ok(decisions)
@@ -265,9 +269,11 @@ pub fn check_and_record_url(
 /// Loads combined privacy settings and persistent block statistics.
 pub fn load_privacy_stats(storage: &Storage) -> Result<PrivacyBlockStats> {
     let settings = PrivacyFilterSettings::load(storage)?;
-    let stored = storage
-        .get_setting::<StoredPrivacyStats>(PRIVACY_STATS_KEY)?
-        .unwrap_or_default();
+    let stored = match storage.get_setting::<StoredPrivacyStats>(PRIVACY_STATS_KEY) {
+        Ok(Some(stats)) => stats,
+        Ok(None) | Err(CoreError::Parse(_)) => StoredPrivacyStats::default(),
+        Err(err) => return Err(err),
+    };
     Ok(PrivacyBlockStats {
         enabled: settings.enabled,
         blocked_total: stored.blocked_total,
