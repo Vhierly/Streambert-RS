@@ -9,7 +9,7 @@ pub mod tools;
 pub mod types;
 
 pub use error::{DownloadError, Result};
-pub use manager::DownloadManager;
+pub use manager::{normalize_for_prefix_cmp, DownloadManager};
 pub use store::DownloadStore;
 pub use streambert_core::url_guard::UrlPolicy;
 pub use tools::detect_download_tools;

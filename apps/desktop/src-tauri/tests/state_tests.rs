@@ -1809,6 +1809,27 @@ async fn test_validate_local_media_path_ensure_ffmpeg_and_oauth_pkce_guards() {
         "unexpected error for .p2p file: {p2p_err}"
     );
 
+    let custom_dl_dir = tempfile::tempdir().unwrap();
+    state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: custom_dl_dir.path().to_string_lossy().into_owned(),
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+        })
+        .unwrap();
+    let custom_p2p_dir = custom_dl_dir.path().join(".p2p");
+    std::fs::create_dir_all(&custom_p2p_dir).unwrap();
+    let custom_p2p_file = custom_p2p_dir.join("staging.mkv");
+    std::fs::write(&custom_p2p_file, b"matroska").unwrap();
+    let custom_p2p_err = state
+        .register_local_media(custom_p2p_file.to_str().unwrap())
+        .await
+        .expect_err("register_local_media must reject custom download_dir/.p2p staging files");
+    assert!(
+        custom_p2p_err.to_string().contains("not permitted"),
+        "unexpected error for custom .p2p file: {custom_p2p_err}"
+    );
+
     if cfg!(target_os = "windows") {
         let win_hosts = std::path::Path::new(r"C:\Windows\System32\drivers\etc\hosts");
         if win_hosts.exists() {

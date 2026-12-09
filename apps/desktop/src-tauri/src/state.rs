@@ -38,8 +38,8 @@ use streambert_core::secrets::{
 use streambert_core::storage::{sha256_hex, verify_sha256_hex, Storage};
 use streambert_core::url_guard::UrlPolicy;
 use streambert_downloads::{
-    DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot, DownloadSettings,
-    DownloadStore, EnqueueDownloadRequest,
+    normalize_for_prefix_cmp, DownloadError, DownloadJob, DownloadManager, DownloadQueueSnapshot,
+    DownloadSettings, DownloadStore, EnqueueDownloadRequest,
 };
 use streambert_library::{
     build_airing_calendar, compute_library_stats, disconnect_provider,
@@ -2344,12 +2344,31 @@ impl AppState {
             )
             .into());
         }
+        let norm_canonical = normalize_for_prefix_cmp(&canonical);
         let data_dir_canon =
             std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
-        if canonical.starts_with(&data_dir_canon) {
-            let downloads_dir = data_dir_canon.join("downloads");
-            let p2p_staging = downloads_dir.join(".p2p");
-            if !canonical.starts_with(&downloads_dir) || canonical.starts_with(&p2p_staging) {
+        let norm_data_dir = normalize_for_prefix_cmp(&data_dir_canon);
+        if norm_canonical.starts_with(&norm_data_dir) {
+            let norm_downloads = norm_data_dir.join("downloads");
+            if !norm_canonical.starts_with(&norm_downloads)
+                || norm_canonical
+                    .strip_prefix(&norm_downloads)
+                    .is_ok_and(has_p2p_staging_component)
+            {
+                return Err(CoreError::InvalidConfig(
+                    "access to internal application data files is not permitted".to_owned(),
+                )
+                .into());
+            }
+        }
+        if let Ok(dl_settings) = self.downloads.settings() {
+            let active_dl_raw = PathBuf::from(&dl_settings.download_dir);
+            let active_dl_canon = std::fs::canonicalize(&active_dl_raw).unwrap_or(active_dl_raw);
+            let norm_active_dl = normalize_for_prefix_cmp(&active_dl_canon);
+            if norm_canonical
+                .strip_prefix(&norm_active_dl)
+                .is_ok_and(has_p2p_staging_component)
+            {
                 return Err(CoreError::InvalidConfig(
                     "access to internal application data files is not permitted".to_owned(),
                 )
@@ -2371,6 +2390,13 @@ fn prune_expired_oauth_sessions(sessions: &mut HashMap<SyncProvider, TrackedOAut
             removed.abort_handle.abort();
         }
     }
+}
+
+fn has_p2p_staging_component(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        Component::Normal(name) => name.to_string_lossy().eq_ignore_ascii_case(".p2p"),
+        _ => false,
+    })
 }
 
 fn is_forbidden_system_path(canonical: &Path) -> bool {
@@ -3016,5 +3042,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached, alerts);
+    }
+
+    #[tokio::test]
+    async fn test_validate_local_media_path_blocks_custom_download_dir_p2p_and_allows_downloads() {
+        let app_dir = TempDir::new().unwrap();
+        let custom_dl_dir = TempDir::new().unwrap();
+
+        let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+        state
+            .update_download_settings(DownloadSettings {
+                download_dir: custom_dl_dir.path().to_string_lossy().into_owned(),
+                max_concurrent: 2,
+                disk_quota_mb: 0,
+            })
+            .unwrap();
+
+        let custom_p2p_dir = custom_dl_dir.path().join(".p2p").join("job-1");
+        std::fs::create_dir_all(&custom_p2p_dir).unwrap();
+        let custom_p2p_file = custom_p2p_dir.join("staging.mkv");
+        std::fs::write(&custom_p2p_file, b"matroska").unwrap();
+
+        let custom_ok_file = custom_dl_dir.path().join("episode.mp4");
+        std::fs::write(&custom_ok_file, b"mp4").unwrap();
+
+        let custom_nested_p2p_dir = custom_dl_dir
+            .path()
+            .join("subfolder")
+            .join(".p2p")
+            .join("job-3");
+        std::fs::create_dir_all(&custom_nested_p2p_dir).unwrap();
+        let custom_nested_p2p_file = custom_nested_p2p_dir.join("staging.mkv");
+        std::fs::write(&custom_nested_p2p_file, b"matroska").unwrap();
+
+        let default_nested_sub = app_dir.path().join("downloads").join("subfolder");
+        let default_nested_p2p_dir = default_nested_sub.join(".p2p").join("job-nested");
+        std::fs::create_dir_all(&default_nested_p2p_dir).unwrap();
+        let default_nested_p2p_file = default_nested_p2p_dir.join("staging.mkv");
+        let default_dotted_ok_file = default_nested_sub.join("show.p2p.mp4");
+        std::fs::write(&default_nested_p2p_file, b"matroska").unwrap();
+        std::fs::write(&default_dotted_ok_file, b"mp4").unwrap();
+
+        let custom_p2p_err = state
+            .validate_local_media_path(custom_p2p_file.to_str().unwrap())
+            .expect_err("custom download_dir/.p2p file must be rejected");
+        assert!(custom_p2p_err.to_string().contains("not permitted"));
+        assert!(state
+            .validate_local_media_path(custom_nested_p2p_file.to_str().unwrap())
+            .expect_err("nested custom download_dir/subfolder/.p2p must be rejected")
+            .to_string()
+            .contains("not permitted"));
+        assert!(state
+            .validate_local_media_path(default_nested_p2p_file.to_str().unwrap())
+            .expect_err("nested data_dir/downloads/subfolder/.p2p must be rejected")
+            .to_string()
+            .contains("not permitted"));
+        assert!(state
+            .validate_local_media_path(custom_ok_file.to_str().unwrap())
+            .is_ok());
+        assert!(state
+            .validate_local_media_path(default_dotted_ok_file.to_str().unwrap())
+            .is_ok());
+
+        let db_file = app_dir.path().join("streambert.db");
+        assert!(db_file.exists());
+        let db_err = state
+            .validate_local_media_path(db_file.to_str().unwrap())
+            .expect_err("internal streambert.db must be rejected");
+        assert!(db_err.to_string().contains("not permitted"));
+
+        #[cfg(windows)]
+        {
+            let mixed_dl_dir = app_dir.path().join("Downloads");
+            let mixed_p2p_dir = mixed_dl_dir.join(".P2P").join("job-2");
+            std::fs::create_dir_all(&mixed_p2p_dir).unwrap();
+            let mixed_ok_file = mixed_dl_dir.join("movie.mp4");
+            let mixed_p2p_file = mixed_p2p_dir.join("staging.mkv");
+            std::fs::write(&mixed_ok_file, b"mp4").unwrap();
+            std::fs::write(&mixed_p2p_file, b"matroska").unwrap();
+
+            let upper_app_dir =
+                PathBuf::from(app_dir.path().to_string_lossy().to_ascii_uppercase());
+            let case_state = AppState::for_app_data_dir(&upper_app_dir).unwrap();
+            assert!(case_state
+                .validate_local_media_path(mixed_ok_file.to_str().unwrap())
+                .is_ok());
+            assert!(case_state
+                .validate_local_media_path(mixed_p2p_file.to_str().unwrap())
+                .expect_err("case-mismatched .P2P under Downloads must be rejected")
+                .to_string()
+                .contains("not permitted"));
+            assert!(case_state
+                .validate_local_media_path(db_file.to_str().unwrap())
+                .expect_err("case-mismatched internal streambert.db must be rejected")
+                .to_string()
+                .contains("not permitted"));
+            case_state.shutdown().await;
+        }
+
+        #[cfg(not(windows))]
+        {
+            let default_dl_dir = app_dir.path().join("downloads");
+            let default_p2p_dir = default_dl_dir.join(".p2p").join("job-2");
+            std::fs::create_dir_all(&default_p2p_dir).unwrap();
+            let default_ok_file = default_dl_dir.join("movie.mp4");
+            let default_p2p_file = default_p2p_dir.join("staging.mkv");
+            std::fs::write(&default_ok_file, b"mp4").unwrap();
+            std::fs::write(&default_p2p_file, b"matroska").unwrap();
+
+            assert!(state
+                .validate_local_media_path(default_ok_file.to_str().unwrap())
+                .is_ok());
+            assert!(state
+                .validate_local_media_path(default_p2p_file.to_str().unwrap())
+                .expect_err("default downloads/.p2p must be rejected")
+                .to_string()
+                .contains("not permitted"));
+        }
+
+        state.shutdown().await;
     }
 }
