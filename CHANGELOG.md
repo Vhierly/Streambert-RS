@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#85 — Persist `VideoPlayerModal` user preferences across episodes and sessions** (`apps/desktop/src/lib/playerPrefs.ts`, `apps/desktop/src/lib/playerPrefs.test.ts`, `apps/desktop/src/components/VideoPlayerModal.tsx`): Persisted player `volume`, `muted`, `playbackRate`, `subLangFilter`, and `subSizePx` to `localStorage` with bounded sanitization and applied hydrated values to the `<video>` element across episode/source transitions.
+
 ---
 
 ## [0.5.3] - 2026-12-09
