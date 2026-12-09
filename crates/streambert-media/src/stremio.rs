@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
-use streambert_core::url_guard::{read_bounded_bytes, validate_http_url, UrlPolicy};
+use streambert_core::url_guard::{
+    read_bounded_bytes, read_bounded_text, validate_http_url, UrlPolicy,
+};
 use tokio::task::JoinSet;
 use url::{form_urlencoded, Url};
 
@@ -17,6 +19,7 @@ pub const STREMIO_ADDONS_KEY: &str = "stremio_addons";
 
 const ADDON_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ADDON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_ERROR_BYTES: usize = 16 * 1024;
 
 /// Installed Stremio Addon Protocol v1 manifest metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -422,7 +425,9 @@ impl StremioClient {
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = read_bounded_text(response, MAX_HTTP_ERROR_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(MediaError::HttpStatus { status, body });
         }
 
