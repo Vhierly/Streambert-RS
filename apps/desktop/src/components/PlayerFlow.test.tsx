@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DEMO_ANIME, DEMO_MOVIES } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
+import { resetPlayerPreferences } from "../lib/playerPrefs";
 import { DetailPage } from "../pages/DetailPage";
 import { HomePage } from "../pages/HomePage";
 import { SettingsPage } from "../pages/SettingsPage";
@@ -17,6 +18,7 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     delete (window as unknown as Record<string, unknown>).__TAURI__;
     resetDemoState();
+    resetPlayerPreferences();
   });
 
   afterEach(() => {
@@ -1653,6 +1655,91 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(clearDiscordSpy).not.toHaveBeenCalled();
+  });
+
+  it("persists volume, mute, playback speed, subtitle language filter, and subtitle size across remounts (#85)", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "sub-en",
+        lang: "en",
+        lang_label: "English",
+        source: "OpenSubtitles",
+        url: "https://sub.example.invalid/en.vtt",
+      },
+    ]);
+
+    const firstRender = render(
+      <VideoPlayerModal
+        session={{
+          title: "Episode 1",
+          subtitleLabel: "S1 E1",
+          streamUrl: "https://cdn.example.invalid/ep1.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 8501,
+          imdbId: "tt0008501",
+          season: 1,
+          episode: 1,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog1 = screen.getByRole("dialog", { name: /Playing Episode 1/i });
+    const slider1 = within(dialog1).getByLabelText("Volume") as HTMLInputElement;
+    fireEvent.change(slider1, { target: { value: "0.4" } });
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Mute/i }));
+
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Playback settings/i }));
+    fireEvent.click(within(dialog1).getByRole("button", { name: "1.5x" }));
+
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Subtitles/i }));
+    await within(dialog1).findByRole("button", { name: "EN" });
+    fireEvent.click(within(dialog1).getByRole("button", { name: "EN" }));
+    fireEvent.click(within(dialog1).getByRole("button", { name: "L" }));
+
+    firstRender.unmount();
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Episode 2",
+          subtitleLabel: "S1 E2",
+          streamUrl: "https://cdn.example.invalid/ep2.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 8501,
+          imdbId: "tt0008501",
+          season: 1,
+          episode: 2,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog2 = screen.getByRole("dialog", { name: /Playing Episode 2/i });
+    const slider2 = within(dialog2).getByLabelText("Volume") as HTMLInputElement;
+    expect(slider2.value).toBe("0");
+    const unmuteBtn = within(dialog2).getByRole("button", { name: /Unmute/i });
+    expect(unmuteBtn).toBeInTheDocument();
+
+    const video2 = dialog2.querySelector("video") as HTMLVideoElement;
+    expect(video2.volume).toBeCloseTo(0.4, 2);
+    expect(video2.muted).toBe(true);
+    expect(video2.playbackRate).toBe(1.5);
+
+    fireEvent.click(unmuteBtn);
+    expect(slider2.value).toBe("0.4");
+
+    fireEvent.click(within(dialog2).getByRole("button", { name: /Playback settings/i }));
+    expect(within(dialog2).getByRole("button", { name: "1.5x" })).toHaveClass("bg-brass");
+
+    fireEvent.click(within(dialog2).getByRole("button", { name: /Subtitles/i }));
+    await within(dialog2).findByRole("button", { name: "EN" });
+    expect(within(dialog2).getByRole("button", { name: "EN" })).toHaveClass("bg-brass");
+    expect(within(dialog2).getByRole("button", { name: "L" })).toHaveClass("bg-brass");
   });
 });
 
