@@ -177,7 +177,10 @@ impl MagnetStreamer {
                 let opts = default_p2p_session_options();
                 Session::new_with_opts(self.session_dir.clone(), opts)
                     .await
-                    .map_err(|err| MediaError::Network(err.to_string()))
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "Failed to initialize P2P magnet session");
+                        MediaError::Network(err.to_string())
+                    })
             })
             .await
     }
@@ -223,7 +226,10 @@ impl MagnetStreamer {
                     overwrite: true,
                     ..Default::default()
                 }),
-            ) => res.map_err(|err| MediaError::Network(err.to_string()))?,
+            ) => res.map_err(|err| {
+                tracing::warn!(error = %err, "Failed to add magnet torrent to P2P session");
+                MediaError::Network(err.to_string())
+            })?,
         };
 
         let handle = add_resp.into_handle().ok_or_else(|| {
@@ -241,10 +247,19 @@ impl MagnetStreamer {
         match init_res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                tracing::warn!(
+                    torrent_id = torrent_id,
+                    error = %err,
+                    "Magnet torrent initialization failed"
+                );
                 let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
                 return Err(MediaError::Network(err.to_string()));
             }
             Err(_) => {
+                tracing::warn!(
+                    torrent_id = torrent_id,
+                    "Timed out waiting for P2P peers and magnet metadata (45s)"
+                );
                 let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
                 return Err(MediaError::Network(
                     "Timed out waiting for P2P peers and magnet metadata (45s).".to_owned(),
@@ -279,6 +294,12 @@ impl MagnetStreamer {
         let mut only = HashSet::new();
         only.insert(file_id);
         if let Err(err) = session.update_only_files(&handle, &only).await {
+            tracing::warn!(
+                torrent_id = torrent_id,
+                file_id = file_id,
+                error = %err,
+                "Failed to isolate selected torrent video file"
+            );
             let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
             return Err(MediaError::Network(format!(
                 "Failed to isolate selected torrent video file: {err}"
@@ -310,6 +331,7 @@ impl MagnetStreamer {
             Default::default()
         };
         if self.is_cancelled(req_gen) {
+            tracing::debug!(torrent_id = torrent_id, "Magnet stream startup cancelled");
             server.unregister_torrent_stream(&reg.token);
             let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
             return Err(MediaError::Network("Magnet stream cancelled".to_owned()));

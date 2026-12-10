@@ -348,6 +348,7 @@ async fn ensure_ffmpeg_from_url_with_limit(
     .await;
 
     if let Err(err) = download_result {
+        tracing::error!(error = %err, "FFmpeg download or verification failed");
         let _ = tokio::fs::remove_file(&temp_target).await;
         return Err(err);
     }
@@ -427,8 +428,12 @@ pub async fn probe_media_with_hint(
     input_url: &str,
     prefer_sequential: bool,
 ) -> MediaProbeResult {
-    let Ok(args) = build_probe_args(input_url, prefer_sequential) else {
-        return MediaProbeResult::default();
+    let args = match build_probe_args(input_url, prefer_sequential) {
+        Ok(args) => args,
+        Err(err) => {
+            tracing::warn!(error = %err, "Rejected FFmpeg probe input");
+            return MediaProbeResult::default();
+        }
     };
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_window(&mut cmd);
@@ -438,8 +443,16 @@ pub async fn probe_media_with_hint(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let Ok(mut child) = cmd.spawn() else {
-        return MediaProbeResult::default();
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(
+                ffmpeg_bin = %ffmpeg_bin.display(),
+                error = %err,
+                "Failed to spawn FFmpeg probe process"
+            );
+            return MediaProbeResult::default();
+        }
     };
     let Some(stderr_pipe) = child.stderr.take() else {
         let _ = child.kill().await;
@@ -458,6 +471,10 @@ pub async fn probe_media_with_hint(
         .await
         .is_err()
     {
+        tracing::warn!(
+            prefer_sequential = prefer_sequential,
+            "FFmpeg media probe timed out"
+        );
         let _ = child.kill().await;
         return MediaProbeResult::default();
     }
@@ -711,9 +728,13 @@ async fn extract_embedded_subtitle_vtt_with_limits(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| MediaError::Process(err.to_string()))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(sub_idx = sub_idx, error = %err, "Failed to spawn FFmpeg subtitle extractor");
+            return Err(MediaError::Process(err.to_string()));
+        }
+    };
     let stdout_pipe = child
         .stdout
         .take()
@@ -749,6 +770,11 @@ async fn extract_embedded_subtitle_vtt_with_limits(
                 res = &mut out_fut, if !out_done => {
                     stdout_bytes = res?;
                     if stdout_bytes.len() > max_stdout_bytes {
+                        tracing::warn!(
+                            sub_idx = sub_idx,
+                            max_stdout_bytes = max_stdout_bytes,
+                            "Embedded subtitle output exceeded size limit"
+                        );
                         let _ = child.kill().await;
                         return Err(MediaError::Process(format!(
                             "Embedded subtitle output exceeded limit of {max_stdout_bytes} bytes"
@@ -770,6 +796,7 @@ async fn extract_embedded_subtitle_vtt_with_limits(
     {
         Ok(res) => res?,
         Err(_) => {
+            tracing::warn!(sub_idx = sub_idx, "Timed out extracting embedded subtitle");
             let _ = child.kill().await;
             return Err(MediaError::Process(
                 "Timed out extracting embedded subtitle".to_owned(),
@@ -779,6 +806,12 @@ async fn extract_embedded_subtitle_vtt_with_limits(
 
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        tracing::warn!(
+            sub_idx = sub_idx,
+            exit_code = ?status.code(),
+            stderr = %err,
+            "FFmpeg embedded subtitle extraction failed"
+        );
         return Err(MediaError::Process(if err.is_empty() {
             "Failed to extract embedded subtitle track".to_owned()
         } else {
@@ -968,8 +1001,16 @@ pub async fn probe_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<HwH264Encoder> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let Ok(mut child) = cmd.spawn() else {
-        return None;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(
+                ffmpeg_bin = %ffmpeg_bin.display(),
+                error = %err,
+                "Failed to spawn FFmpeg hardware encoder probe; using software libx264"
+            );
+            return None;
+        }
     };
     let Some(mut stdout_pipe) = child.stdout.take() else {
         let _ = child.kill().await;
@@ -985,14 +1026,22 @@ pub async fn probe_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<HwH264Encoder> {
 
     let Ok((out_res, Ok(status))) = tokio::time::timeout(HW_ENCODER_PROBE_TIMEOUT, probe_fut).await
     else {
+        tracing::warn!("FFmpeg hardware H.264 encoder probe timed out; using software libx264");
         let _ = child.kill().await;
         return None;
     };
     if out_res.is_err() || !status.success() {
+        tracing::warn!(
+            exit_code = ?status.code(),
+            "FFmpeg hardware H.264 encoder probe failed; using software libx264"
+        );
         return None;
     }
 
     let encoder = parse_hw_h264_encoder_output(&String::from_utf8_lossy(&stdout_bytes));
+    if let Some(enc) = encoder {
+        tracing::debug!(encoder = ?enc, "Detected hardware H.264 encoder");
+    }
     HW_H264_ENCODER_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -1252,8 +1301,15 @@ pub fn spawn_remux_process_with_options(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    cmd.spawn()
-        .map_err(|err| MediaError::Process(err.to_string()))
+    cmd.spawn().map_err(|err| {
+        tracing::warn!(
+            audio_idx = audio_idx,
+            vtranscode = vtranscode,
+            error = %err,
+            "Failed to spawn FFmpeg remux process"
+        );
+        MediaError::Process(err.to_string())
+    })
 }
 
 fn is_http_input(input_url: &str) -> bool {

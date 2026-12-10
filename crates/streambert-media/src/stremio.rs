@@ -513,8 +513,14 @@ impl StremioClient {
 
         let mut streams = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok(Ok(mut items)) = joined {
-                streams.append(&mut items);
+            match joined {
+                Ok(Ok(mut items)) => streams.append(&mut items),
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "Stremio addon stream query failed");
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "Stremio addon stream task panicked");
+                }
             }
         }
 
@@ -537,6 +543,12 @@ async fn fetch_streams_for_addon(
         .map_err(|err| MediaError::Network(err.to_string()))?;
 
     if !response.status().is_success() {
+        tracing::warn!(
+            addon_id = %addon.id,
+            addon_name = %addon.name,
+            status = response.status().as_u16(),
+            "Stremio addon returned non-success HTTP status"
+        );
         return Ok(Vec::new());
     }
 

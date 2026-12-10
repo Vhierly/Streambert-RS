@@ -679,7 +679,11 @@ impl DiscordRpcManager {
                     Some(tx) => write_and_read(tx, OP_FRAME, &payload),
                     None => Err("missing Discord transport".to_owned()),
                 };
-                if first_try.is_err() {
+                if let Err(first_err) = first_try {
+                    tracing::debug!(
+                        error = %first_err,
+                        "Discord IPC write failed; attempting single reconnect"
+                    );
                     // Cached pipe may have gone stale after Discord restarted; reconnect once.
                     *io_guard = None;
                     match connect_and_handshake(connector, &client_id) {
@@ -714,6 +718,7 @@ impl DiscordRpcManager {
                         guard.last_error = None;
                     }
                     Err(err) => {
+                        tracing::warn!(error = %err, "Discord Rich Presence update failed");
                         guard.connected = false;
                         guard.last_error = Some(err);
                     }

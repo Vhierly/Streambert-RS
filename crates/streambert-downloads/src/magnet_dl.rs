@@ -51,7 +51,12 @@ impl Drop for SessionDropGuard {
 
 async fn stop_session_gracefully(session: &Arc<Session>) {
     session.cancellation_token().cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(1), session.stop()).await;
+    if tokio::time::timeout(Duration::from_secs(1), session.stop())
+        .await
+        .is_err()
+    {
+        tracing::warn!("Timed out waiting for magnet download P2P session to stop");
+    }
 }
 
 async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
@@ -169,9 +174,18 @@ pub(crate) async fn download_magnet_job_with_aligner(
                         match res {
                             Ok(Ok(resp)) => break AddOutcome::Added(Box::new(resp)),
                             Ok(Err(err)) => {
+                                tracing::warn!(
+                                    job_id = %job.id,
+                                    error = %err,
+                                    "Failed adding magnet to download P2P session"
+                                );
                                 return Err(DownloadError::Http(format!("magnet add failed: {err}")));
                             }
                             Err(_) => {
+                                tracing::warn!(
+                                    job_id = %job.id,
+                                    "Timed out waiting for P2P peers and magnet metadata while adding torrent (60s)"
+                                );
                                 return Err(DownloadError::Http(
                                     "Timed out waiting for P2P peers and magnet metadata (60s)"
                                         .to_owned(),
@@ -242,10 +256,21 @@ pub(crate) async fn download_magnet_job_with_aligner(
                     match res {
                         Ok(Ok(())) => break None,
                         Ok(Err(err)) => {
+                            tracing::warn!(
+                                job_id = %job.id,
+                                torrent_id = torrent_id,
+                                error = %err,
+                                "Magnet download initialization failed"
+                            );
                             let _ = session.pause(&handle).await;
                             return Err(DownloadError::Http(err.to_string()));
                         }
                         Err(_) => {
+                            tracing::warn!(
+                                job_id = %job.id,
+                                torrent_id = torrent_id,
+                                "Timed out waiting for P2P peers and magnet metadata (60s)"
+                            );
                             let _ = session.pause(&handle).await;
                             return Err(DownloadError::Http(
                                 "Timed out waiting for P2P peers and magnet metadata (60s)".to_owned(),
@@ -413,6 +438,12 @@ pub(crate) async fn download_magnet_job_with_aligner(
 
         let stats = handle.stats();
         if let Some(err_msg) = stats.error.clone() {
+            tracing::warn!(
+                job_id = %job.id,
+                torrent_id = torrent_id,
+                error = %err_msg,
+                "Magnet download torrent reported error"
+            );
             let _ = session.pause(&handle).await;
             job.peers = 0;
             job.speed_bps = 0;
@@ -510,6 +541,10 @@ pub(crate) async fn download_magnet_job_with_aligner(
     match move_completed_file(&src_file, &final_output).await {
         Ok(()) => {}
         Err(DownloadError::Io(ref err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            tracing::debug!(
+                job_id = %job.id,
+                "Magnet completion target already exists; re-aligning output path"
+            );
             final_output = align_output_for_job(
                 aligner.as_ref(),
                 final_output,
@@ -524,7 +559,14 @@ pub(crate) async fn download_magnet_job_with_aligner(
             job.output_path = final_output.to_string_lossy().into_owned();
             move_completed_file(&src_file, &final_output).await?;
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            tracing::warn!(
+                job_id = %job.id,
+                error = %err,
+                "Failed moving completed magnet download"
+            );
+            return Err(err);
+        }
     }
     let _ = fs::remove_dir_all(&work_dir).await;
 
