@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#116 — React `ErrorBoundary` around root app, lazy routes, and `VideoPlayerModal`** (`apps/desktop/src/components/ErrorBoundary.tsx`, `apps/desktop/src/components/ErrorBoundary.test.tsx`, `apps/desktop/src/{main.tsx,App.tsx}`, `apps/desktop/src/pages/{DetailPage.tsx,DownloadsPage.tsx}`): Added a reusable obsidian/brass `ErrorBoundary` wrapping `<App />`, the `<Suspense>` route outlet, and both lazy `VideoPlayerModal` mounts with scoped recovery actions (`Reload App`, `Back to Home`, `Close Player`, `Try Again`), automatic reset on route or playback session changes, and diagnostic log export via `api.exportDiagnosticLogs()`.
+
 ### Fixed
 - **#118 — Recover concurrent singleflight followers when a leader is cancelled** (`crates/streambert-core/src/catalog/tmdb.rs`, `crates/streambert-core/src/doh/resolver.rs`, `crates/streambert-core/tests/catalog_tests.rs`, `crates/streambert-core/tests/doh_tests.rs`): Re-checked the cache and boundedly re-elected a new singleflight leader (`MAX_SINGLEFLIGHT_RETRIES = 2`) when a waiting follower observes `RecvError::Closed` or `RecvError::Lagged(_)` in `TmdbClient::fetch_value` and `DohResolver::resolve_host`, preventing dropped callers from failing healthy concurrent requests.
 - **Audio-copy remux track registration** (`apps/desktop/src-tauri/src/state.rs`, `crates/streambert-media/src/torrent.rs`): Wired `LocalMediaServer::set_token_audio_tracks` after `probe_media` in `register_local_media` and `MagnetStreamer::start_stream` so `/remux/{token}` uses `-c:a copy` (and `-bsf:a aac_adtstoasc` when needed) for browser-compatible audio tracks instead of re-encoding.
