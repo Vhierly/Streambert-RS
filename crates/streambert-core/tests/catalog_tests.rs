@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use streambert_core::discover::{DiscoverMode, ExploreFilters, MediaKind};
 use streambert_core::error::CoreError;
 use streambert_core::secrets::SecretString;
 use streambert_core::storage::Storage;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -1535,4 +1537,90 @@ async fn test_tmdb_sqlite_persistent_cache_survives_rebuild_and_expires() {
     assert_eq!(refreshed["lang"], "en");
 
     server.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_singleflight_leader_cancellation_recovers_followers() {
+    struct LeaderAbortResponder {
+        calls: Arc<AtomicUsize>,
+        first_arrived: Arc<Notify>,
+    }
+
+    impl Respond for LeaderAbortResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call_idx == 0 {
+                self.first_arrived.notify_waiters();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": 118, "attempt": 1 }))
+                    .set_delay(Duration::from_secs(5))
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": 118, "attempt": 2 }))
+                    .set_delay(Duration::from_millis(60))
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first_arrived = Arc::new(Notify::new());
+
+    Mock::given(method("GET"))
+        .and(path("/movie/cancel-recover"))
+        .and(query_param("language", "en-US"))
+        .respond_with(LeaderAbortResponder {
+            calls: Arc::clone(&calls),
+            first_arrived: Arc::clone(&first_arrived),
+        })
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    ));
+
+    let leader = tokio::spawn({
+        let c = Arc::clone(&client);
+        async move { c.fetch_value("/movie/cancel-recover").await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), first_arrived.notified())
+        .await
+        .expect("leader request should reach server");
+
+    let follower1 = tokio::spawn({
+        let c = Arc::clone(&client);
+        async move { c.fetch_value("/movie/cancel-recover").await }
+    });
+    let follower2 = tokio::spawn({
+        let c = Arc::clone(&client);
+        async move { c.fetch_value("/movie/cancel-recover").await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    leader.abort();
+    let _ = leader.await;
+
+    let res1 = tokio::time::timeout(Duration::from_secs(3), follower1)
+        .await
+        .expect("follower1 should complete after leader abort")
+        .expect("follower1 task should not panic")
+        .expect("follower1 should recover");
+    let res2 = tokio::time::timeout(Duration::from_secs(3), follower2)
+        .await
+        .expect("follower2 should complete after leader abort")
+        .expect("follower2 task should not panic")
+        .expect("follower2 should recover");
+
+    assert_eq!(res1["id"], 118);
+    assert_eq!(res1["attempt"], 2);
+    assert_eq!(res2["id"], 118);
+    assert_eq!(res2["attempt"], 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
