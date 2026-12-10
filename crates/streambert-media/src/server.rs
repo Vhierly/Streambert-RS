@@ -307,6 +307,10 @@ async fn run_accept_loop<S, HandleFn, HandleFut>(
                         if is_immediate_retry_accept_error(&err) {
                             continue;
                         }
+                        tracing::warn!(
+                            error = %err,
+                            "Local media server accept failed; backing off"
+                        );
                         tokio::select! {
                             _ = wait_for_shutdown(&mut shutdown_rx) => {
                                 break;
@@ -1316,6 +1320,7 @@ async fn serve_remux(
     )
     .await
     else {
+        tracing::warn!("Timed out waiting for FFmpeg remux concurrency permit");
         write_simple_response(
             stream,
             503,
@@ -1414,6 +1419,7 @@ async fn serve_remux(
     ) {
         Ok(c) => c,
         Err(err) => {
+            tracing::warn!(error = %err, "Failed to start FFmpeg remux response");
             write_simple_response(
                 stream,
                 500,
@@ -1496,6 +1502,10 @@ async fn serve_extracted_subtitle(
     )
     .await
     else {
+        tracing::warn!(
+            sub_idx = sub_idx,
+            "Timed out waiting for FFmpeg subtitle extraction concurrency permit"
+        );
         write_simple_response(
             stream,
             503,
@@ -1535,6 +1545,11 @@ async fn serve_extracted_subtitle(
     ) {
         Ok(c) => c,
         Err(err) => {
+            tracing::warn!(
+                sub_idx = sub_idx,
+                error = %err,
+                "Failed to start FFmpeg subtitle extraction response"
+            );
             write_simple_response(
                 stream,
                 500,
@@ -1651,11 +1666,16 @@ async fn stream_ffmpeg_chunked_response(
     let first_len = match first_read {
         Ok(Ok(n)) if n > 0 => n,
         Ok(Ok(_)) => {
-            let _ = child.wait().await;
+            let status = child.wait().await.ok();
             let stderr_msg = match stderr_handle {
                 Some(h) => h.await.unwrap_or_default(),
                 None => String::new(),
             };
+            tracing::error!(
+                exit_code = ?status.and_then(|s| s.code()),
+                stderr = %stderr_msg,
+                "FFmpeg exited without producing initial output"
+            );
             let msg = if stderr_msg.is_empty() {
                 "FFmpeg exited without producing output".to_owned()
             } else {
@@ -1672,6 +1692,7 @@ async fn stream_ffmpeg_chunked_response(
             return Ok(());
         }
         Ok(Err(err)) => {
+            tracing::error!(error = %err, "FFmpeg stdout read failed during startup");
             terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(
                 stream,
@@ -1684,6 +1705,7 @@ async fn stream_ffmpeg_chunked_response(
             return Ok(());
         }
         Err(_) => {
+            tracing::warn!("FFmpeg timed out waiting for initial output");
             terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(
                 stream,
@@ -1728,7 +1750,13 @@ async fn stream_ffmpeg_chunked_response(
         let read = match read_res {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "FFmpeg stdout read failed mid-stream");
+                terminate_ffmpeg_child(&mut child, stderr_handle).await;
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!("FFmpeg stdout read timed out mid-stream");
                 terminate_ffmpeg_child(&mut child, stderr_handle).await;
                 return Ok(());
             }
@@ -1743,14 +1771,27 @@ async fn stream_ffmpeg_chunked_response(
     }
 
     let _ = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(b"0\r\n\r\n")).await;
-    let _ = child.wait().await;
-    if let Some(h) = stderr_handle {
+    let exit_status = child.wait().await.ok();
+    let stderr_msg = if let Some(h) = stderr_handle {
         let abort = h.abort_handle();
-        if tokio::time::timeout(Duration::from_millis(250), h)
-            .await
-            .is_err()
-        {
-            abort.abort();
+        match tokio::time::timeout(Duration::from_millis(250), h).await {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                abort.abort();
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
+    if let Some(status) = exit_status {
+        if !status.success() {
+            tracing::warn!(
+                exit_code = ?status.code(),
+                stderr = %stderr_msg,
+                "FFmpeg exited with non-zero status"
+            );
         }
     }
     Ok(())
@@ -1880,6 +1921,10 @@ where
                 match res {
                     Ok(io_res) => io_res,
                     Err(_) => {
+                        tracing::warn!(
+                            remaining_bytes = remaining,
+                            "Local media stream read timed out"
+                        );
                         return Err(MediaError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "media stream read timed out",
@@ -1890,6 +1935,10 @@ where
         };
         let read = read_res?;
         if read == 0 {
+            tracing::warn!(
+                remaining_bytes = remaining,
+                "Underlying media stream ended before promised Content-Length"
+            );
             return Err(MediaError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "underlying media stream ended before promised Content-Length",

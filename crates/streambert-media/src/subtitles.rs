@@ -172,10 +172,14 @@ async fn fetch_subtitles_endpoint(
     source_label: &str,
     url_policy: UrlPolicy,
 ) -> Vec<OnlineSubtitleItem> {
-    let Ok(validated_url) = validate_http_url(url, false, url_policy) else {
-        return Vec::new();
+    let validated_url = match validate_http_url(url, false, url_policy) {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(source = source_label, error = %err, "Rejected subtitle endpoint URL");
+            return Vec::new();
+        }
     };
-    let Ok(resp) = http
+    let resp = match http
         .get(validated_url)
         .header(
             reqwest::header::USER_AGENT,
@@ -185,17 +189,34 @@ async fn fetch_subtitles_endpoint(
         .timeout(SUBTITLE_REQUEST_TIMEOUT)
         .send()
         .await
-    else {
-        return Vec::new();
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(source = source_label, error = %err, "Online subtitle search request failed");
+            return Vec::new();
+        }
     };
     if !resp.status().is_success() {
+        tracing::warn!(
+            source = source_label,
+            status = resp.status().as_u16(),
+            "Online subtitle search returned non-success HTTP status"
+        );
         return Vec::new();
     }
-    let Ok(bytes) = read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await else {
-        return Vec::new();
+    let bytes = match read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(source = source_label, error = %err, "Failed reading online subtitle search response");
+            return Vec::new();
+        }
     };
-    let Ok(json) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
+    let json = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(source = source_label, error = %err, "Failed parsing online subtitle search JSON");
+            return Vec::new();
+        }
     };
     let Some(arr) = json.get("subtitles").and_then(Value::as_array) else {
         return Vec::new();

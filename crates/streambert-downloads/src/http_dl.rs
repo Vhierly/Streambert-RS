@@ -172,6 +172,12 @@ pub(crate) async fn download_http_job_with_tracker(
                         if !err.is_redirect() {
                             attempt += 1;
                             if attempt < MAX_HTTP_ATTEMPTS {
+                                tracing::warn!(
+                                    job_id = %job.id,
+                                    attempt = attempt,
+                                    error = %err,
+                                    "HTTP download request failed; retrying after backoff"
+                                );
                                 if let Some(sig) = wait_backoff_or_signal(
                                     attempt,
                                     &mut signal_rx,
@@ -187,6 +193,12 @@ pub(crate) async fn download_http_job_with_tracker(
                                 continue;
                             }
                         }
+                        tracing::warn!(
+                            job_id = %job.id,
+                            attempt = attempt,
+                            error = %err,
+                            "HTTP download request failed permanently"
+                        );
                         return Err(DownloadError::from_reqwest(&err));
                     }
                 }
@@ -215,6 +227,11 @@ pub(crate) async fn download_http_job_with_tracker(
                     .await;
                 }
             }
+            tracing::warn!(
+                job_id = %job.id,
+                existing_len = existing_len,
+                "HTTP 416 Range Not Satisfiable; restarting download from byte 0"
+            );
             force_restart = true;
             continue;
         }
@@ -224,6 +241,12 @@ pub(crate) async fn download_http_job_with_tracker(
                 || status == StatusCode::SERVICE_UNAVAILABLE;
             if retryable && attempt + 1 < MAX_HTTP_ATTEMPTS {
                 attempt += 1;
+                tracing::warn!(
+                    job_id = %job.id,
+                    status = status.as_u16(),
+                    attempt = attempt,
+                    "HTTP download received retryable status; backing off"
+                );
                 if let Some(sig) = wait_backoff_or_signal(
                     attempt,
                     &mut signal_rx,
@@ -238,6 +261,11 @@ pub(crate) async fn download_http_job_with_tracker(
                 }
                 continue;
             }
+            tracing::warn!(
+                job_id = %job.id,
+                status = status.as_u16(),
+                "HTTP download failed with non-success status"
+            );
             return Err(DownloadError::Http(format!(
                 "HTTP {status} from {}",
                 job.url
@@ -262,21 +290,42 @@ pub(crate) async fn download_http_job_with_tracker(
             }
             let Some(cr) = content_range else {
                 // Server returned 206 without a valid Content-Range; restart cleanly from byte 0.
+                tracing::warn!(
+                    job_id = %job.id,
+                    existing_len = existing_len,
+                    "HTTP 206 missing Content-Range; restarting download from byte 0"
+                );
                 force_restart = true;
                 continue;
             };
             if cr.start != Some(existing_len) {
+                tracing::warn!(
+                    job_id = %job.id,
+                    existing_len = existing_len,
+                    range_start = ?cr.start,
+                    "HTTP 206 Content-Range start mismatch; restarting download from byte 0"
+                );
                 force_restart = true;
                 continue;
             }
             if let Some(t) = cr.total {
                 if existing_len > t {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        existing_len = existing_len,
+                        total = t,
+                        "HTTP 206 partial file exceeds upstream total; restarting from byte 0"
+                    );
                     force_restart = true;
                     continue;
                 }
             }
             if let (Some(prev_etag), Some(new_etag)) = (job.etag.as_deref(), resp_etag.as_deref()) {
                 if prev_etag != new_etag {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        "HTTP 206 ETag changed; restarting download from byte 0"
+                    );
                     force_restart = true;
                     continue;
                 }
@@ -285,6 +334,10 @@ pub(crate) async fn download_http_job_with_tracker(
                     (job.last_modified.as_deref(), resp_last_modified.as_deref())
                 {
                     if prev_lm != new_lm {
+                        tracing::warn!(
+                            job_id = %job.id,
+                            "HTTP 206 Last-Modified changed; restarting download from byte 0"
+                        );
                         force_restart = true;
                         continue;
                     }
@@ -511,6 +564,13 @@ pub(crate) async fn download_http_job_with_tracker(
             if response_bytes_written > 0 && progress_resets < MAX_PROGRESS_RESETS {
                 attempt = 0;
                 progress_resets += 1;
+                tracing::warn!(
+                    job_id = %job.id,
+                    progress_resets = progress_resets,
+                    written = written,
+                    error = %err,
+                    "HTTP download stream interrupted after progress; retrying"
+                );
                 if let Some(sig) = wait_backoff_or_signal(
                     1,
                     &mut signal_rx,
@@ -527,6 +587,13 @@ pub(crate) async fn download_http_job_with_tracker(
             }
             attempt += 1;
             if attempt < MAX_HTTP_ATTEMPTS {
+                tracing::warn!(
+                    job_id = %job.id,
+                    attempt = attempt,
+                    written = written,
+                    error = %err,
+                    "HTTP download stream failed; retrying"
+                );
                 if let Some(sig) = wait_backoff_or_signal(
                     attempt,
                     &mut signal_rx,
@@ -541,6 +608,12 @@ pub(crate) async fn download_http_job_with_tracker(
                 }
                 continue;
             }
+            tracing::warn!(
+                job_id = %job.id,
+                written = written,
+                error = %err,
+                "HTTP download stream failed permanently"
+            );
             return Err(err);
         }
 
@@ -548,6 +621,13 @@ pub(crate) async fn download_http_job_with_tracker(
             if response_bytes_written != expected_resp {
                 attempt += 1;
                 if attempt < MAX_HTTP_ATTEMPTS && response_bytes_written < expected_resp {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        attempt = attempt,
+                        received = response_bytes_written,
+                        expected = expected_resp,
+                        "HTTP response truncated at EOF; retrying"
+                    );
                     if let Some(sig) = wait_backoff_or_signal(
                         attempt,
                         &mut signal_rx,
@@ -562,6 +642,12 @@ pub(crate) async fn download_http_job_with_tracker(
                     }
                     continue;
                 }
+                tracing::warn!(
+                    job_id = %job.id,
+                    received = response_bytes_written,
+                    expected = expected_resp,
+                    "HTTP response truncated permanently"
+                );
                 return Err(DownloadError::Http(format!(
                     "HTTP response truncated: received {response_bytes_written} of {expected_resp} bytes"
                 )));
@@ -572,10 +658,23 @@ pub(crate) async fn download_http_job_with_tracker(
             if written != expected {
                 if written < expected && response_bytes_written > 0 {
                     attempt = 0;
+                    tracing::warn!(
+                        job_id = %job.id,
+                        written = written,
+                        expected = expected,
+                        "HTTP download ended early after progress; resuming remaining range"
+                    );
                     continue;
                 }
                 attempt += 1;
                 if attempt < MAX_HTTP_ATTEMPTS && written < expected {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        attempt = attempt,
+                        written = written,
+                        expected = expected,
+                        "HTTP download truncated; retrying"
+                    );
                     if let Some(sig) = wait_backoff_or_signal(
                         attempt,
                         &mut signal_rx,
@@ -590,6 +689,12 @@ pub(crate) async fn download_http_job_with_tracker(
                     }
                     continue;
                 }
+                tracing::warn!(
+                    job_id = %job.id,
+                    written = written,
+                    expected = expected,
+                    "HTTP download truncated permanently"
+                );
                 return Err(DownloadError::Http(format!(
                     "HTTP download truncated: received {written} of {expected} bytes"
                 )));

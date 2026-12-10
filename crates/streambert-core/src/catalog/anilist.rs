@@ -482,7 +482,15 @@ impl AniListClient {
             });
             let json = match self.post_graphql(&payload).await {
                 Ok(val) => val,
-                Err(_) => return false,
+                Err(err) => {
+                    tracing::warn!(
+                        media_id = media.id,
+                        media_type = media_type,
+                        error = %err,
+                        "AniList sequel chain expansion failed; caching with partial TTL"
+                    );
+                    return false;
+                }
             };
 
             let Some(items) = json
@@ -602,6 +610,10 @@ impl AniListClient {
                         return Ok(CacheLookup::Stale(cached));
                     }
                     _ => {
+                        tracing::debug!(
+                            cache_key = %key_read,
+                            "Evicting mismatched or invalid AniList cache entry"
+                        );
                         storage_read.delete_cache(&key_read)?;
                     }
                 }
@@ -620,7 +632,7 @@ impl AniListClient {
         let mut matched_media: Option<AniListMedia> = None;
         let mut saw_mismatch = false;
 
-        for search_query in &search_attempts {
+        for (attempt_idx, search_query) in search_attempts.iter().enumerate() {
             let payload = json!({
                 "query": ANILIST_MEDIA_QUERY,
                 "variables": {
@@ -632,13 +644,35 @@ impl AniListClient {
             let json = match self.post_graphql(&payload).await {
                 Ok(val) => val,
                 Err(CoreError::Unauthorized(status)) => {
-                    return Err(CoreError::Unauthorized(status))
+                    tracing::warn!(
+                        media_type = media_type,
+                        status = status,
+                        "AniList GraphQL returned unauthorized status"
+                    );
+                    return Err(CoreError::Unauthorized(status));
                 }
-                Err(err) if is_anilist_http_not_found_miss(&err) => continue,
+                Err(err) if is_anilist_http_not_found_miss(&err) => {
+                    tracing::debug!(
+                        media_type = media_type,
+                        attempt = attempt_idx + 1,
+                        "AniList lookup returned HTTP 404 miss; trying next candidate"
+                    );
+                    continue;
+                }
                 Err(err) => {
                     if let Some(stale) = stale_fallback {
+                        tracing::warn!(
+                            media_type = media_type,
+                            error = %err,
+                            "AniList GraphQL request failed; using stale cache fallback"
+                        );
                         return Ok(Some(stale));
                     }
+                    tracing::warn!(
+                        media_type = media_type,
+                        error = %err,
+                        "AniList GraphQL request failed"
+                    );
                     return Err(err);
                 }
             };
@@ -648,16 +682,31 @@ impl AniListClient {
                 _ => {
                     if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
                         if is_anilist_graphql_not_found(errors) {
+                            tracing::debug!(
+                                media_type = media_type,
+                                attempt = attempt_idx + 1,
+                                "AniList GraphQL returned Not Found; trying next candidate"
+                            );
                             continue;
                         }
                         if !errors.is_empty() {
-                            if let Some(stale) = stale_fallback {
-                                return Ok(Some(stale));
-                            }
                             let msg = errors[0]
                                 .get("message")
                                 .and_then(|m| m.as_str())
                                 .unwrap_or("AniList GraphQL query failed");
+                            if let Some(stale) = stale_fallback {
+                                tracing::warn!(
+                                    media_type = media_type,
+                                    error = %msg,
+                                    "AniList GraphQL returned error; using stale cache fallback"
+                                );
+                                return Ok(Some(stale));
+                            }
+                            tracing::warn!(
+                                media_type = media_type,
+                                error = %msg,
+                                "AniList GraphQL returned error"
+                            );
                             return Err(CoreError::Parse(format!("AniList GraphQL error: {msg}")));
                         }
                     }

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#119 — Structured tracing instrumentation across the four core Rust crates** (`Cargo.toml`, `crates/streambert-{core,media,downloads,library}`, `apps/desktop/src-tauri/{Cargo.toml,src/logging.rs}`): Centralized `tracing` in `[workspace.dependencies]` and added structured `warn`/`error`/`debug` events at retry, timeout, fallback, and process-error boundaries (DoH singleflight/queries, TMDB/AniList retries and cache fallbacks, SecretStore/Discord IPC fallbacks, FFmpeg probing/remuxing/extraction, P2P magnet timeouts, HTTP/HLS/magnet download retries and quota/truncation checks, and OAuth callback/refresh/sync retries) without logging credentials or per-chunk hot paths, verified with end-to-end diagnostic log export tests.
+
 ### Security
 - **#117 — Protect Windows `FileSecretStore` encryption key with DPAPI & surface fallback storage status** (`crates/streambert-core/{Cargo.toml,src/secrets.rs,tests/secrets_tests.rs}`, `apps/desktop/src-tauri/{src/state.rs,tests/state_tests.rs}`, `apps/desktop/src/{types/catalog.ts,lib/ipc.ts,pages/SettingsPage.tsx,pages/DetailAndSettings.test.tsx}`): Wrapped `.secrets.json.key` AES-256-GCM key bytes on Windows with user-scoped Windows DPAPI (`dpapi:v1:` prefix via `windows-dpapi`), automatically upgraded legacy v2 raw base64 `.key` files in place without losing stored tokens, added `SecretStorageBackend` reporting to `SecretStore` and `BootstrapStatus`, and surfaced an amber warning banner in Settings when `encrypted_file_fallback` is active.
 

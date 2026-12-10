@@ -225,6 +225,10 @@ impl DownloadManager {
         })
         .await;
         if drain_res.is_err() {
+            tracing::warn!(
+                remaining_workers = abort_handles.len(),
+                "DownloadManager shutdown grace period elapsed; aborting active workers"
+            );
             for abort_handle in abort_handles {
                 abort_handle.abort();
             }
@@ -1035,8 +1039,14 @@ impl DownloadManager {
     ) {
         let completed_ok = matches!(outcome, Some(Ok(DownloadStatus::Completed)));
         let mut err_msg = match outcome {
-            Some(Err(err)) => Some(err.to_string()),
-            None => Some("download worker terminated unexpectedly".to_owned()),
+            Some(Err(err)) => {
+                tracing::warn!(job_id = job_id, error = %err, "Download worker failed");
+                Some(err.to_string())
+            }
+            None => {
+                tracing::error!(job_id = job_id, "Download worker terminated unexpectedly");
+                Some("download worker terminated unexpectedly".to_owned())
+            }
             Some(Ok(_)) => None,
         };
 
@@ -1177,6 +1187,7 @@ impl DownloadManager {
                 WorkerIntent::Run => {
                     match outcome {
                         Some(Err(err)) => {
+                            tracing::warn!(job_id = job_id, error = %err, "Download worker failed");
                             if let Ok(Some(mut current)) = self.store.get_job(job_id) {
                                 if matches!(
                                     current.status,
@@ -1192,6 +1203,10 @@ impl DownloadManager {
                             }
                         }
                         None => {
+                            tracing::error!(
+                                job_id = job_id,
+                                "Download worker terminated unexpectedly"
+                            );
                             // Task panicked or was aborted unexpectedly.
                             let _ = self.store.update_job_status(
                                 job_id,
