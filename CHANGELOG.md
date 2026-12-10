@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#116 — React `ErrorBoundary` around root app, lazy routes, and `VideoPlayerModal`** (`apps/desktop/src/components/ErrorBoundary.tsx`, `apps/desktop/src/components/ErrorBoundary.test.tsx`, `apps/desktop/src/{main.tsx,App.tsx}`, `apps/desktop/src/pages/{DetailPage.tsx,DownloadsPage.tsx}`): Added a reusable obsidian/brass `ErrorBoundary` wrapping `<App />`, the `<Suspense>` route outlet, and both lazy `VideoPlayerModal` mounts with scoped recovery actions (`Reload App`, `Back to Home`, `Close Player`, `Try Again`), automatic reset on route or playback session changes, and diagnostic log export via `api.exportDiagnosticLogs()`.
+
 ### Fixed
 - **Audio-copy remux track registration** (`apps/desktop/src-tauri/src/state.rs`, `crates/streambert-media/src/torrent.rs`): Wired `LocalMediaServer::set_token_audio_tracks` after `probe_media` in `register_local_media` and `MagnetStreamer::start_stream` so `/remux/{token}` uses `-c:a copy` (and `-bsf:a aac_adtstoasc` when needed) for browser-compatible audio tracks instead of re-encoding.
 - **Async blocking offloading across download watcher, P2P setup, and subtitle IPC** (`crates/streambert-downloads/src/manager.rs`, `crates/streambert-media/src/torrent.rs`, `apps/desktop/src-tauri/src/commands.rs`): Offloaded `emit_snapshot_throttled`, `emit_snapshot_immediate`, `cleanup_stale_p2p_dirs`, and `convert_subtitle_text` onto `tokio::task::spawn_blocking`.

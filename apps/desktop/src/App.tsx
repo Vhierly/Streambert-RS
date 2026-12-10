@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Download, RotateCcw, Search, X } from "lucide-react";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
 import { api, isDemoMode, setDemoPreview } from "@/lib/ipc";
@@ -547,92 +548,107 @@ export function App() {
           </div>
         ) : null}
 
-        {route.page === "home" ? (
-          <HomePage
-            data={homeData}
-            loading={homeLoading}
-            continueWatching={continueWatching}
-            checkingNewEpisodes={checkingNewEpisodes}
-            newEpisodes={visibleNewEpisodes}
-            onRefreshNewEpisodes={() => void runCheckNewEpisodes(true)}
-            onDismissNewEpisode={handleDismissNewEpisode}
-            onRemoveContinueWatching={handleRemoveContinueWatching}
-            onOpenDetail={handleOpenDetail}
-            onOpenExplore={() => setRoute({ page: "explore" })}
-          />
-        ) : null}
-
-        <Suspense
-          fallback={
-            <div className="mx-auto max-w-7xl px-6 pt-28 pb-16 text-[14px] text-ink-muted">
-              Loading view...
-            </div>
-          }
+        <ErrorBoundary
+          variant="route"
+          title="This view ran into a problem"
+          description="An unexpected rendering error interrupted this page. You can return to Home, retry loading this view, or export diagnostic logs."
+          resetLabel={route.page === "home" ? "Try Again" : "Back to Home"}
+          retryLabel={route.page === "home" ? undefined : "Try Again"}
+          resetKeys={[
+            route.page,
+            route.page === "detail"
+              ? `${route.item.media_type ?? (route.item.title ? "movie" : "tv")}-${route.item.id}`
+              : "",
+          ]}
+          onReset={route.page === "home" ? undefined : () => navigateTo("home")}
         >
-          {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
-
-          {route.page === "library" ? (
-            <LibraryPage
+          {route.page === "home" ? (
+            <HomePage
+              data={homeData}
+              loading={homeLoading}
+              continueWatching={continueWatching}
               checkingNewEpisodes={checkingNewEpisodes}
               newEpisodes={visibleNewEpisodes}
               onRefreshNewEpisodes={() => void runCheckNewEpisodes(true)}
+              onDismissNewEpisode={handleDismissNewEpisode}
+              onRemoveContinueWatching={handleRemoveContinueWatching}
               onOpenDetail={handleOpenDetail}
+              onOpenExplore={() => setRoute({ page: "explore" })}
             />
           ) : null}
 
-          {route.page === "downloads" ? (
-            <DownloadsPage
-              onQueueChanged={setActiveDownloadCount}
-              onPlaybackClosed={refreshContinueWatching}
-            />
-          ) : null}
+          <Suspense
+            fallback={
+              <div className="mx-auto max-w-7xl px-6 pt-28 pb-16 text-[14px] text-ink-muted">
+                Loading view...
+              </div>
+            }
+          >
+            {route.page === "explore" ? <ExplorePage onOpenDetail={handleOpenDetail} /> : null}
 
-          {route.page === "detail" ? (
-            <DetailPage
-              key={`${route.item.media_type ?? (route.item.title ? "movie" : "tv")}-${route.item.id}`}
-              item={route.item}
-              onBack={() => {
-                refreshContinueWatching();
-                setRoute({ page: route.returnPage });
-              }}
-              onSelectMedia={handleOpenDetail}
-              onDownloadQueued={refreshDownloadCount}
-            />
-          ) : null}
+            {route.page === "library" ? (
+              <LibraryPage
+                checkingNewEpisodes={checkingNewEpisodes}
+                newEpisodes={visibleNewEpisodes}
+                onRefreshNewEpisodes={() => void runCheckNewEpisodes(true)}
+                onOpenDetail={handleOpenDetail}
+              />
+            ) : null}
 
-          {route.page === "settings" ? (
-            <SettingsPage
-              bootstrap={bootstrap}
-              onBootstrapUpdated={(next) => {
-                const prev = bootstrapRef.current;
-                bootstrapRef.current = next;
-                setBootstrap(next);
-                if (!next.has_tmdb_token) {
-                  setNewEpisodes([]);
-                  setDismissedNewEpisodeIds([]);
-                }
-                if (prev && next.tmdb_language !== prev.tmdb_language) {
-                  void loadHome().catch(() => {});
-                  if (next.has_tmdb_token) {
+            {route.page === "downloads" ? (
+              <DownloadsPage
+                onQueueChanged={setActiveDownloadCount}
+                onPlaybackClosed={refreshContinueWatching}
+              />
+            ) : null}
+
+            {route.page === "detail" ? (
+              <DetailPage
+                key={`${route.item.media_type ?? (route.item.title ? "movie" : "tv")}-${route.item.id}`}
+                item={route.item}
+                onBack={() => {
+                  refreshContinueWatching();
+                  setRoute({ page: route.returnPage });
+                }}
+                onSelectMedia={handleOpenDetail}
+                onDownloadQueued={refreshDownloadCount}
+              />
+            ) : null}
+
+            {route.page === "settings" ? (
+              <SettingsPage
+                bootstrap={bootstrap}
+                onBootstrapUpdated={(next) => {
+                  const prev = bootstrapRef.current;
+                  bootstrapRef.current = next;
+                  setBootstrap(next);
+                  if (!next.has_tmdb_token) {
+                    setNewEpisodes([]);
+                    setDismissedNewEpisodeIds([]);
+                  }
+                  if (prev && next.tmdb_language !== prev.tmdb_language) {
+                    void loadHome().catch(() => {});
+                    if (next.has_tmdb_token) {
+                      void runCheckNewEpisodes(false);
+                    }
+                  }
+                }}
+                onDohUpdated={handleDohUpdated}
+                onOpenTokenModal={() => setShowTokenModal(true)}
+                watchHistoryCount={continueWatching.length}
+                onWatchHistoryCleared={() => setContinueWatching([])}
+                onBackupRestored={() => {
+                  refreshContinueWatching();
+                  refreshDownloadCount();
+                  if (bootstrapRef.current?.has_tmdb_token) {
                     void runCheckNewEpisodes(false);
                   }
-                }
-              }}
-              onDohUpdated={handleDohUpdated}
-              onOpenTokenModal={() => setShowTokenModal(true)}
-              watchHistoryCount={continueWatching.length}
-              onWatchHistoryCleared={() => setContinueWatching([])}
-              onBackupRestored={() => {
-                refreshContinueWatching();
-                refreshDownloadCount();
-                if (bootstrapRef.current?.has_tmdb_token) {
-                  void runCheckNewEpisodes(false);
-                }
-              }}
-              updater={updater}
-            />
-          ) : null}
-        </Suspense>
+                }}
+                updater={updater}
+              />
+            ) : null}
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       <TokenSetupModal

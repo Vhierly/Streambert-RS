@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
 
 const VideoPlayerModal = lazy(() =>
@@ -711,23 +712,36 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
       )}
 
       {offlineSession ? (
-        <Suspense
-          fallback={
-            <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
-              Loading cinema player...
-            </div>
-          }
+        <ErrorBoundary
+          variant="modal"
+          title="Video player encountered an error"
+          description="Playback stopped unexpectedly. Close the player to return to Downloads, retry playback, or export diagnostic logs."
+          resetLabel="Close Player"
+          retryLabel="Try Again"
+          resetKeys={[offlineSession.streamUrl]}
+          onReset={() => {
+            setOfflineSession(null);
+            onPlaybackClosed?.();
+          }}
         >
-          <VideoPlayerModal
-            key={offlineSession.streamUrl}
-            session={offlineSession}
-            externalPlayers={externalPlayers}
-            onClose={() => {
-              setOfflineSession(null);
-              onPlaybackClosed?.();
-            }}
-          />
-        </Suspense>
+          <Suspense
+            fallback={
+              <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
+                Loading cinema player...
+              </div>
+            }
+          >
+            <VideoPlayerModal
+              key={offlineSession.streamUrl}
+              session={offlineSession}
+              externalPlayers={externalPlayers}
+              onClose={() => {
+                setOfflineSession(null);
+                onPlaybackClosed?.();
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : null}
     </div>
   );

@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { BatchDownloadModal } from "@/components/BatchDownloadModal";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { MediaCard } from "@/components/MediaCard";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
@@ -1462,33 +1463,50 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
       />
 
       {playbackSession ? (
-        <Suspense
-          fallback={
-            <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
-              Loading cinema player...
-            </div>
-          }
+        <ErrorBoundary
+          variant="modal"
+          title="Video player encountered an error"
+          description="Playback stopped unexpectedly. Close the player to return to the title page, retry playback, or export diagnostic logs."
+          resetLabel="Close Player"
+          retryLabel="Try Again"
+          resetKeys={[
+            playbackSession.streamUrl,
+            playbackSession.season ?? "",
+            playbackSession.episode ?? "",
+          ]}
+          onReset={() => {
+            setPlaybackSession(null);
+            refreshWatchProgress();
+          }}
         >
-          <VideoPlayerModal
-            key={`${playbackSession.streamUrl}:${playbackSession.season ?? ""}:${playbackSession.episode ?? ""}`}
-            session={playbackSession}
-            externalPlayers={externalPlayers}
-            hasNextEpisode={Boolean(nextEpisodeAfterActive)}
-            onNextEpisode={
-              nextEpisodeAfterActive
-                ? () => {
-                    setPlaybackSession(null);
-                    refreshWatchProgress();
-                    openWatchPicker(nextEpisodeAfterActive);
-                  }
-                : undefined
+          <Suspense
+            fallback={
+              <div className="fixed inset-0 z-[9999] grid place-items-center bg-black text-[14px] text-ink-muted">
+                Loading cinema player...
+              </div>
             }
-            onClose={() => {
-              setPlaybackSession(null);
-              refreshWatchProgress();
-            }}
-          />
-        </Suspense>
+          >
+            <VideoPlayerModal
+              key={`${playbackSession.streamUrl}:${playbackSession.season ?? ""}:${playbackSession.episode ?? ""}`}
+              session={playbackSession}
+              externalPlayers={externalPlayers}
+              hasNextEpisode={Boolean(nextEpisodeAfterActive)}
+              onNextEpisode={
+                nextEpisodeAfterActive
+                  ? () => {
+                      setPlaybackSession(null);
+                      refreshWatchProgress();
+                      openWatchPicker(nextEpisodeAfterActive);
+                    }
+                  : undefined
+              }
+              onClose={() => {
+                setPlaybackSession(null);
+                refreshWatchProgress();
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       ) : null}
     </div>
   );
