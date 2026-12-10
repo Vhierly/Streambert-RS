@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Async blocking offloading across download watcher, P2P setup, and subtitle IPC** (`crates/streambert-downloads/src/manager.rs`, `crates/streambert-media/src/torrent.rs`, `apps/desktop/src-tauri/src/commands.rs`): Offloaded `emit_snapshot_throttled`, `emit_snapshot_immediate`, `cleanup_stale_p2p_dirs`, and `convert_subtitle_text` onto `tokio::task::spawn_blocking`.
 
 ### Changed
+- **#114 — Share TTL-cached directory usage tracker with atomic chunk deltas across downloads** (`crates/streambert-downloads/src/{quota.rs,manager.rs,http_dl.rs,hls.rs,magnet_dl.rs,lib.rs}`, `crates/streambert-downloads/tests/downloads_tests.rs`): Replaced per-512 KiB and periodic full recursive `calculate_dir_usage_async` scans during active HTTP, HLS, and magnet downloads with a shared `DirUsageTracker` (`TrackedDir`) combining a 5-second TTL baseline, monotonic atomic byte-delta accounting (`record_written`/`record_reclaimed`), coalesced cold refreshes, and exact `refresh_usage_async` verification before quota rejections and finalization.
 - **Download manager P2P cleanup & backup settings lookup** (`crates/streambert-downloads/src/{manager.rs,magnet_dl.rs}`, `apps/desktop/src-tauri/src/state.rs`): Removed the unused `DownloadManager::p2p_session` / `ensure_p2p_session` scaffolding and replaced `downloads.snapshot()` with `downloads.settings()` during backup restore pre-snapshots.
 
 ---

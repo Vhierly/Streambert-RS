@@ -1,6 +1,15 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 use crate::error::{DownloadError, Result};
+
+/// Default TTL before cached directory usage triggers a background filesystem refresh.
+pub const DEFAULT_DIR_USAGE_TTL: Duration = Duration::from_secs(5);
 
 /// Recursively calculates total bytes used inside `dir`, ignoring missing directories.
 pub fn calculate_dir_usage(dir: &Path) -> u64 {
@@ -49,4 +58,417 @@ pub fn check_quota_allows(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct DirSnapshot {
+    baseline_bytes: u64,
+    measured_at: Instant,
+    snapshot_added: u64,
+    snapshot_removed: u64,
+}
+
+struct TrackedDirState {
+    generation: u64,
+    snapshot: Option<DirSnapshot>,
+    refresh_in_flight: bool,
+}
+
+struct RefreshInFlightGuard<'a> {
+    dir: &'a TrackedDir,
+}
+
+impl Drop for RefreshInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.dir.state.lock() {
+            state.refresh_in_flight = false;
+        }
+        self.dir.refresh_notify.notify_waiters();
+    }
+}
+
+/// Shared TTL-cached disk usage handle for a single download directory with atomic chunk deltas.
+pub struct TrackedDir {
+    dir: PathBuf,
+    ttl_millis: Arc<AtomicU64>,
+    scan_count: Arc<AtomicU64>,
+    total_added: AtomicU64,
+    total_removed: AtomicU64,
+    state: Mutex<TrackedDirState>,
+    refresh_notify: Notify,
+}
+
+impl TrackedDir {
+    fn new(dir: PathBuf, ttl_millis: Arc<AtomicU64>, scan_count: Arc<AtomicU64>) -> Self {
+        Self {
+            dir,
+            ttl_millis,
+            scan_count,
+            total_added: AtomicU64::new(0),
+            total_removed: AtomicU64::new(0),
+            state: Mutex::new(TrackedDirState {
+                generation: 0,
+                snapshot: None,
+                refresh_in_flight: false,
+            }),
+            refresh_notify: Notify::new(),
+        }
+    }
+
+    fn ttl(&self) -> Duration {
+        Duration::from_millis(self.ttl_millis.load(Ordering::Relaxed))
+    }
+
+    fn estimate_from_snapshot(&self, snap: &DirSnapshot) -> u64 {
+        let added = self
+            .total_added
+            .load(Ordering::Acquire)
+            .saturating_sub(snap.snapshot_added);
+        let removed = self
+            .total_removed
+            .load(Ordering::Acquire)
+            .saturating_sub(snap.snapshot_removed);
+        snap.baseline_bytes
+            .saturating_add(added)
+            .saturating_sub(removed)
+    }
+
+    /// Records bytes written into this directory so cached estimates stay current without re-scanning.
+    pub fn record_written(&self, bytes: u64) {
+        if bytes > 0 {
+            self.total_added.fetch_add(bytes, Ordering::Release);
+        }
+    }
+
+    /// Records bytes removed or truncated from this directory so reclaimed space is reflected immediately.
+    pub fn record_reclaimed(&self, bytes: u64) {
+        if bytes > 0 {
+            self.total_removed.fetch_add(bytes, Ordering::Release);
+        }
+    }
+
+    /// Invalidates the cached directory baseline so the next read triggers a fresh filesystem scan.
+    pub fn invalidate(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.generation = state.generation.saturating_add(1);
+            state.snapshot = None;
+        }
+    }
+
+    /// Returns the estimated directory usage, refreshing from disk at most once per TTL interval.
+    pub async fn usage_async(&self) -> u64 {
+        let gen = loop {
+            let notified = {
+                let Ok(mut state) = self.state.lock() else {
+                    return calculate_dir_usage_async(self.dir.clone()).await;
+                };
+                if let Some(snap) = state.snapshot {
+                    if snap.measured_at.elapsed() < self.ttl() || state.refresh_in_flight {
+                        return self.estimate_from_snapshot(&snap);
+                    }
+                    state.refresh_in_flight = true;
+                    break state.generation;
+                }
+                if state.refresh_in_flight {
+                    Some(self.refresh_notify.notified())
+                } else {
+                    state.refresh_in_flight = true;
+                    break state.generation;
+                }
+            };
+
+            if let Some(notified) = notified {
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Re-check after enable() so a finished or cancelled leader never strands this waiter.
+                let mut should_wait = false;
+                if let Ok(state) = self.state.lock() {
+                    if let Some(snap) = state.snapshot {
+                        if snap.measured_at.elapsed() < self.ttl() || state.refresh_in_flight {
+                            return self.estimate_from_snapshot(&snap);
+                        }
+                    }
+                    should_wait = state.refresh_in_flight;
+                }
+                if should_wait {
+                    notified.await;
+                }
+            }
+        };
+
+        let _in_flight_guard = RefreshInFlightGuard { dir: self };
+        let snap_added = self.total_added.load(Ordering::Acquire);
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
+        let measured = calculate_dir_usage_async(self.dir.clone()).await;
+        let snap_removed = self.total_removed.load(Ordering::Acquire);
+        let snap = DirSnapshot {
+            baseline_bytes: measured,
+            measured_at: Instant::now(),
+            snapshot_added: snap_added,
+            snapshot_removed: snap_removed,
+        };
+
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == gen {
+                state.snapshot = Some(snap);
+            }
+        }
+        self.estimate_from_snapshot(&snap)
+    }
+
+    /// Performs an unconditional recursive directory scan and updates the cached baseline.
+    pub async fn refresh_usage_async(&self) -> u64 {
+        let gen = self.state.lock().map(|state| state.generation).unwrap_or(0);
+        let snap_added = self.total_added.load(Ordering::Acquire);
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
+        let measured = calculate_dir_usage_async(self.dir.clone()).await;
+        let snap_removed = self.total_removed.load(Ordering::Acquire);
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == gen {
+                state.snapshot = Some(DirSnapshot {
+                    baseline_bytes: measured,
+                    measured_at: Instant::now(),
+                    snapshot_added: snap_added,
+                    snapshot_removed: snap_removed,
+                });
+            }
+        }
+        measured
+    }
+
+    /// Synchronously returns the cached directory usage, scanning the directory if expired or cold.
+    pub fn cached_usage_sync(&self) -> u64 {
+        let gen = match self.state.lock() {
+            Ok(state) => {
+                if let Some(snap) = state.snapshot {
+                    if snap.measured_at.elapsed() < self.ttl() {
+                        return self.estimate_from_snapshot(&snap);
+                    }
+                }
+                state.generation
+            }
+            Err(_) => return calculate_dir_usage(&self.dir),
+        };
+        let snap_added = self.total_added.load(Ordering::Acquire);
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
+        let measured = calculate_dir_usage(&self.dir);
+        let snap_removed = self.total_removed.load(Ordering::Acquire);
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == gen {
+                state.snapshot = Some(DirSnapshot {
+                    baseline_bytes: measured,
+                    measured_at: Instant::now(),
+                    snapshot_added: snap_added,
+                    snapshot_removed: snap_removed,
+                });
+            }
+        }
+        measured
+    }
+
+    /// Synchronously performs an unconditional recursive directory scan and updates the cache.
+    pub fn refresh_usage_sync(&self) -> u64 {
+        let gen = self.state.lock().map(|state| state.generation).unwrap_or(0);
+        let snap_added = self.total_added.load(Ordering::Acquire);
+        self.scan_count.fetch_add(1, Ordering::Relaxed);
+        let measured = calculate_dir_usage(&self.dir);
+        let snap_removed = self.total_removed.load(Ordering::Acquire);
+        if let Ok(mut state) = self.state.lock() {
+            if state.generation == gen {
+                state.snapshot = Some(DirSnapshot {
+                    baseline_bytes: measured,
+                    measured_at: Instant::now(),
+                    snapshot_added: snap_added,
+                    snapshot_removed: snap_removed,
+                });
+            }
+        }
+        measured
+    }
+}
+
+/// Coordinates shared [`TrackedDir`] instances and scan metrics across download workers.
+pub struct DirUsageTracker {
+    ttl_millis: Arc<AtomicU64>,
+    scan_count: Arc<AtomicU64>,
+    dirs: Mutex<HashMap<PathBuf, Arc<TrackedDir>>>,
+}
+
+impl Default for DirUsageTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_DIR_USAGE_TTL)
+    }
+}
+
+impl DirUsageTracker {
+    /// Creates a new tracker whose cached directory baselines expire after `ttl`.
+    pub fn new(ttl: Duration) -> Self {
+        let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            ttl_millis: Arc::new(AtomicU64::new(millis)),
+            scan_count: Arc::new(AtomicU64::new(0)),
+            dirs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Updates the cache TTL used by existing and future tracked directories.
+    pub fn set_ttl(&self, ttl: Duration) {
+        let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.ttl_millis.store(millis, Ordering::Relaxed);
+    }
+
+    /// Returns the total number of full recursive filesystem scans executed via this tracker.
+    pub fn scan_count(&self) -> u64 {
+        self.scan_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns the shared [`TrackedDir`] handle for `dir`, creating one on first access.
+    pub fn track_dir(&self, dir: &Path) -> Arc<TrackedDir> {
+        let key: PathBuf = dir.components().collect();
+        if let Ok(mut dirs) = self.dirs.lock() {
+            if let Some(existing) = dirs.get(&key) {
+                return Arc::clone(existing);
+            }
+            let tracked = Arc::new(TrackedDir::new(
+                key.clone(),
+                Arc::clone(&self.ttl_millis),
+                Arc::clone(&self.scan_count),
+            ));
+            dirs.insert(key, Arc::clone(&tracked));
+            return tracked;
+        }
+        Arc::new(TrackedDir::new(
+            key,
+            Arc::clone(&self.ttl_millis),
+            Arc::clone(&self.scan_count),
+        ))
+    }
+
+    /// Invalidates all tracked directory snapshots in place without detaching active worker handles.
+    pub fn invalidate(&self) {
+        if let Ok(dirs) = self.dirs.lock() {
+            for tracked in dirs.values() {
+                tracked.invalidate();
+            }
+        }
+    }
+
+    /// Synchronously returns cached usage for `dir`, refreshing if cold or expired.
+    pub fn cached_usage_sync(&self, dir: &Path) -> u64 {
+        self.track_dir(dir).cached_usage_sync()
+    }
+
+    /// Synchronously performs a fresh recursive scan for `dir` and updates the cached baseline.
+    pub fn refresh_usage_sync(&self, dir: &Path) -> u64 {
+        self.track_dir(dir).refresh_usage_sync()
+    }
+
+    /// Returns estimated usage for `dir`, refreshing from disk at most once per TTL interval.
+    pub async fn usage_async(&self, dir: &Path) -> u64 {
+        self.track_dir(dir).usage_async().await
+    }
+
+    /// Performs an unconditional async scan for `dir` and updates the cached baseline.
+    pub async fn refresh_usage_async(&self, dir: &Path) -> u64 {
+        self.track_dir(dir).refresh_usage_async().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_tracker_ttl_and_atomic_deltas_bound_scans() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("seed.bin"), vec![0u8; 1024]).expect("seed");
+
+        let tracker = DirUsageTracker::new(Duration::from_millis(80));
+        let tracked = tracker.track_dir(temp.path());
+
+        assert_eq!(tracked.usage_async().await, 1024);
+        assert_eq!(tracker.scan_count(), 1);
+
+        // Simulate multiple 512 KiB writes within the TTL window.
+        for _ in 0..8 {
+            tracked.record_written(512 * 1024);
+            let used = tracked.usage_async().await;
+            assert!(used >= 1024 + 512 * 1024);
+        }
+        assert_eq!(tracked.usage_async().await, 1024 + 8 * 512 * 1024);
+        assert_eq!(
+            tracker.scan_count(),
+            1,
+            "writes within TTL must not trigger additional recursive scans"
+        );
+
+        // Wait past TTL and verify exactly one refresh runs.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        assert_eq!(tracked.usage_async().await, 1024);
+        assert_eq!(tracker.scan_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_tracker_reclaimed_prevents_double_counting_on_truncate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let part = temp.path().join("file.mp4.part");
+        std::fs::write(&part, vec![1u8; 4096]).expect("write part");
+
+        let tracker = DirUsageTracker::new(Duration::from_secs(10));
+        let tracked = tracker.track_dir(temp.path());
+
+        // Warm cache sees 4096 bytes.
+        assert_eq!(tracked.usage_async().await, 4096);
+        // Simulate truncating the .part file and accounting for reclaimed bytes.
+        std::fs::write(&part, b"").expect("truncate part");
+        tracked.record_reclaimed(4096);
+        tracked.record_written(2048);
+        assert_eq!(tracked.usage_async().await, 2048);
+
+        // Cold cache after invalidation also handles reclaimed bytes cleanly.
+        tracked.invalidate();
+        std::fs::write(&part, vec![2u8; 1024]).expect("rewrite part");
+        assert_eq!(tracked.usage_async().await, 1024);
+        assert_eq!(tracker.scan_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_tracker_concurrent_usage_coalesces_cold_scans() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("a.bin"), vec![0u8; 2048]).expect("seed");
+
+        let tracker = Arc::new(DirUsageTracker::new(Duration::from_secs(5)));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = Arc::clone(&tracker);
+            let p = temp.path().to_path_buf();
+            handles.push(tokio::spawn(async move { t.usage_async(&p).await }));
+        }
+
+        for h in handles {
+            assert_eq!(h.await.expect("join"), 2048);
+        }
+        assert_eq!(
+            tracker.scan_count(),
+            1,
+            "concurrent cold callers should coalesce into a single scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tracker_invalidate_preserves_existing_handles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let tracker = DirUsageTracker::new(Duration::from_secs(60));
+        let tracked = tracker.track_dir(temp.path());
+
+        assert_eq!(tracked.usage_async().await, 0);
+        assert_eq!(tracker.scan_count(), 1);
+
+        std::fs::write(temp.path().join("new.bin"), vec![7u8; 512]).expect("write");
+        assert_eq!(tracked.usage_async().await, 0);
+
+        tracker.invalidate();
+        assert_eq!(tracked.usage_async().await, 512);
+        assert_eq!(tracker.scan_count(), 2);
+    }
 }

@@ -3945,3 +3945,229 @@ async fn test_snapshot_caches_dir_usage_and_invalidates_on_completion_and_remova
 
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_http_multimegabyte_quota_download_keeps_dir_scans_bounded() {
+    let server = MockServer::start().await;
+    let payload = vec![b'M'; 4 * 1024 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/large-4mb.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 10,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let queued = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Large HTTP 4MB".to_owned(),
+            url: format!("{}/large-4mb.mp4", server.uri()),
+            referer: None,
+            filename: Some("large-4mb.mp4".to_owned()),
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &queued.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(
+        std::fs::metadata(&done.output_path).expect("meta").len(),
+        4 * 1024 * 1024
+    );
+
+    let scans = manager.dir_usage_tracker().scan_count();
+    assert!(
+        scans <= 3,
+        "expected bounded recursive dir scans (<= 3) for 4 MiB HTTP download, got {scans}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_hls_multimegabyte_quota_download_keeps_dir_scans_bounded() {
+    let server = MockServer::start().await;
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+    let seg_payload = vec![b'H'; 512 * 1024];
+    for idx in 0..8 {
+        playlist.push_str(&format!("#EXTINF:4.0,\n/seg-{idx}.ts\n"));
+        Mock::given(method("GET"))
+            .and(path(format!("/seg-{idx}.ts")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(seg_payload.clone()))
+            .mount(&server)
+            .await;
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+
+    Mock::given(method("GET"))
+        .and(path("/stream.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 10,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let queued = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Large HLS 4MB".to_owned(),
+            url: format!("{}/stream.m3u8", server.uri()),
+            referer: None,
+            filename: Some("large-hls.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &queued.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    assert_eq!(
+        done.status,
+        DownloadStatus::Completed,
+        "err={:?}",
+        done.error_message
+    );
+    assert_eq!(
+        std::fs::metadata(&done.output_path).expect("meta").len(),
+        8 * 512 * 1024
+    );
+
+    let scans = manager.dir_usage_tracker().scan_count();
+    assert!(
+        scans <= 3,
+        "expected bounded recursive dir scans (<= 3) for 4 MiB HLS download, got {scans}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_hls_quota_rejects_oversized_download_accurately() {
+    let server = MockServer::start().await;
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/seg-0.ts\n#EXTINF:4.0,\n/seg-1.ts\n#EXT-X-ENDLIST\n";
+    let seg_payload = vec![b'Q'; 200 * 1024];
+
+    Mock::given(method("GET"))
+        .and(path("/over.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg-0.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(seg_payload.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg-1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(seg_payload))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    // 800 KiB seed + 400 KiB HLS stream = 1200 KiB > 1 MiB (1024 KiB) quota.
+    std::fs::write(dl_dir.join("seed.bin"), vec![1u8; 800 * 1024]).expect("seed");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 1,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let queued = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Oversized HLS".to_owned(),
+            url: format!("{}/over.m3u8", server.uri()),
+            referer: None,
+            filename: Some("oversized-hls.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let settled = wait_for_status(
+        &manager,
+        &queued.id,
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    let err = settled.error_message.unwrap_or_default().to_lowercase();
+    assert!(err.contains("quota"), "unexpected error: {err}");
+    assert!(!dl_dir.join("oversized-hls.ts").exists());
+    manager.shutdown().await;
+}
