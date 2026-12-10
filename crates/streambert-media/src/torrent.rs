@@ -162,10 +162,18 @@ impl MagnetStreamer {
     async fn ensure_session(&self) -> Result<&Arc<Session>> {
         self.session
             .get_or_try_init(|| async {
-                let root = std::env::temp_dir().join("streambert-rs-p2p");
-                let _ = std::fs::create_dir_all(&root);
-                cleanup_stale_p2p_dirs(&root, &self.session_dir);
-                std::fs::create_dir_all(&self.session_dir)?;
+                let session_dir = self.session_dir.clone();
+                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    let root = std::env::temp_dir().join("streambert-rs-p2p");
+                    let _ = std::fs::create_dir_all(&root);
+                    cleanup_stale_p2p_dirs(&root, &session_dir);
+                    std::fs::create_dir_all(&session_dir)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|err| {
+                    MediaError::Network(format!("P2P session setup task failed: {err}"))
+                })??;
                 let opts = default_p2p_session_options();
                 Session::new_with_opts(self.session_dir.clone(), opts)
                     .await
@@ -308,6 +316,9 @@ impl MagnetStreamer {
         }
         if !probe.video_codec.is_empty() {
             server.set_token_video_codec(&reg.token, &probe.video_codec);
+        }
+        if !probe.audio_tracks.is_empty() {
+            server.set_token_audio_tracks(&reg.token, &probe.audio_tracks);
         }
         let needs_audio_remux = probe.needs_audio_remux
             || probe.audio_tracks.len() > 1

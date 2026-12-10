@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use librqbit::Session;
 use streambert_core::url_guard::UrlPolicy;
-use tokio::sync::{watch, OnceCell};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
 use url::Url;
 use uuid::Uuid;
@@ -110,7 +109,6 @@ pub struct DownloadManager {
     http: RwLock<reqwest::Client>,
     data_dir: PathBuf,
     url_policy: UrlPolicy,
-    p2p_session: Arc<OnceCell<Arc<Session>>>,
     coordinator: Mutex<CoordinatorState>,
     enqueue_lock: Mutex<()>,
     tools_cache: Mutex<ToolsCacheState>,
@@ -144,7 +142,6 @@ impl DownloadManager {
             http: RwLock::new(http),
             data_dir,
             url_policy,
-            p2p_session: Arc::new(OnceCell::new()),
             coordinator: Mutex::new(CoordinatorState {
                 active: HashMap::new(),
                 cleaning_paths: HashMap::new(),
@@ -248,9 +245,6 @@ impl DownloadManager {
             while join_set.join_next().await.is_some() {}
         }
 
-        if let Some(session) = self.p2p_session.get() {
-            session.cancellation_token().cancel();
-        }
         let _ = self.store.reset_in_flight_to_paused_async().await;
     }
 
@@ -427,7 +421,9 @@ impl DownloadManager {
                 if !keep_running || mgr.snapshot_listener().is_none() {
                     break;
                 }
-                mgr.emit_snapshot_throttled();
+                let mgr_emit = Arc::clone(&mgr);
+                let _ =
+                    tokio::task::spawn_blocking(move || mgr_emit.emit_snapshot_throttled()).await;
             }
             if let Ok(mut w) = mgr.progress_watcher.lock() {
                 w.running = false;
@@ -967,8 +963,6 @@ impl DownloadManager {
             let manager = Arc::clone(self);
             let store = Arc::clone(&self.store);
             let http_for_job = http.clone();
-            let p2p_session = Arc::clone(&self.p2p_session);
-            let data_dir_for_job = self.data_dir.clone();
             let job_id = job.id.clone();
             let job_id_for_task = job_id.clone();
 
@@ -1028,8 +1022,6 @@ impl DownloadManager {
                             )
                         });
                         download_magnet_job_with_aligner(
-                            &p2p_session,
-                            &data_dir_for_job,
                             &store,
                             job.clone(),
                             &dir_for_job,
@@ -1194,8 +1186,11 @@ impl DownloadManager {
             self.invalidate_dir_usage_cache();
             if finalized {
                 let mgr = Arc::clone(self);
-                let _ = tokio::task::spawn_blocking(move || mgr.schedule_next()).await;
-                self.emit_snapshot_immediate();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = mgr.schedule_next();
+                    mgr.emit_snapshot_immediate();
+                })
+                .await;
             }
             return;
         }
