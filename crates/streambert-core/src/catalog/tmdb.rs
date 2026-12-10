@@ -37,6 +37,7 @@ const MAX_CACHE_ENTRIES: usize = 80;
 const MAX_TMDB_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 2048;
 const MAX_RETRY_ATTEMPTS: usize = 2;
+const MAX_SINGLEFLIGHT_RETRIES: usize = 2;
 
 #[derive(Clone)]
 enum SharedFetchError {
@@ -218,9 +219,6 @@ impl TmdbClient {
     /// Fetches a TMDB JSON endpoint, appending the active `language` parameter and caching for [`TMDB_CACHE_TTL_SECS`].
     pub async fn fetch_value(&self, path: &str) -> Result<serde_json::Value> {
         let localized_path = self.localized_path(path);
-        if let Some(cached) = self.get_cached(&localized_path) {
-            return Ok(cached);
-        }
 
         enum Role {
             Leader(broadcast::Sender<std::result::Result<serde_json::Value, SharedFetchError>>),
@@ -234,47 +232,62 @@ impl TmdbClient {
 
         impl Drop for InFlightGuard {
             fn drop(&mut self) {
-                if let Ok(mut guard) = self.in_flight.lock() {
-                    guard.remove(&self.key);
-                }
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.key);
             }
         }
 
-        let role = {
-            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tx) = guard.get(&localized_path) {
-                Role::Follower(tx.subscribe())
-            } else {
-                let (tx, _rx) = broadcast::channel(1);
-                guard.insert(localized_path.clone(), tx.clone());
-                Role::Leader(tx)
+        for _ in 0..=MAX_SINGLEFLIGHT_RETRIES {
+            if let Some(cached) = self.get_cached(&localized_path) {
+                return Ok(cached);
             }
-        };
 
-        let tx = match role {
-            Role::Follower(mut rx) => match rx.recv().await {
-                Ok(Ok(value)) => return Ok(value),
-                Ok(Err(err)) => return Err(err.into_core()),
-                Err(_) => {
-                    if let Some(cached) = self.get_cached(&localized_path) {
-                        return Ok(cached);
-                    }
-                    return Err(CoreError::Network(format!(
-                        "TMDB request cancelled for {localized_path}"
-                    )));
+            let role = {
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = self.get_cached(&localized_path) {
+                    return Ok(cached);
                 }
-            },
-            Role::Leader(tx) => tx,
-        };
+                if let Some(tx) = guard.get(&localized_path) {
+                    Role::Follower(tx.subscribe())
+                } else {
+                    let (tx, _rx) = broadcast::channel(1);
+                    guard.insert(localized_path.clone(), tx.clone());
+                    Role::Leader(tx)
+                }
+            };
 
-        let in_flight_guard = InFlightGuard {
-            in_flight: Arc::clone(&self.in_flight),
-            key: localized_path.clone(),
-        };
-        let res = self.fetch_value_uncached(&localized_path).await;
-        drop(in_flight_guard);
-        let _ = tx.send(res.as_ref().cloned().map_err(SharedFetchError::from_core));
-        res
+            let tx = match role {
+                Role::Follower(mut rx) => match rx.recv().await {
+                    Ok(Ok(value)) => return Ok(value),
+                    Ok(Err(err)) => return Err(err.into_core()),
+                    Err(
+                        broadcast::error::RecvError::Closed
+                        | broadcast::error::RecvError::Lagged(_),
+                    ) => {
+                        if let Some(cached) = self.get_cached(&localized_path) {
+                            return Ok(cached);
+                        }
+                        continue;
+                    }
+                },
+                Role::Leader(tx) => tx,
+            };
+
+            // Declared after `tx` so on cancellation `in_flight_guard` removes the key
+            // before `tx` drops and wakes waiting followers.
+            let in_flight_guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                key: localized_path.clone(),
+            };
+            let res = self.fetch_value_uncached(&localized_path).await;
+            drop(in_flight_guard);
+            let _ = tx.send(res.as_ref().cloned().map_err(SharedFetchError::from_core));
+            return res;
+        }
+
+        Err(CoreError::Network(format!(
+            "TMDB request cancelled for {localized_path}"
+        )))
     }
 
     async fn fetch_value_uncached(&self, localized_path: &str) -> Result<serde_json::Value> {
@@ -439,5 +452,71 @@ impl TmdbClient {
         .await
         .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_tmdb_singleflight_bounded_retries_on_repeated_cancellations() {
+        let client = Arc::new(TmdbClient::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:9",
+            SecretString::from("tmdb-tok"),
+            "en-US",
+        ));
+        let key = client.localized_path("/movie/bounded-cancel");
+
+        let (mut tx, init_rx) = broadcast::channel(1);
+        drop(init_rx);
+        {
+            let mut guard = client.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key.clone(), tx.clone());
+        }
+
+        let follower = tokio::spawn({
+            let c = Arc::clone(&client);
+            async move { c.fetch_value("/movie/bounded-cancel").await }
+        });
+
+        for attempt in 0..=MAX_SINGLEFLIGHT_RETRIES {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("follower should subscribe to active leader channel");
+
+            if attempt < MAX_SINGLEFLIGHT_RETRIES {
+                let (next_tx, next_rx) = broadcast::channel(1);
+                drop(next_rx);
+                {
+                    let mut guard = client.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(key.clone(), next_tx.clone());
+                }
+                drop(tx);
+                tx = next_tx;
+            } else {
+                {
+                    let mut guard = client.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&key);
+                }
+                drop(tx);
+                break;
+            }
+        }
+
+        let err = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower should stop after bounded retries")
+            .expect("follower task should not panic")
+            .expect_err("repeated leader cancellations should return an error");
+        assert!(
+            matches!(err, CoreError::Network(ref msg) if msg.contains("TMDB request cancelled")),
+            "unexpected error: {err:?}"
+        );
     }
 }

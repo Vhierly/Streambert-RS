@@ -25,6 +25,7 @@ const MAX_CACHE_TTL_SECS: u64 = 300;
 const MAX_DNS_CACHE_ENTRIES: usize = 512;
 const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
 const DNS_MESSAGE_MIME: &str = "application/dns-message";
+const MAX_SINGLEFLIGHT_RETRIES: usize = 2;
 
 type InFlightMap = HashMap<String, broadcast::Sender<std::result::Result<Vec<IpAddr>, String>>>;
 
@@ -100,9 +101,6 @@ impl DohResolver {
                 "hostname '{clean_host}' is not permitted by URL policy"
             )));
         }
-        if let Some(cached) = self.get_cached(&key) {
-            return Ok(cached);
-        }
 
         enum Role {
             Leader(broadcast::Sender<std::result::Result<Vec<IpAddr>, String>>),
@@ -116,47 +114,62 @@ impl DohResolver {
 
         impl Drop for InFlightGuard {
             fn drop(&mut self) {
-                if let Ok(mut guard) = self.in_flight.lock() {
-                    guard.remove(&self.key);
-                }
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.key);
             }
         }
 
-        let role = {
-            let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tx) = guard.get(&key) {
-                Role::Follower(tx.subscribe())
-            } else {
-                let (tx, _rx) = broadcast::channel(1);
-                guard.insert(key.clone(), tx.clone());
-                Role::Leader(tx)
+        for _ in 0..=MAX_SINGLEFLIGHT_RETRIES {
+            if let Some(cached) = self.get_cached(&key) {
+                return Ok(cached);
             }
-        };
 
-        let tx = match role {
-            Role::Follower(mut rx) => match rx.recv().await {
-                Ok(Ok(ips)) => return Ok(ips),
-                Ok(Err(msg)) => return Err(CoreError::Dns(msg)),
-                Err(_) => {
-                    if let Some(cached) = self.get_cached(&key) {
-                        return Ok(cached);
-                    }
-                    return Err(CoreError::Dns(format!(
-                        "DoH resolution cancelled for {key}"
-                    )));
+            let role = {
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cached) = self.get_cached(&key) {
+                    return Ok(cached);
                 }
-            },
-            Role::Leader(tx) => tx,
-        };
+                if let Some(tx) = guard.get(&key) {
+                    Role::Follower(tx.subscribe())
+                } else {
+                    let (tx, _rx) = broadcast::channel(1);
+                    guard.insert(key.clone(), tx.clone());
+                    Role::Leader(tx)
+                }
+            };
 
-        let in_flight_guard = InFlightGuard {
-            in_flight: Arc::clone(&self.in_flight),
-            key: key.clone(),
-        };
-        let res = self.resolve_uncached(&key).await;
-        drop(in_flight_guard);
-        let _ = tx.send(res.as_ref().cloned().map_err(|e| e.to_string()));
-        res
+            let tx = match role {
+                Role::Follower(mut rx) => match rx.recv().await {
+                    Ok(Ok(ips)) => return Ok(ips),
+                    Ok(Err(msg)) => return Err(CoreError::Dns(msg)),
+                    Err(
+                        broadcast::error::RecvError::Closed
+                        | broadcast::error::RecvError::Lagged(_),
+                    ) => {
+                        if let Some(cached) = self.get_cached(&key) {
+                            return Ok(cached);
+                        }
+                        continue;
+                    }
+                },
+                Role::Leader(tx) => tx,
+            };
+
+            // Declared after `tx` so on cancellation `in_flight_guard` removes the key
+            // before `tx` drops and wakes waiting followers.
+            let in_flight_guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                key: key.clone(),
+            };
+            let res = self.resolve_uncached(&key).await;
+            drop(in_flight_guard);
+            let _ = tx.send(res.as_ref().cloned().map_err(|e| e.to_string()));
+            return res;
+        }
+
+        Err(CoreError::Dns(format!(
+            "DoH resolution cancelled for {key}"
+        )))
     }
 
     async fn resolve_uncached(&self, key: &str) -> Result<Vec<IpAddr>> {
@@ -408,5 +421,72 @@ pub async fn probe_doh_connection(
             active_server,
             error: Some(err.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_doh_singleflight_bounded_retries_on_repeated_cancellations() {
+        let resolver = Arc::new(
+            DohResolver::new(
+                Url::parse("http://127.0.0.1:9/dns-query").unwrap(),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let key = "bounded-cancel.example".to_owned();
+
+        let (mut tx, init_rx) = broadcast::channel(1);
+        drop(init_rx);
+        {
+            let mut guard = resolver.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key.clone(), tx.clone());
+        }
+
+        let follower = tokio::spawn({
+            let r = Arc::clone(&resolver);
+            async move { r.resolve_host("bounded-cancel.example").await }
+        });
+
+        for attempt in 0..=MAX_SINGLEFLIGHT_RETRIES {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("follower should subscribe to active leader channel");
+
+            if attempt < MAX_SINGLEFLIGHT_RETRIES {
+                let (next_tx, next_rx) = broadcast::channel(1);
+                drop(next_rx);
+                {
+                    let mut guard = resolver.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(key.clone(), next_tx.clone());
+                }
+                drop(tx);
+                tx = next_tx;
+            } else {
+                {
+                    let mut guard = resolver.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&key);
+                }
+                drop(tx);
+                break;
+            }
+        }
+
+        let err = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower should stop after bounded retries")
+            .expect("follower task should not panic")
+            .expect_err("repeated leader cancellations should return an error");
+        assert!(
+            matches!(err, CoreError::Dns(ref msg) if msg.contains("DoH resolution cancelled")),
+            "unexpected error: {err:?}"
+        );
     }
 }

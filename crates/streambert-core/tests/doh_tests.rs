@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use streambert_core::doh::wire::{decode_response, encode_query, DnsAnswer, Recor
 use streambert_core::doh::{DohProvider, DohSettings};
 use streambert_core::error::CoreError;
 use streambert_core::storage::Storage;
+use tokio::sync::Notify;
 use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -1029,4 +1031,101 @@ async fn test_shared_doh_resolver_shares_dns_cache_between_http_and_download_cli
 
     doh_server.verify().await;
     api_server.verify().await;
+}
+
+#[tokio::test]
+async fn test_doh_singleflight_leader_cancellation_recovers_followers() {
+    struct LeaderAbortDnsResponder {
+        a_calls: Arc<AtomicUsize>,
+        first_arrived: Arc<Notify>,
+        ip: [u8; 4],
+    }
+
+    impl Respond for LeaderAbortDnsResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let call_idx = self.a_calls.fetch_add(1, Ordering::SeqCst);
+            let body = build_dns_response(&request.body, 0, &[(&[0xC0, 0x0C], 1, 60, &self.ip)]);
+            if call_idx == 0 {
+                self.first_arrived.notify_waiters();
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/dns-message")
+                    .set_body_bytes(body)
+                    .set_delay(Duration::from_secs(5))
+            } else {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/dns-message")
+                    .set_body_bytes(body)
+                    .set_delay(Duration::from_millis(60))
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let a_calls = Arc::new(AtomicUsize::new(0));
+    let first_arrived = Arc::new(Notify::new());
+
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(LeaderAbortDnsResponder {
+            a_calls: Arc::clone(&a_calls),
+            first_arrived: Arc::clone(&first_arrived),
+            ip: [93, 184, 216, 34],
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let resolver = Arc::new(
+        DohResolver::new(
+            Url::parse(&format!("{}/dns-query", server.uri())).unwrap(),
+            Duration::from_secs(10),
+        )
+        .unwrap(),
+    );
+
+    let leader = tokio::spawn({
+        let r = Arc::clone(&resolver);
+        async move { r.resolve_host("leader-cancel.example").await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), first_arrived.notified())
+        .await
+        .expect("leader DoH query should reach server");
+
+    let follower1 = tokio::spawn({
+        let r = Arc::clone(&resolver);
+        async move { r.resolve_host("leader-cancel.example").await }
+    });
+    let follower2 = tokio::spawn({
+        let r = Arc::clone(&resolver);
+        async move { r.resolve_host("leader-cancel.example").await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(a_calls.load(Ordering::SeqCst), 1);
+
+    leader.abort();
+    let _ = leader.await;
+
+    let res1 = tokio::time::timeout(Duration::from_secs(3), follower1)
+        .await
+        .expect("follower1 should complete after leader abort")
+        .expect("follower1 task should not panic")
+        .expect("follower1 should recover");
+    let res2 = tokio::time::timeout(Duration::from_secs(3), follower2)
+        .await
+        .expect("follower2 should complete after leader abort")
+        .expect("follower2 task should not panic")
+        .expect("follower2 should recover");
+
+    let expected = vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))];
+    assert_eq!(res1, expected);
+    assert_eq!(res2, expected);
+    assert_eq!(a_calls.load(Ordering::SeqCst), 2);
 }

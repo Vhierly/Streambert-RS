@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **#118 — Recover concurrent singleflight followers when a leader is cancelled** (`crates/streambert-core/src/catalog/tmdb.rs`, `crates/streambert-core/src/doh/resolver.rs`, `crates/streambert-core/tests/catalog_tests.rs`, `crates/streambert-core/tests/doh_tests.rs`): Re-checked the cache and boundedly re-elected a new singleflight leader (`MAX_SINGLEFLIGHT_RETRIES = 2`) when a waiting follower observes `RecvError::Closed` or `RecvError::Lagged(_)` in `TmdbClient::fetch_value` and `DohResolver::resolve_host`, preventing dropped callers from failing healthy concurrent requests.
 - **Audio-copy remux track registration** (`apps/desktop/src-tauri/src/state.rs`, `crates/streambert-media/src/torrent.rs`): Wired `LocalMediaServer::set_token_audio_tracks` after `probe_media` in `register_local_media` and `MagnetStreamer::start_stream` so `/remux/{token}` uses `-c:a copy` (and `-bsf:a aac_adtstoasc` when needed) for browser-compatible audio tracks instead of re-encoding.
 - **Async blocking offloading across download watcher, P2P setup, and subtitle IPC** (`crates/streambert-downloads/src/manager.rs`, `crates/streambert-media/src/torrent.rs`, `apps/desktop/src-tauri/src/commands.rs`): Offloaded `emit_snapshot_throttled`, `emit_snapshot_immediate`, `cleanup_stale_p2p_dirs`, and `convert_subtitle_text` onto `tokio::task::spawn_blocking`.
 
