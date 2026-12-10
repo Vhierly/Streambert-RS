@@ -16,12 +16,11 @@ use url::Url;
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{parse_content_range, part_path_for, ControlSignal};
 use crate::magnet_dl::{align_output_for_job, OutputPathAligner};
-use crate::quota::{calculate_dir_usage_async, check_quota_allows};
+use crate::quota::{check_quota_allows, DirUsageTracker, TrackedDir};
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
 
 const MAX_HLS_ATTEMPTS: usize = 3;
-const QUOTA_RECHECK_BYTES: u64 = 512 * 1024;
 const HLS_PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
 const HLS_PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_HLS_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
@@ -266,6 +265,7 @@ pub async fn download_hls_job_with_policy(
         signal_rx,
         url_policy,
         None,
+        None,
     )
     .await
 }
@@ -280,6 +280,7 @@ pub(crate) async fn download_hls_job_with_aligner(
     mut signal_rx: watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     aligner: Option<OutputPathAligner>,
+    usage_tracker: Option<Arc<DirUsageTracker>>,
 ) -> Result<DownloadStatus> {
     let root_url = validate_http_url(&job.url, false, url_policy)?;
     let referer = job
@@ -294,8 +295,13 @@ pub(crate) async fn download_hls_job_with_aligner(
         fs::create_dir_all(parent).await?;
     }
     let part_path = part_path_for(&output_path);
+    let dir_usage = usage_tracker
+        .unwrap_or_else(|| Arc::new(DirUsageTracker::default()))
+        .track_dir(download_dir);
 
-    if let Some(sig) = handle_early_signal(&signal_rx, store, &mut job, &part_path).await? {
+    if let Some(sig) =
+        handle_early_signal(&signal_rx, store, &mut job, &part_path, &dir_usage).await?
+    {
         return Ok(sig);
     }
 
@@ -310,7 +316,7 @@ pub(crate) async fn download_hls_job_with_aligner(
     {
         FetchOutcome::Data(val) => val,
         FetchOutcome::Signal(sig) => {
-            return apply_early_signal(sig, store, &mut job, &part_path).await;
+            return apply_early_signal(sig, store, &mut job, &part_path, &dir_usage).await;
         }
     };
 
@@ -334,7 +340,7 @@ pub(crate) async fn download_hls_job_with_aligner(
         {
             FetchOutcome::Data(val) => val,
             FetchOutcome::Signal(sig) => {
-                return apply_early_signal(sig, store, &mut job, &part_path).await;
+                return apply_early_signal(sig, store, &mut job, &part_path, &dir_usage).await;
             }
         }
     } else {
@@ -372,14 +378,10 @@ pub(crate) async fn download_hls_job_with_aligner(
             .truncate(true)
             .open(&part_path)
             .await?;
+        if existing_part_len > 0 {
+            dir_usage.record_reclaimed(existing_part_len);
+        }
         (f, 0u64)
-    };
-
-    let disk_used_at_start = calculate_dir_usage_async(download_dir.to_path_buf()).await;
-    let baseline_other_bytes = if resume_idx > 0 {
-        disk_used_at_start.saturating_sub(existing_part_len)
-    } else {
-        disk_used_at_start
     };
 
     job.bytes_downloaded = written;
@@ -388,7 +390,6 @@ pub(crate) async fn download_hls_job_with_aligner(
     job.updated_at = Utc::now().timestamp();
     let _ = store.update_job_async(job.clone()).await;
 
-    let mut bytes_since_quota_check = 0u64;
     let mut bytes_since_flush = 0u64;
     let mut last_flush = Instant::now();
     let mut speed_window_start = Instant::now();
@@ -404,18 +405,18 @@ pub(crate) async fn download_hls_job_with_aligner(
     while write_cursor < segments.len() {
         if let Some(sig) = check_signal_nonblocking(&signal_rx) {
             join_set.abort_all();
-            return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+            return finish_signal(sig, file, &part_path, store, &mut job, written, &dir_usage)
+                .await;
         }
 
         if next_spawn < segments.len()
             && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
         {
             let remaining_quota = if let Some(limit) = quota_bytes {
-                let current_used = if bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
-                    calculate_dir_usage_async(download_dir.to_path_buf()).await
-                } else {
-                    baseline_other_bytes.saturating_add(written)
-                };
+                let mut current_used = dir_usage.usage_async().await;
+                if current_used >= limit {
+                    current_used = dir_usage.refresh_usage_async().await;
+                }
                 Some(limit.saturating_sub(current_used))
             } else {
                 None
@@ -458,7 +459,16 @@ pub(crate) async fn download_hls_job_with_aligner(
                 }
                 if let Some(sig) = check_signal_nonblocking(&signal_rx) {
                     join_set.abort_all();
-                    return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                    return finish_signal(
+                        sig,
+                        file,
+                        &part_path,
+                        store,
+                        &mut job,
+                        written,
+                        &dir_usage,
+                    )
+                    .await;
                 }
             }
             maybe_joined = join_set.join_next(), if !join_set.is_empty() => {
@@ -470,7 +480,16 @@ pub(crate) async fn download_hls_job_with_aligner(
                             }
                             Ok(FetchOutcome::Signal(sig)) => {
                                 join_set.abort_all();
-                                return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                                return finish_signal(
+                                    sig,
+                                    file,
+                                    &part_path,
+                                    store,
+                                    &mut job,
+                                    written,
+                                    &dir_usage,
+                                )
+                                .await;
                             }
                             Err(err) => {
                                 completed.insert(idx, Err(err));
@@ -492,7 +511,8 @@ pub(crate) async fn download_hls_job_with_aligner(
         while let Some(entry) = completed.remove(&write_cursor) {
             if let Some(sig) = check_signal_nonblocking(&signal_rx) {
                 join_set.abort_all();
-                return finish_signal(sig, file, &part_path, store, &mut job, written).await;
+                return finish_signal(sig, file, &part_path, store, &mut job, written, &dir_usage)
+                    .await;
             }
 
             let prefetched = match entry {
@@ -517,16 +537,7 @@ pub(crate) async fn download_hls_job_with_aligner(
                 .as_ref()
                 .map_or(0u64, |b| b.len() as u64);
             let combined_len = init_len.saturating_add(prefetched.segment_bytes.len() as u64);
-            if let Err(err) = check_hls_quota(
-                download_dir,
-                baseline_other_bytes,
-                written,
-                combined_len,
-                quota_bytes,
-                &mut bytes_since_quota_check,
-            )
-            .await
-            {
+            if let Err(err) = check_hls_quota(&dir_usage, combined_len, quota_bytes).await {
                 join_set.abort_all();
                 persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true)
                     .await;
@@ -550,9 +561,9 @@ pub(crate) async fn download_hls_job_with_aligner(
                 return Err(err.into());
             }
 
+            dir_usage.record_written(combined_len);
             written = written.saturating_add(combined_len);
             bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
-            bytes_since_quota_check = bytes_since_quota_check.saturating_add(combined_len);
             speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
 
             let elapsed = speed_window_start.elapsed().as_secs_f64();
@@ -596,8 +607,33 @@ pub(crate) async fn download_hls_job_with_aligner(
         job.output_path = output_path.to_string_lossy().into_owned();
     }
 
+    if let Some(limit) = quota_bytes {
+        let existing_output_len = fs::metadata(&output_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let exact_used = dir_usage.refresh_usage_async().await;
+        let final_dir_used = exact_used.saturating_sub(existing_output_len);
+        if final_dir_used > limit {
+            job.bytes_downloaded = written;
+            job.speed_bps = 0;
+            job.updated_at = Utc::now().timestamp();
+            let _ = store.update_job_async(job.clone()).await;
+            return Err(DownloadError::QuotaExceeded {
+                required_bytes: final_dir_used.saturating_sub(limit),
+                available_bytes: 0,
+            });
+        }
+    }
+
     if output_path.exists() {
-        let _ = fs::remove_file(&output_path).await;
+        let removed_len = fs::metadata(&output_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if fs::remove_file(&output_path).await.is_ok() {
+            dir_usage.record_reclaimed(removed_len);
+        }
     }
     fs::rename(&part_path, &output_path).await?;
 
@@ -861,23 +897,19 @@ async fn fetch_segment_with_init(
 }
 
 async fn check_hls_quota(
-    download_dir: &Path,
-    baseline_other_bytes: u64,
-    written: u64,
+    dir_usage: &TrackedDir,
     next_bytes: u64,
     quota_bytes: Option<u64>,
-    bytes_since_quota_check: &mut u64,
 ) -> Result<()> {
     let Some(limit) = quota_bytes else {
         return Ok(());
     };
-    let current_used = if *bytes_since_quota_check >= QUOTA_RECHECK_BYTES {
-        *bytes_since_quota_check = 0;
-        calculate_dir_usage_async(download_dir.to_path_buf()).await
-    } else {
-        baseline_other_bytes.saturating_add(written)
-    };
-    check_quota_allows(current_used, next_bytes, Some(limit))
+    let current_used = dir_usage.usage_async().await;
+    if check_quota_allows(current_used, next_bytes, Some(limit)).is_err() {
+        let exact_used = dir_usage.refresh_usage_async().await;
+        return check_quota_allows(exact_used, next_bytes, Some(limit));
+    }
+    Ok(())
 }
 
 async fn persist_hls_error_checkpoint(
@@ -921,6 +953,7 @@ async fn finish_signal(
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
     written: u64,
+    dir_usage: &TrackedDir,
 ) -> Result<DownloadStatus> {
     match sig {
         ControlSignal::Pause => {
@@ -936,7 +969,13 @@ async fn finish_signal(
         }
         ControlSignal::Cancel => {
             drop(file);
-            let _ = fs::remove_file(part_path).await;
+            let removed_len = fs::metadata(part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(written);
+            if fs::remove_file(part_path).await.is_ok() {
+                dir_usage.record_reclaimed(removed_len);
+            }
             job.status = DownloadStatus::Cancelled;
             job.speed_bps = 0;
             job.peers = 0;
@@ -953,6 +992,7 @@ async fn apply_early_signal(
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
     part_path: &Path,
+    dir_usage: &TrackedDir,
 ) -> Result<DownloadStatus> {
     match sig {
         ControlSignal::Pause => {
@@ -964,7 +1004,10 @@ async fn apply_early_signal(
             Ok(DownloadStatus::Paused)
         }
         ControlSignal::Cancel => {
-            let _ = fs::remove_file(part_path).await;
+            let removed_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(part_path).await.is_ok() {
+                dir_usage.record_reclaimed(removed_len);
+            }
             job.status = DownloadStatus::Cancelled;
             job.speed_bps = 0;
             job.peers = 0;
@@ -981,9 +1024,10 @@ async fn handle_early_signal(
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
     part_path: &Path,
+    dir_usage: &TrackedDir,
 ) -> Result<Option<DownloadStatus>> {
     if let Some(sig) = check_signal_nonblocking(signal_rx) {
-        let status = apply_early_signal(sig, store, job, part_path).await?;
+        let status = apply_early_signal(sig, store, job, part_path, dir_usage).await?;
         return Ok(Some(status));
     }
     Ok(None)

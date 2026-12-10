@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use crate::error::{DownloadError, Result};
 use crate::hls::download_hls_job_with_aligner;
-use crate::http_dl::{download_http_job_with_policy, part_path_for, ControlSignal};
+use crate::http_dl::{download_http_job_with_tracker, part_path_for, ControlSignal};
 use crate::magnet_dl::{
     download_magnet_job_with_aligner, magnet_work_dir, resolve_unique_aligned_output_with_reserved,
     OutputPathAligner,
 };
-use crate::quota::{calculate_dir_usage, check_quota_allows};
+use crate::quota::{check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
 use crate::types::{
@@ -37,17 +37,6 @@ pub type SnapshotListener = Arc<dyn Fn(DownloadQueueSnapshot) + Send + Sync>;
 struct ToolsCacheState {
     generation: u64,
     value: Option<DownloadToolsStatus>,
-}
-
-struct CachedDirUsage {
-    dir: PathBuf,
-    bytes: u64,
-    measured_at: Instant,
-}
-
-struct DirUsageCacheState {
-    generation: u64,
-    entry: Option<CachedDirUsage>,
 }
 
 type JobProgressSignature = (
@@ -112,8 +101,7 @@ pub struct DownloadManager {
     coordinator: Mutex<CoordinatorState>,
     enqueue_lock: Mutex<()>,
     tools_cache: Mutex<ToolsCacheState>,
-    dir_usage_cache: Mutex<DirUsageCacheState>,
-    dir_usage_ttl: Duration,
+    dir_usage_tracker: Arc<DirUsageTracker>,
     snapshot_listener: RwLock<Option<SnapshotListener>>,
     snapshot_emit_state: Mutex<SnapshotEmitState>,
     progress_watcher: Mutex<ProgressWatcherState>,
@@ -153,11 +141,7 @@ impl DownloadManager {
                 generation: 0,
                 value: None,
             }),
-            dir_usage_cache: Mutex::new(DirUsageCacheState {
-                generation: 0,
-                entry: None,
-            }),
-            dir_usage_ttl: DIR_USAGE_CACHE_TTL,
+            dir_usage_tracker: Arc::new(DirUsageTracker::new(DIR_USAGE_CACHE_TTL)),
             snapshot_listener: RwLock::new(None),
             snapshot_emit_state: Mutex::new(SnapshotEmitState::default()),
             progress_watcher: Mutex::new(ProgressWatcherState::default()),
@@ -186,10 +170,12 @@ impl DownloadManager {
 
     /// Invalidates the cached `download_dir` disk usage total.
     pub fn invalidate_dir_usage_cache(&self) {
-        if let Ok(mut cache) = self.dir_usage_cache.lock() {
-            cache.generation = cache.generation.saturating_add(1);
-            cache.entry = None;
-        }
+        self.dir_usage_tracker.invalidate();
+    }
+
+    /// Returns the shared disk usage tracker used by the manager and active download workers.
+    pub fn dir_usage_tracker(&self) -> Arc<DirUsageTracker> {
+        Arc::clone(&self.dir_usage_tracker)
     }
 
     /// Immediately pushes the current queue snapshot to the attached listener, if any.
@@ -296,47 +282,11 @@ impl DownloadManager {
     }
 
     fn cached_dir_usage(&self, dir: &Path) -> u64 {
-        let gen = match self.dir_usage_cache.lock() {
-            Ok(cache) => {
-                if let Some(ref entry) = cache.entry {
-                    if entry.dir == dir && entry.measured_at.elapsed() < self.dir_usage_ttl {
-                        return entry.bytes;
-                    }
-                }
-                cache.generation
-            }
-            Err(_) => return calculate_dir_usage(dir),
-        };
-        let bytes = calculate_dir_usage(dir);
-        if let Ok(mut cache) = self.dir_usage_cache.lock() {
-            if cache.generation == gen {
-                cache.entry = Some(CachedDirUsage {
-                    dir: dir.to_path_buf(),
-                    bytes,
-                    measured_at: Instant::now(),
-                });
-            }
-        }
-        bytes
+        self.dir_usage_tracker.cached_usage_sync(dir)
     }
 
     fn measure_and_cache_dir_usage(&self, dir: &Path) -> u64 {
-        let gen = self
-            .dir_usage_cache
-            .lock()
-            .map(|c| c.generation)
-            .unwrap_or(0);
-        let bytes = calculate_dir_usage(dir);
-        if let Ok(mut cache) = self.dir_usage_cache.lock() {
-            if cache.generation == gen {
-                cache.entry = Some(CachedDirUsage {
-                    dir: dir.to_path_buf(),
-                    bytes,
-                    measured_at: Instant::now(),
-                });
-            }
-        }
-        bytes
+        self.dir_usage_tracker.refresh_usage_sync(dir)
     }
 
     fn snapshot_listener(&self) -> Option<SnapshotListener> {
@@ -967,6 +917,7 @@ impl DownloadManager {
             let job_id_for_task = job_id.clone();
 
             let url_policy = self.url_policy;
+            let usage_tracker = Arc::clone(&self.dir_usage_tracker);
 
             let join_handle = runtime.spawn(async move {
                 let mut guard = WorkerCleanupGuard {
@@ -978,7 +929,7 @@ impl DownloadManager {
 
                 let outcome = match job.kind {
                     DownloadKind::Http => {
-                        download_http_job_with_policy(
+                        download_http_job_with_tracker(
                             &http_for_job,
                             &store,
                             job.clone(),
@@ -986,6 +937,7 @@ impl DownloadManager {
                             quota_bytes,
                             rx,
                             url_policy,
+                            Some(usage_tracker),
                         )
                         .await
                     }
@@ -1008,6 +960,7 @@ impl DownloadManager {
                             rx,
                             url_policy,
                             Some(aligner),
+                            Some(usage_tracker),
                         )
                         .await
                     }
@@ -1028,6 +981,7 @@ impl DownloadManager {
                             quota_bytes,
                             rx,
                             Some(aligner),
+                            Some(usage_tracker),
                         )
                         .await
                     }
@@ -1797,14 +1751,16 @@ mod tests {
             })
             .expect("settings");
 
-        let mut manager = DownloadManager::new_with_policy(
+        let manager = DownloadManager::new_with_policy(
             store,
             reqwest::Client::new(),
             temp.path().to_path_buf(),
             UrlPolicy::AllowLoopbackForTests,
         )
         .expect("manager");
-        Arc::get_mut(&mut manager).unwrap().dir_usage_ttl = Duration::from_millis(20);
+        manager
+            .dir_usage_tracker()
+            .set_ttl(Duration::from_millis(200));
 
         let snap1 = manager.snapshot().expect("snap1");
         assert_eq!(snap1.disk_used_bytes, 0);
@@ -1813,7 +1769,7 @@ mod tests {
         let snap2 = manager.snapshot().expect("snap2");
         assert_eq!(snap2.disk_used_bytes, 0);
 
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(250));
         let snap3 = manager.snapshot().expect("snap3");
         assert_eq!(snap3.disk_used_bytes, 777);
     }

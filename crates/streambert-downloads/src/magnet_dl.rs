@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{part_path_for, ControlSignal};
-use crate::quota::{calculate_dir_usage_async, check_quota_allows};
+use crate::quota::{calculate_dir_usage_async, check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
 use streambert_media::torrent::{
@@ -75,7 +75,8 @@ pub async fn download_magnet_job(
     quota_bytes: Option<u64>,
     signal_rx: watch::Receiver<ControlSignal>,
 ) -> Result<DownloadStatus> {
-    download_magnet_job_with_aligner(store, job, download_dir, quota_bytes, signal_rx, None).await
+    download_magnet_job_with_aligner(store, job, download_dir, quota_bytes, signal_rx, None, None)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,11 +87,15 @@ pub(crate) async fn download_magnet_job_with_aligner(
     quota_bytes: Option<u64>,
     mut signal_rx: watch::Receiver<ControlSignal>,
     aligner: Option<OutputPathAligner>,
+    usage_tracker: Option<Arc<DirUsageTracker>>,
 ) -> Result<DownloadStatus> {
     let enriched =
         enrich_magnet_uri(&job.url).map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
     let work_dir = magnet_work_dir(download_dir, &job.id);
     fs::create_dir_all(&work_dir).await?;
+    let dir_usage = usage_tracker
+        .unwrap_or_else(|| Arc::new(DirUsageTracker::default()))
+        .track_dir(download_dir);
 
     if let Some(early) = check_early_signal(&signal_rx, store, &mut job, &work_dir).await? {
         return Ok(early);
@@ -323,16 +328,22 @@ pub(crate) async fn download_magnet_job_with_aligner(
         ));
     }
 
-    let disk_used = calculate_dir_usage_async(download_dir.to_path_buf()).await;
-    let staging_used = calculate_dir_usage_async(work_dir.clone()).await;
-    let baseline_other = disk_used.saturating_sub(staging_used);
-    if let Err(err) = check_quota_allows(baseline_other, size_bytes, quota_bytes) {
-        let _ = session.pause(&handle).await;
-        job.peers = 0;
-        job.speed_bps = 0;
-        job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_async(job.clone()).await;
-        return Err(err);
+    if let Some(limit) = quota_bytes {
+        let disk_used = dir_usage.usage_async().await;
+        let staging_used = calculate_dir_usage_async(work_dir.clone()).await;
+        let baseline_other = disk_used.saturating_sub(staging_used);
+        if check_quota_allows(baseline_other, size_bytes, Some(limit)).is_err() {
+            let exact_used = dir_usage.refresh_usage_async().await;
+            let exact_baseline = exact_used.saturating_sub(staging_used);
+            if let Err(err) = check_quota_allows(exact_baseline, size_bytes, Some(limit)) {
+                let _ = session.pause(&handle).await;
+                job.peers = 0;
+                job.speed_bps = 0;
+                job.updated_at = Utc::now().timestamp();
+                let _ = store.update_job_async(job.clone()).await;
+                return Err(err);
+            }
+        }
     }
 
     let mut only = HashSet::new();
@@ -362,7 +373,12 @@ pub(crate) async fn download_magnet_job_with_aligner(
     job.updated_at = Utc::now().timestamp();
     let _ = store.update_job_async(job.clone()).await;
 
-    let mut poll_count: u64 = 0;
+    let initial_stats = handle.stats();
+    let mut last_downloaded = initial_stats
+        .file_progress
+        .get(file_id)
+        .copied()
+        .unwrap_or(initial_stats.progress_bytes);
     loop {
         let sig = *signal_rx.borrow();
         if sig == ControlSignal::Pause {
@@ -386,6 +402,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
             }
             drop(session);
             let _ = fs::remove_dir_all(&work_dir).await;
+            dir_usage.invalidate();
             job.status = DownloadStatus::Cancelled;
             job.peers = 0;
             job.speed_bps = 0;
@@ -409,6 +426,10 @@ pub(crate) async fn download_magnet_job_with_aligner(
             .get(file_id)
             .copied()
             .unwrap_or(stats.progress_bytes);
+        if downloaded > last_downloaded {
+            dir_usage.record_written(downloaded.saturating_sub(last_downloaded));
+            last_downloaded = downloaded;
+        }
         let peers = stats
             .live
             .as_ref()
@@ -420,11 +441,11 @@ pub(crate) async fn download_magnet_job_with_aligner(
             .map(|l| l.download_speed.as_bytes())
             .unwrap_or(0);
 
-        poll_count = poll_count.saturating_add(1);
         if let Some(limit) = quota_bytes {
-            if poll_count.is_multiple_of(4) {
-                let total_used = calculate_dir_usage_async(download_dir.to_path_buf()).await;
-                if total_used > limit {
+            let total_used = dir_usage.usage_async().await;
+            if total_used > limit {
+                let exact_used = dir_usage.refresh_usage_async().await;
+                if exact_used > limit {
                     let _ = session.pause(&handle).await;
                     job.bytes_downloaded = downloaded;
                     job.peers = 0;
@@ -465,6 +486,21 @@ pub(crate) async fn download_magnet_job_with_aligner(
         drop(sess);
     }
     tokio::task::yield_now().await;
+
+    if let Some(limit) = quota_bytes {
+        let exact_used = dir_usage.refresh_usage_async().await;
+        if exact_used > limit {
+            job.bytes_downloaded = last_downloaded;
+            job.peers = 0;
+            job.speed_bps = 0;
+            job.updated_at = Utc::now().timestamp();
+            let _ = store.update_job_async(job.clone()).await;
+            return Err(DownloadError::QuotaExceeded {
+                required_bytes: exact_used.saturating_sub(limit),
+                available_bytes: 0,
+            });
+        }
+    }
 
     let src_file = work_dir.join(&rel_file_name);
     if let Some(parent) = final_output.parent() {
