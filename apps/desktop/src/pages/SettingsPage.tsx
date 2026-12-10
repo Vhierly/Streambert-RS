@@ -738,12 +738,24 @@ export function SettingsPage({
             </div>
           ) : null}
 
+          {bootstrap?.secret_storage_backend === "encrypted_file_fallback" ? (
+            <div
+              role="status"
+              className="rounded-[4px] border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-200"
+            >
+              OS keychain is unavailable. Saved credentials are stored in a local encrypted fallback
+              file protected by your OS user account.
+            </div>
+          ) : null}
+
           <div className="flex flex-wrap items-center justify-between gap-4 py-1">
             <div>
               <div className="text-[15px] font-medium text-ink">TMDB API read token</div>
               <div className="text-[13px] text-ink-muted">
                 {bootstrap?.has_tmdb_token
-                  ? "Stored securely in your OS keychain"
+                  ? bootstrap.secret_storage_backend === "encrypted_file_fallback"
+                    ? "Stored in local encrypted fallback file (OS keychain unavailable)"
+                    : "Stored securely in your OS keychain"
                   : "Not configured"}
               </div>
             </div>

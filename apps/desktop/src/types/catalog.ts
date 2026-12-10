@@ -6,11 +6,14 @@ export interface DohSettings {
   custom_url: string;
 }
 
+export type SecretStorageBackend = "os_keyring" | "encrypted_file_fallback" | "memory";
+
 export interface BootstrapStatus {
   has_tmdb_token: boolean;
   tmdb_language: string;
   doh: DohSettings;
   app_version: string;
+  secret_storage_backend?: SecretStorageBackend;
 }
 
 export interface DohApplyResult {

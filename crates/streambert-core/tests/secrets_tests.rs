@@ -3,8 +3,9 @@ use std::thread;
 
 use streambert_core::error::CoreError;
 use streambert_core::secrets::{
-    FallbackSecretStore, FileSecretStore, KeyringSecretStore, MemorySecretStore, SecretStore,
-    SecretString, ANILIST_TOKEN_KEY, DEFAULT_SERVICE_NAME, TMDB_TOKEN_KEY, TRAKT_TOKEN_KEY,
+    FallbackSecretStore, FileSecretStore, KeyringSecretStore, MemorySecretStore,
+    SecretStorageBackend, SecretStore, SecretString, ANILIST_TOKEN_KEY, DEFAULT_SERVICE_NAME,
+    TMDB_TOKEN_KEY, TRAKT_TOKEN_KEY,
 };
 use tempfile::TempDir;
 
@@ -224,5 +225,181 @@ fn test_file_secret_store_encrypts_at_rest_and_migrates_legacy_plaintext() {
     assert!(
         !secrets_path.exists(),
         "migrated secret should be removed from fallback file once stored in primary"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn test_windows_file_secret_store_wraps_key_with_dpapi_and_upgrades_legacy_v2() {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+    let key_path = dir.path().join(".secrets.json.key");
+
+    // 1. New FileSecretStore writes wrap the AES key using Windows DPAPI.
+    {
+        let store = FileSecretStore::new(&secrets_path);
+        store.set(TMDB_TOKEN_KEY, "dpapi-protected-tmdb").unwrap();
+    }
+    let key_on_disk = std::fs::read_to_string(&key_path).unwrap();
+    assert!(
+        key_on_disk.starts_with("dpapi:v1:"),
+        "expected DPAPI-prefixed key on Windows, got {key_on_disk}"
+    );
+    assert!(
+        BASE64_STANDARD.decode(key_on_disk.trim()).is_err(),
+        "DPAPI-protected key file must not decode as raw base64 AES key bytes"
+    );
+
+    let reopened = FileSecretStore::new(&secrets_path);
+    assert_eq!(
+        reopened
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("dpapi-protected-tmdb")
+    );
+
+    // 2. Tampered DPAPI key file must fail cleanly without leaking or panicking.
+    std::fs::write(&key_path, "dpapi:v1:AAAA").unwrap();
+    assert!(matches!(
+        reopened.get(TMDB_TOKEN_KEY),
+        Err(CoreError::SecretStore(_))
+    ));
+
+    // 3. Legacy v2 raw base64 .key + encrypted envelope upgrades seamlessly in place.
+    let legacy_dir = TempDir::new().unwrap();
+    let legacy_secrets_path = legacy_dir.path().join(".secrets.json");
+    let legacy_key_path = legacy_dir.path().join(".secrets.json.key");
+
+    let raw_key = [0x42u8; 32];
+    let raw_key_b64 = BASE64_STANDARD.encode(raw_key);
+    let nonce_bytes = [0x11u8; 12];
+    let unbound = UnboundKey::new(&AES_256_GCM, &raw_key).unwrap();
+    let aes_key = LessSafeKey::new(unbound);
+    let mut payload =
+        br#"{"tmdb_read_token":"legacy-v2-tmdb","anilist_oauth_token":"legacy-v2-anilist"}"#
+            .to_vec();
+    aes_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(b"streambert-rs:file-secret-store:v2"),
+            &mut payload,
+        )
+        .unwrap();
+    let legacy_envelope = serde_json::json!({
+        "version": 2,
+        "alg": "aes-256-gcm",
+        "nonce": BASE64_STANDARD.encode(nonce_bytes),
+        "ciphertext": BASE64_STANDARD.encode(&payload),
+    });
+    std::fs::write(
+        &legacy_secrets_path,
+        serde_json::to_vec_pretty(&legacy_envelope).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&legacy_key_path, raw_key_b64.as_bytes()).unwrap();
+
+    let upgraded_store = FileSecretStore::new(&legacy_secrets_path);
+    assert_eq!(
+        upgraded_store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("legacy-v2-tmdb")
+    );
+    assert_eq!(
+        upgraded_store
+            .get(ANILIST_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("legacy-v2-anilist")
+    );
+
+    let upgraded_key_on_disk = std::fs::read_to_string(&legacy_key_path).unwrap();
+    assert!(
+        upgraded_key_on_disk.starts_with("dpapi:v1:"),
+        "expected legacy v2 key to upgrade in place to DPAPI format"
+    );
+    assert_ne!(upgraded_key_on_disk.trim(), raw_key_b64);
+
+    let reopened_upgraded = FileSecretStore::new(&legacy_secrets_path);
+    assert_eq!(
+        reopened_upgraded
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("legacy-v2-tmdb")
+    );
+    assert_eq!(
+        reopened_upgraded
+            .get(ANILIST_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("legacy-v2-anilist")
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_reports_active_storage_backend() {
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+
+    assert_eq!(
+        MemorySecretStore::new().storage_backend(),
+        SecretStorageBackend::Memory
+    );
+    assert_eq!(
+        KeyringSecretStore::default().storage_backend(),
+        SecretStorageBackend::OsKeyring
+    );
+    assert_eq!(
+        FileSecretStore::new(&secrets_path).storage_backend(),
+        SecretStorageBackend::EncryptedFileFallback
+    );
+
+    let primary_ok = FallbackSecretStore::new(
+        MemorySecretStore::new(),
+        FileSecretStore::new(&secrets_path),
+    );
+    primary_ok.set(TMDB_TOKEN_KEY, "primary-token").unwrap();
+    assert_eq!(primary_ok.storage_backend(), SecretStorageBackend::Memory);
+    assert_eq!(
+        primary_ok
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("primary-token")
+    );
+    assert_eq!(primary_ok.storage_backend(), SecretStorageBackend::Memory);
+
+    let fallback_active =
+        FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
+    fallback_active
+        .set(TMDB_TOKEN_KEY, "fallback-token")
+        .unwrap();
+    assert_eq!(
+        fallback_active.storage_backend(),
+        SecretStorageBackend::EncryptedFileFallback
+    );
+    assert_eq!(
+        fallback_active
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("fallback-token")
+    );
+    assert_eq!(
+        fallback_active.storage_backend(),
+        SecretStorageBackend::EncryptedFileFallback
     );
 }

@@ -5,7 +5,7 @@ use streambert_core::discover::{DiscoverMode, DiscoverSort, ExploreFilters, Medi
 use streambert_core::doh::{DohProvider, DohSettings};
 use streambert_core::error::CoreError;
 use streambert_core::privacy::PrivacyFilterSettings;
-use streambert_core::secrets::MemorySecretStore;
+use streambert_core::secrets::{MemorySecretStore, SecretStorageBackend};
 use streambert_core::storage::Storage;
 use streambert_desktop_lib::state::AppState;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
@@ -29,6 +29,7 @@ async fn test_bootstrap_and_token_lifecycle_never_exposes_secret() {
     assert_eq!(initial.tmdb_language, "en-US");
     assert_eq!(initial.doh, DohSettings::default());
     assert_eq!(initial.app_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(initial.secret_storage_backend, SecretStorageBackend::Memory);
 
     let empty_err = state.set_tmdb_token("   ").unwrap_err();
     assert!(matches!(empty_err, CoreError::InvalidConfig(_)));
@@ -2916,4 +2917,56 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
     assert!(oauth_err_event.error.is_some());
 
     loopback_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_bootstrap_reports_encrypted_file_fallback_when_keyring_unavailable() {
+    use streambert_core::secrets::{
+        FallbackSecretStore, FileSecretStore, SecretStore, SecretString,
+    };
+
+    struct UnavailableKeyring;
+    impl SecretStore for UnavailableKeyring {
+        fn get(&self, _key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+            Err(CoreError::SecretStore("os keyring locked".to_owned()))
+        }
+        fn set(&self, _key: &str, _value: &str) -> streambert_core::error::Result<()> {
+            Err(CoreError::SecretStore("os keyring locked".to_owned()))
+        }
+        fn delete(&self, _key: &str) -> streambert_core::error::Result<()> {
+            Err(CoreError::SecretStore("os keyring locked".to_owned()))
+        }
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let secrets = Arc::new(FallbackSecretStore::new(
+        UnavailableKeyring,
+        FileSecretStore::new(dir.path().join(".secrets.json")),
+    ));
+    let storage = Storage::open_in_memory().unwrap();
+    let state = AppState::new(
+        storage,
+        secrets,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let boot = state.bootstrap().unwrap();
+    assert_eq!(
+        boot.secret_storage_backend,
+        SecretStorageBackend::EncryptedFileFallback
+    );
+
+    let secret_value = "fallback-tmdb-token-secret";
+    let updated = state.set_tmdb_token(secret_value).unwrap();
+    assert!(updated.has_tmdb_token);
+    assert_eq!(
+        updated.secret_storage_backend,
+        SecretStorageBackend::EncryptedFileFallback
+    );
+    assert!(!serde_json::to_string(&updated)
+        .unwrap()
+        .contains(secret_value));
 }

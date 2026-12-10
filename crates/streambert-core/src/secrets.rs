@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -16,6 +17,9 @@ use crate::error::{CoreError, Result};
 const SECRET_ENVELOPE_VERSION: u8 = 2;
 const SECRET_ENVELOPE_ALG: &str = "aes-256-gcm";
 const SECRET_ENVELOPE_AAD: &[u8] = b"streambert-rs:file-secret-store:v2";
+const WINDOWS_DPAPI_KEY_PREFIX: &str = "dpapi:v1:";
+#[cfg(target_os = "windows")]
+const WINDOWS_DPAPI_KEY_ENTROPY: &[u8] = b"streambert-rs:file-secret-store:key:v3";
 
 /// Default OS keyring service identifier for `streambert-rs`.
 pub const DEFAULT_SERVICE_NAME: &str = "streambert-rs";
@@ -64,6 +68,16 @@ impl fmt::Debug for SecretString {
     }
 }
 
+/// Non-secret indicator of which storage backend is currently active for credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStorageBackend {
+    #[default]
+    OsKeyring,
+    EncryptedFileFallback,
+    Memory,
+}
+
 /// Abstract key-value store for sensitive credentials and tokens.
 pub trait SecretStore: Send + Sync {
     /// Retrieves a secret by key, returning `None` if no entry exists.
@@ -74,6 +88,11 @@ pub trait SecretStore: Send + Sync {
 
     /// Deletes a secret by key. Deleting a missing key succeeds.
     fn delete(&self, key: &str) -> Result<()>;
+
+    /// Reports which non-secret storage backend is currently active.
+    fn storage_backend(&self) -> SecretStorageBackend {
+        SecretStorageBackend::OsKeyring
+    }
 }
 
 /// Thread-safe in-memory [`SecretStore`] for offline tests and ephemeral sessions.
@@ -123,6 +142,10 @@ impl SecretStore for MemorySecretStore {
             .map_err(|_| CoreError::SecretStore("memory secret store lock poisoned".to_owned()))?;
         guard.remove(key);
         Ok(())
+    }
+
+    fn storage_backend(&self) -> SecretStorageBackend {
+        SecretStorageBackend::Memory
     }
 }
 
@@ -179,6 +202,10 @@ impl SecretStore for KeyringSecretStore {
             Err(err) => Err(map_keyring_error("delete", key, err)),
         }
     }
+
+    fn storage_backend(&self) -> SecretStorageBackend {
+        SecretStorageBackend::OsKeyring
+    }
 }
 
 fn map_keyring_error(action: &str, key: &str, err: keyring::Error) -> CoreError {
@@ -231,20 +258,23 @@ impl FileSecretStore {
         }
         let mut raw = fs::read_to_string(&kp)
             .map_err(|err| CoreError::SecretStore(format!("read secret key failed: {err}")))?;
-        let decode_res = BASE64_STANDARD.decode(raw.trim());
+        let decode_res = decode_key_from_disk(raw.trim());
         raw.zeroize();
-        let mut decoded = decode_res
-            .map_err(|err| CoreError::SecretStore(format!("decode secret key failed: {err}")))?;
-        if decoded.len() != 32 {
-            decoded.zeroize();
-            return Err(CoreError::SecretStore(
-                "invalid secret store key length".to_owned(),
-            ));
+        let (mut key, needs_upgrade) = decode_res?;
+        if needs_upgrade {
+            if let Err(err) = self.persist_key(&key) {
+                key.zeroize();
+                return Err(err);
+            }
         }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&decoded);
-        decoded.zeroize();
         Ok(Some(key))
+    }
+
+    fn persist_key(&self, key: &[u8; 32]) -> Result<()> {
+        let mut encoded = encode_key_for_disk(key)?;
+        let write_res = write_bytes_atomic_private(&self.key_path(), encoded.as_bytes());
+        encoded.zeroize();
+        write_res
     }
 
     fn load_or_create_key(&self) -> Result<[u8; 32]> {
@@ -255,10 +285,7 @@ impl FileSecretStore {
         SystemRandom::new()
             .fill(&mut key)
             .map_err(|_| CoreError::SecretStore("failed generating secret store key".to_owned()))?;
-        let mut encoded = BASE64_STANDARD.encode(key);
-        let write_res = write_bytes_atomic_private(&self.key_path(), encoded.as_bytes());
-        encoded.zeroize();
-        if let Err(err) = write_res {
+        if let Err(err) = self.persist_key(&key) {
             key.zeroize();
             return Err(err);
         }
@@ -405,6 +432,93 @@ impl FileSecretStore {
     }
 }
 
+fn encode_key_for_disk(key: &[u8; 32]) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut protected = windows_dpapi::encrypt_data(
+            key,
+            windows_dpapi::Scope::User,
+            Some(WINDOWS_DPAPI_KEY_ENTROPY),
+        )
+        .map_err(|err| {
+            CoreError::SecretStore(format!(
+                "protect secret key with Windows DPAPI failed: {err}"
+            ))
+        })?;
+        let mut b64 = BASE64_STANDARD.encode(&protected);
+        protected.zeroize();
+        let out = format!("{WINDOWS_DPAPI_KEY_PREFIX}{b64}");
+        b64.zeroize();
+        Ok(out)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(BASE64_STANDARD.encode(key))
+    }
+}
+
+fn decode_raw_base64_key(trimmed: &str) -> Result<[u8; 32]> {
+    let mut decoded = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|err| CoreError::SecretStore(format!("decode secret key failed: {err}")))?;
+    if decoded.len() != 32 {
+        decoded.zeroize();
+        return Err(CoreError::SecretStore(
+            "invalid secret store key length".to_owned(),
+        ));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&decoded);
+    decoded.zeroize();
+    Ok(key)
+}
+
+fn decode_key_from_disk(trimmed: &str) -> Result<([u8; 32], bool)> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(encoded_blob) = trimmed.strip_prefix(WINDOWS_DPAPI_KEY_PREFIX) {
+            let mut blob = BASE64_STANDARD.decode(encoded_blob.trim()).map_err(|err| {
+                CoreError::SecretStore(format!("decode DPAPI secret key failed: {err}"))
+            })?;
+            let decrypt_res = windows_dpapi::decrypt_data(
+                &blob,
+                windows_dpapi::Scope::User,
+                Some(WINDOWS_DPAPI_KEY_ENTROPY),
+            );
+            blob.zeroize();
+            let mut decrypted = decrypt_res.map_err(|err| {
+                CoreError::SecretStore(format!(
+                    "unprotect secret key with Windows DPAPI failed: {err}"
+                ))
+            })?;
+            if decrypted.len() != 32 {
+                decrypted.zeroize();
+                return Err(CoreError::SecretStore(
+                    "invalid secret store key length".to_owned(),
+                ));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&decrypted);
+            decrypted.zeroize();
+            Ok((key, false))
+        } else {
+            let key = decode_raw_base64_key(trimmed)?;
+            Ok((key, true))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if trimmed.starts_with(WINDOWS_DPAPI_KEY_PREFIX) {
+            return Err(CoreError::SecretStore(
+                "Windows DPAPI-protected secret key cannot be decrypted on this platform"
+                    .to_owned(),
+            ));
+        }
+        let key = decode_raw_base64_key(trimmed)?;
+        Ok((key, false))
+    }
+}
+
 fn reject_if_symlink(path: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -538,6 +652,10 @@ impl SecretStore for FileSecretStore {
         }
         Ok(())
     }
+
+    fn storage_backend(&self) -> SecretStorageBackend {
+        SecretStorageBackend::EncryptedFileFallback
+    }
 }
 
 /// Composite [`SecretStore`] that prefers the primary OS keyring and falls back locally
@@ -546,29 +664,46 @@ impl SecretStore for FileSecretStore {
 pub struct FallbackSecretStore<P, F> {
     primary: P,
     fallback: F,
+    using_fallback: AtomicBool,
 }
 
 impl<P, F> FallbackSecretStore<P, F> {
     /// Creates a composite secret store using `primary` with `fallback` backup.
     pub fn new(primary: P, fallback: F) -> Self {
-        Self { primary, fallback }
+        Self {
+            primary,
+            fallback,
+            using_fallback: AtomicBool::new(false),
+        }
     }
 }
 
 impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
     fn get(&self, key: &str) -> Result<Option<SecretString>> {
         match self.primary.get(key) {
-            Ok(Some(secret)) => Ok(Some(secret)),
+            Ok(Some(secret)) => {
+                self.using_fallback.store(false, Ordering::Release);
+                Ok(Some(secret))
+            }
             Ok(None) => match self.fallback.get(key)? {
                 Some(secret) => {
                     if self.primary.set(key, secret.expose()).is_ok() {
                         let _ = self.fallback.delete(key);
+                        self.using_fallback.store(false, Ordering::Release);
+                    } else {
+                        self.using_fallback.store(true, Ordering::Release);
                     }
                     Ok(Some(secret))
                 }
-                None => Ok(None),
+                None => {
+                    self.using_fallback.store(false, Ordering::Release);
+                    Ok(None)
+                }
             },
-            Err(_) => self.fallback.get(key),
+            Err(_) => {
+                self.using_fallback.store(true, Ordering::Release);
+                self.fallback.get(key)
+            }
         }
     }
 
@@ -580,9 +715,16 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
             Ok(()) => {
                 // Clean up any stale fallback copy without hiding primary storage guarantees.
                 let _ = self.fallback.delete(key);
+                self.using_fallback.store(false, Ordering::Release);
                 Ok(())
             }
-            Err(primary_err) => self.fallback.set(key, value).map_err(|_| primary_err),
+            Err(primary_err) => match self.fallback.set(key, value) {
+                Ok(()) => {
+                    self.using_fallback.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Err(_) => Err(primary_err),
+            },
         }
     }
 
@@ -591,16 +733,31 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
         let primary_res = self.primary.delete(key);
         let fallback_res = self.fallback.delete(key);
         match (primary_res, fallback_res) {
-            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Ok(())) => {
+                self.using_fallback.store(false, Ordering::Release);
+                Ok(())
+            }
             (Ok(()), Err(fallback_err)) => {
                 if had_fallback {
                     Err(fallback_err)
                 } else {
+                    self.using_fallback.store(false, Ordering::Release);
                     Ok(())
                 }
             }
-            (Err(_), Ok(())) if had_fallback => Ok(()),
+            (Err(_), Ok(())) if had_fallback => {
+                self.using_fallback.store(true, Ordering::Release);
+                Ok(())
+            }
             (Err(primary_err), _) => Err(primary_err),
+        }
+    }
+
+    fn storage_backend(&self) -> SecretStorageBackend {
+        if self.using_fallback.load(Ordering::Acquire) {
+            self.fallback.storage_backend()
+        } else {
+            self.primary.storage_backend()
         }
     }
 }
