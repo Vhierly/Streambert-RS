@@ -6,11 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.5.4] - 2026-12-10
+
+PR [#98](https://github.com/Vhierly/Streambert-RS/pull/98) through PR [#111](https://github.com/Vhierly/Streambert-RS/pull/111) — SQLite Watch Progress Migration, Tauri Push Events, Parallel HLS & Media Server Keep-Alive, Hardware Encode/Copy Remux, Structured Diagnostics, TMDB Singleflight & Concurrency Fixes.
+
 ### Added
 - **#85 — Persist `VideoPlayerModal` user preferences across episodes and sessions** (`apps/desktop/src/lib/playerPrefs.ts`, `apps/desktop/src/lib/playerPrefs.test.ts`, `apps/desktop/src/components/VideoPlayerModal.tsx`): Persisted player `volume`, `muted`, `playbackRate`, `subLangFilter`, and `subSizePx` to `localStorage` with bounded sanitization and applied hydrated values to the `<video>` element across episode/source transitions.
+- **#79 (PR #105) — Bounded parallel HLS segment prefetching** (`crates/streambert-downloads/src/hls.rs`, `crates/streambert-downloads/tests/downloads_tests.rs`): Added bounded parallel HLS segment prefetching with ordered `.part` writes and an `#EXT-X-MAP` initialization segment cache.
+- **#80 (PR #106) — Real-time Tauri push events & cached download scans** (`apps/desktop/src-tauri/src/{lib.rs,state.rs}`, `apps/desktop/src/pages/{DownloadsPage.tsx,LibraryPage.tsx,SettingsPage.tsx}`): Emitted real-time `downloads://snapshot`, `oauth://completed`, and `magnet://status` Tauri events and cached download tool and directory scans.
+- **#81 (PR #107) — Browser-safe audio stream copy & hardware H.264 encoder probing** (`crates/streambert-media/src/{ffmpeg.rs,server.rs}`, `crates/streambert-media/tests/media_tests.rs`): Added browser-safe `-c:a copy` audio stream copy when codecs are already compatible and cached platform hardware H.264 encoder probing.
+- **#82 (PR #108) — HTTP/1.1 keep-alive, media unregistration & LRU caps** (`crates/streambert-media/src/server.rs`, `crates/streambert-media/tests/media_tests.rs`): Added HTTP/1.1 keep-alive connection handling, `unregister_media_file` / `unregister_subtitle` lifecycle APIs, and `BoundedLruMap` caps to `LocalMediaServer`.
+- **#83 (PR #109) — Schema v2 SQLite `watch_progress` table** (`crates/streambert-core/src/{db.rs,storage.rs}`, `apps/desktop/src-tauri/tests/state_tests.rs`): Migrated watch progress from the `settings` JSON blob to an indexed schema `v2` SQLite `watch_progress` table with automatic `v1` migration and backup compatibility.
+- **#84 (PR #110) — Structured tracing & rotating diagnostic log files** (`apps/desktop/src-tauri/src/{logging.rs,commands.rs,lib.rs,state.rs}`, `apps/desktop/src/pages/SettingsPage.tsx`): Replaced detached `eprintln!` diagnostics with rotating, secret-redacting `tracing` log files and Settings diagnostic log export.
+- **#86 (PR #111) — TMDB singleflight deduplication, SQLite TTL cache & shared DoH resolver** (`crates/streambert-core/src/{tmdb.rs,doh/resolver.rs}`, `apps/desktop/src-tauri/tests/state_tests.rs`): Added singleflight request deduplication, transient `GET` retries, and SQLite TTL caching to `TmdbClient`, and shared `Arc<DohResolver>` across HTTP clients.
 
 ### Changed
 - **#87 — Tune Cargo `[profile.release]` and harden CI/release workflows** (`Cargo.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`): Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), enabled pull-request concurrency cancellation in `ci.yml`, pinned all external GitHub Actions in both workflows to immutable commit SHAs, and added a pre-build version parity check in `release.yml` across `package.json`, `tauri.conf.json`, `Cargo.toml`, and `v*` tags.
+
+### Fixed
+- **#68 (PR #98) — `useAppUpdater` concurrency & stale native handle races** (`apps/desktop/src/lib/useAppUpdater.ts`, `apps/desktop/src/lib/useAppUpdater.test.ts`): Guarded concurrent updater checks/installs and closed superseded native `Update` handles cleanly.
+- **#72 (PR #99) — `StreamSourceModal` leaked magnet & local playback cancellation guards** (`apps/desktop/src/components/StreamSourceModal.tsx`): Cleaned up leaked magnets on external player launch failure and guarded `handlePlayLocalPath` against modal close/cancellation races.
+- **#73 (PR #100) — Persist OAuth `client_id` across restarts** (`crates/streambert-library/src/oauth.rs`, `apps/desktop/src-tauri/src/state.rs`): Persisted OAuth `client_id` across navigation and restarts and removed the `"streambert-client"` fallback.
+- **#75 (PR #101) — OAuth PKCE session lifecycle & disconnect abort** (`crates/streambert-library/src/oauth.rs`, `apps/desktop/src-tauri/src/state.rs`): Fixed the `start_oauth_pkce` spawn-before-insert session leak race and aborted active OAuth listeners on `disconnect_cloud_provider`.
+- **#76 (PR #102) — Invalidate `new_episodes_cache` on state mutations** (`apps/desktop/src-tauri/src/state.rs`, `apps/desktop/src-tauri/tests/state_tests.rs`): Invalidated `new_episodes_cache` across library, watch progress, backup restore, and TMDB config mutations.
+- **#77 (PR #103) — Bounded media I/O reads & `ffmpeg_sem` subtitle gating** (`crates/streambert-media/src/{ffmpeg.rs,server.rs,subtitles.rs}`): Bounded non-2xx HTTP error reads, FFmpeg download size, and FFmpeg pipe reads, and gated `extract_embedded_subtitle` with `ffmpeg_sem`.
+- **#78 (PR #104) — `VideoPlayerModal::handleSelectOnlineSub` race guards** (`apps/desktop/src/components/VideoPlayerModal.tsx`): Guarded online subtitle selection for request ordering, track deduplication, unmount cleanup, and embedded-stream cancellation.
 
 ---
 
@@ -145,7 +167,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.0...v0.5.1

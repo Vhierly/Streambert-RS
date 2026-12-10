@@ -87,7 +87,7 @@ export function SettingsPage({
   const fallbackUpdater = useAppUpdater({ autoCheck: false });
   const activeUpdater = updater ?? fallbackUpdater;
   const updateState = activeUpdater.state;
-  const currentAppVersion = bootstrap?.app_version ?? "0.5.3";
+  const currentAppVersion = bootstrap?.app_version ?? "0.5.4";
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
   const [customUrlInput, setCustomUrlInput] = useState(bootstrap?.doh.custom_url ?? "");
   const [activeServer, setActiveServer] = useState<string | null>(() =>

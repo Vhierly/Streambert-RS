@@ -29,7 +29,7 @@ function makeFakeUpdate(
 ) {
   return {
     available: true,
-    currentVersion: "0.5.3",
+    currentVersion: "0.5.4",
     version,
     date: "2026-12-08T12:00:00Z",
     body: `Release ${version}`,
