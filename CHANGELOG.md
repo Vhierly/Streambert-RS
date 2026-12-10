@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **#117 — Protect Windows `FileSecretStore` encryption key with DPAPI & surface fallback storage status** (`crates/streambert-core/{Cargo.toml,src/secrets.rs,tests/secrets_tests.rs}`, `apps/desktop/src-tauri/{src/state.rs,tests/state_tests.rs}`, `apps/desktop/src/{types/catalog.ts,lib/ipc.ts,pages/SettingsPage.tsx,pages/DetailAndSettings.test.tsx}`): Wrapped `.secrets.json.key` AES-256-GCM key bytes on Windows with user-scoped Windows DPAPI (`dpapi:v1:` prefix via `windows-dpapi`), automatically upgraded legacy v2 raw base64 `.key` files in place without losing stored tokens, added `SecretStorageBackend` reporting to `SecretStore` and `BootstrapStatus`, and surfaced an amber warning banner in Settings when `encrypted_file_fallback` is active.
+
 ### Added
 - **#116 — React `ErrorBoundary` around root app, lazy routes, and `VideoPlayerModal`** (`apps/desktop/src/components/ErrorBoundary.tsx`, `apps/desktop/src/components/ErrorBoundary.test.tsx`, `apps/desktop/src/{main.tsx,App.tsx}`, `apps/desktop/src/pages/{DetailPage.tsx,DownloadsPage.tsx}`): Added a reusable obsidian/brass `ErrorBoundary` wrapping `<App />`, the `<Suspense>` route outlet, and both lazy `VideoPlayerModal` mounts with scoped recovery actions (`Reload App`, `Back to Home`, `Close Player`, `Try Again`), automatic reset on route or playback session changes, and diagnostic log export via `api.exportDiagnosticLogs()`.
 

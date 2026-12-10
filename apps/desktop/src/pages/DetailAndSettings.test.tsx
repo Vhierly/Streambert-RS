@@ -1111,5 +1111,45 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
     expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
   });
+
+  it("shows fallback storage warning only when encrypted_file_fallback is active", async () => {
+    const fallbackBootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.4",
+      secret_storage_backend: "encrypted_file_fallback",
+    };
+
+    const { rerender } = render(
+      <SettingsPage
+        bootstrap={fallbackBootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByText(/OS keychain is unavailable\. Saved credentials are stored/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Stored in local encrypted fallback file \(OS keychain unavailable\)/i),
+    ).toBeInTheDocument();
+
+    rerender(
+      <SettingsPage
+        bootstrap={{ ...fallbackBootstrap, secret_storage_backend: "os_keyring" }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.queryByText(/OS keychain is unavailable\. Saved credentials are stored/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/Stored securely in your OS keychain/i)).toBeInTheDocument();
+  });
 });
 

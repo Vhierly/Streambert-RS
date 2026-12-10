@@ -325,6 +325,7 @@ function cloneBootstrapStatus(): BootstrapStatus {
     tmdb_language: demoState.tmdbLanguage,
     doh: { ...demoState.doh },
     app_version: "0.5.4-demo",
+    secret_storage_backend: "os_keyring",
   };
 }
 

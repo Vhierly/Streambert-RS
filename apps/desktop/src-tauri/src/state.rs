@@ -34,8 +34,8 @@ use streambert_core::privacy::{
     PRIVACY_SETTINGS_KEY, PRIVACY_STATS_KEY,
 };
 use streambert_core::secrets::{
-    FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStore, SecretString,
-    TMDB_TOKEN_KEY,
+    FallbackSecretStore, FileSecretStore, KeyringSecretStore, SecretStorageBackend, SecretStore,
+    SecretString, TMDB_TOKEN_KEY,
 };
 use streambert_core::storage::{sha256_hex, verify_sha256_hex, Storage};
 use streambert_core::url_guard::UrlPolicy;
@@ -145,6 +145,8 @@ pub struct BootstrapStatus {
     pub tmdb_language: String,
     pub doh: DohSettings,
     pub app_version: String,
+    #[serde(default)]
+    pub secret_storage_backend: SecretStorageBackend,
 }
 
 /// Result returned after applying DNS-over-HTTPS settings.
@@ -555,6 +557,7 @@ impl AppState {
             tmdb_language,
             doh,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            secret_storage_backend: self.secrets.storage_backend(),
         })
     }
 
