@@ -513,11 +513,18 @@ pub async fn register_local_media(
 
 /// Converts raw SRT, ASS, or VTT subtitle text into WebVTT.
 #[tauri::command]
-pub fn convert_subtitle_text(state: State<'_, AppState>, raw: String) -> String {
-    if raw.len() > MAX_SUBTITLE_RAW_BYTES {
-        return "WEBVTT\n\n".to_owned();
+pub async fn convert_subtitle_text(
+    state: State<'_, AppState>,
+    raw: String,
+) -> Result<String, String> {
+    if subtitle_payload_exceeds_limit(&raw) {
+        return Ok("WEBVTT\n\n".to_owned());
     }
-    state.convert_subtitle_text(&raw)
+    run_blocking(&state, move |s| s.convert_subtitle_text(&raw)).await
+}
+
+fn subtitle_payload_exceeds_limit(raw: &str) -> bool {
+    raw.len() > MAX_SUBTITLE_RAW_BYTES
 }
 
 /// Detects installed MPV and VLC binaries on the host machine.
@@ -1290,5 +1297,13 @@ mod tests {
         let truncated = sanitize_ipc_error(long);
         assert_eq!(truncated.chars().count(), MAX_IPC_ERROR_CHARS);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn subtitle_payload_limit_rejects_oversized_inputs() {
+        assert!(!subtitle_payload_exceeds_limit("WEBVTT\n\n"));
+        assert!(subtitle_payload_exceeds_limit(
+            &"a".repeat(MAX_SUBTITLE_RAW_BYTES + 1)
+        ));
     }
 }

@@ -10,7 +10,7 @@ use librqbit::{
 };
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, OnceCell};
+use tokio::sync::watch;
 
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{part_path_for, ControlSignal};
@@ -54,24 +54,6 @@ async fn stop_session_gracefully(session: &Arc<Session>) {
     let _ = tokio::time::timeout(Duration::from_secs(1), session.stop()).await;
 }
 
-/// Lazily initializes a shared `librqbit` session (kept for API compatibility).
-pub async fn ensure_p2p_session(
-    cell: &OnceCell<Arc<Session>>,
-    data_dir: &Path,
-) -> Result<Arc<Session>> {
-    let session = cell
-        .get_or_try_init(|| async {
-            let root = data_dir.join("p2p-downloads-session");
-            let _ = std::fs::create_dir_all(&root);
-            let opts = default_p2p_session_options();
-            Session::new_with_opts(root, opts)
-                .await
-                .map_err(|e| DownloadError::Http(format!("P2P session init failed: {e}")))
-        })
-        .await?;
-    Ok(Arc::clone(session))
-}
-
 async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
     let rqbit_dir = work_dir.join(".rqbit");
     fs::create_dir_all(&rqbit_dir).await?;
@@ -87,31 +69,17 @@ async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
 
 /// Downloads or resumes the main video file from a BitTorrent magnet URI permanently.
 pub async fn download_magnet_job(
-    session_cell: &Arc<OnceCell<Arc<Session>>>,
-    data_dir: &Path,
     store: &Arc<DownloadStore>,
     job: DownloadJob,
     download_dir: &Path,
     quota_bytes: Option<u64>,
     signal_rx: watch::Receiver<ControlSignal>,
 ) -> Result<DownloadStatus> {
-    download_magnet_job_with_aligner(
-        session_cell,
-        data_dir,
-        store,
-        job,
-        download_dir,
-        quota_bytes,
-        signal_rx,
-        None,
-    )
-    .await
+    download_magnet_job_with_aligner(store, job, download_dir, quota_bytes, signal_rx, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_magnet_job_with_aligner(
-    _session_cell: &Arc<OnceCell<Arc<Session>>>,
-    _data_dir: &Path,
     store: &Arc<DownloadStore>,
     mut job: DownloadJob,
     download_dir: &Path,

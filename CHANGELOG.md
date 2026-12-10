@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Audio-copy remux track registration** (`apps/desktop/src-tauri/src/state.rs`, `crates/streambert-media/src/torrent.rs`): Wired `LocalMediaServer::set_token_audio_tracks` after `probe_media` in `register_local_media` and `MagnetStreamer::start_stream` so `/remux/{token}` uses `-c:a copy` (and `-bsf:a aac_adtstoasc` when needed) for browser-compatible audio tracks instead of re-encoding.
+- **Async blocking offloading across download watcher, P2P setup, and subtitle IPC** (`crates/streambert-downloads/src/manager.rs`, `crates/streambert-media/src/torrent.rs`, `apps/desktop/src-tauri/src/commands.rs`): Offloaded `emit_snapshot_throttled`, `emit_snapshot_immediate`, `cleanup_stale_p2p_dirs`, and `convert_subtitle_text` onto `tokio::task::spawn_blocking`.
+
+### Changed
+- **Download manager P2P cleanup & backup settings lookup** (`crates/streambert-downloads/src/{manager.rs,magnet_dl.rs}`, `apps/desktop/src-tauri/src/state.rs`): Removed the unused `DownloadManager::p2p_session` / `ensure_p2p_session` scaffolding and replaced `downloads.snapshot()` with `downloads.settings()` during backup restore pre-snapshots.
+
 ---
 
 ## [0.5.4] - 2026-12-10

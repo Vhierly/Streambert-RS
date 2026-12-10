@@ -1166,6 +1166,9 @@ impl AppState {
             if !probe.video_codec.is_empty() {
                 server.set_token_video_codec(&reg.token, &probe.video_codec);
             }
+            if !probe.audio_tracks.is_empty() {
+                server.set_token_audio_tracks(&reg.token, &probe.audio_tracks);
+            }
             reg.duration_secs = probe.duration_secs;
             reg.needs_audio_remux = probe.needs_audio_remux
                 || probe.audio_tracks.len() > 1
@@ -2388,8 +2391,7 @@ impl AppState {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let pre_restore_dl_settings = self
             .downloads
-            .snapshot()
-            .map(|s| s.settings)
+            .settings()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let pre_restore_doh = DohSettings::load(&self.storage).unwrap_or_default();
 
@@ -3501,6 +3503,89 @@ mod tests {
                 .to_string()
                 .contains("not permitted"));
         }
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn register_local_media_registers_probed_audio_tracks_for_remux_copy() {
+        let dir = TempDir::new().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let ts_path = dl_dir.join("sample.ts");
+        let mut ts_bytes = vec![0u8; 376];
+        ts_bytes[0] = 0x47;
+        ts_bytes[188] = 0x47;
+        std::fs::write(&ts_path, &ts_bytes).unwrap();
+
+        let fake_ffmpeg = if cfg!(target_os = "windows") {
+            let p = dir.path().join("ffmpeg_mock.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\necho %* | findstr /C:\"-analyzeduration\" >nul\r\nif %errorlevel%==0 (\r\n  1>&2 echo Duration: 00:10:00.00, start: 0.000000, bitrate: 1500 kb/s\r\n  1>&2 echo Stream #0:0: Video: h264, yuv420p, 1920x1080\r\n  1>&2 echo Stream #0:1^(eng^): Audio: aac, 48000 Hz, stereo, fltp\r\n  1>&2 echo Stream #0:2^(jpn^): Audio: eac3, 48000 Hz, 5.1, fltp\r\n  exit /b 1\r\n)\r\necho %*\r\n",
+            )
+            .unwrap();
+            p
+        } else {
+            let p = dir.path().join("ffmpeg_mock.sh");
+            std::fs::write(
+                &p,
+                "#!/bin/sh\ncase \"$*\" in\n  *-analyzeduration*)\n    printf 'Duration: 00:10:00.00, start: 0.000000, bitrate: 1500 kb/s\\nStream #0:0: Video: h264, yuv420p, 1920x1080\\nStream #0:1(eng): Audio: aac, 48000 Hz, stereo, fltp\\nStream #0:2(jpn): Audio: eac3, 48000 Hz, 5.1, fltp\\n' 1>&2\n    exit 1\n    ;;\nesac\nprintf '%s\\n' \"$*\"\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let state = AppState::for_app_data_dir(dir.path()).unwrap();
+        let server = state.ensure_media_server().await.unwrap();
+        server.set_ffmpeg_bin(fake_ffmpeg);
+
+        let reg = state
+            .register_local_media(ts_path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reg.audio_tracks.len(), 2);
+        assert_eq!(reg.audio_tracks[0].codec, "aac");
+        assert_eq!(reg.audio_tracks[1].codec, "eac3");
+
+        let remux_base = reg.remux_url.as_deref().unwrap();
+        let client = reqwest::Client::new();
+
+        let copy_resp = client
+            .get(format!("{remux_base}?audio=0"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(copy_resp.contains("-c:a copy"), "got: {copy_resp}");
+        assert!(
+            copy_resp.contains("-bsf:a aac_adtstoasc"),
+            "got: {copy_resp}"
+        );
+
+        let transcode_resp = client
+            .get(format!("{remux_base}?audio=1"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            transcode_resp.contains("-c:a aac -ac 2 -b:a 192k"),
+            "got: {transcode_resp}"
+        );
+        assert!(
+            !transcode_resp.contains("-bsf:a aac_adtstoasc"),
+            "got: {transcode_resp}"
+        );
 
         state.shutdown().await;
     }
