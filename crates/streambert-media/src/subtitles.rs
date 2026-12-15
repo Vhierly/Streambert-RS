@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,10 +161,108 @@ impl SubtitleSearchClient {
             return Err(MediaError::HttpStatus { status, body });
         }
 
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let bytes = read_bounded_bytes(resp, MAX_SUBTITLE_BYTES).await?;
-        let raw = String::from_utf8_lossy(&bytes);
+        let raw = decode_subtitle_bytes(&bytes, content_type.as_deref());
         Ok(srt_to_vtt(&raw))
     }
+}
+
+/// Decodes raw downloaded subtitle bytes into UTF-8 using BOMs, `Content-Type` charset,
+/// BOM-less UTF-16 heuristics, UTF-8 validation, and a Windows-1252 fallback.
+pub fn decode_subtitle_bytes(bytes: &[u8], content_type: Option<&str>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+        return encoding
+            .decode_without_bom_handling(&bytes[bom_len..])
+            .0
+            .into_owned();
+    }
+
+    let header_encoding = content_type
+        .and_then(parse_content_type_charset)
+        .and_then(|label| Encoding::for_label(label.as_bytes()));
+
+    if let Some(utf16_enc) = detect_bomless_utf16(bytes) {
+        return utf16_enc.decode_without_bom_handling(bytes).0.into_owned();
+    }
+    if let Some(enc) = header_encoding.filter(|&enc| enc == UTF_16LE || enc == UTF_16BE) {
+        return enc.decode_without_bom_handling(bytes).0.into_owned();
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+
+    let fallback = header_encoding
+        .filter(|&enc| enc != UTF_8)
+        .unwrap_or(WINDOWS_1252);
+    fallback.decode_without_bom_handling(bytes).0.into_owned()
+}
+
+fn parse_content_type_charset(content_type: &str) -> Option<&str> {
+    for param in content_type.split(';').skip(1) {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let trimmed = value.trim();
+        let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        let cleaned = unquoted.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    let sample_len = bytes.len().min(512) & !1;
+    if sample_len < 4 {
+        return None;
+    }
+
+    let mut even_nulls = 0usize;
+    let mut odd_nulls = 0usize;
+    let mut both_nulls = 0usize;
+
+    for &[b0, b1] in bytes[..sample_len].as_chunks::<2>().0 {
+        match (b0, b1) {
+            (0, 0) => both_nulls += 1,
+            (0, _) => even_nulls += 1,
+            (_, 0) => odd_nulls += 1,
+            _ => {}
+        }
+    }
+
+    if both_nulls > 0 {
+        return None;
+    }
+
+    let pairs = sample_len / 2;
+    if odd_nulls >= 2 && odd_nulls * 8 >= pairs && odd_nulls >= even_nulls.saturating_mul(4) {
+        return Some(UTF_16LE);
+    }
+    if even_nulls >= 2 && even_nulls * 8 >= pairs && even_nulls >= odd_nulls.saturating_mul(4) {
+        return Some(UTF_16BE);
+    }
+
+    None
 }
 
 async fn fetch_subtitles_endpoint(
@@ -676,4 +775,214 @@ fn format_vtt_timestamp(total_secs: f64) -> String {
     let m = (total_s / 60) % 60;
     let h = total_s / 3600;
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn encode_utf16_le(text: &str, with_bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
+        if with_bom {
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn encode_utf16_be(text: &str, with_bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
+        if with_bom {
+            bytes.extend_from_slice(&[0xFE, 0xFF]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn decode_handles_empty_and_utf8_with_or_without_bom() {
+        assert_eq!(decode_subtitle_bytes(&[], None), "");
+
+        let plain = "1\n00:00:01,000 --> 00:00:02,000\nCafé — Halo\n";
+        assert_eq!(decode_subtitle_bytes(plain.as_bytes(), None), plain);
+
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(plain.as_bytes());
+        assert_eq!(decode_subtitle_bytes(&with_bom, None), plain);
+    }
+
+    #[test]
+    fn decode_handles_utf16_le_and_be_with_boms() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:03,500\r\nCafé & naïve\r\n";
+
+        let le_bytes = encode_utf16_le(srt, true);
+        assert_eq!(decode_subtitle_bytes(&le_bytes, None), srt);
+
+        let be_bytes = encode_utf16_be(srt, true);
+        assert_eq!(decode_subtitle_bytes(&be_bytes, None), srt);
+    }
+
+    #[test]
+    fn decode_handles_bomless_utf16_le_and_be() {
+        let ascii_srt = "1\r\n00:00:01,000 --> 00:00:03,500\r\nHello UTF-16\r\n";
+        let le_ascii = encode_utf16_le(ascii_srt, false);
+        assert_eq!(decode_subtitle_bytes(&le_ascii, None), ascii_srt);
+
+        let be_ascii = encode_utf16_be(ascii_srt, false);
+        assert_eq!(decode_subtitle_bytes(&be_ascii, None), ascii_srt);
+
+        let cjk_srt = "1\r\n00:00:01,000 --> 00:00:03,500\r\n日本語\u{3000}一\r\n";
+        let le_cjk = encode_utf16_le(cjk_srt, false);
+        assert_eq!(decode_subtitle_bytes(&le_cjk, None), cjk_srt);
+
+        // Non-ASCII BOM-less UTF-16BE with no alternating nulls relies on Content-Type charset.
+        let non_ascii_be = encode_utf16_be("Привет", false);
+        assert_eq!(
+            decode_subtitle_bytes(&non_ascii_be, Some("text/plain; charset=utf-16be")),
+            "Привет"
+        );
+    }
+
+    #[test]
+    fn decode_handles_windows_1252_and_mislabeled_utf8_without_replacement_chars() {
+        // Windows-1252 bytes for: "¡Hola! ¿Qué tal? — Café €10, François & Müller"
+        let win1252_bytes: Vec<u8> = vec![
+            0xA1, b'H', b'o', b'l', b'a', b'!', b' ', 0xBF, b'Q', b'u', 0xE9, b' ', b't', b'a',
+            b'l', b'?', b' ', 0x97, b' ', b'C', b'a', b'f', 0xE9, b' ', 0x80, b'1', b'0', b',',
+            b' ', b'F', b'r', b'a', b'n', 0xE7, b'o', b'i', b's', b' ', b'&', b' ', b'M', 0xFC,
+            b'l', b'l', b'e', b'r',
+        ];
+        let expected = "¡Hola! ¿Qué tal? — Café €10, François & Müller";
+
+        let decoded_default = decode_subtitle_bytes(&win1252_bytes, None);
+        assert_eq!(decoded_default, expected);
+        assert!(!decoded_default.contains('\u{FFFD}'));
+
+        let decoded_mislabeled =
+            decode_subtitle_bytes(&win1252_bytes, Some("text/plain; charset=utf-8"));
+        assert_eq!(decoded_mislabeled, expected);
+        assert!(!decoded_mislabeled.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn decode_honors_content_type_charsets_and_preserves_valid_utf8() {
+        let (win1251, _, had_errors) = encoding_rs::WINDOWS_1251.encode("Привет, мир!");
+        assert!(!had_errors);
+        assert_eq!(
+            decode_subtitle_bytes(&win1251, Some("text/plain; charset=windows-1251")),
+            "Привет, мир!"
+        );
+
+        let (win1256, _, had_errors) = encoding_rs::WINDOWS_1256.encode("مرحبا بالعالم");
+        assert!(!had_errors);
+        assert_eq!(
+            decode_subtitle_bytes(&win1256, Some("text/plain; charset=\"windows-1256\"")),
+            "مرحبا بالعالم"
+        );
+
+        // Windows-1252 / ISO-8859-1 with quoted, case-insensitive charset and extra params.
+        let iso_bytes = b"Caf\xE9";
+        assert_eq!(
+            decode_subtitle_bytes(iso_bytes, Some("text/srt; foo=bar; CHARSET = 'ISO-8859-1'")),
+            "Café"
+        );
+
+        // Valid UTF-8 served with a mislabeled ISO-8859-1 Content-Type must not mojibake.
+        let utf8_text = "1\n00:00:01,000 --> 00:00:02,000\nCafé — 日本語\n";
+        assert_eq!(
+            decode_subtitle_bytes(utf8_text.as_bytes(), Some("text/plain; charset=iso-8859-1")),
+            utf8_text
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_vtt_decodes_utf16_and_legacy_charset_subtitles() {
+        let server = MockServer::start().await;
+        let srt_accented = "1\r\n00:00:01,000 --> 00:00:03,500\r\n¡Hola! Café\r\n";
+
+        Mock::given(method("GET"))
+            .and(path("/utf16le-bom.srt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(encode_utf16_le(srt_accented, true)),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/utf16be-bom.srt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(encode_utf16_be(srt_accented, true)),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/utf16le-bomless.srt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(encode_utf16_le(srt_accented, false)),
+            )
+            .mount(&server)
+            .await;
+
+        let (win1252_srt, _, _) = WINDOWS_1252.encode(srt_accented);
+        Mock::given(method("GET"))
+            .and(path("/win1252.srt"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(win1252_srt.into_owned()))
+            .mount(&server)
+            .await;
+
+        let cyrillic_srt = "1\r\n00:00:02,000 --> 00:00:04,000\r\nПривет, мир!\r\n";
+        let (win1251_srt, _, _) = encoding_rs::WINDOWS_1251.encode(cyrillic_srt);
+        Mock::given(method("GET"))
+            .and(path("/win1251.srt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(win1251_srt.into_owned())
+                    .insert_header("Content-Type", "text/plain; charset=windows-1251"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = SubtitleSearchClient::with_base(reqwest::Client::new(), server.uri());
+
+        for ep in [
+            "/utf16le-bom.srt",
+            "/utf16be-bom.srt",
+            "/utf16le-bomless.srt",
+        ] {
+            let vtt = client
+                .fetch_vtt(&format!("{}{ep}", server.uri()))
+                .await
+                .unwrap();
+            let cues = parse_vtt_cues(&vtt);
+            assert_eq!(cues.len(), 1, "expected 1 cue for {ep}, got vtt:\n{vtt}");
+            assert_eq!(cues[0].text, "¡Hola! Café");
+            assert!((cues[0].start_secs - 1.0).abs() < 0.01);
+            assert!((cues[0].end_secs - 3.5).abs() < 0.01);
+        }
+
+        let win1252_vtt = client
+            .fetch_vtt(&format!("{}/win1252.srt", server.uri()))
+            .await
+            .unwrap();
+        assert!(!win1252_vtt.contains('\u{FFFD}'));
+        let win1252_cues = parse_vtt_cues(&win1252_vtt);
+        assert_eq!(win1252_cues.len(), 1);
+        assert_eq!(win1252_cues[0].text, "¡Hola! Café");
+
+        let win1251_vtt = client
+            .fetch_vtt(&format!("{}/win1251.srt", server.uri()))
+            .await
+            .unwrap();
+        assert!(!win1251_vtt.contains('\u{FFFD}'));
+        let win1251_cues = parse_vtt_cues(&win1251_vtt);
+        assert_eq!(win1251_cues.len(), 1);
+        assert_eq!(win1251_cues[0].text, "Привет, мир!");
+    }
 }
