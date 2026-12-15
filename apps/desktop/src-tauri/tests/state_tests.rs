@@ -2970,3 +2970,144 @@ async fn test_bootstrap_reports_encrypted_file_fallback_when_keyring_unavailable
         .unwrap()
         .contains(secret_value));
 }
+
+#[tokio::test]
+async fn test_stremio_streams_and_magnet_downloads_enforce_url_policy_and_privacy_filter() {
+    use streambert_downloads::EnqueueDownloadRequest;
+
+    let addon_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/manifest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "org.streambert.magnetguard",
+            "name": "Magnet Guard Addon",
+            "version": "1.0.0",
+            "resources": ["stream"],
+            "types": ["movie"]
+        })))
+        .mount(&addon_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/stream/movie/tt15239678.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "streams": [
+                {
+                    "name": "P2P",
+                    "title": "Dune Part Two 1080p\n🌱 80",
+                    "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                    "sources": [
+                        "tracker:http://127.0.0.1:8080/announce",
+                        "tracker:http://169.254.169.254/latest/meta-data/",
+                        "tracker:http://192.168.1.1/announce",
+                        "tracker:udp://ads.doubleclick.net:1337/announce",
+                        "tracker:https://sub.blocked.tracker.invalid/announce",
+                        "tracker:udp://tracker.clean.example:1337/announce"
+                    ]
+                }
+            ]
+        })))
+        .mount(&addon_server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+
+    state
+        .set_privacy_settings(PrivacyFilterSettings {
+            enabled: true,
+            custom_blocked_domains: vec![
+                "blocked.tracker.invalid".to_owned(),
+                "open.stealth.si".to_owned(),
+            ],
+        })
+        .unwrap();
+
+    state.add_stremio_addon(&addon_server.uri()).await.unwrap();
+    let streams = state
+        .fetch_stremio_streams(MediaKind::Movie, "tt15239678", None, None)
+        .await
+        .unwrap();
+    assert_eq!(streams.len(), 1);
+    let magnet = streams[0]
+        .magnet_uri
+        .as_deref()
+        .expect("magnet URI must remain playable");
+    assert!(magnet.contains("tracker.clean.example"));
+    for stripped in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "192.168.1.1",
+        "doubleclick.net",
+        "blocked.tracker.invalid",
+    ] {
+        assert!(
+            !magnet.contains(stripped),
+            "Stremio magnet leaked {stripped}: {magnet}"
+        );
+    }
+
+    let stats_after_stremio = state.get_privacy_stats().unwrap();
+    assert_eq!(stats_after_stremio.blocked_total, 2);
+
+    let dl_root = tempfile::tempdir().unwrap();
+    state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: dl_root.path().to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+        })
+        .unwrap();
+
+    let queued = state
+        .enqueue_download(EnqueueDownloadRequest {
+            title: "Safe Magnet".to_owned(),
+            url: concat!(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                "&tr=http%3A%2F%2F127.0.0.1%3A8080%2Fannounce",
+                "&tr=http%3A%2F%2F169.254.169.254%2Flatest",
+                "&tr=udp%3A%2F%2Fsub.blocked.tracker.invalid%3A1337%2Fannounce",
+                "&tr=udp%3A%2F%2Ftracker.clean.example%3A1337%2Fannounce",
+                "&ws=http%3A%2F%2F10.0.0.1%2Fseed.mkv",
+                "&x.pe=127.0.0.1%3A6881"
+            )
+            .to_owned(),
+            referer: None,
+            filename: Some("safe-magnet.mkv".to_owned()),
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(15239678),
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .unwrap();
+
+    assert!(queued.url.contains("tracker.clean.example"));
+    assert!(queued.url.contains("tracker.opentrackr.org"));
+    for blocked in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "blocked.tracker.invalid",
+        "open.stealth.si",
+        "10.0.0.1",
+        "x.pe",
+    ] {
+        assert!(
+            !queued.url.contains(blocked),
+            "queued magnet job kept {blocked}: {}",
+            queued.url
+        );
+    }
+
+    let stats_after_enqueue = state.get_privacy_stats().unwrap();
+    assert_eq!(stats_after_enqueue.blocked_total, 3);
+
+    state.shutdown().await;
+}

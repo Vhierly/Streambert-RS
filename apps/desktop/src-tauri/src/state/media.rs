@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,7 +6,9 @@ use std::time::Duration;
 use chrono::Utc;
 use streambert_core::discover::MediaKind;
 use streambert_core::error::CoreError;
-use streambert_core::privacy::{check_and_record_urls, FilterDecision, PrivacyFilterSettings};
+use streambert_core::privacy::{
+    check_and_record_urls, FilterDecision, PrivacyFilter, PrivacyFilterSettings,
+};
 use streambert_downloads::normalize_for_prefix_cmp;
 use streambert_media::error::MediaError;
 use streambert_media::external::{
@@ -30,7 +33,10 @@ use streambert_media::stremio::{
     ResolvedStream, StremioAddon,
 };
 use streambert_media::subtitles::{srt_to_vtt, OnlineSubtitleItem};
-use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
+use streambert_media::torrent::{
+    extract_magnet_network_urls, sanitize_magnet_uri_with_filter, MagnetStreamInfo,
+    MagnetStreamStatus,
+};
 
 use super::AppState;
 
@@ -127,19 +133,28 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let privacy = PrivacyFilterSettings::load(&storage_privacy)?;
             let now = Utc::now().timestamp();
-            let mut urls_to_check: Vec<&str> = Vec::with_capacity(streams.len() * 2);
+            let mut urls_to_check: Vec<String> = Vec::with_capacity(streams.len() * 2);
+            let mut magnet_url_counts: Vec<usize> = Vec::with_capacity(streams.len());
             for stream in &streams {
                 if let Some(ref url) = stream.url {
-                    urls_to_check.push(url.as_str());
+                    urls_to_check.push(url.clone());
                 }
                 if let Some(ref ext_url) = stream.external_url {
-                    urls_to_check.push(ext_url.as_str());
+                    urls_to_check.push(ext_url.clone());
                 }
+                let magnet_urls = stream
+                    .magnet_uri
+                    .as_deref()
+                    .map(extract_magnet_network_urls)
+                    .unwrap_or_default();
+                magnet_url_counts.push(magnet_urls.len());
+                urls_to_check.extend(magnet_urls);
             }
-            let decisions = check_and_record_urls(&storage_privacy, &privacy, &urls_to_check, now)?;
+            let url_refs: Vec<&str> = urls_to_check.iter().map(String::as_str).collect();
+            let decisions = check_and_record_urls(&storage_privacy, &privacy, &url_refs, now)?;
             let mut idx = 0usize;
             let mut filtered = Vec::with_capacity(streams.len());
-            for stream in streams {
+            for (mut stream, magnet_count) in streams.into_iter().zip(magnet_url_counts) {
                 let mut blocked = false;
                 if stream.url.is_some() {
                     if matches!(decisions[idx], FilterDecision::Blocked { .. }) {
@@ -153,7 +168,24 @@ impl AppState {
                     }
                     idx += 1;
                 }
+                let mut blocked_magnet_urls = HashSet::new();
+                for offset in 0..magnet_count {
+                    if matches!(decisions[idx + offset], FilterDecision::Blocked { .. }) {
+                        blocked_magnet_urls.insert(urls_to_check[idx + offset].as_str());
+                    }
+                }
+                idx += magnet_count;
+
                 if !blocked {
+                    if let Some(ref magnet) = stream.magnet_uri {
+                        if !blocked_magnet_urls.is_empty() {
+                            if let Ok(clean) = sanitize_magnet_uri_with_filter(magnet, |u| {
+                                !blocked_magnet_urls.contains(u)
+                            }) {
+                                stream.magnet_uri = Some(clean);
+                            }
+                        }
+                    }
                     filtered.push(stream);
                 }
             }
@@ -274,13 +306,39 @@ impl AppState {
         magnet_uri: &str,
         file_idx: Option<usize>,
     ) -> std::result::Result<MagnetStreamInfo, MediaError> {
+        let storage_privacy = self.storage.clone();
+        let magnet_owned = magnet_uri.to_owned();
+        let privacy = tokio::task::spawn_blocking(
+            move || -> std::result::Result<PrivacyFilterSettings, CoreError> {
+                let settings = PrivacyFilterSettings::load(&storage_privacy)?;
+                let urls = extract_magnet_network_urls(&magnet_owned);
+                if !urls.is_empty() {
+                    let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+                    check_and_record_urls(
+                        &storage_privacy,
+                        &settings,
+                        &url_refs,
+                        Utc::now().timestamp(),
+                    )?;
+                }
+                Ok(settings)
+            },
+        )
+        .await
+        .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
+
         let server = self.ensure_media_server().await?;
         if server.ffmpeg_bin().is_none() {
             let _ = self.ensure_ffmpeg().await;
         }
         let info = self
             .magnet_streamer
-            .start_stream(magnet_uri, file_idx, server)
+            .start_stream_with_filter(magnet_uri, file_idx, server, |url| {
+                matches!(
+                    PrivacyFilter::evaluate_url(&privacy, url),
+                    FilterDecision::Allowed
+                )
+            })
             .await?;
         if let Ok(status) = self.magnet_streamer.get_status(&info.token) {
             if let Ok(payload) = serde_json::to_value(&status) {

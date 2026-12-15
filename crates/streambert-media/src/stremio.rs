@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -7,7 +7,7 @@ use serde_json::Value;
 use streambert_core::discover::MediaKind;
 use streambert_core::storage::Storage;
 use streambert_core::url_guard::{
-    read_bounded_bytes, read_bounded_text, validate_http_url, UrlPolicy,
+    read_bounded_bytes, read_bounded_text, validate_http_url, validate_tracker_url, UrlPolicy,
 };
 use tokio::task::JoinSet;
 use url::{form_urlencoded, Url};
@@ -318,11 +318,12 @@ pub fn build_magnet_uri(
         magnet.push_str(&encoded);
     }
 
+    let mut seen_trackers = HashSet::new();
     for tr in sources
         .iter()
         .filter_map(|s| s.strip_prefix("tracker:"))
         .map(str::trim)
-        .filter(|tr| is_valid_tracker_url(tr))
+        .filter(|tr| is_valid_tracker_url(tr) && seen_trackers.insert((*tr).to_owned()))
         .take(12)
     {
         let encoded: String = form_urlencoded::byte_serialize(tr.as_bytes()).collect();
@@ -334,13 +335,7 @@ pub fn build_magnet_uri(
 }
 
 fn is_valid_tracker_url(raw: &str) -> bool {
-    if raw.is_empty() || raw.chars().any(char::is_control) {
-        return false;
-    }
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
-    matches!(parsed.scheme(), "udp" | "http" | "https" | "wss")
+    validate_tracker_url(raw, UrlPolicy::PublicOnly).is_ok()
 }
 
 /// Strips control characters and caps HTTP header length before storage or process launch.

@@ -8,6 +8,7 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::{
     AddTorrent, AddTorrentOptions, Session, SessionPersistenceConfig, TorrentStatsState,
 };
+use streambert_core::privacy::{FilterDecision, PrivacyFilter, PrivacyFilterSettings};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -18,7 +19,8 @@ use crate::quota::{calculate_dir_usage_async, check_quota_allows, DirUsageTracke
 use crate::store::DownloadStore;
 use crate::types::{DownloadJob, DownloadStatus};
 use streambert_media::torrent::{
-    default_p2p_session_options, enrich_magnet_uri, p2p_privacy_notice, select_video_file,
+    default_p2p_session_options, enrich_magnet_uri_with_filter, p2p_privacy_notice,
+    select_video_file,
 };
 
 const MAGNET_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
@@ -80,8 +82,17 @@ pub async fn download_magnet_job(
     quota_bytes: Option<u64>,
     signal_rx: watch::Receiver<ControlSignal>,
 ) -> Result<DownloadStatus> {
-    download_magnet_job_with_aligner(store, job, download_dir, quota_bytes, signal_rx, None, None)
-        .await
+    download_magnet_job_with_aligner(
+        store,
+        job,
+        download_dir,
+        quota_bytes,
+        signal_rx,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,9 +104,17 @@ pub(crate) async fn download_magnet_job_with_aligner(
     mut signal_rx: watch::Receiver<ControlSignal>,
     aligner: Option<OutputPathAligner>,
     usage_tracker: Option<Arc<DirUsageTracker>>,
+    privacy_settings: Option<PrivacyFilterSettings>,
 ) -> Result<DownloadStatus> {
-    let enriched =
-        enrich_magnet_uri(&job.url).map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
+    let enriched = enrich_magnet_uri_with_filter(&job.url, |url| {
+        privacy_settings.as_ref().is_none_or(|cfg| {
+            matches!(
+                PrivacyFilter::evaluate_url(cfg, url),
+                FilterDecision::Allowed
+            )
+        })
+    })
+    .map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
     let work_dir = magnet_work_dir(download_dir, &job.id);
     fs::create_dir_all(&work_dir).await?;
     let dir_usage = usage_tracker

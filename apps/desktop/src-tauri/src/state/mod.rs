@@ -270,6 +270,7 @@ impl AppState {
             url_policy,
         )
         .map_err(|e| CoreError::Storage(e.to_string()))?;
+        downloads.set_privacy_storage(storage.clone());
         let discord_settings = match DiscordRpcSettings::load(&storage) {
             Ok(loaded) => loaded,
             Err(err) => {

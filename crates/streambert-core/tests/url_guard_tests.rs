@@ -4,7 +4,7 @@ use std::str::FromStr;
 use streambert_core::error::CoreError;
 use streambert_core::url_guard::{
     is_forbidden_ip, read_bounded_bytes, safe_redirect_policy, safe_redirect_policy_with_https,
-    validate_http_url, validate_resolved_ips, PolicyDnsResolver, UrlPolicy,
+    validate_http_url, validate_resolved_ips, validate_tracker_url, PolicyDnsResolver, UrlPolicy,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -195,4 +195,58 @@ async fn test_policy_dns_resolver_blocks_ssrf_and_https_downgrade_redirects() {
         .await
         .expect_err("HTTPS-only redirect policy must block downgrade to http://");
     assert!(err.is_redirect());
+}
+
+#[test]
+fn test_validate_tracker_url_blocks_loopback_lan_ula_and_metadata_across_schemes() {
+    for ok in [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "http://tracker.public.example:80/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "wss://tracker.webtorrent.example:443",
+    ] {
+        assert!(
+            validate_tracker_url(ok, UrlPolicy::PublicOnly).is_ok(),
+            "expected public tracker {ok:?} to be allowed"
+        );
+    }
+
+    for bad in [
+        "",
+        "   ",
+        "udp://127.0.0.1:1337/announce",
+        "http://127.0.0.1:8080/announce",
+        "https://127.1:443/announce",
+        "udp://127.1:1337/announce",
+        "udp://2130706433:1337/announce",
+        "udp://0x7f000001:1337/announce",
+        "udp://[::1]:1337/announce",
+        "http://localhost:6969/announce",
+        "udp://sub.localhost:1337/announce",
+        "wss://localhost.:443/announce",
+        "udp://10.0.0.1:1337/announce",
+        "http://172.16.0.1:80/announce",
+        "https://192.168.1.1:443/announce",
+        "http://169.254.169.254/latest/meta-data/",
+        "udp://[fe80::1]:1337/announce",
+        "udp://[::ffff:169.254.169.254]:1337/announce",
+        "udp://[fc00::1]:1337/announce",
+        "https://[fd00::1]:443/announce",
+        "udp://100.64.0.1:1337/announce",
+        "udp://printer.local:1337/announce",
+        "http://metadata.internal/announce",
+        "https://router.home.arpa/announce",
+        "https://user:pass@tracker.example.com/announce",
+        "udp://tracker.example.com:1337/announce\nInjected",
+        "file:///etc/passwd",
+        "ws://tracker.example.com:80",
+        "ftp://tracker.example.com/announce",
+        "javascript:alert(1)",
+    ] {
+        let res = validate_tracker_url(bad, UrlPolicy::PublicOnly);
+        assert!(
+            matches!(res, Err(CoreError::InvalidConfig(_))),
+            "expected PublicOnly rejection for tracker {bad:?}, got {res:?}"
+        );
+    }
 }

@@ -9,6 +9,7 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
 };
 use serde::{Deserialize, Serialize};
+use streambert_core::url_guard::{validate_http_url, validate_tracker_url, UrlPolicy};
 use tokio::sync::{watch, OnceCell};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
@@ -192,12 +193,27 @@ impl MagnetStreamer {
         preferred_file_idx: Option<usize>,
         server: &LocalMediaServer,
     ) -> Result<MagnetStreamInfo> {
+        self.start_stream_with_filter(magnet_uri, preferred_file_idx, server, |_| true)
+            .await
+    }
+
+    /// Resolves a magnet URI after applying `UrlPolicy::PublicOnly` and `allow_url` filtering.
+    pub async fn start_stream_with_filter<F>(
+        &self,
+        magnet_uri: &str,
+        preferred_file_idx: Option<usize>,
+        server: &LocalMediaServer,
+        allow_url: F,
+    ) -> Result<MagnetStreamInfo>
+    where
+        F: FnMut(&str) -> bool,
+    {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(MediaError::Network(
                 "Magnet streamer is shutting down".to_owned(),
             ));
         }
-        let enriched = enrich_magnet_uri(magnet_uri)?;
+        let enriched = enrich_magnet_uri_with_filter(magnet_uri, allow_url)?;
         let req_gen = self.bump_cancel_gen();
         let _op_guard = self.start_lock.lock().await;
         if self.is_cancelled(req_gen) {
@@ -544,40 +560,83 @@ fn read_stats_snapshot(
     (peers, speed, downloaded, pct, stats.state.to_string())
 }
 
-/// Validates a magnet URI and appends [`DEFAULT_PUBLIC_TRACKERS`] without duplicating trackers.
-pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
+/// Extracts deduplicated public-policy-valid tracker (`tr`), web-seed (`ws`), and source (`xs`/`as`) URLs from a magnet URI.
+pub fn extract_magnet_network_urls(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
-    if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
-        return Err(MediaError::InvalidUrl(
-            "URI must start with magnet:?".to_owned(),
-        ));
+    if trimmed.chars().any(char::is_control)
+        || !trimmed.to_ascii_lowercase().starts_with("magnet:?")
+    {
+        return Vec::new();
     }
-
-    let parsed = Url::parse(trimmed).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
-    let mut has_xt = false;
-    let mut existing_trackers = HashSet::new();
-
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
     for (k, v) in parsed.query_pairs() {
-        if k == "xt" && v.to_ascii_lowercase().starts_with("urn:btih:") {
-            has_xt = true;
-        } else if k == "tr" {
-            existing_trackers.insert(v.trim().to_owned());
+        let key_lower = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let is_valid = if is_indexed_param(&key_lower, "tr") {
+            validate_tracker_url(val, UrlPolicy::PublicOnly).is_ok()
+        } else if is_indexed_param(&key_lower, "ws")
+            || is_indexed_param(&key_lower, "xs")
+            || is_indexed_param(&key_lower, "as")
+        {
+            validate_http_url(val, false, UrlPolicy::PublicOnly).is_ok()
+        } else {
+            false
+        };
+        if is_valid && seen.insert(val.to_owned()) {
+            urls.push(val.to_owned());
         }
     }
+    urls
+}
 
-    if !has_xt {
-        return Err(MediaError::InvalidUrl(
-            "magnet URI is missing xt=urn:btih info hash".to_owned(),
-        ));
-    }
+/// Validates and rebuilds a magnet URI, stripping unsafe or disallowed `tr`/`ws`/`xs`/`as` and peer (`x.pe`) params.
+pub fn sanitize_magnet_uri(raw: &str) -> Result<String> {
+    sanitize_magnet_uri_with_filter(raw, |_| true)
+}
 
-    let (base, fragment) = match trimmed.split_once('#') {
-        Some((b, f)) => (b.trim_end_matches('&'), Some(f)),
-        None => (trimmed.trim_end_matches('&'), None),
+/// Validates and rebuilds a magnet URI, keeping only public `tr`/`ws`/`xs`/`as` URLs permitted by `allow_url`.
+pub fn sanitize_magnet_uri_with_filter<F>(raw: &str, allow_url: F) -> Result<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let (sanitized, _) = sanitize_magnet_components(raw, allow_url)?;
+    Ok(sanitized)
+}
+
+/// Validates a magnet URI, strips unsafe params, and appends [`DEFAULT_PUBLIC_TRACKERS`] without duplicating trackers.
+pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
+    enrich_magnet_uri_with_filter(raw, |_| true)
+}
+
+/// Validates a magnet URI, strips unsafe/filtered params, and appends allowed [`DEFAULT_PUBLIC_TRACKERS`].
+pub fn enrich_magnet_uri_with_filter<F>(raw: &str, mut allow_url: F) -> Result<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let (base_with_maybe_frag, existing_trackers) =
+        sanitize_magnet_components(raw, &mut allow_url)?;
+    let (base, fragment) = match base_with_maybe_frag.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (base_with_maybe_frag.as_str(), None),
     };
+
     let mut out = base.to_owned();
     for tracker in DEFAULT_PUBLIC_TRACKERS {
-        if existing_trackers.contains(*tracker) {
+        let canonical = validate_tracker_url(tracker, UrlPolicy::PublicOnly)
+            .ok()
+            .map(|u| u.to_string());
+        if existing_trackers.contains(*tracker)
+            || canonical
+                .as_deref()
+                .is_some_and(|c| existing_trackers.contains(c))
+        {
+            continue;
+        }
+        if !allow_url(tracker) {
             continue;
         }
         let encoded: String = form_urlencoded::byte_serialize(tracker.as_bytes()).collect();
@@ -590,6 +649,164 @@ pub fn enrich_magnet_uri(raw: &str) -> Result<String> {
     }
 
     Ok(out)
+}
+
+fn sanitize_magnet_components<F>(raw: &str, mut allow_url: F) -> Result<(String, HashSet<String>)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(MediaError::InvalidUrl(
+            "magnet URI must not contain control characters".to_owned(),
+        ));
+    }
+    if !trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+        return Err(MediaError::InvalidUrl(
+            "URI must start with magnet:?".to_owned(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
+
+    let mut xt_params: Vec<String> = Vec::new();
+    let mut meta_params: Vec<(&'static str, String)> = Vec::new();
+    let mut tracker_params: Vec<String> = Vec::new();
+    let mut http_source_params: Vec<(&'static str, String)> = Vec::new();
+    let mut existing_trackers: HashSet<String> = HashSet::new();
+    let mut seen_http_sources: HashSet<(&'static str, String)> = HashSet::new();
+    let mut has_btih = false;
+
+    for (k, v) in parsed.query_pairs() {
+        let key_lower = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() || val.chars().any(char::is_control) {
+            continue;
+        }
+
+        if is_indexed_param(&key_lower, "xt") {
+            if let Some(rest) = strip_prefix_ignore_ascii_case(val, "urn:btih:") {
+                let hash = rest.trim();
+                if !hash.is_empty()
+                    && hash
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    has_btih = true;
+                    xt_params.push(format!("urn:btih:{hash}"));
+                }
+            } else if val.to_ascii_lowercase().starts_with("urn:")
+                && !val
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '&' || c == '#' || c == '=')
+            {
+                xt_params.push(val.to_owned());
+            }
+        } else if is_indexed_param(&key_lower, "tr") {
+            if let Ok(validated) = validate_tracker_url(val, UrlPolicy::PublicOnly) {
+                let canonical = validated.to_string();
+                if allow_url(val)
+                    && existing_trackers.insert(val.to_owned())
+                    && (canonical == val || existing_trackers.insert(canonical))
+                {
+                    tracker_params.push(val.to_owned());
+                }
+            }
+        } else if let Some(param_name) = match_http_magnet_param(&key_lower) {
+            if let Ok(validated) = validate_http_url(val, false, UrlPolicy::PublicOnly) {
+                let canonical = validated.to_string();
+                if allow_url(val) && seen_http_sources.insert((param_name, canonical)) {
+                    http_source_params.push((param_name, val.to_owned()));
+                }
+            }
+        } else if let Some(meta_name) = match_meta_magnet_param(&key_lower) {
+            meta_params.push((meta_name, val.to_owned()));
+        }
+    }
+
+    if !has_btih {
+        return Err(MediaError::InvalidUrl(
+            "magnet URI is missing xt=urn:btih info hash".to_owned(),
+        ));
+    }
+
+    let mut out = String::from("magnet:?");
+    let mut first = true;
+    for xt in xt_params {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        out.push_str("xt=");
+        out.push_str(&xt);
+    }
+    for (k, v) in meta_params {
+        out.push('&');
+        out.push_str(k);
+        out.push('=');
+        let encoded: String = form_urlencoded::byte_serialize(v.as_bytes()).collect();
+        out.push_str(&encoded);
+    }
+    for tr in tracker_params {
+        out.push('&');
+        out.push_str("tr=");
+        let encoded: String = form_urlencoded::byte_serialize(tr.as_bytes()).collect();
+        out.push_str(&encoded);
+    }
+    for (k, v) in http_source_params {
+        out.push('&');
+        out.push_str(k);
+        out.push('=');
+        let encoded: String = form_urlencoded::byte_serialize(v.as_bytes()).collect();
+        out.push_str(&encoded);
+    }
+
+    if let Some(frag) = parsed
+        .fragment()
+        .filter(|f| !f.chars().any(char::is_control))
+    {
+        out.push('#');
+        out.push_str(frag);
+    }
+
+    Ok((out, existing_trackers))
+}
+
+fn is_indexed_param(key_lower: &str, base: &str) -> bool {
+    key_lower == base
+        || key_lower
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|idx| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn match_http_magnet_param(key_lower: &str) -> Option<&'static str> {
+    if is_indexed_param(key_lower, "ws") {
+        Some("ws")
+    } else if is_indexed_param(key_lower, "xs") {
+        Some("xs")
+    } else if is_indexed_param(key_lower, "as") {
+        Some("as")
+    } else {
+        None
+    }
+}
+
+fn match_meta_magnet_param(key_lower: &str) -> Option<&'static str> {
+    match key_lower {
+        "dn" => Some("dn"),
+        "xl" => Some("xl"),
+        "so" => Some("so"),
+        "kt" => Some("kt"),
+        _ => None,
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
 }
 
 /// Selects the best playable video file index `(file_id, file_name, len)` inside a torrent.
