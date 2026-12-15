@@ -1,0 +1,312 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde::Deserialize;
+use streambert_core::secrets::SecretStore;
+use streambert_core::url_guard::{validate_http_url, UrlPolicy};
+use url::Url;
+
+use super::sync::send_json_post_with_retry;
+use super::{
+    clean_non_empty, read_token_metadata, refresh_key_for_provider, resolve_client_id,
+    sanitize_error_body, save_token_metadata, secret_key_for_provider, StoredTokenMetadata,
+    MAX_OAUTH_TOKEN_BODY_BYTES,
+};
+use crate::error::{LibraryError, Result};
+use crate::types::SyncProvider;
+
+#[derive(Deserialize)]
+pub(super) struct TokenResponse {
+    pub(super) access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+pub(super) fn persist_token_response(
+    provider: SyncProvider,
+    token_url: &str,
+    client_id: Option<&str>,
+    parsed: &TokenResponse,
+    secrets: &dyn SecretStore,
+) -> Result<()> {
+    if parsed.access_token.trim().is_empty() {
+        return Err(LibraryError::OAuth(
+            "OAuth token response contained an empty access_token".to_owned(),
+        ));
+    }
+    secrets.set(secret_key_for_provider(provider), &parsed.access_token)?;
+
+    if let Some(refresh) = parsed
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        secrets.set(&refresh_key_for_provider(provider), refresh)?;
+    }
+
+    let expires_at = parsed
+        .expires_in
+        .filter(|&secs| secs > 0)
+        .map(|secs| Utc::now().timestamp().saturating_add(secs));
+    let persisted_client_id = client_id.and_then(clean_non_empty).or_else(|| {
+        read_token_metadata(secrets, provider)
+            .client_id
+            .and_then(|c| clean_non_empty(&c))
+    });
+    let meta = StoredTokenMetadata {
+        expires_at,
+        token_url: Some(token_url.to_owned()),
+        client_id: persisted_client_id,
+    };
+    save_token_metadata(secrets, provider, &meta)?;
+    Ok(())
+}
+
+/// Exchanges an authorization code + PKCE verifier for a token and stores it in [`SecretStore`].
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_authorization_code(
+    provider: SyncProvider,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+) -> Result<()> {
+    exchange_authorization_code_with_policy(
+        provider,
+        client_id,
+        code,
+        verifier,
+        redirect_uri,
+        token_url,
+        http,
+        secrets,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+}
+
+/// Exchanges an authorization code + PKCE verifier after validating `token_url` against `policy`.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_authorization_code_with_policy(
+    provider: SyncProvider,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    policy: UrlPolicy,
+) -> Result<()> {
+    let (validated_token_url, parsed) = exchange_code_http(
+        client_id,
+        code,
+        verifier,
+        redirect_uri,
+        token_url,
+        http,
+        policy,
+    )
+    .await?;
+    persist_token_response(
+        provider,
+        validated_token_url.as_str(),
+        Some(client_id),
+        &parsed,
+        secrets,
+    )
+}
+
+/// Exchanges an authorization code + PKCE verifier with owned `Arc<dyn SecretStore>`, offloading keyring writes.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_authorization_code_with_arc(
+    provider: SyncProvider,
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: Arc<dyn SecretStore>,
+    policy: UrlPolicy,
+) -> Result<()> {
+    let (validated_token_url, parsed) = exchange_code_http(
+        client_id,
+        code,
+        verifier,
+        redirect_uri,
+        token_url,
+        http,
+        policy,
+    )
+    .await?;
+    let client_id_owned = client_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        persist_token_response(
+            provider,
+            validated_token_url.as_str(),
+            Some(&client_id_owned),
+            &parsed,
+            secrets.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| LibraryError::OAuth(format!("secret persistence task failed: {e}")))?
+}
+
+pub(super) async fn exchange_code_http(
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    policy: UrlPolicy,
+) -> Result<(Url, TokenResponse)> {
+    let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
+    let payload = serde_json::json!({
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "code": code,
+        "code_verifier": verifier,
+        "redirect_uri": redirect_uri,
+    });
+    let (status, body) = send_json_post_with_retry(
+        http,
+        validated_token_url.as_str(),
+        None,
+        &payload,
+        MAX_OAUTH_TOKEN_BODY_BYTES,
+    )
+    .await?;
+    if !status.is_success() {
+        tracing::warn!(
+            status = status.as_u16(),
+            "OAuth authorization code exchange failed"
+        );
+        return Err(LibraryError::HttpStatus {
+            status: status.as_u16(),
+            body: sanitize_error_body(&body),
+        });
+    }
+
+    let parsed: TokenResponse = serde_json::from_str(&body)?;
+    Ok((validated_token_url, parsed))
+}
+
+/// Refreshes an OAuth access token using the stored refresh token, if present.
+pub async fn refresh_access_token(
+    provider: SyncProvider,
+    client_id: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+) -> Result<String> {
+    refresh_access_token_with_policy(
+        provider,
+        client_id,
+        token_url,
+        http,
+        secrets,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+}
+
+pub(super) async fn refresh_access_token_with_policy(
+    provider: SyncProvider,
+    client_id: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    policy: UrlPolicy,
+) -> Result<String> {
+    let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
+    let meta = read_token_metadata(secrets, provider);
+    let effective_client_id = resolve_client_id(client_id, &meta)?;
+    let refresh_token = secrets
+        .get(&refresh_key_for_provider(provider))?
+        .filter(|s| !s.expose().trim().is_empty())
+        .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
+
+    let payload = serde_json::json!({
+        "grant_type": "refresh_token",
+        "client_id": effective_client_id,
+        "refresh_token": refresh_token.expose(),
+    });
+    let (status, body) = send_json_post_with_retry(
+        http,
+        validated_token_url.as_str(),
+        None,
+        &payload,
+        MAX_OAUTH_TOKEN_BODY_BYTES,
+    )
+    .await?;
+    if !status.is_success() {
+        tracing::warn!(
+            provider = provider.as_str(),
+            status = status.as_u16(),
+            "OAuth access token refresh failed"
+        );
+        return Err(LibraryError::HttpStatus {
+            status: status.as_u16(),
+            body: sanitize_error_body(&body),
+        });
+    }
+
+    let parsed: TokenResponse = serde_json::from_str(&body)?;
+    persist_token_response(
+        provider,
+        validated_token_url.as_str(),
+        Some(&effective_client_id),
+        &parsed,
+        secrets,
+    )?;
+    Ok(parsed.access_token)
+}
+
+pub(super) async fn refresh_token_http(
+    client_id: &str,
+    refresh_token: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    policy: UrlPolicy,
+) -> Result<(Url, TokenResponse)> {
+    let clean_client_id = clean_non_empty(client_id).ok_or_else(|| {
+        LibraryError::InvalidInput(
+            "OAuth client ID is required; reconnect or provide a client ID".to_owned(),
+        )
+    })?;
+    let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
+    let payload = serde_json::json!({
+        "grant_type": "refresh_token",
+        "client_id": clean_client_id,
+        "refresh_token": refresh_token,
+    });
+    let (status, body) = send_json_post_with_retry(
+        http,
+        validated_token_url.as_str(),
+        None,
+        &payload,
+        MAX_OAUTH_TOKEN_BODY_BYTES,
+    )
+    .await?;
+    if !status.is_success() {
+        tracing::warn!(
+            status = status.as_u16(),
+            "OAuth access token refresh failed"
+        );
+        return Err(LibraryError::HttpStatus {
+            status: status.as_u16(),
+            body: sanitize_error_body(&body),
+        });
+    }
+    let parsed: TokenResponse = serde_json::from_str(&body)?;
+    Ok((validated_token_url, parsed))
+}

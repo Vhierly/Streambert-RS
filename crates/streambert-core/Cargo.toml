@@ -5,18 +5,18 @@ edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
-base64 = "0.22"
-chrono = { version = "0.4", features = ["serde"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+base64 = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+reqwest = { workspace = true }
 ring = "0.17"
-rusqlite = { version = "0.41", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
-thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
-url = "2"
+url = { workspace = true }
 zeroize = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -33,5 +33,5 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 keyring = "3"
 
 [dev-dependencies]
-tempfile = "3"
-wiremock = "0.6"
+tempfile = { workspace = true }
+wiremock = { workspace = true }
