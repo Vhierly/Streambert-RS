@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -258,7 +257,8 @@ async fn test_validate_local_media_path_blocks_custom_download_dir_p2p_and_allow
         std::fs::write(&mixed_ok_file, b"mp4").unwrap();
         std::fs::write(&mixed_p2p_file, b"matroska").unwrap();
 
-        let upper_app_dir = PathBuf::from(app_dir.path().to_string_lossy().to_ascii_uppercase());
+        let upper_app_dir =
+            std::path::PathBuf::from(app_dir.path().to_string_lossy().to_ascii_uppercase());
         let case_state = AppState::for_app_data_dir(&upper_app_dir).unwrap();
         assert!(case_state
             .validate_local_media_path(mixed_ok_file.to_str().unwrap())
