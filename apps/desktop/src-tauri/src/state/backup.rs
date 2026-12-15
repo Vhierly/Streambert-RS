@@ -1,0 +1,755 @@
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use streambert_core::discord_rpc::DiscordRpcSettings;
+use streambert_core::doh::resolver::build_http_client_with_policy;
+use streambert_core::doh::DohSettings;
+use streambert_core::error::{CoreError, Result};
+use streambert_core::privacy::{
+    PrivacyFilterSettings, StoredPrivacyStats, PRIVACY_SETTINGS_KEY, PRIVACY_STATS_KEY,
+};
+use streambert_core::storage::{sha256_hex, verify_sha256_hex};
+use streambert_downloads::DownloadSettings;
+use streambert_library::LibraryBackupSnapshot;
+use streambert_media::progress::{WatchProgress, WATCH_PROGRESS_KEY};
+use streambert_media::stremio::{StremioAddon, STREMIO_ADDONS_KEY};
+
+use super::{AppState, HTTP_TIMEOUT, TMDB_LANGUAGE_KEY};
+
+const FULL_BACKUP_PREFIX: &str = "streambert-full-backup-";
+const SAFETY_BACKUP_PREFIX: &str = "streambert-pre-restore-";
+const BACKUP_EXT: &str = ".json";
+const MAX_FULL_BACKUPS: usize = 10;
+const MAX_APP_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+static BACKUP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Exported full application backup envelope and summary metadata (no tokens or secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupExport {
+    pub backup_json: String,
+    pub saved_path: String,
+    pub file_name: String,
+    pub settings_count: usize,
+    pub library_entries_count: usize,
+    pub collections_count: usize,
+    pub sha256: String,
+}
+
+/// Validation preview returned before restoring an application backup JSON payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupPreview {
+    pub version: u64,
+    pub exported_at: String,
+    pub sha256_verified: bool,
+    pub settings_count: usize,
+    pub library_entries_count: usize,
+    pub collections_count: usize,
+    pub has_download_settings: bool,
+}
+
+/// Summary returned after atomically restoring an application backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBackupRestoreResult {
+    pub settings_restored: usize,
+    pub library_entries_restored: usize,
+    pub collections_restored: usize,
+    pub safety_backup_path: String,
+}
+
+/// Metadata for a backup JSON file stored locally inside `data_dir/backups`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalBackupEntry {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+struct ParsedAppBackup {
+    preview: AppBackupPreview,
+    settings: Value,
+    library: Option<LibraryBackupSnapshot>,
+    download_settings: Option<DownloadSettings>,
+}
+
+impl AppState {
+    /// Exports all settings, Library 2.0 snapshot, and download settings (excluding secrets)
+    /// into a checksummed v2 JSON envelope and saves a local copy under `data_dir/backups`.
+    pub async fn export_app_backup(&self) -> Result<AppBackupExport> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.export_app_backup_blocking())
+            .await
+            .map_err(|err| CoreError::Storage(format!("backup export task failed: {err}")))?
+    }
+
+    /// Validates and summarizes a backup JSON payload without modifying any database.
+    pub async fn preview_app_backup(&self, backup_json: &str) -> Result<AppBackupPreview> {
+        let raw = backup_json.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let parsed = parse_and_validate_app_backup(&raw)?;
+            Ok(parsed.preview)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("backup preview task failed: {err}")))?
+    }
+
+    /// Validates a backup JSON payload, writes a pre-restore safety backup, atomically restores
+    /// settings, library, and download settings, and reloads live runtime clients.
+    pub async fn restore_app_backup(
+        &self,
+        backup_json: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let state = self.clone();
+        let raw = backup_json.to_owned();
+        tokio::task::spawn_blocking(move || {
+            state.restore_app_backup_blocking(&raw, replace_existing)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("backup restore task failed: {err}")))?
+    }
+
+    /// Lists local backup `.json` files stored in `data_dir/backups`, ordered newest-first.
+    pub async fn list_local_backups(&self) -> Result<Vec<LocalBackupEntry>> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.list_local_backups_blocking())
+            .await
+            .map_err(|err| CoreError::Storage(format!("backup list task failed: {err}")))?
+    }
+
+    /// Validates a single local backup filename under `data_dir/backups` and restores it.
+    pub async fn restore_local_backup(
+        &self,
+        file_name: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let state = self.clone();
+        let name = file_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let content = state.read_local_backup_file(&name)?;
+            state.restore_app_backup_blocking(&content, replace_existing)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("local backup restore task failed: {err}")))?
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    fn build_full_backup_payload(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(String, String, usize, usize, usize)> {
+        let mut settings = self.storage.export_settings_snapshot()?;
+        let watch_progress = self.storage.list_watch_progress_rows()?;
+        if !watch_progress.is_empty() {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.insert(
+                    WATCH_PROGRESS_KEY.to_owned(),
+                    serde_json::to_value(&watch_progress)?,
+                );
+            }
+        }
+        let settings_count = settings.as_object().map_or(0, |m| m.len());
+        let library = self
+            .library
+            .export_snapshot()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let library_entries_count = library.entries.len();
+        let collections_count = library.collections.len();
+        let download_settings = self
+            .downloads
+            .snapshot()
+            .map(|s| s.settings)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let data = json!({
+            "settings": settings,
+            "library": library,
+            "download_settings": download_settings,
+        });
+        let canonical_data_bytes = serde_json::to_vec(&data)?;
+        let sha256 = sha256_hex(&canonical_data_bytes);
+
+        let envelope = json!({
+            "version": 2,
+            "exportedAt": now.to_rfc3339(),
+            "sha256": sha256,
+            "data": data,
+        });
+        let backup_json = serde_json::to_string_pretty(&envelope)?;
+        Ok((
+            backup_json,
+            sha256,
+            settings_count,
+            library_entries_count,
+            collections_count,
+        ))
+    }
+
+    fn export_app_backup_blocking(&self) -> Result<AppBackupExport> {
+        let _export_guard = self
+            .backup_restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now();
+        let (backup_json, sha256, settings_count, library_entries_count, collections_count) =
+            self.build_full_backup_payload(now)?;
+        let backups_dir = self.backups_dir();
+        let saved_path =
+            write_backup_file_atomic(&backups_dir, FULL_BACKUP_PREFIX, &backup_json, now)?;
+        prune_prefixed_backups(&backups_dir, FULL_BACKUP_PREFIX, MAX_FULL_BACKUPS);
+
+        let file_name = saved_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        Ok(AppBackupExport {
+            backup_json,
+            saved_path: saved_path.to_string_lossy().into_owned(),
+            file_name,
+            settings_count,
+            library_entries_count,
+            collections_count,
+            sha256,
+        })
+    }
+
+    fn restore_app_backup_blocking(
+        &self,
+        backup_json: &str,
+        replace_existing: bool,
+    ) -> Result<AppBackupRestoreResult> {
+        let parsed = parse_and_validate_app_backup(backup_json)?;
+        let _restore_guard = self
+            .backup_restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let pre_restore_settings = self.storage.export_settings_snapshot()?;
+        let pre_restore_watch_progress = self.storage.list_watch_progress_rows()?;
+        let pre_restore_library = self
+            .library
+            .export_snapshot()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let pre_restore_dl_settings = self
+            .downloads
+            .settings()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let pre_restore_doh = DohSettings::load(&self.storage).unwrap_or_default();
+
+        let target_doh = match parsed.settings.get("doh_settings") {
+            Some(v) if !v.is_null() => serde_json::from_value::<DohSettings>(v.clone())?,
+            _ if replace_existing => DohSettings::default(),
+            _ => pre_restore_doh.clone(),
+        };
+        target_doh.validate()?;
+        build_http_client_with_policy(&target_doh, HTTP_TIMEOUT, self.url_policy)?;
+
+        let backups_dir = self.backups_dir();
+        let now = Utc::now();
+        let (safety_json, _, _, _, _) = self.build_full_backup_payload(now)?;
+        let safety_path =
+            write_backup_file_atomic(&backups_dir, SAFETY_BACKUP_PREFIX, &safety_json, now)?;
+        prune_prefixed_backups(&backups_dir, SAFETY_BACKUP_PREFIX, MAX_FULL_BACKUPS);
+        self.storage
+            .backup_sqlite_to(backups_dir.join("streambert-pre-restore.sqlite.bak"))?;
+
+        let mut settings_to_restore = parsed.settings.clone();
+        let watch_progress_rows: Option<Vec<WatchProgress>> = settings_to_restore
+            .as_object_mut()
+            .and_then(|obj| obj.remove(WATCH_PROGRESS_KEY))
+            .map(serde_json::from_value)
+            .transpose()?;
+
+        let mut settings_restored = self
+            .storage
+            .restore_settings_snapshot_with_mode(&settings_to_restore, replace_existing)?;
+
+        if let Some(ref rows) = watch_progress_rows {
+            if replace_existing {
+                self.storage.replace_watch_progress_rows(rows, 200)?;
+            } else {
+                self.storage.merge_watch_progress_rows(rows, 200)?;
+            }
+            settings_restored += 1;
+        } else if replace_existing {
+            self.storage.clear_watch_progress_rows()?;
+        }
+
+        let rollback_storage_and_library = || {
+            let _ = self
+                .storage
+                .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+            let _ = self
+                .storage
+                .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
+            let _ = self.library.restore_snapshot(&pre_restore_library, true);
+        };
+
+        let (library_entries_restored, collections_restored) =
+            if let Some(ref library_snapshot) = parsed.library {
+                match self
+                    .library
+                    .restore_snapshot(library_snapshot, replace_existing)
+                {
+                    Ok(stats) => (stats.entries_restored, stats.collections_restored),
+                    Err(err) => {
+                        let _ = self
+                            .storage
+                            .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
+                        let _ = self
+                            .storage
+                            .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
+                        return Err(CoreError::Storage(format!(
+                            "library restore failed (settings rolled back): {err}"
+                        )));
+                    }
+                }
+            } else {
+                (0, 0)
+            };
+
+        if let Some(dl_settings) = parsed.download_settings {
+            if self.downloads.update_settings(dl_settings.clone()).is_err() {
+                let fallback_settings = DownloadSettings {
+                    download_dir: pre_restore_dl_settings.download_dir.clone(),
+                    max_concurrent: dl_settings.max_concurrent,
+                    disk_quota_mb: dl_settings.disk_quota_mb,
+                };
+                if let Err(err) = self.downloads.update_settings(fallback_settings) {
+                    rollback_storage_and_library();
+                    return Err(CoreError::Storage(format!(
+                        "download settings restore failed (state rolled back): {err}"
+                    )));
+                }
+            }
+        }
+
+        // Reload persisted runtime configurations into live clients, rolling back all DBs on error.
+        if let Err(err) = self.set_doh_settings(target_doh) {
+            rollback_storage_and_library();
+            let _ = self
+                .downloads
+                .update_settings(pre_restore_dl_settings.clone());
+            let _ = self.set_doh_settings(pre_restore_doh);
+            return Err(CoreError::Storage(format!(
+                "DoH settings restore failed (state rolled back): {err}"
+            )));
+        }
+        let discord = match DiscordRpcSettings::load(&self.storage) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                rollback_storage_and_library();
+                let _ = self
+                    .downloads
+                    .update_settings(pre_restore_dl_settings.clone());
+                let _ = self.set_doh_settings(pre_restore_doh);
+                return Err(CoreError::Storage(format!(
+                    "Discord RPC settings restore failed (state rolled back): {err}"
+                )));
+            }
+        };
+        let _ = self.discord_rpc.apply_settings(discord);
+        self.invalidate_new_episodes_cache();
+
+        Ok(AppBackupRestoreResult {
+            settings_restored,
+            library_entries_restored,
+            collections_restored,
+            safety_backup_path: safety_path.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn list_local_backups_blocking(&self) -> Result<Vec<LocalBackupEntry>> {
+        let dir = self.backups_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<(std::time::SystemTime, LocalBackupEntry)> = Vec::new();
+        for item in std::fs::read_dir(&dir)? {
+            let item = item?;
+            let file_type = item.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(BACKUP_EXT) {
+                continue;
+            }
+            let meta = item.metadata()?;
+            let modified_sys = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let modified_at = DateTime::<Utc>::from(modified_sys).to_rfc3339();
+            entries.push((
+                modified_sys,
+                LocalBackupEntry {
+                    file_name: name,
+                    size_bytes: meta.len(),
+                    modified_at,
+                },
+            ));
+        }
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.file_name.cmp(&a.1.file_name))
+        });
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    fn read_local_backup_file(&self, file_name: &str) -> Result<String> {
+        let trimmed = file_name.trim();
+        if trimmed.is_empty()
+            || file_name.contains('\0')
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.starts_with('.')
+            || !trimmed.to_ascii_lowercase().ends_with(BACKUP_EXT)
+        {
+            return Err(CoreError::InvalidConfig(
+                "invalid local backup filename".to_owned(),
+            ));
+        }
+        let mut components = Path::new(trimmed).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => {
+                return Err(CoreError::InvalidConfig(
+                    "local backup filename must be a single basename".to_owned(),
+                ));
+            }
+        }
+
+        let backups_dir = self.backups_dir();
+        let backups_canon = std::fs::canonicalize(&backups_dir)
+            .map_err(|_| CoreError::InvalidConfig("backups directory does not exist".to_owned()))?;
+        let candidate = backups_canon.join(trimmed);
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|_| CoreError::InvalidConfig(format!("backup file not found: {trimmed}")))?;
+        if !canonical.starts_with(&backups_canon) || !canonical.is_file() {
+            return Err(CoreError::InvalidConfig(
+                "invalid local backup file path".to_owned(),
+            ));
+        }
+        let meta = std::fs::metadata(&canonical)?;
+        if meta.len() > MAX_APP_BACKUP_BYTES as u64 {
+            return Err(CoreError::Parse(format!(
+                "backup file exceeds maximum size of {MAX_APP_BACKUP_BYTES} bytes"
+            )));
+        }
+        let bytes = std::fs::read(&canonical)?;
+        String::from_utf8(bytes)
+            .map_err(|err| CoreError::Parse(format!("backup file is not valid UTF-8: {err}")))
+    }
+}
+
+fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
+    if raw_json.len() > MAX_APP_BACKUP_BYTES {
+        return Err(CoreError::Parse(format!(
+            "backup JSON exceeds maximum size of {MAX_APP_BACKUP_BYTES} bytes"
+        )));
+    }
+    let envelope: Value = serde_json::from_str(raw_json)?;
+    let version = envelope
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| CoreError::Parse("backup envelope missing integer version".to_owned()))?;
+    if !matches!(version, 1 | 2) {
+        return Err(CoreError::Parse(format!(
+            "unsupported backup version: {version}"
+        )));
+    }
+    let exported_at = envelope
+        .get("exportedAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let data = envelope
+        .get("data")
+        .ok_or_else(|| CoreError::Parse("backup envelope missing data payload".to_owned()))?;
+    if !data.is_object() {
+        return Err(CoreError::Parse(
+            "backup data payload must be a JSON object".to_owned(),
+        ));
+    }
+
+    let sha256_verified = match envelope.get("sha256").and_then(Value::as_str) {
+        Some(expected) => {
+            let canonical_bytes = serde_json::to_vec(data)?;
+            if !verify_sha256_hex(&canonical_bytes, expected) {
+                return Err(CoreError::Parse(
+                    "backup SHA-256 checksum mismatch".to_owned(),
+                ));
+            }
+            true
+        }
+        None => {
+            if version == 2 {
+                return Err(CoreError::Parse(
+                    "v2 backup envelope is missing required sha256 checksum".to_owned(),
+                ));
+            }
+            false
+        }
+    };
+
+    let has_structured_keys = data.get("settings").is_some()
+        || data.get("library").is_some()
+        || data.get("download_settings").is_some();
+
+    let settings = if let Some(s) = data.get("settings") {
+        s.clone()
+    } else if version == 1 && !has_structured_keys {
+        data.clone()
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+    let settings_obj = settings.as_object().ok_or_else(|| {
+        CoreError::Parse("backup settings payload must be a JSON object".to_owned())
+    })?;
+    if settings_obj.keys().any(|k| k.trim().is_empty()) {
+        return Err(CoreError::Parse(
+            "backup settings contains an empty key".to_owned(),
+        ));
+    }
+    if let Some(raw_doh) = settings_obj.get("doh_settings") {
+        if raw_doh.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null doh_settings".to_owned(),
+            ));
+        }
+        let doh: DohSettings = serde_json::from_value(raw_doh.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed doh_settings: {err}"))
+        })?;
+        doh.validate()?;
+    }
+    if let Some(raw_discord) = settings_obj.get("discord_rpc_settings") {
+        if raw_discord.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null discord_rpc_settings".to_owned(),
+            ));
+        }
+        let _: DiscordRpcSettings = serde_json::from_value(raw_discord.clone()).map_err(|err| {
+            CoreError::Parse(format!(
+                "backup contains malformed discord_rpc_settings: {err}"
+            ))
+        })?;
+    }
+    if let Some(raw_lang) = settings_obj.get(TMDB_LANGUAGE_KEY) {
+        if raw_lang.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null tmdb_language".to_owned(),
+            ));
+        }
+        let lang: String = serde_json::from_value(raw_lang.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed tmdb_language: {err}"))
+        })?;
+        if lang.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup contains empty tmdb_language".to_owned(),
+            ));
+        }
+    }
+    if let Some(raw_privacy) = settings_obj.get(PRIVACY_SETTINGS_KEY) {
+        if raw_privacy.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null privacy_filter_settings".to_owned(),
+            ));
+        }
+        let _: PrivacyFilterSettings =
+            serde_json::from_value(raw_privacy.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed privacy_filter_settings: {err}"
+                ))
+            })?;
+    }
+    if let Some(raw_privacy_stats) = settings_obj.get(PRIVACY_STATS_KEY) {
+        if raw_privacy_stats.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null privacy_block_stats".to_owned(),
+            ));
+        }
+        let _: StoredPrivacyStats =
+            serde_json::from_value(raw_privacy_stats.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed privacy_block_stats: {err}"
+                ))
+            })?;
+    }
+    if let Some(raw_addons) = settings_obj.get(STREMIO_ADDONS_KEY) {
+        if raw_addons.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null stremio_addons".to_owned(),
+            ));
+        }
+        let _: Vec<StremioAddon> = serde_json::from_value(raw_addons.clone()).map_err(|err| {
+            CoreError::Parse(format!("backup contains malformed stremio_addons: {err}"))
+        })?;
+    }
+    if let Some(raw_progress) = settings_obj.get(WATCH_PROGRESS_KEY) {
+        if raw_progress.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null watch_progress_v1".to_owned(),
+            ));
+        }
+        let _: Vec<WatchProgress> =
+            serde_json::from_value(raw_progress.clone()).map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed watch_progress_v1: {err}"
+                ))
+            })?;
+    }
+
+    let library: Option<LibraryBackupSnapshot> = match data.get("library") {
+        Some(v) if !v.is_null() => {
+            let snap: LibraryBackupSnapshot = serde_json::from_value(v.clone())?;
+            validate_library_snapshot_preview(&snap)?;
+            Some(snap)
+        }
+        _ => None,
+    };
+
+    let download_settings: Option<DownloadSettings> = match data.get("download_settings") {
+        Some(v) if !v.is_null() => {
+            let ds: DownloadSettings = serde_json::from_value(v.clone())?;
+            if ds.download_dir.contains('\0') {
+                return Err(CoreError::Parse(
+                    "backup download_dir contains invalid null byte".to_owned(),
+                ));
+            }
+            Some(ds)
+        }
+        _ => None,
+    };
+
+    let preview = AppBackupPreview {
+        version,
+        exported_at,
+        sha256_verified,
+        settings_count: settings_obj.len(),
+        library_entries_count: library.as_ref().map_or(0, |l| l.entries.len()),
+        collections_count: library.as_ref().map_or(0, |l| l.collections.len()),
+        has_download_settings: download_settings.is_some(),
+    };
+
+    Ok(ParsedAppBackup {
+        preview,
+        settings,
+        library,
+        download_settings,
+    })
+}
+
+fn validate_library_snapshot_preview(snapshot: &LibraryBackupSnapshot) -> Result<()> {
+    let mut entry_ids = HashSet::with_capacity(snapshot.entries.len());
+    for entry in &snapshot.entries {
+        let id = entry.id.trim();
+        if id.is_empty() || entry.title.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup library entry has empty id or title".to_owned(),
+            ));
+        }
+        if !entry_ids.insert(id) {
+            return Err(CoreError::Parse(format!(
+                "backup library contains duplicate entry id '{id}'"
+            )));
+        }
+        if let Some(rating) = entry.rating {
+            if !(1..=10).contains(&rating) {
+                return Err(CoreError::Parse(format!(
+                    "backup library entry '{id}' has out-of-range rating {rating}"
+                )));
+            }
+        }
+    }
+    let mut col_ids = HashSet::with_capacity(snapshot.collections.len());
+    for col in &snapshot.collections {
+        let id = col.id.trim();
+        if id.is_empty() || col.name.trim().is_empty() {
+            return Err(CoreError::Parse(
+                "backup library collection has empty id or name".to_owned(),
+            ));
+        }
+        if !col_ids.insert(id) {
+            return Err(CoreError::Parse(format!(
+                "backup library contains duplicate collection id '{id}'"
+            )));
+        }
+        if col.entry_ids.iter().any(|eid| eid.trim().is_empty()) {
+            return Err(CoreError::Parse(format!(
+                "backup library collection '{id}' contains an empty entry_id"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write_backup_file_atomic(
+    dir: &Path,
+    prefix: &str,
+    contents: &str,
+    now: DateTime<Utc>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let base = format!("{prefix}{}", now.format("%Y-%m-%dT%H-%M-%S"));
+    let millis = now.timestamp_subsec_millis();
+    let mut target = dir.join(format!("{base}_{millis:03}{BACKUP_EXT}"));
+    if target.exists() {
+        for attempt in 1_u32..1000 {
+            let candidate = dir.join(format!("{base}_{millis:03}_{attempt:03}{BACKUP_EXT}"));
+            if !candidate.exists() {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    let seq = BACKUP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".backup-tmp-{}-{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::from(err));
+    }
+    Ok(target)
+}
+
+fn prune_prefixed_backups(dir: &Path, prefix: &str, keep_count: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            if !e.file_type().ok()?.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(prefix) && name.ends_with(BACKUP_EXT) {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old_path) in files.into_iter().skip(keep_count.max(1)) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}

@@ -55,7 +55,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(screen.getByText(/Science Fiction/i)).toBeInTheDocument();
 
     // Recommendations shelf
-    expect(screen.getByText(/More like this/i)).toBeInTheDocument();
+    expect(await screen.findByText(/More like this/i)).toBeInTheDocument();
     const recButton = screen.getByRole("button", { name: /Oppenheimer/i });
     fireEvent.click(recButton);
     expect(onSelectMedia).toHaveBeenCalledWith(
