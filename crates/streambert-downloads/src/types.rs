@@ -243,13 +243,26 @@ pub fn validate_download_source_with_policy(
     raw: &str,
     policy: UrlPolicy,
 ) -> Result<(String, DownloadKind)> {
+    validate_download_source_with_policy_and_filter(raw, policy, |_| true)
+}
+
+/// Validates HTTP, HTTPS, or BitTorrent `magnet:?` download sources under [`UrlPolicy`] and a magnet URL filter.
+pub fn validate_download_source_with_policy_and_filter<F>(
+    raw: &str,
+    policy: UrlPolicy,
+    allow_magnet_url: F,
+) -> Result<(String, DownloadKind)>
+where
+    F: FnMut(&str) -> bool,
+{
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DownloadError::InvalidUrl("URL cannot be empty".to_owned()));
     }
     if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
-        let enriched = streambert_media::torrent::enrich_magnet_uri(trimmed)
-            .map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
+        let enriched =
+            streambert_media::torrent::enrich_magnet_uri_with_filter(trimmed, allow_magnet_url)
+                .map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
         return Ok((enriched, DownloadKind::Magnet));
     }
     let parsed = validate_download_url(trimmed)?;

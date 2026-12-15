@@ -57,28 +57,87 @@ pub fn validate_http_url(
         ));
     }
 
+    validate_parsed_host(&parsed, policy)?;
+
+    Ok(parsed)
+}
+
+/// Validates a URL against SSRF, credential, control-character, and scheme allowlist rules.
+pub fn validate_url_with_schemes(
+    raw: &str,
+    allowed_schemes: &[&str],
+    policy: UrlPolicy,
+) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig("URL must not be empty".to_owned()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidConfig(
+            "URL must not contain control characters".to_owned(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|err| CoreError::InvalidConfig(format!("invalid URL: {err}")))?;
+
+    let scheme = parsed.scheme();
+    if !allowed_schemes
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(scheme))
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "unsupported URL scheme '{scheme}'"
+        )));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidConfig(
+            "URL must not contain embedded credentials".to_owned(),
+        ));
+    }
+
+    validate_parsed_host(&parsed, policy)?;
+
+    Ok(parsed)
+}
+
+/// Validates a BitTorrent tracker URL (`udp`, `http`, `https`, `wss`) against [`UrlPolicy`].
+pub fn validate_tracker_url(raw: &str, policy: UrlPolicy) -> Result<reqwest::Url> {
+    validate_url_with_schemes(raw, &["udp", "http", "https", "wss"], policy)
+}
+
+fn validate_parsed_host(parsed: &reqwest::Url, policy: UrlPolicy) -> Result<()> {
     let allow_loopback = policy.allows_loopback();
-    match parsed.host() {
-        None => {
-            return Err(CoreError::InvalidConfig(
-                "URL must include a valid host".to_owned(),
-            ));
-        }
-        Some(url::Host::Ipv4(v4)) => {
+    let Some(host_str) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err(CoreError::InvalidConfig(
+            "URL must include a valid host".to_owned(),
+        ));
+    };
+
+    // Re-parse host_str via url::Host::parse after percent-decoding UTF-8 so non-special schemes
+    // (e.g. udp://) still normalize decimal/hex/shorthand IPv4, IPv6 literals, and IDNA punycode.
+    let decoded_host = decode_percent_utf8(host_str);
+    let host = url::Host::parse(&decoded_host).map_err(|err| {
+        CoreError::InvalidConfig(format!("URL host '{host_str}' is invalid: {err}"))
+    })?;
+
+    match host {
+        url::Host::Ipv4(v4) => {
             if is_forbidden_ip(IpAddr::V4(v4), allow_loopback) {
                 return Err(CoreError::InvalidConfig(format!(
                     "URL target IP '{v4}' is not permitted"
                 )));
             }
         }
-        Some(url::Host::Ipv6(v6)) => {
+        url::Host::Ipv6(v6) => {
             if is_forbidden_ip(IpAddr::V6(v6), allow_loopback) {
                 return Err(CoreError::InvalidConfig(format!(
                     "URL target IP '{v6}' is not permitted"
                 )));
             }
         }
-        Some(url::Host::Domain(domain)) => {
+        url::Host::Domain(domain) => {
             let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
             if normalized.is_empty() {
                 return Err(CoreError::InvalidConfig(
@@ -99,10 +158,11 @@ pub fn validate_http_url(
         }
     }
 
-    Ok(parsed)
+    Ok(())
 }
 
-pub(crate) fn is_forbidden_hostname(normalized_host: &str) -> bool {
+/// Returns `true` when `normalized_host` is a reserved local/internal hostname.
+pub fn is_forbidden_hostname(normalized_host: &str) -> bool {
     normalized_host == "localhost"
         || normalized_host.ends_with(".localhost")
         || normalized_host.ends_with(".local")
@@ -110,6 +170,36 @@ pub(crate) fn is_forbidden_hostname(normalized_host: &str) -> bool {
         || normalized_host.ends_with(".localdomain")
         || normalized_host == "home.arpa"
         || normalized_host.ends_with(".home.arpa")
+}
+
+pub(crate) fn decode_percent_utf8(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Returns `true` when `ip` is in a non-public / reserved range (optionally permitting loopback).

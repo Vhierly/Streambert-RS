@@ -174,13 +174,19 @@ fn evaluate_url_with_normalized_rules(
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return FilterDecision::Allowed;
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if !matches!(parsed.scheme(), "http" | "https" | "udp" | "wss") {
         return FilterDecision::Allowed;
     }
     let Some(host_raw) = parsed.host_str() else {
         return FilterDecision::Allowed;
     };
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    let decoded_host = crate::url_guard::decode_percent_utf8(host_raw);
+    let host = match url::Host::parse(&decoded_host) {
+        Ok(url::Host::Domain(dom)) => dom.trim_end_matches('.').to_ascii_lowercase(),
+        Ok(url::Host::Ipv4(v4)) => v4.to_string(),
+        Ok(url::Host::Ipv6(v6)) => v6.to_string(),
+        Err(_) => host_raw.trim_end_matches('.').to_ascii_lowercase(),
+    };
     if host.is_empty() {
         return FilterDecision::Allowed;
     }

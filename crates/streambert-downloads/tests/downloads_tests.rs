@@ -9,8 +9,9 @@ use streambert_downloads::quota::check_quota_allows;
 use streambert_downloads::store::DownloadStore;
 use streambert_downloads::tools::{detect_download_tools, detect_yt_dlp_in_dirs};
 use streambert_downloads::types::{
-    sanitize_filename, validate_download_source, validate_download_url, DownloadJob, DownloadKind,
-    DownloadSettings, DownloadStatus, EnqueueDownloadRequest,
+    sanitize_filename, validate_download_source, validate_download_source_with_policy,
+    validate_download_url, DownloadJob, DownloadKind, DownloadSettings, DownloadStatus,
+    EnqueueDownloadRequest,
 };
 use streambert_downloads::UrlPolicy;
 use tempfile::tempdir;
@@ -4170,4 +4171,38 @@ async fn test_hls_quota_rejects_oversized_download_accurately() {
     assert!(err.contains("quota"), "unexpected error: {err}");
     assert!(!dl_dir.join("oversized-hls.ts").exists());
     manager.shutdown().await;
+}
+
+#[test]
+fn test_validate_download_source_with_policy_strips_unsafe_magnet_trackers_and_sources() {
+    let raw = concat!(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "&dn=Linux.ISO",
+        "&tr=http%3A%2F%2F127.0.0.1%3A8080%2Fannounce",
+        "&tr=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        "&tr=udp%3A%2F%2F192.168.1.1%3A1337%2Fannounce",
+        "&tr=udp%3A%2F%2Ftracker.safe.example%3A1337%2Fannounce",
+        "&ws=http%3A%2F%2Flocalhost%3A9000%2Ffile.mkv",
+        "&xs=http%3A%2F%2F10.0.0.2%2Ftorrent",
+        "&x.pe=127.0.0.1%3A6881"
+    );
+
+    let (sanitized, kind) =
+        validate_download_source_with_policy(raw, UrlPolicy::PublicOnly).expect("valid magnet");
+    assert_eq!(kind, DownloadKind::Magnet);
+    assert!(sanitized.contains("tracker.safe.example"));
+    assert!(sanitized.contains("tracker.opentrackr.org"));
+    for bad in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "192.168.1.1",
+        "localhost",
+        "10.0.0.2",
+        "x.pe",
+    ] {
+        assert!(
+            !sanitized.contains(bad),
+            "download magnet kept forbidden target {bad}: {sanitized}"
+        );
+    }
 }

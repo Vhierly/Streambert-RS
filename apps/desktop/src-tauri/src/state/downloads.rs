@@ -1,6 +1,11 @@
+use chrono::Utc;
+use streambert_core::privacy::{
+    check_and_record_urls, FilterDecision, PrivacyFilter, PrivacyFilterSettings,
+};
 use streambert_downloads::{
     DownloadError, DownloadJob, DownloadQueueSnapshot, DownloadSettings, EnqueueDownloadRequest,
 };
+use streambert_media::torrent::{enrich_magnet_uri_with_filter, extract_magnet_network_urls};
 
 use super::AppState;
 
@@ -15,21 +20,45 @@ impl AppState {
     /// Queues a single HTTP or HLS download job.
     pub fn enqueue_download(
         &self,
-        req: EnqueueDownloadRequest,
+        mut req: EnqueueDownloadRequest,
     ) -> std::result::Result<DownloadJob, DownloadError> {
-        self.enforce_privacy_url_download(&req.url)?;
+        self.prepare_download_request_for_privacy(&mut req)?;
         self.downloads.enqueue(req)
     }
 
     /// Queues multiple episode or movie downloads in one batch.
     pub fn enqueue_batch_downloads(
         &self,
-        reqs: Vec<EnqueueDownloadRequest>,
+        mut reqs: Vec<EnqueueDownloadRequest>,
     ) -> std::result::Result<Vec<DownloadJob>, DownloadError> {
-        for req in &reqs {
-            self.enforce_privacy_url_download(&req.url)?;
+        for req in &mut reqs {
+            self.prepare_download_request_for_privacy(req)?;
         }
         self.downloads.enqueue_batch(reqs)
+    }
+
+    fn prepare_download_request_for_privacy(
+        &self,
+        req: &mut EnqueueDownloadRequest,
+    ) -> std::result::Result<(), DownloadError> {
+        let trimmed = req.url.trim();
+        if trimmed.to_ascii_lowercase().starts_with("magnet:?") {
+            let privacy = PrivacyFilterSettings::load(&self.storage)?;
+            let urls = extract_magnet_network_urls(trimmed);
+            if !urls.is_empty() {
+                let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+                check_and_record_urls(&self.storage, &privacy, &url_refs, Utc::now().timestamp())?;
+            }
+            req.url = enrich_magnet_uri_with_filter(trimmed, |u| {
+                matches!(
+                    PrivacyFilter::evaluate_url(&privacy, u),
+                    FilterDecision::Allowed
+                )
+            })
+            .map_err(|e| DownloadError::InvalidUrl(e.to_string()))?;
+            return Ok(());
+        }
+        self.enforce_privacy_url_download(trimmed)
     }
 
     /// Pauses an active or queued download while keeping partial `.part` data.

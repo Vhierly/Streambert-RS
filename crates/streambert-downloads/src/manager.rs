@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use streambert_core::privacy::{FilterDecision, PrivacyFilter, PrivacyFilterSettings};
+use streambert_core::storage::Storage;
 use streambert_core::url_guard::UrlPolicy;
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -21,7 +23,7 @@ use crate::quota::{check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
 use crate::tools::detect_download_tools;
 use crate::types::{
-    sanitize_filename, validate_download_source_with_policy, DownloadJob, DownloadKind,
+    sanitize_filename, validate_download_source_with_policy_and_filter, DownloadJob, DownloadKind,
     DownloadQueueSnapshot, DownloadSettings, DownloadStatus, DownloadToolsStatus,
     EnqueueDownloadRequest,
 };
@@ -98,6 +100,7 @@ pub struct DownloadManager {
     http: RwLock<reqwest::Client>,
     data_dir: PathBuf,
     url_policy: UrlPolicy,
+    privacy_storage: RwLock<Option<Storage>>,
     coordinator: Mutex<CoordinatorState>,
     enqueue_lock: Mutex<()>,
     tools_cache: Mutex<ToolsCacheState>,
@@ -130,6 +133,7 @@ impl DownloadManager {
             http: RwLock::new(http),
             data_dir,
             url_policy,
+            privacy_storage: RwLock::new(None),
             coordinator: Mutex::new(CoordinatorState {
                 active: HashMap::new(),
                 cleaning_paths: HashMap::new(),
@@ -150,6 +154,22 @@ impl DownloadManager {
             manager.schedule_next()?;
         }
         Ok(manager)
+    }
+
+    /// Attaches core SQLite storage so magnet downloads respect active [`PrivacyFilterSettings`].
+    pub fn set_privacy_storage(&self, storage: Storage) {
+        if let Ok(mut guard) = self.privacy_storage.write() {
+            *guard = Some(storage);
+        }
+    }
+
+    fn load_privacy_settings(&self) -> Option<PrivacyFilterSettings> {
+        let storage = self
+            .privacy_storage
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())?;
+        PrivacyFilterSettings::load(&storage).ok()
     }
 
     /// Attaches a push listener for queue snapshots and starts progress watching if jobs are active.
@@ -444,6 +464,7 @@ impl DownloadManager {
 
         let mut created = Vec::with_capacity(reqs.len());
         let now = Utc::now().timestamp();
+        let privacy_settings = self.load_privacy_settings();
 
         for req in reqs {
             let title = req.title.trim();
@@ -453,7 +474,11 @@ impl DownloadManager {
                 ));
             }
             let (normalized_url, kind) =
-                validate_download_source_with_policy(&req.url, self.url_policy)?;
+                validate_download_source_with_policy_and_filter(&req.url, self.url_policy, |u| {
+                    privacy_settings.as_ref().is_none_or(|cfg| {
+                        matches!(PrivacyFilter::evaluate_url(cfg, u), FilterDecision::Allowed)
+                    })
+                })?;
             let dedup_key = (normalized_url.clone(), req.file_idx);
             if !active_keys.insert(dedup_key) {
                 return Err(DownloadError::InvalidInput(format!(
@@ -922,6 +947,11 @@ impl DownloadManager {
 
             let url_policy = self.url_policy;
             let usage_tracker = Arc::clone(&self.dir_usage_tracker);
+            let privacy_storage = self
+                .privacy_storage
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone());
 
             let join_handle = runtime.spawn(async move {
                 let mut guard = WorkerCleanupGuard {
@@ -978,6 +1008,15 @@ impl DownloadManager {
                                 &rel,
                             )
                         });
+                        let privacy_settings = match privacy_storage {
+                            Some(storage_ref) => tokio::task::spawn_blocking(move || {
+                                PrivacyFilterSettings::load(&storage_ref).ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten(),
+                            None => None,
+                        };
                         download_magnet_job_with_aligner(
                             &store,
                             job.clone(),
@@ -986,6 +1025,7 @@ impl DownloadManager {
                             rx,
                             Some(aligner),
                             Some(usage_tracker),
+                            privacy_settings,
                         )
                         .await
                     }

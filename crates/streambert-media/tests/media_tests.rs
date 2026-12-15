@@ -30,7 +30,8 @@ use streambert_media::subtitles::{
     parse_vtt_cues, shift_vtt_timestamps, srt_to_vtt, SubtitleSearchClient,
 };
 use streambert_media::torrent::{
-    default_p2p_session_options, enrich_magnet_uri, p2p_privacy_notice, select_video_file,
+    default_p2p_session_options, enrich_magnet_uri, enrich_magnet_uri_with_filter,
+    extract_magnet_network_urls, p2p_privacy_notice, sanitize_magnet_uri, select_video_file,
     MagnetStreamer, DEFAULT_PUBLIC_TRACKERS,
 };
 use tempfile::tempdir;
@@ -2789,4 +2790,119 @@ async fn test_acquire_ffmpeg_permit_enforces_concurrency_cap() {
     drop(permits);
     assert_eq!(server.available_ffmpeg_permits(), total);
     server.shutdown().await;
+}
+
+#[test]
+fn test_magnet_and_stremio_strip_ssrf_trackers_ws_xs_and_peers() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let built = build_magnet_uri(
+        hash,
+        "Public Movie",
+        &[
+            "tracker:http://127.0.0.1:8080/announce".to_owned(),
+            "tracker:udp://127.0.0.1:1337/announce".to_owned(),
+            "tracker:udp://2130706433:1337/announce".to_owned(),
+            "tracker:udp://127.1:1337/announce".to_owned(),
+            "tracker:http://localhost:6969/announce".to_owned(),
+            "tracker:http://192.168.1.1/announce".to_owned(),
+            "tracker:http://10.0.0.1/announce".to_owned(),
+            "tracker:http://169.254.169.254/latest/meta-data/".to_owned(),
+            "tracker:udp://[::1]:1337/announce".to_owned(),
+            "tracker:udp://[fd00::1]:1337/announce".to_owned(),
+            "tracker:https://user:pass@tracker.example.org/announce".to_owned(),
+            "tracker:ws://tracker.example.org:80".to_owned(),
+            "tracker:udp://tracker.public.example:1337/announce".to_owned(),
+            "tracker:udp://tracker.public.example:1337/announce".to_owned(),
+        ],
+    )
+    .expect("valid infoHash");
+
+    assert!(built.contains("tracker.public.example"));
+    assert_eq!(built.matches("tracker.public.example").count(), 1);
+    for forbidden in [
+        "127.0.0.1",
+        "2130706433",
+        "127.1",
+        "localhost",
+        "192.168.1.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "%5B%3A%3A1%5D",
+        "fd00",
+        "user%3Apass",
+        "ws%3A%2F%2F",
+    ] {
+        assert!(
+            !built.contains(forbidden),
+            "built magnet unexpectedly kept {forbidden}: {built}"
+        );
+    }
+
+    let raw_malicious = concat!(
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "&dn=Demo%20Video",
+        "&tr=http%3A%2F%2F127.0.0.1%3A8080%2Fannounce",
+        "&tr.0=udp%3A%2F%2F2130706433%3A1337%2Fannounce",
+        "&TR=udp%3A%2F%2F127.1%3A1337%2Fannounce",
+        "&tr=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+        "&tr=http%3A%2F%2F192.168.1.1%2Fannounce",
+        "&tr=udp%3A%2F%2F%5Bfc00%3A%3A1%5D%3A1337%2Fannounce",
+        "&tr=udp%3A%2F%2Ftracker.safe.example%3A1337%2Fannounce",
+        "&ws=http%3A%2F%2F127.0.0.1%3A9000%2Fseed.mp4",
+        "&ws.0=https%3A%2F%2Fcdn.safe.example%2Fseed.mp4",
+        "&xs=http%3A%2F%2F169.254.169.254%2Ftorrent",
+        "&xs.1=https%3A%2F%2Fmeta.safe.example%2Ffile.torrent",
+        "&as=http%3A%2F%2F10.0.0.5%2Ffallback",
+        "&x.pe=127.0.0.1%3A6881",
+        "&x.pe.0=192.168.1.10%3A51413",
+        "#frag"
+    );
+
+    let extracted = extract_magnet_network_urls(raw_malicious);
+    assert_eq!(
+        extracted,
+        vec![
+            "udp://tracker.safe.example:1337/announce".to_owned(),
+            "https://cdn.safe.example/seed.mp4".to_owned(),
+            "https://meta.safe.example/file.torrent".to_owned(),
+        ]
+    );
+
+    let sanitized = sanitize_magnet_uri(raw_malicious).expect("sanitize magnet");
+    assert!(sanitized.starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+    assert!(sanitized.contains("dn=Demo+Video"));
+    assert!(sanitized.contains("tracker.safe.example"));
+    assert!(sanitized.contains("cdn.safe.example"));
+    assert!(sanitized.contains("meta.safe.example"));
+    assert!(sanitized.ends_with("#frag"));
+    for forbidden in [
+        "127.0.0.1",
+        "2130706433",
+        "127.1",
+        "169.254.169.254",
+        "192.168.1",
+        "fc00",
+        "10.0.0.5",
+        "x.pe",
+    ] {
+        assert!(
+            !sanitized.contains(forbidden),
+            "sanitized magnet unexpectedly kept {forbidden}: {sanitized}"
+        );
+    }
+
+    let enriched = enrich_magnet_uri(raw_malicious).expect("enrich magnet");
+    assert!(enriched.contains("tracker.safe.example"));
+    assert!(enriched.contains("tracker.opentrackr.org"));
+    assert!(!enriched.contains("169.254.169.254"));
+    assert!(!enriched.contains("x.pe"));
+
+    // Filtering also strips blocked caller trackers and skips blocked DEFAULT_PUBLIC_TRACKERS entries.
+    let filtered = enrich_magnet_uri_with_filter(raw_malicious, |u| {
+        !u.contains("tracker.safe.example") && !u.contains("open.stealth.si")
+    })
+    .expect("filtered enrich");
+    assert!(!filtered.contains("tracker.safe.example"));
+    assert!(!filtered.contains("open.stealth.si"));
+    assert!(filtered.contains("tracker.opentrackr.org"));
 }

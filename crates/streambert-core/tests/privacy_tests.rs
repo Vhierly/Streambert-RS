@@ -209,3 +209,41 @@ fn test_privacy_stats_recovers_from_corrupt_persisted_row() {
     assert_eq!(healed.recent_blocked.len(), 1);
     assert_eq!(healed.recent_blocked[0].domain, "ads.doubleclick.net");
 }
+
+#[test]
+fn test_privacy_filter_evaluates_udp_and_wss_tracker_urls() {
+    let settings = PrivacyFilterSettings {
+        enabled: true,
+        custom_blocked_domains: vec![
+            "tracker.blocked.example".to_owned(),
+            "bücher.example".to_owned(),
+        ],
+    }
+    .normalize();
+
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&settings, "udp://ads.doubleclick.net:1337/announce"),
+        FilterDecision::Blocked { ref domain, .. } if domain == "ads.doubleclick.net"
+    ));
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&settings, "wss://sub.tracker.blocked.example:443/announce"),
+        FilterDecision::Blocked { ref domain, ref reason }
+            if domain == "sub.tracker.blocked.example" && reason == "Custom blocklist"
+    ));
+    assert!(matches!(
+        PrivacyFilter::evaluate_url(&settings, "udp://sub.bücher.example:6969/announce"),
+        FilterDecision::Blocked { ref domain, .. } if domain == "sub.xn--bcher-kva.example"
+    ));
+
+    assert_eq!(
+        PrivacyFilter::evaluate_url(&settings, "udp://tracker.opentrackr.org:1337/announce"),
+        FilterDecision::Allowed
+    );
+    assert_eq!(
+        PrivacyFilter::evaluate_url(
+            &settings,
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+        ),
+        FilterDecision::Allowed
+    );
+}
