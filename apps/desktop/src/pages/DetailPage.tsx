@@ -9,11 +9,15 @@ import {
   Film,
   Play,
   Search,
-  X,
 } from "lucide-react";
 import { BatchDownloadModal } from "@/components/BatchDownloadModal";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { ExpandableText } from "@/components/ExpandableText";
 import { MediaCard } from "@/components/MediaCard";
+import {
+  PersonFilmographyModal,
+  type PersonSummary,
+} from "@/components/PersonFilmographyModal";
 import { StreamSourceModal } from "@/components/StreamSourceModal";
 import { TrailerModal } from "@/components/TrailerModal";
 import { Button } from "@/components/ui/button";
@@ -21,8 +25,8 @@ import { Button } from "@/components/ui/button";
 const VideoPlayerModal = lazy(() =>
   import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
 );
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { api } from "@/lib/ipc";
+import { formatPersonDate, normalizeProseText } from "@/lib/textFormat";
 import {
   getEpisodeReleaseCountdown,
   getReleaseCountdown,
@@ -114,7 +118,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const [seasonLoading, setSeasonLoading] = useState(false);
   const [seasonError, setSeasonError] = useState<string | null>(null);
 
-  const [modalPerson, setModalPerson] = useState<CastMember | null>(null);
+  const [modalPerson, setModalPerson] = useState<PersonSummary | null>(null);
   const [modalPersonDetail, setModalPersonDetail] = useState<MediaItem | null>(null);
   const [modalPersonLoading, setModalPersonLoading] = useState(false);
   const [modalPersonError, setModalPersonError] = useState<string | null>(null);
@@ -317,7 +321,12 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
 
   async function handleOpenCastMember(member: CastMember) {
     const reqId = ++personReqRef.current;
-    setModalPerson(member);
+    setModalPerson({
+      id: member.id,
+      name: member.name,
+      character: member.character,
+      profile_path: member.profile_path,
+    });
     setModalPersonDetail(null);
     setModalPersonError(null);
     setModalPersonLoading(true);
@@ -480,6 +489,21 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
         ) === index,
     );
     const bio = (p.biography as string | undefined) || p.overview;
+    const personBirthday = formatPersonDate(
+      typeof p.birthday === "string" ? p.birthday : null,
+    );
+    const personDeathday = formatPersonDate(
+      typeof p.deathday === "string" ? p.deathday : null,
+    );
+    const personBirthplace =
+      typeof p.place_of_birth === "string" && p.place_of_birth.trim()
+        ? p.place_of_birth.trim()
+        : null;
+    const personBirthLabel = personBirthday
+      ? personDeathday
+        ? `Born ${personBirthday} – ${personDeathday}`
+        : `Born ${personBirthday}`
+      : null;
 
     return (
       <div className="mx-auto flex w-full max-w-7xl flex-col gap-10 px-6 pt-24 pb-20 sm:px-10">
@@ -490,21 +514,38 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
           </Button>
         </div>
 
-        <div className="grid gap-8 md:grid-cols-[200px_1fr] md:items-end">
+        <div className="grid gap-8 md:grid-cols-[200px_1fr] md:items-start">
           <div className="aspect-[2/3] w-full max-w-[200px] overflow-hidden rounded-[4px] bg-surface">
             {portraitUrl ? (
               <img src={portraitUrl} alt={p.name ?? "Person"} className="h-full w-full object-cover" />
             ) : null}
           </div>
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <h1 className="font-display text-[40px] font-bold leading-none text-ink">
               {p.name ?? p.title ?? "Person"}
             </h1>
-            {p.known_for_department ? (
-              <p className="text-[13px] text-ink-muted">{p.known_for_department}</p>
+            {p.known_for_department || personBirthLabel || personBirthplace ? (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-ink-muted">
+                {p.known_for_department ? (
+                  <span className="rounded-[3px] border border-white/10 bg-surface px-2 py-0.5 text-[12px] font-medium text-ink/85">
+                    {p.known_for_department}
+                  </span>
+                ) : null}
+                {personBirthLabel ? <span className="tabular-nums">{personBirthLabel}</span> : null}
+                {personBirthplace ? <span>{personBirthplace}</span> : null}
+              </div>
             ) : null}
             {bio ? (
-              <p className="max-w-[62ch] text-[15px] leading-relaxed text-ink/85">{bio}</p>
+              <ExpandableText
+                text={bio}
+                collapsedLines={5}
+                collapseThreshold={320}
+                expandLabel="Read full biography"
+                collapseLabel="Show less"
+                resetKey={p.id}
+                className="max-w-[65ch] pt-1"
+                textClassName="text-[15px] leading-[1.7] text-ink/85"
+              />
             ) : null}
           </div>
         </div>
@@ -521,7 +562,12 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
 
         {uniqueCredits.length > 0 ? (
           <section className="flex flex-col gap-6 border-t border-white/[0.08] pt-8">
-            <h2 className="font-display text-[20px] font-semibold text-ink">Filmography</h2>
+            <div className="flex items-baseline justify-between gap-4">
+              <h2 className="font-display text-[20px] font-semibold text-ink">Filmography</h2>
+              <span className="text-[12px] text-ink-muted tabular-nums">
+                {uniqueCredits.length} {uniqueCredits.length === 1 ? "title" : "titles"}
+              </span>
+            </div>
             <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
               {uniqueCredits.map((credit) => (
                 <MediaCard
@@ -542,20 +588,6 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
 
   const recsObj = (active.recommendations ?? {}) as { results?: MediaItem[] };
   const recommendations = Array.isArray(recsObj.results) ? recsObj.results.slice(0, 10) : [];
-
-  const modalCreditsObj = (modalPersonDetail?.combined_credits ?? {}) as {
-    cast?: MediaItem[];
-    crew?: MediaItem[];
-  };
-  const modalCredits = [
-    ...(modalCreditsObj.cast ?? []),
-    ...(modalCreditsObj.crew ?? []),
-  ].filter(
-    (entry, idx, arr) =>
-      arr.findIndex((o) => o.id === entry.id && o.media_type === entry.media_type) === idx,
-  );
-  const modalBio =
-    (modalPersonDetail?.biography as string | undefined) || modalPersonDetail?.overview;
 
   const externalIds = (active.external_ids ?? {}) as { imdb_id?: string | null };
   const imdbId = externalIds.imdb_id ?? (active as { imdb_id?: string | null }).imdb_id ?? null;
@@ -725,9 +757,16 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
             </div>
 
             {active.overview ? (
-              <p className="max-w-[60ch] text-[15px] leading-relaxed text-ink/85">
-                {active.overview}
-              </p>
+              <ExpandableText
+                text={active.overview}
+                collapsedLines={4}
+                collapseThreshold={280}
+                expandLabel="Read more"
+                collapseLabel="Show less"
+                resetKey={active.id}
+                className="max-w-[62ch]"
+                textClassName="text-[15px] leading-[1.68] text-ink/85"
+              />
             ) : null}
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
@@ -1184,8 +1223,11 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                           </div>
                         </div>
                         {ep.overview ? (
-                          <p className="line-clamp-2 max-w-[70ch] text-[13.5px] leading-relaxed text-ink-muted">
-                            {ep.overview}
+                          <p
+                            title={normalizeProseText(ep.overview)}
+                            className="line-clamp-2 max-w-[70ch] text-[13.5px] leading-relaxed text-ink-muted"
+                          >
+                            {normalizeProseText(ep.overview)}
                           </p>
                         ) : null}
                       </div>
@@ -1361,69 +1403,14 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
         ) : null}
       </div>
 
-      <Dialog open={!!modalPerson} onOpenChange={(nextOpen) => (!nextOpen ? closeCastModal() : undefined)}>
-        <DialogContent aria-label="Actor filmography" className="max-w-xl max-h-[82vh] overflow-y-auto">
-          <div className="flex items-start justify-between gap-4">
-            <DialogTitle>{modalPerson?.name ?? "Filmography"}</DialogTitle>
-            <button
-              type="button"
-              aria-label="Close filmography"
-              onClick={closeCastModal}
-              className="rounded-[4px] p-1 text-ink-muted transition-colors duration-150 hover:text-ink"
-            >
-              <X size={18} aria-hidden="true" />
-            </button>
-          </div>
-
-          {modalPersonLoading ? (
-            <p className="mt-4 text-[15px] text-ink-muted">Loading filmography...</p>
-          ) : modalPersonError ? (
-            <div
-              role="alert"
-              className="mt-4 rounded-[4px] border border-red-400/25 bg-red-500/10 px-3.5 py-2.5 text-[13px] text-red-300"
-            >
-              {modalPersonError}
-            </div>
-          ) : (
-            <div className="mt-4 flex flex-col gap-5">
-              {modalBio ? (
-                <p className="text-[15px] leading-relaxed text-ink-muted">{modalBio}</p>
-              ) : null}
-
-              {modalCredits.length === 0 ? (
-                <p className="text-[13px] text-ink-muted">No credits found.</p>
-              ) : (
-                <div className="flex flex-col divide-y divide-white/[0.06] border-y border-white/[0.06]">
-                  {modalCredits.map((credit) => {
-                    const creditTitle = credit.title ?? credit.name ?? "Untitled";
-                    const creditYear = (
-                      credit.release_date ??
-                      credit.first_air_date ??
-                      ""
-                    ).slice(0, 4);
-                    return (
-                      <button
-                        key={`${credit.media_type ?? "mc"}-${credit.id}`}
-                        type="button"
-                        onClick={() => {
-                          closeCastModal();
-                          onSelectMedia(credit);
-                        }}
-                        className="flex w-full items-center justify-between gap-4 py-3 text-left transition-colors duration-150 hover:text-brass"
-                      >
-                        <span className="text-[15px] font-medium">{creditTitle}</span>
-                        <span className="text-[13px] text-ink-muted tabular-nums">
-                          {creditYear}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
+      <PersonFilmographyModal
+        person={modalPerson}
+        detail={modalPersonDetail}
+        loading={modalPersonLoading}
+        error={modalPersonError}
+        onClose={closeCastModal}
+        onSelectMedia={onSelectMedia}
+      />
 
       <BatchDownloadModal
         open={batchDownloadOpen}
