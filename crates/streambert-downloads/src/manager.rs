@@ -13,7 +13,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::{DownloadError, Result};
-use crate::hls::download_hls_job_with_aligner;
+use crate::hls::{download_hls_job_with_aligner, hls_audio_part_path, hls_mux_part_path};
 use crate::http_dl::{download_http_job_with_tracker, part_path_for, ControlSignal};
 use crate::magnet_dl::{
     download_magnet_job_with_aligner, magnet_work_dir, resolve_unique_aligned_output_with_reserved,
@@ -946,6 +946,7 @@ impl DownloadManager {
             let job_id_for_task = job_id.clone();
 
             let url_policy = self.url_policy;
+            let data_dir_for_job = self.data_dir.clone();
             let usage_tracker = Arc::clone(&self.dir_usage_tracker);
             let privacy_storage = self
                 .privacy_storage
@@ -985,6 +986,12 @@ impl DownloadManager {
                                 &rel,
                             )
                         });
+                        let ffmpeg_bin = tokio::task::spawn_blocking(move || {
+                            streambert_media::ffmpeg::resolve_ffmpeg_path(&data_dir_for_job)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         download_hls_job_with_aligner(
                             &http_for_job,
                             &store,
@@ -995,6 +1002,7 @@ impl DownloadManager {
                             url_policy,
                             Some(aligner),
                             Some(usage_tracker),
+                            ffmpeg_bin,
                         )
                         .await
                     }
@@ -1410,9 +1418,14 @@ impl Drop for WorkerCleanupGuard {
 }
 
 async fn cleanup_partial_files_async(output_path: &Path, p2p_dir: Option<&Path>) {
-    let part_path = part_path_for(output_path);
-    if tokio::fs::try_exists(&part_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(&part_path).await;
+    for temp_path in [
+        part_path_for(output_path),
+        hls_audio_part_path(output_path),
+        hls_mux_part_path(output_path),
+    ] {
+        if tokio::fs::try_exists(&temp_path).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+        }
     }
     if let Some(dir) = p2p_dir {
         for attempt in 0..8 {
@@ -1432,9 +1445,14 @@ async fn cleanup_partial_files_async(output_path: &Path, p2p_dir: Option<&Path>)
 }
 
 fn cleanup_partial_files(output_path: &Path, p2p_dir: Option<&Path>) {
-    let part_path = part_path_for(output_path);
-    if part_path.exists() {
-        let _ = std::fs::remove_file(&part_path);
+    for temp_path in [
+        part_path_for(output_path),
+        hls_audio_part_path(output_path),
+        hls_mux_part_path(output_path),
+    ] {
+        if temp_path.exists() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
     }
     if let Some(dir) = p2p_dir {
         if dir.exists() {
@@ -1636,6 +1654,8 @@ fn allocate_unique_output_path(
     if !reserved.contains(&candidate_str)
         && !candidate.exists()
         && !part_path_for(&candidate).exists()
+        && !hls_audio_part_path(&candidate).exists()
+        && !hls_mux_part_path(&candidate).exists()
     {
         reserved.insert(candidate_str.clone());
         return candidate_str;
@@ -1652,7 +1672,12 @@ fn allocate_unique_output_path(
     loop {
         let alt = dir.join(format!("{stem}_{suffix}.{ext}"));
         let alt_str = alt.to_string_lossy().into_owned();
-        if !reserved.contains(&alt_str) && !alt.exists() && !part_path_for(&alt).exists() {
+        if !reserved.contains(&alt_str)
+            && !alt.exists()
+            && !part_path_for(&alt).exists()
+            && !hls_audio_part_path(&alt).exists()
+            && !hls_mux_part_path(&alt).exists()
+        {
             reserved.insert(alt_str.clone());
             return alt_str;
         }

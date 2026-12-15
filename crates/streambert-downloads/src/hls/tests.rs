@@ -270,3 +270,939 @@ fn test_init_map_cache_respects_lru_and_byte_limits() {
     assert!(cache.get_lru(&k3).is_some());
     assert_eq!(cache.total_bytes, 8);
 }
+
+#[test]
+fn test_master_playlist_parser_handles_demuxed_mixed_and_muxed_variants() {
+    use streambert_core::url_guard::UrlPolicy;
+    use url::Url;
+
+    use super::{
+        parse_master_playlist_selection_with_policy, parse_master_playlist_variants_with_policy,
+        parse_master_playlist_with_policy,
+    };
+    use crate::error::DownloadError;
+
+    let base = Url::parse("https://cdn.example.com/hls/master.m3u8").unwrap();
+
+    // 1. Mixed muxed + demuxed playlist.
+    let mixed = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.4d401f,mp4a.40.2\"
+muxed_480.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4500000,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"aac\"
+video_1080.m3u8
+";
+    let variants =
+        parse_master_playlist_variants_with_policy(&base, mixed, UrlPolicy::PublicOnly).unwrap();
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0].audio_url, None);
+    assert_eq!(
+        variants[1].audio_url.as_ref().map(Url::as_str),
+        Some("https://cdn.example.com/hls/audio/en.m3u8")
+    );
+
+    // Without demuxed support, mixed playlist falls back to highest-bandwidth muxed variant.
+    let muxed_sel =
+        parse_master_playlist_selection_with_policy(&base, mixed, UrlPolicy::PublicOnly, false)
+            .unwrap();
+    assert_eq!(
+        muxed_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/muxed_480.m3u8"
+    );
+    assert_eq!(muxed_sel.audio_url, None);
+    assert_eq!(
+        parse_master_playlist_with_policy(&base, mixed, UrlPolicy::PublicOnly)
+            .unwrap()
+            .as_str(),
+        "https://cdn.example.com/hls/muxed_480.m3u8"
+    );
+
+    // With demuxed support, mixed playlist selects highest-bandwidth variant + external audio URI.
+    let demuxed_sel =
+        parse_master_playlist_selection_with_policy(&base, mixed, UrlPolicy::PublicOnly, true)
+            .unwrap();
+    assert_eq!(
+        demuxed_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/video_1080.m3u8"
+    );
+    assert_eq!(
+        demuxed_sel.audio_url.as_ref().map(Url::as_str),
+        Some("https://cdn.example.com/hls/audio/en.m3u8")
+    );
+
+    // 2. Demuxed-only playlist: errors with ToolMissing when allow_demuxed == false, and legacy returns None.
+    let demuxed_only = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"audio-hi\"
+video_720.m3u8
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",URI=\"subs/en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-hi\",NAME=\"Japanese\",URI=\"audio/jp.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-hi\",NAME=\"English\",AUTOSELECT=YES,URI=\"audio/en_auto.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-hi\",NAME=\"Director\",DEFAULT=YES,URI=\"audio/dir.m3u8\"
+";
+    let missing_err = parse_master_playlist_selection_with_policy(
+        &base,
+        demuxed_only,
+        UrlPolicy::PublicOnly,
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(missing_err, DownloadError::ToolMissing(_)));
+    assert!(
+        parse_master_playlist_with_policy(&base, demuxed_only, UrlPolicy::PublicOnly).is_none()
+    );
+
+    // #EXT-X-MEDIA after #EXT-X-STREAM-INF still resolves, preferring DEFAULT=YES over AUTOSELECT/first.
+    let post_media_sel = parse_master_playlist_selection_with_policy(
+        &base,
+        demuxed_only,
+        UrlPolicy::PublicOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        post_media_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/video_720.m3u8"
+    );
+    assert_eq!(
+        post_media_sel.audio_url.as_ref().map(Url::as_str),
+        Some("https://cdn.example.com/hls/audio/dir.m3u8")
+    );
+
+    // AUTOSELECT=YES wins when no DEFAULT=YES exists.
+    let autoselect_only = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"First\",URI=\"audio/first.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Second\",AUTOSELECT=YES,URI=\"audio/auto.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"a\"
+vid.m3u8
+";
+    let auto_sel = parse_master_playlist_selection_with_policy(
+        &base,
+        autoselect_only,
+        UrlPolicy::PublicOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        auto_sel.audio_url.as_ref().map(Url::as_str),
+        Some("https://cdn.example.com/hls/audio/auto.m3u8")
+    );
+
+    // 3. #EXT-X-MEDIA:TYPE=AUDIO without URI indicates in-band muxed audio per RFC 8216.
+    let in_band_audio = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"Main\",DEFAULT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,AUDIO=\"muxed\"
+muxed_main.m3u8
+";
+    let in_band_sel = parse_master_playlist_selection_with_policy(
+        &base,
+        in_band_audio,
+        UrlPolicy::PublicOnly,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        in_band_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/muxed_main.m3u8"
+    );
+    assert_eq!(in_band_sel.audio_url, None);
+
+    // 4. Exact bandwidth tie prefers muxed over demuxed even when allow_demuxed == true.
+    let tied = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"EN\",DEFAULT=YES,URI=\"audio/en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+muxed_2m.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"
+demuxed_2m.m3u8
+";
+    let tied_sel =
+        parse_master_playlist_selection_with_policy(&base, tied, UrlPolicy::PublicOnly, true)
+            .unwrap();
+    assert_eq!(
+        tied_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/muxed_2m.m3u8"
+    );
+    assert_eq!(tied_sel.audio_url, None);
+
+    // 5. SSRF-blocked audio URI never downgrades the variant to muxed.
+    let ssrf_demuxed_only = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"EN\",DEFAULT=YES,URI=\"http://169.254.169.254/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"
+video.m3u8
+";
+    let ssrf_err = parse_master_playlist_selection_with_policy(
+        &base,
+        ssrf_demuxed_only,
+        UrlPolicy::PublicOnly,
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(ssrf_err, DownloadError::Core(_)));
+
+    let ssrf_with_muxed = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"EN\",DEFAULT=YES,URI=\"http://169.254.169.254/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1000000
+safe_muxed.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"
+blocked_demuxed.m3u8
+";
+    let safe_sel = parse_master_playlist_selection_with_policy(
+        &base,
+        ssrf_with_muxed,
+        UrlPolicy::PublicOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        safe_sel.video_url.as_str(),
+        "https://cdn.example.com/hls/safe_muxed.m3u8"
+    );
+    assert_eq!(safe_sel.audio_url, None);
+}
+
+#[test]
+fn test_hls_mux_args_and_path_validation() {
+    use std::path::Path;
+
+    use super::mux::{build_hls_mux_args, validate_local_ffmpeg_path};
+
+    assert!(validate_local_ffmpeg_path(Path::new("-evil.ts")).is_err());
+    assert!(validate_local_ffmpeg_path(Path::new("concat:a.ts|b.ts")).is_err());
+    assert!(validate_local_ffmpeg_path(Path::new("http://127.0.0.1/a.ts")).is_err());
+    assert!(validate_local_ffmpeg_path(Path::new("bad\npath.ts")).is_err());
+    assert!(validate_local_ffmpeg_path(Path::new(r"C:\Downloads\video.ts.part")).is_ok());
+    assert!(validate_local_ffmpeg_path(Path::new("/tmp/downloads/video.ts.part")).is_ok());
+
+    let args_mp4 = build_hls_mux_args(
+        Path::new("video.ts.part"),
+        Path::new("video.ts.audio.part"),
+        Path::new("video.ts.mux.part"),
+        Path::new("episode.mp4"),
+    )
+    .unwrap();
+    let input_positions: Vec<usize> = args_mp4
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| (a == "-i").then_some(idx))
+        .collect();
+    assert_eq!(input_positions.len(), 2);
+    // Both -i inputs must have preceding -protocol_whitelist and -format_whitelist.
+    assert_eq!(args_mp4[input_positions[0] - 4], "-protocol_whitelist");
+    assert_eq!(args_mp4[input_positions[0] - 3], "file,pipe");
+    assert_eq!(args_mp4[input_positions[0] - 2], "-format_whitelist");
+    assert!(!args_mp4[input_positions[0] - 1].contains("hls"));
+    assert_eq!(args_mp4[input_positions[1] - 4], "-protocol_whitelist");
+    assert_eq!(args_mp4[input_positions[1] - 3], "file,pipe");
+    assert_eq!(args_mp4[input_positions[1] - 2], "-format_whitelist");
+    assert!(args_mp4.windows(2).any(|w| w == ["-f", "mp4"]));
+    assert!(args_mp4
+        .windows(2)
+        .any(|w| w == ["-movflags", "+faststart"]));
+    assert!(args_mp4.windows(2).any(|w| w == ["-c", "copy"]));
+
+    let args_ts = build_hls_mux_args(
+        Path::new("video.ts.part"),
+        Path::new("video.ts.audio.part"),
+        Path::new("video.ts.mux.part"),
+        Path::new("episode.ts"),
+    )
+    .unwrap();
+    assert!(args_ts.windows(2).any(|w| w == ["-f", "mpegts"]));
+
+    let args_mkv = build_hls_mux_args(
+        Path::new("video.ts.part"),
+        Path::new("video.ts.audio.part"),
+        Path::new("video.ts.mux.part"),
+        Path::new("episode.mkv"),
+    )
+    .unwrap();
+    assert!(args_mkv.windows(2).any(|w| w == ["-f", "matroska"]));
+}
+
+fn make_test_hls_job(
+    id: &str,
+    url: String,
+    output_path: &std::path::Path,
+) -> crate::types::DownloadJob {
+    use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+    DownloadJob {
+        id: id.to_owned(),
+        title: "Demuxed HLS Test".to_owned(),
+        url,
+        referer: None,
+        kind: DownloadKind::Hls,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: output_path.to_string_lossy().into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 100,
+        updated_at: 100,
+    }
+}
+
+struct MockMuxer {
+    expected_ext: &'static str,
+    fail_with: Option<&'static str>,
+}
+
+impl super::mux::HlsMuxer for MockMuxer {
+    async fn mux(
+        &self,
+        video_path: &std::path::Path,
+        audio_path: &std::path::Path,
+        mux_output_path: &std::path::Path,
+        final_output_path: &std::path::Path,
+        _signal_rx: &mut tokio::sync::watch::Receiver<crate::http_dl::ControlSignal>,
+    ) -> crate::error::Result<super::mux::MuxOutcome> {
+        if let Some(msg) = self.fail_with {
+            let _ = tokio::fs::write(mux_output_path, b"PARTIAL").await;
+            let _ = tokio::fs::remove_file(mux_output_path).await;
+            return Err(crate::error::DownloadError::Io(std::io::Error::other(msg)));
+        }
+        assert_eq!(
+            final_output_path.extension().and_then(|e| e.to_str()),
+            Some(self.expected_ext)
+        );
+        let video = tokio::fs::read(video_path).await?;
+        let audio = tokio::fs::read(audio_path).await?;
+        let mut combined = Vec::new();
+        combined.extend_from_slice(b"MUXED[V:");
+        combined.extend_from_slice(&video);
+        combined.extend_from_slice(b"|A:");
+        combined.extend_from_slice(&audio);
+        combined.push(b']');
+        tokio::fs::write(mux_output_path, &combined).await?;
+        Ok(super::mux::MuxOutcome::Completed(combined.len() as u64))
+    }
+}
+
+#[tokio::test]
+async fn test_hls_mixed_and_demuxed_without_muxer_never_completes_mute() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::download_hls_job_inner;
+    use super::mux::FfmpegMuxer;
+    use crate::error::DownloadError;
+    use crate::http_dl::ControlSignal;
+    use crate::store::DownloadStore;
+    use crate::types::DownloadStatus;
+
+    let server = MockServer::start().await;
+    let mixed_master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",DEFAULT=YES,URI=\"/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=800000
+/muxed.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,AUDIO=\"aac\"
+/video_only.m3u8
+";
+    let demuxed_only_master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",DEFAULT=YES,URI=\"/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,AUDIO=\"aac\"
+/video_only.m3u8
+";
+
+    Mock::given(method("GET"))
+        .and(path("/mixed.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(mixed_master))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/demuxed.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(demuxed_only_master))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/muxed.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/muxed_seg1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/muxed_seg1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"MUXED_AV".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video_only.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("#EXTM3U\n"))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let client = reqwest::Client::new();
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+
+    // Mixed playlist without muxer falls back to muxed variant and completes cleanly.
+    let mixed_out = dl_dir.join("mixed.ts");
+    let mixed_job = make_test_hls_job(
+        "hls-mixed-nomux",
+        format!("{}/mixed.m3u8", server.uri()),
+        &mixed_out,
+    );
+    store.insert_job(&mixed_job).unwrap();
+    let status = download_hls_job_inner::<FfmpegMuxer>(
+        &client,
+        &store,
+        mixed_job.clone(),
+        &dl_dir,
+        None,
+        rx.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&mixed_out).unwrap(), b"MUXED_AV");
+
+    // Demuxed-only playlist without muxer fails with ToolMissing and creates no output file.
+    let demuxed_out = dl_dir.join("demuxed.ts");
+    let demuxed_job = make_test_hls_job(
+        "hls-demuxed-nomux",
+        format!("{}/demuxed.m3u8", server.uri()),
+        &demuxed_out,
+    );
+    store.insert_job(&demuxed_job).unwrap();
+    let err = download_hls_job_inner::<FfmpegMuxer>(
+        &client,
+        &store,
+        demuxed_job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, DownloadError::ToolMissing(_)));
+    assert!(!demuxed_out.exists());
+    let saved = store.get_job(&demuxed_job.id).unwrap().unwrap();
+    assert_ne!(saved.status, DownloadStatus::Completed);
+}
+
+#[tokio::test]
+async fn test_hls_demuxed_download_and_mux_with_fmp4_alignment() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{download_hls_job_inner, hls_audio_part_path, hls_mux_part_path};
+    use crate::http_dl::{part_path_for, ControlSignal};
+    use crate::store::DownloadStore;
+    use crate::types::DownloadStatus;
+
+    let server = MockServer::start().await;
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"/audio/en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,AUDIO=\"aud\"
+/video/1080.m3u8
+";
+    let video_pl = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"/video/init.mp4\"
+#EXTINF:4,
+/video/seg1.m4s
+#EXTINF:4,
+/video/seg2.m4s
+#EXT-X-ENDLIST
+";
+    let audio_pl = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"/audio/init.mp4\"
+#EXTINF:4,
+/audio/seg1.m4s
+#EXT-X-ENDLIST
+";
+
+    Mock::given(method("GET"))
+        .and(path("/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video/1080.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(video_pl))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio/en.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(audio_pl))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video/init.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"VINIT-".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video/seg1.m4s"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V1-".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video/seg2.m4s"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V2".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio/init.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"AINIT-".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio/seg1.m4s"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let initial_ts = dl_dir.join("movie.ts");
+    let job = make_test_hls_job(
+        "hls-demuxed-ok",
+        format!("{}/master.m3u8", server.uri()),
+        &initial_ts,
+    );
+    store.insert_job(&job).unwrap();
+
+    let muxer = MockMuxer {
+        expected_ext: "mp4",
+        fail_with: None,
+    };
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let status = download_hls_job_inner(
+        &reqwest::Client::new(),
+        &store,
+        job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(status, DownloadStatus::Completed);
+    let saved = store.get_job(&job.id).unwrap().unwrap();
+    let aligned_mp4 = dl_dir.join("movie.mp4");
+    assert_eq!(saved.status, DownloadStatus::Completed);
+    assert_eq!(saved.output_path, aligned_mp4.to_string_lossy());
+    assert_eq!(saved.segments_done, 3);
+    assert_eq!(saved.segments_total, Some(3));
+    let expected = b"MUXED[V:VINIT-V1-V2|A:AINIT-A1]";
+    assert_eq!(saved.bytes_downloaded, expected.len() as u64);
+    assert_eq!(saved.total_bytes, Some(expected.len() as u64));
+    assert_eq!(std::fs::read(&aligned_mp4).unwrap(), expected);
+    assert!(!initial_ts.exists());
+    assert!(!part_path_for(&initial_ts).exists());
+    assert!(!hls_audio_part_path(&initial_ts).exists());
+    assert!(!hls_mux_part_path(&initial_ts).exists());
+}
+
+#[tokio::test]
+async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    use super::{download_hls_job_inner, hls_audio_part_path, hls_mux_part_path};
+    use crate::error::DownloadError;
+    use crate::http_dl::{part_path_for, ControlSignal};
+    use crate::store::DownloadStore;
+    use crate::types::DownloadStatus;
+
+    struct PauseMidAudioResponder {
+        calls: AtomicUsize,
+        store: Arc<DownloadStore>,
+        job_id: String,
+        signal_tx: watch::Sender<ControlSignal>,
+    }
+
+    impl Respond for PauseMidAudioResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                // Wait until audio segment 1 (segment 3 overall) has flushed to store.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(j)) = self.store.get_job(&self.job_id) {
+                        if j.segments_done >= 3 {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = self.signal_tx.send(ControlSignal::Pause);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            ResponseTemplate::new(200).set_body_bytes(b"A2".to_vec())
+        }
+    }
+
+    // 1. Pause & resume mid-audio without re-downloading video or duplicating audio segments.
+    let server = MockServer::start().await;
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"EN\",DEFAULT=YES,URI=\"/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"
+/video.m3u8
+";
+    let video_pl = "#EXTM3U\n#EXTINF:4,\n/v1.ts\n#EXTINF:4,\n/v2.ts\n#EXT-X-ENDLIST\n";
+    let audio_pl = "#EXTM3U\n#EXTINF:4,\n/a1.ts\n#EXTINF:4,\n/a2.ts\n#EXT-X-ENDLIST\n";
+
+    Mock::given(method("GET"))
+        .and(path("/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(video_pl))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(audio_pl))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V1".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V2".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/a1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let out_mp4 = dl_dir.join("resume.mp4");
+    let job = make_test_hls_job(
+        "hls-demux-resume",
+        format!("{}/master.m3u8", server.uri()),
+        &out_mp4,
+    );
+    store.insert_job(&job).unwrap();
+
+    let (tx, rx) = watch::channel(ControlSignal::Run);
+    Mock::given(method("GET"))
+        .and(path("/a2.ts"))
+        .respond_with(PauseMidAudioResponder {
+            calls: AtomicUsize::new(0),
+            store: Arc::clone(&store),
+            job_id: job.id.clone(),
+            signal_tx: tx.clone(),
+        })
+        .mount(&server)
+        .await;
+
+    let muxer = MockMuxer {
+        expected_ext: "mp4",
+        fail_with: None,
+    };
+    let client = reqwest::Client::new();
+    let paused_status = download_hls_job_inner(
+        &client,
+        &store,
+        job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused_status, DownloadStatus::Paused);
+    let paused_job = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(paused_job.segments_done, 3);
+    assert_eq!(std::fs::read(part_path_for(&out_mp4)).unwrap(), b"V1V2");
+    assert_eq!(std::fs::read(hls_audio_part_path(&out_mp4)).unwrap(), b"A1");
+
+    // Resume to completion.
+    store
+        .update_job_status(&job.id, DownloadStatus::Downloading, None)
+        .unwrap();
+    let resumed_job = store.get_job(&job.id).unwrap().unwrap();
+    let (_tx2, rx2) = watch::channel(ControlSignal::Run);
+    let done_status = download_hls_job_inner(
+        &client,
+        &store,
+        resumed_job,
+        &dl_dir,
+        None,
+        rx2,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done_status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&out_mp4).unwrap(), b"MUXED[V:V1V2|A:A1A2]");
+    assert!(!part_path_for(&out_mp4).exists());
+    assert!(!hls_audio_part_path(&out_mp4).exists());
+    assert!(!hls_mux_part_path(&out_mp4).exists());
+
+    // 2. Cancel during audio download deletes all temp files.
+    let cancel_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master))
+        .mount(&cancel_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/v1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&cancel_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/a1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&cancel_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V1".to_vec()))
+        .mount(&cancel_server)
+        .await;
+
+    let cancel_out = dl_dir.join("cancel.mp4");
+    let cancel_job = make_test_hls_job(
+        "hls-demux-cancel",
+        format!("{}/master.m3u8", cancel_server.uri()),
+        &cancel_out,
+    );
+    store.insert_job(&cancel_job).unwrap();
+    let (cancel_tx, cancel_rx) = watch::channel(ControlSignal::Run);
+    Mock::given(method("GET"))
+        .and(path("/a1.ts"))
+        .respond_with(move |_req: &Request| {
+            let _ = cancel_tx.send(ControlSignal::Cancel);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec())
+        })
+        .mount(&cancel_server)
+        .await;
+
+    let cancel_status = download_hls_job_inner(
+        &client,
+        &store,
+        cancel_job.clone(),
+        &dl_dir,
+        None,
+        cancel_rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancel_status, DownloadStatus::Cancelled);
+    assert!(!cancel_out.exists());
+    assert!(!part_path_for(&cancel_out).exists());
+    assert!(!hls_audio_part_path(&cancel_out).exists());
+    assert!(!hls_mux_part_path(&cancel_out).exists());
+
+    // 3. Mux failure never marks job Completed.
+    let fail_out = dl_dir.join("mux_fail.mp4");
+    let err_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master))
+        .mount(&err_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/v1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&err_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/a1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&err_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"V1".to_vec()))
+        .mount(&err_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/a1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec()))
+        .mount(&err_server)
+        .await;
+
+    let fail_job = make_test_hls_job(
+        "hls-demux-muxfail2",
+        format!("{}/master.m3u8", err_server.uri()),
+        &fail_out,
+    );
+    store.insert_job(&fail_job).unwrap();
+    let failing_muxer = MockMuxer {
+        expected_ext: "mp4",
+        fail_with: Some("simulated mux failure"),
+    };
+    let (_tx3, rx3) = watch::channel(ControlSignal::Run);
+    let mux_err = download_hls_job_inner(
+        &client,
+        &store,
+        fail_job.clone(),
+        &dl_dir,
+        None,
+        rx3.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&failing_muxer),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(mux_err, DownloadError::Io(_)));
+    assert!(!fail_out.exists());
+    assert!(!hls_mux_part_path(&fail_out).exists());
+    assert_ne!(
+        store.get_job(&fail_job.id).unwrap().unwrap().status,
+        DownloadStatus::Completed
+    );
+
+    // 4. Encrypted audio playlist fails with UnsupportedProtocol instead of completing mute.
+    let enc_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/master.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(master))
+        .mount(&enc_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/video.m3u8"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("#EXTM3U\n#EXTINF:4,\n/v1.ts\n#EXT-X-ENDLIST\n"),
+        )
+        .mount(&enc_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\"\n#EXTINF:4,\n/a1.ts\n#EXT-X-ENDLIST\n",
+        ))
+        .mount(&enc_server)
+        .await;
+
+    let enc_out = dl_dir.join("enc.mp4");
+    let enc_job = make_test_hls_job(
+        "hls-demux-enc-audio",
+        format!("{}/master.m3u8", enc_server.uri()),
+        &enc_out,
+    );
+    store.insert_job(&enc_job).unwrap();
+    let enc_err = download_hls_job_inner(
+        &client,
+        &store,
+        enc_job.clone(),
+        &dl_dir,
+        None,
+        rx3,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(enc_err, DownloadError::UnsupportedProtocol(_)));
+    assert!(!enc_out.exists());
+    assert_ne!(
+        store.get_job(&enc_job.id).unwrap().unwrap().status,
+        DownloadStatus::Completed
+    );
+}

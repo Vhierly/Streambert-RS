@@ -1,13 +1,17 @@
 mod fetcher;
 mod init_map;
+mod mux;
 mod playlist;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use mux::{hls_audio_part_path, hls_mux_part_path};
 pub use playlist::{
-    parse_master_playlist, parse_master_playlist_with_policy, parse_media_playlist,
-    parse_media_playlist_segments, parse_media_playlist_segments_with_policy, HlsByteRange,
-    HlsInitMap, HlsSegment,
+    parse_master_playlist, parse_master_playlist_selection_with_policy,
+    parse_master_playlist_variants, parse_master_playlist_variants_with_policy,
+    parse_master_playlist_with_policy, parse_media_playlist, parse_media_playlist_segments,
+    parse_media_playlist_segments_with_policy, HlsAudioRendition, HlsByteRange, HlsInitMap,
+    HlsMasterSelection, HlsMasterVariant, HlsSegment,
 };
 
 use std::collections::BTreeMap;
@@ -33,6 +37,7 @@ use fetcher::{
     PrefetchedSegment,
 };
 use init_map::{segment_needs_init_map, InitMapCache};
+use mux::{FfmpegMuxer, HlsMuxer, MuxOutcome};
 use playlist::is_master_playlist;
 
 pub(super) const MAX_HLS_ATTEMPTS: usize = 3;
@@ -98,12 +103,47 @@ pub async fn download_hls_job_with_policy(
         url_policy,
         None,
         None,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_hls_job_with_aligner(
+    http: &reqwest::Client,
+    store: &Arc<DownloadStore>,
+    job: DownloadJob,
+    download_dir: &Path,
+    quota_bytes: Option<u64>,
+    signal_rx: watch::Receiver<ControlSignal>,
+    url_policy: UrlPolicy,
+    aligner: Option<OutputPathAligner>,
+    usage_tracker: Option<Arc<DirUsageTracker>>,
+    ffmpeg_bin: Option<PathBuf>,
+) -> Result<DownloadStatus> {
+    let muxer = ffmpeg_bin.map(|bin| FfmpegMuxer { bin });
+    download_hls_job_inner(
+        http,
+        store,
+        job,
+        download_dir,
+        quota_bytes,
+        signal_rx,
+        url_policy,
+        aligner,
+        usage_tracker,
+        muxer.as_ref(),
+    )
+    .await
+}
+
+enum SegmentStreamOutcome {
+    Completed(u64),
+    Signal(DownloadStatus),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_hls_job_inner<M: HlsMuxer>(
     http: &reqwest::Client,
     store: &Arc<DownloadStore>,
     mut job: DownloadJob,
@@ -113,6 +153,7 @@ pub(crate) async fn download_hls_job_with_aligner(
     url_policy: UrlPolicy,
     aligner: Option<OutputPathAligner>,
     usage_tracker: Option<Arc<DirUsageTracker>>,
+    muxer: Option<&M>,
 ) -> Result<DownloadStatus> {
     let root_url = validate_http_url(&job.url, false, url_policy)?;
     let referer = job
@@ -127,12 +168,20 @@ pub(crate) async fn download_hls_job_with_aligner(
         fs::create_dir_all(parent).await?;
     }
     let part_path = part_path_for(&output_path);
+    let audio_part_path = hls_audio_part_path(&output_path);
+    let mux_part_path = hls_mux_part_path(&output_path);
+    let all_temp_paths = [
+        part_path.as_path(),
+        audio_part_path.as_path(),
+        mux_part_path.as_path(),
+    ];
+
     let dir_usage = usage_tracker
         .unwrap_or_else(|| Arc::new(DirUsageTracker::default()))
         .track_dir(download_dir);
 
     if let Some(sig) =
-        handle_early_signal(&signal_rx, store, &mut job, &part_path, &dir_usage).await?
+        handle_early_signal(&signal_rx, store, &mut job, &all_temp_paths, &dir_usage).await?
     {
         return Ok(sig);
     }
@@ -148,22 +197,20 @@ pub(crate) async fn download_hls_job_with_aligner(
     {
         FetchOutcome::Data(val) => val,
         FetchOutcome::Signal(sig) => {
-            return apply_early_signal(sig, store, &mut job, &part_path, &dir_usage).await;
+            return apply_early_signal(sig, store, &mut job, &all_temp_paths, &dir_usage).await;
         }
     };
 
-    let (media_url, media_text) = if is_master_playlist(&root_text) {
-        let variant_url = parse_master_playlist_with_policy(
+    let (media_url, media_text, audio_playlist_url) = if is_master_playlist(&root_text) {
+        let selection = parse_master_playlist_selection_with_policy(
             &final_root_url,
             &root_text,
             url_policy,
-        )
-        .ok_or_else(|| {
-            DownloadError::Http("HLS master playlist has no playable stream variants".to_owned())
-        })?;
-        match fetch_text_with_retry(
+            muxer.is_some(),
+        )?;
+        let (video_url, video_text) = match fetch_text_with_retry(
             http,
-            &variant_url,
+            &selection.video_url,
             referer.as_deref(),
             &mut signal_rx,
             url_policy,
@@ -172,285 +219,284 @@ pub(crate) async fn download_hls_job_with_aligner(
         {
             FetchOutcome::Data(val) => val,
             FetchOutcome::Signal(sig) => {
-                return apply_early_signal(sig, store, &mut job, &part_path, &dir_usage).await;
+                return apply_early_signal(sig, store, &mut job, &all_temp_paths, &dir_usage).await;
             }
-        }
+        };
+        (video_url, video_text, selection.audio_url)
     } else {
-        (final_root_url, root_text)
+        (final_root_url, root_text, None)
     };
 
-    let segments = parse_media_playlist_segments_with_policy(&media_url, &media_text, url_policy)?;
-    let total_segments = u32::try_from(segments.len()).unwrap_or(u32::MAX);
-    job.segments_total = Some(total_segments);
+    let video_segments =
+        parse_media_playlist_segments_with_policy(&media_url, &media_text, url_policy)?;
 
-    let existing_part_len = match fs::metadata(&part_path).await {
-        Ok(meta) => meta.len(),
-        Err(_) => 0,
-    };
+    if let Some(audio_url) = audio_playlist_url {
+        let muxer = muxer.ok_or_else(|| {
+            DownloadError::ToolMissing(
+                "FFmpeg is required to mux demuxed HLS streams with separate audio tracks (#EXT-X-MEDIA:TYPE=AUDIO); install FFmpeg and retry".to_owned(),
+            )
+        })?;
 
-    let resume_idx = if job.segments_done > 0 && part_path.exists() && existing_part_len > 0 {
-        usize::try_from(job.segments_done)
-            .unwrap_or(0)
-            .min(segments.len())
-    } else {
-        0
-    };
-
-    let (mut file, mut written) = if resume_idx > 0 {
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_path)
-            .await?;
-        (f, existing_part_len)
-    } else {
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_path)
-            .await?;
-        if existing_part_len > 0 {
-            dir_usage.record_reclaimed(existing_part_len);
-        }
-        (f, 0u64)
-    };
-
-    job.bytes_downloaded = written;
-    job.segments_done = u32::try_from(resume_idx).unwrap_or(0);
-    job.speed_bps = 0;
-    job.updated_at = Utc::now().timestamp();
-    let _ = store.update_job_async(job.clone()).await;
-
-    let mut bytes_since_flush = 0u64;
-    let mut last_flush = Instant::now();
-    let mut speed_window_start = Instant::now();
-    let mut speed_window_bytes = 0u64;
-
-    let init_cache = Arc::new(InitMapCache::new());
-    let mut join_set: JoinSet<PrefetchTaskOutput> = JoinSet::new();
-    let mut completed: BTreeMap<usize, Result<PrefetchedSegment>> = BTreeMap::new();
-    let mut write_cursor = resume_idx;
-    let mut next_spawn = resume_idx;
-    let mut signal_open = true;
-
-    while write_cursor < segments.len() {
-        if let Some(sig) = check_signal_nonblocking(&signal_rx) {
-            join_set.abort_all();
-            return finish_signal(sig, file, &part_path, store, &mut job, written, &dir_usage)
-                .await;
-        }
-
-        if next_spawn < segments.len()
-            && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+        let (audio_media_url, audio_media_text) = match fetch_text_with_retry(
+            http,
+            &audio_url,
+            referer.as_deref(),
+            &mut signal_rx,
+            url_policy,
+        )
+        .await?
         {
-            let remaining_quota = if let Some(limit) = quota_bytes {
-                let mut current_used = dir_usage.usage_async().await;
-                if current_used >= limit {
-                    current_used = dir_usage.refresh_usage_async().await;
+            FetchOutcome::Data(val) => val,
+            FetchOutcome::Signal(sig) => {
+                return apply_early_signal(sig, store, &mut job, &all_temp_paths, &dir_usage).await;
+            }
+        };
+        let audio_segments = parse_media_playlist_segments_with_policy(
+            &audio_media_url,
+            &audio_media_text,
+            url_policy,
+        )?;
+
+        remove_file_and_record(&mux_part_path, &dir_usage).await;
+
+        let total_segments_usize = video_segments.len().saturating_add(audio_segments.len());
+        let total_segments = u32::try_from(total_segments_usize).unwrap_or(u32::MAX);
+        job.segments_total = Some(total_segments);
+
+        let video_existing_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+        let audio_existing_len = fs::metadata(&audio_part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let (video_resume_idx, audio_resume_idx) =
+            if job.segments_done > 0 && video_existing_len > 0 {
+                let saved_done = usize::try_from(job.segments_done)
+                    .unwrap_or(0)
+                    .min(total_segments_usize);
+                if saved_done >= video_segments.len() {
+                    let aud_done = if audio_existing_len > 0 {
+                        saved_done.saturating_sub(video_segments.len())
+                    } else {
+                        0
+                    };
+                    (video_segments.len(), aud_done)
+                } else {
+                    remove_file_and_record(&audio_part_path, &dir_usage).await;
+                    (saved_done, 0)
                 }
-                Some(limit.saturating_sub(current_used))
             } else {
-                None
+                remove_file_and_record(&audio_part_path, &dir_usage).await;
+                (0, 0)
             };
 
-            while next_spawn < segments.len()
-                && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+        let video_cleanup = [audio_part_path.as_path(), mux_part_path.as_path()];
+        let video_written = if video_resume_idx < video_segments.len() {
+            match download_hls_segment_stream(
+                http,
+                store,
+                &mut job,
+                &video_segments,
+                &part_path,
+                &video_cleanup,
+                video_resume_idx,
+                0,
+                0,
+                total_segments,
+                referer.as_deref(),
+                quota_bytes,
+                &mut signal_rx,
+                url_policy,
+                &dir_usage,
+            )
+            .await?
             {
-                let idx = next_spawn;
-                next_spawn += 1;
-                let seg = segments[idx].clone();
-                let need_init_map = segment_needs_init_map(&segments, idx);
-                let http = http.clone();
-                let referer = referer.clone();
-                let mut task_signal_rx = signal_rx.clone();
-                let task_cache = Arc::clone(&init_cache);
+                SegmentStreamOutcome::Completed(bytes) => bytes,
+                SegmentStreamOutcome::Signal(sig) => return Ok(sig),
+            }
+        } else {
+            video_existing_len
+        };
 
-                join_set.spawn(async move {
-                    let outcome = fetch_segment_with_init(
-                        &http,
-                        &seg,
-                        need_init_map,
-                        referer.as_deref(),
-                        remaining_quota,
-                        &mut task_signal_rx,
-                        url_policy,
-                        &task_cache,
-                    )
-                    .await;
-                    PrefetchTaskOutput { idx, outcome }
+        let audio_cleanup = [part_path.as_path(), mux_part_path.as_path()];
+        let audio_written = if audio_resume_idx < audio_segments.len() {
+            match download_hls_segment_stream(
+                http,
+                store,
+                &mut job,
+                &audio_segments,
+                &audio_part_path,
+                &audio_cleanup,
+                audio_resume_idx,
+                video_segments.len(),
+                video_written,
+                total_segments,
+                referer.as_deref(),
+                quota_bytes,
+                &mut signal_rx,
+                url_policy,
+                &dir_usage,
+            )
+            .await?
+            {
+                SegmentStreamOutcome::Completed(bytes) => bytes,
+                SegmentStreamOutcome::Signal(sig) => return Ok(sig),
+            }
+        } else {
+            audio_existing_len
+        };
+
+        let align_to_mp4 = should_align_hls_to_mp4(&video_segments, &output_path)
+            || should_align_hls_to_mp4(&audio_segments, &output_path);
+        let format_target = if align_to_mp4 {
+            Path::new("aligned.mp4")
+        } else {
+            output_path.as_path()
+        };
+
+        let mux_len = match muxer
+            .mux(
+                &part_path,
+                &audio_part_path,
+                &mux_part_path,
+                format_target,
+                &mut signal_rx,
+            )
+            .await?
+        {
+            MuxOutcome::Completed(len) => len,
+            MuxOutcome::Signal(ControlSignal::Pause) => {
+                job.status = DownloadStatus::Paused;
+                job.bytes_downloaded = video_written.saturating_add(audio_written);
+                job.speed_bps = 0;
+                job.peers = 0;
+                job.updated_at = Utc::now().timestamp();
+                store.update_job_async(job.clone()).await?;
+                return Ok(DownloadStatus::Paused);
+            }
+            MuxOutcome::Signal(ControlSignal::Cancel) => {
+                remove_file_and_record(&part_path, &dir_usage).await;
+                remove_file_and_record(&audio_part_path, &dir_usage).await;
+                remove_file_and_record(&mux_part_path, &dir_usage).await;
+                job.status = DownloadStatus::Cancelled;
+                job.speed_bps = 0;
+                job.peers = 0;
+                job.updated_at = Utc::now().timestamp();
+                store.update_job_async(job.clone()).await?;
+                return Ok(DownloadStatus::Cancelled);
+            }
+            MuxOutcome::Signal(ControlSignal::Run) => unreachable!(),
+        };
+
+        dir_usage.record_written(mux_len);
+
+        if align_to_mp4 {
+            let aligned = align_output_for_job(
+                aligner.as_ref(),
+                output_path.clone(),
+                PathBuf::from("segment.mp4"),
+                Arc::clone(store),
+                job.id.clone(),
+            )
+            .await?;
+            output_path = aligned;
+            job.output_path = output_path.to_string_lossy().into_owned();
+        }
+
+        if let Some(limit) = quota_bytes {
+            let existing_output_len = fs::metadata(&output_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let video_part_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+            let audio_part_len = fs::metadata(&audio_part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let exact_used = dir_usage.refresh_usage_async().await;
+            let reclaimed_on_finalize = existing_output_len
+                .saturating_add(video_part_len)
+                .saturating_add(audio_part_len);
+            let final_dir_used = exact_used.saturating_sub(reclaimed_on_finalize);
+            if final_dir_used > limit {
+                remove_file_and_record(&mux_part_path, &dir_usage).await;
+                job.bytes_downloaded = video_written.saturating_add(audio_written);
+                job.speed_bps = 0;
+                job.updated_at = Utc::now().timestamp();
+                let _ = store.update_job_async(job.clone()).await;
+                return Err(DownloadError::QuotaExceeded {
+                    required_bytes: final_dir_used.saturating_sub(limit),
+                    available_bytes: 0,
                 });
             }
         }
 
-        tokio::select! {
-            biased;
-            res = signal_rx.changed(), if signal_open => {
-                if res.is_err() {
-                    signal_open = false;
-                }
-                if let Some(sig) = check_signal_nonblocking(&signal_rx) {
-                    join_set.abort_all();
-                    return finish_signal(
-                        sig,
-                        file,
-                        &part_path,
-                        store,
-                        &mut job,
-                        written,
-                        &dir_usage,
-                    )
-                    .await;
-                }
-            }
-            maybe_joined = join_set.join_next(), if !join_set.is_empty() => {
-                match maybe_joined {
-                    Some(Ok(PrefetchTaskOutput { idx, outcome })) => {
-                        match outcome {
-                            Ok(FetchOutcome::Data(seg_data)) => {
-                                completed.insert(idx, Ok(seg_data));
-                            }
-                            Ok(FetchOutcome::Signal(sig)) => {
-                                join_set.abort_all();
-                                return finish_signal(
-                                    sig,
-                                    file,
-                                    &part_path,
-                                    store,
-                                    &mut job,
-                                    written,
-                                    &dir_usage,
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                completed.insert(idx, Err(err));
-                            }
-                        }
-                    }
-                    Some(Err(join_err)) => {
-                        tracing::error!(
-                            job_id = %job.id,
-                            error = %join_err,
-                            "HLS segment prefetch task failed"
-                        );
-                        join_set.abort_all();
-                        persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false).await;
-                        return Err(DownloadError::Http(format!(
-                            "HLS segment prefetch task failed: {join_err}"
-                        )));
-                    }
-                    None => {}
-                }
-            }
-        }
+        remove_file_and_record(&output_path, &dir_usage).await;
+        fs::rename(&mux_part_path, &output_path).await?;
+        remove_file_and_record(&part_path, &dir_usage).await;
+        remove_file_and_record(&audio_part_path, &dir_usage).await;
 
-        while let Some(entry) = completed.remove(&write_cursor) {
-            if let Some(sig) = check_signal_nonblocking(&signal_rx) {
-                join_set.abort_all();
-                return finish_signal(sig, file, &part_path, store, &mut job, written, &dir_usage)
-                    .await;
-            }
-
-            let prefetched = match entry {
-                Ok(data) => data,
-                Err(err) => {
-                    tracing::warn!(
-                        job_id = %job.id,
-                        segment_idx = write_cursor,
-                        error = %err,
-                        "HLS segment fetch failed"
-                    );
-                    join_set.abort_all();
-                    persist_hls_error_checkpoint(
-                        file,
-                        &part_path,
-                        store,
-                        &mut job,
-                        written,
-                        matches!(err, DownloadError::QuotaExceeded { .. }),
-                    )
-                    .await;
-                    return Err(err);
-                }
-            };
-
-            let init_len = prefetched
-                .init_bytes
-                .as_ref()
-                .map_or(0u64, |b| b.len() as u64);
-            let combined_len = init_len.saturating_add(prefetched.segment_bytes.len() as u64);
-            if let Err(err) = check_hls_quota(&dir_usage, combined_len, quota_bytes).await {
-                tracing::warn!(
-                    job_id = %job.id,
-                    segment_idx = write_cursor,
-                    error = %err,
-                    "HLS download paused due to disk quota"
-                );
-                join_set.abort_all();
-                persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true)
-                    .await;
-                return Err(err);
-            }
-
-            // Write optional #EXT-X-MAP init segment and media segment together so an I/O
-            // failure never leaves a duplicate init block stranded in .part.
-            let prev_written = written;
-            if let Err(err) = write_hls_segment_atomic(
-                &mut file,
-                prev_written,
-                prefetched.init_bytes.as_deref().map(Vec::as_slice),
-                &prefetched.segment_bytes,
-            )
-            .await
-            {
-                tracing::warn!(
-                    job_id = %job.id,
-                    segment_idx = write_cursor,
-                    rolled_back_len = prev_written,
-                    error = %err,
-                    "HLS atomic segment write failed; rolled back .part file"
-                );
-                join_set.abort_all();
-                persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false)
-                    .await;
-                return Err(err.into());
-            }
-
-            dir_usage.record_written(combined_len);
-            written = written.saturating_add(combined_len);
-            bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
-            speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
-
-            let elapsed = speed_window_start.elapsed().as_secs_f64();
-            if elapsed >= 0.05 {
-                job.speed_bps = (speed_window_bytes as f64 / elapsed) as u64;
-                if elapsed >= 0.5 {
-                    speed_window_start = Instant::now();
-                    speed_window_bytes = 0;
-                }
-            }
-            job.bytes_downloaded = written;
-            job.segments_done = u32::try_from(write_cursor + 1).unwrap_or(total_segments);
-            job.updated_at = Utc::now().timestamp();
-            if write_cursor == resume_idx
-                || bytes_since_flush >= HLS_PROGRESS_FLUSH_BYTES
-                || last_flush.elapsed() >= HLS_PROGRESS_FLUSH_INTERVAL
-                || write_cursor + 1 == segments.len()
-            {
-                let _ = store.update_job_progress_async(job.clone()).await;
-                bytes_since_flush = 0;
-                last_flush = Instant::now();
-            }
-
-            write_cursor += 1;
-        }
+        job.status = DownloadStatus::Completed;
+        job.bytes_downloaded = mux_len;
+        job.total_bytes = Some(mux_len);
+        job.speed_bps = 0;
+        job.peers = 0;
+        job.error_message = None;
+        job.updated_at = Utc::now().timestamp();
+        store.update_job_async(job.clone()).await?;
+        return Ok(DownloadStatus::Completed);
     }
 
-    file.flush().await?;
-    drop(file);
+    // Muxed single-stream HLS download: guard against stale demuxed temp files from earlier runs.
+    let had_stale_demuxed = fs::try_exists(&audio_part_path).await.unwrap_or(false)
+        || fs::try_exists(&mux_part_path).await.unwrap_or(false);
+    remove_file_and_record(&audio_part_path, &dir_usage).await;
+    remove_file_and_record(&mux_part_path, &dir_usage).await;
 
-    if should_align_hls_to_mp4(&segments, &output_path) {
+    let total_segments = u32::try_from(video_segments.len()).unwrap_or(u32::MAX);
+    job.segments_total = Some(total_segments);
+
+    let existing_part_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
+    let resume_idx = if !had_stale_demuxed
+        && job.segments_done > 0
+        && part_path.exists()
+        && existing_part_len > 0
+    {
+        usize::try_from(job.segments_done)
+            .unwrap_or(0)
+            .min(video_segments.len())
+    } else {
+        0
+    };
+
+    let written = if resume_idx < video_segments.len() {
+        match download_hls_segment_stream(
+            http,
+            store,
+            &mut job,
+            &video_segments,
+            &part_path,
+            &[],
+            resume_idx,
+            0,
+            0,
+            total_segments,
+            referer.as_deref(),
+            quota_bytes,
+            &mut signal_rx,
+            url_policy,
+            &dir_usage,
+        )
+        .await?
+        {
+            SegmentStreamOutcome::Completed(bytes) => bytes,
+            SegmentStreamOutcome::Signal(sig) => return Ok(sig),
+        }
+    } else {
+        existing_part_len
+    };
+
+    if should_align_hls_to_mp4(&video_segments, &output_path) {
         let aligned = align_output_for_job(
             aligner.as_ref(),
             output_path.clone(),
@@ -482,15 +528,7 @@ pub(crate) async fn download_hls_job_with_aligner(
         }
     }
 
-    if output_path.exists() {
-        let removed_len = fs::metadata(&output_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if fs::remove_file(&output_path).await.is_ok() {
-            dir_usage.record_reclaimed(removed_len);
-        }
-    }
+    remove_file_and_record(&output_path, &dir_usage).await;
     fs::rename(&part_path, &output_path).await?;
 
     job.status = DownloadStatus::Completed;
@@ -502,6 +540,341 @@ pub(crate) async fn download_hls_job_with_aligner(
     job.updated_at = Utc::now().timestamp();
     store.update_job_async(job.clone()).await?;
     Ok(DownloadStatus::Completed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_hls_segment_stream(
+    http: &reqwest::Client,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    segments: &[HlsSegment],
+    part_path: &Path,
+    extra_cleanup_paths: &[&Path],
+    resume_idx: usize,
+    segment_offset: usize,
+    prior_bytes: u64,
+    total_segments: u32,
+    referer: Option<&str>,
+    quota_bytes: Option<u64>,
+    signal_rx: &mut watch::Receiver<ControlSignal>,
+    url_policy: UrlPolicy,
+    dir_usage: &TrackedDir,
+) -> Result<SegmentStreamOutcome> {
+    let existing_part_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
+
+    let (mut file, mut written) = if resume_idx > 0 {
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(part_path)
+            .await?;
+        (f, existing_part_len)
+    } else {
+        let f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(part_path)
+            .await?;
+        if existing_part_len > 0 {
+            dir_usage.record_reclaimed(existing_part_len);
+        }
+        (f, 0u64)
+    };
+
+    job.bytes_downloaded = prior_bytes.saturating_add(written);
+    job.segments_done =
+        u32::try_from(segment_offset.saturating_add(resume_idx)).unwrap_or(total_segments);
+    job.speed_bps = 0;
+    job.updated_at = Utc::now().timestamp();
+    let _ = store.update_job_async(job.clone()).await;
+
+    let mut bytes_since_flush = 0u64;
+    let mut last_flush = Instant::now();
+    let mut speed_window_start = Instant::now();
+    let mut speed_window_bytes = 0u64;
+
+    let init_cache = Arc::new(InitMapCache::new());
+    let mut join_set: JoinSet<PrefetchTaskOutput> = JoinSet::new();
+    let mut completed: BTreeMap<usize, Result<PrefetchedSegment>> = BTreeMap::new();
+    let mut write_cursor = resume_idx;
+    let mut next_spawn = resume_idx;
+    let mut signal_open = true;
+
+    while write_cursor < segments.len() {
+        if let Some(sig) = check_signal_nonblocking(signal_rx) {
+            join_set.abort_all();
+            let status = finish_signal(
+                sig,
+                file,
+                part_path,
+                extra_cleanup_paths,
+                store,
+                job,
+                prior_bytes.saturating_add(written),
+                dir_usage,
+            )
+            .await?;
+            return Ok(SegmentStreamOutcome::Signal(status));
+        }
+
+        if next_spawn < segments.len()
+            && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+        {
+            let remaining_quota = if let Some(limit) = quota_bytes {
+                let mut current_used = dir_usage.usage_async().await;
+                if current_used >= limit {
+                    current_used = dir_usage.refresh_usage_async().await;
+                }
+                Some(limit.saturating_sub(current_used))
+            } else {
+                None
+            };
+
+            while next_spawn < segments.len()
+                && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
+            {
+                let idx = next_spawn;
+                next_spawn += 1;
+                let seg = segments[idx].clone();
+                let need_init_map = segment_needs_init_map(segments, idx);
+                let http = http.clone();
+                let referer = referer.map(ToOwned::to_owned);
+                let mut task_signal_rx = signal_rx.clone();
+                let task_cache = Arc::clone(&init_cache);
+
+                join_set.spawn(async move {
+                    let outcome = fetch_segment_with_init(
+                        &http,
+                        &seg,
+                        need_init_map,
+                        referer.as_deref(),
+                        remaining_quota,
+                        &mut task_signal_rx,
+                        url_policy,
+                        &task_cache,
+                    )
+                    .await;
+                    PrefetchTaskOutput { idx, outcome }
+                });
+            }
+        }
+
+        tokio::select! {
+            biased;
+            res = signal_rx.changed(), if signal_open => {
+                if res.is_err() {
+                    signal_open = false;
+                }
+                if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                    join_set.abort_all();
+                    let status = finish_signal(
+                        sig,
+                        file,
+                        part_path,
+                        extra_cleanup_paths,
+                        store,
+                        job,
+                        prior_bytes.saturating_add(written),
+                        dir_usage,
+                    )
+                    .await?;
+                    return Ok(SegmentStreamOutcome::Signal(status));
+                }
+            }
+            maybe_joined = join_set.join_next(), if !join_set.is_empty() => {
+                match maybe_joined {
+                    Some(Ok(PrefetchTaskOutput { idx, outcome })) => {
+                        match outcome {
+                            Ok(FetchOutcome::Data(seg_data)) => {
+                                completed.insert(idx, Ok(seg_data));
+                            }
+                            Ok(FetchOutcome::Signal(sig)) => {
+                                join_set.abort_all();
+                                let status = finish_signal(
+                                    sig,
+                                    file,
+                                    part_path,
+                                    extra_cleanup_paths,
+                                    store,
+                                    job,
+                                    prior_bytes.saturating_add(written),
+                                    dir_usage,
+                                )
+                                .await?;
+                                return Ok(SegmentStreamOutcome::Signal(status));
+                            }
+                            Err(err) => {
+                                completed.insert(idx, Err(err));
+                            }
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        tracing::error!(
+                            job_id = %job.id,
+                            error = %join_err,
+                            "HLS segment prefetch task failed"
+                        );
+                        join_set.abort_all();
+                        persist_hls_error_checkpoint_with_total(
+                            file,
+                            part_path,
+                            store,
+                            job,
+                            written,
+                            prior_bytes.saturating_add(written),
+                            false,
+                        )
+                        .await;
+                        return Err(DownloadError::Http(format!(
+                            "HLS segment prefetch task failed: {join_err}"
+                        )));
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        while let Some(entry) = completed.remove(&write_cursor) {
+            if let Some(sig) = check_signal_nonblocking(signal_rx) {
+                join_set.abort_all();
+                let status = finish_signal(
+                    sig,
+                    file,
+                    part_path,
+                    extra_cleanup_paths,
+                    store,
+                    job,
+                    prior_bytes.saturating_add(written),
+                    dir_usage,
+                )
+                .await?;
+                return Ok(SegmentStreamOutcome::Signal(status));
+            }
+
+            let prefetched = match entry {
+                Ok(data) => data,
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        segment_idx = segment_offset + write_cursor,
+                        error = %err,
+                        "HLS segment fetch failed"
+                    );
+                    join_set.abort_all();
+                    persist_hls_error_checkpoint_with_total(
+                        file,
+                        part_path,
+                        store,
+                        job,
+                        written,
+                        prior_bytes.saturating_add(written),
+                        matches!(err, DownloadError::QuotaExceeded { .. }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            let init_len = prefetched
+                .init_bytes
+                .as_ref()
+                .map_or(0u64, |b| b.len() as u64);
+            let combined_len = init_len.saturating_add(prefetched.segment_bytes.len() as u64);
+            if let Err(err) = check_hls_quota(dir_usage, combined_len, quota_bytes).await {
+                tracing::warn!(
+                    job_id = %job.id,
+                    segment_idx = segment_offset + write_cursor,
+                    error = %err,
+                    "HLS download paused due to disk quota"
+                );
+                join_set.abort_all();
+                persist_hls_error_checkpoint_with_total(
+                    file,
+                    part_path,
+                    store,
+                    job,
+                    written,
+                    prior_bytes.saturating_add(written),
+                    true,
+                )
+                .await;
+                return Err(err);
+            }
+
+            // Write optional #EXT-X-MAP init segment and media segment together so an I/O
+            // failure never leaves a duplicate init block stranded in .part.
+            let prev_written = written;
+            if let Err(err) = write_hls_segment_atomic(
+                &mut file,
+                prev_written,
+                prefetched.init_bytes.as_deref().map(Vec::as_slice),
+                &prefetched.segment_bytes,
+            )
+            .await
+            {
+                tracing::warn!(
+                    job_id = %job.id,
+                    segment_idx = segment_offset + write_cursor,
+                    rolled_back_len = prev_written,
+                    error = %err,
+                    "HLS atomic segment write failed; rolled back .part file"
+                );
+                join_set.abort_all();
+                persist_hls_error_checkpoint_with_total(
+                    file,
+                    part_path,
+                    store,
+                    job,
+                    written,
+                    prior_bytes.saturating_add(written),
+                    false,
+                )
+                .await;
+                return Err(err.into());
+            }
+
+            dir_usage.record_written(combined_len);
+            written = written.saturating_add(combined_len);
+            bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
+            speed_window_bytes = speed_window_bytes.saturating_add(combined_len);
+
+            let elapsed = speed_window_start.elapsed().as_secs_f64();
+            if elapsed >= 0.05 {
+                job.speed_bps = (speed_window_bytes as f64 / elapsed) as u64;
+                if elapsed >= 0.5 {
+                    speed_window_start = Instant::now();
+                    speed_window_bytes = 0;
+                }
+            }
+            job.bytes_downloaded = prior_bytes.saturating_add(written);
+            job.segments_done =
+                u32::try_from(segment_offset + write_cursor + 1).unwrap_or(total_segments);
+            job.updated_at = Utc::now().timestamp();
+            if write_cursor == resume_idx
+                || bytes_since_flush >= HLS_PROGRESS_FLUSH_BYTES
+                || last_flush.elapsed() >= HLS_PROGRESS_FLUSH_INTERVAL
+                || write_cursor + 1 == segments.len()
+            {
+                let _ = store.update_job_progress_async(job.clone()).await;
+                bytes_since_flush = 0;
+                last_flush = Instant::now();
+            }
+
+            write_cursor += 1;
+        }
+    }
+
+    file.flush().await?;
+    drop(file);
+    Ok(SegmentStreamOutcome::Completed(written))
+}
+
+async fn remove_file_and_record(path: &Path, dir_usage: &TrackedDir) {
+    let removed_len = fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
+    if fs::remove_file(path).await.is_ok() && removed_len > 0 {
+        dir_usage.record_reclaimed(removed_len);
+    }
 }
 
 async fn check_hls_quota(
@@ -520,20 +893,42 @@ async fn check_hls_quota(
     Ok(())
 }
 
+#[cfg(test)]
 async fn persist_hls_error_checkpoint(
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     part_path: &Path,
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
     written: u64,
     remove_empty_part: bool,
 ) {
+    persist_hls_error_checkpoint_with_total(
+        file,
+        part_path,
+        store,
+        job,
+        written,
+        written,
+        remove_empty_part,
+    )
+    .await;
+}
+
+async fn persist_hls_error_checkpoint_with_total(
+    mut file: tokio::fs::File,
+    part_path: &Path,
+    store: &Arc<DownloadStore>,
+    job: &mut DownloadJob,
+    part_written: u64,
+    total_written: u64,
+    remove_empty_part: bool,
+) {
     let _ = file.flush().await;
     drop(file);
-    if remove_empty_part && written == 0 {
+    if remove_empty_part && part_written == 0 {
         let _ = fs::remove_file(part_path).await;
     }
-    job.bytes_downloaded = written;
+    job.bytes_downloaded = total_written;
     job.speed_bps = 0;
     job.updated_at = Utc::now().timestamp();
     if !matches!(store.update_job_progress_async(job.clone()).await, Ok(true)) {
@@ -549,13 +944,15 @@ async fn persist_hls_error_checkpoint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_signal(
     sig: ControlSignal,
     mut file: tokio::fs::File,
     part_path: &Path,
+    extra_cleanup_paths: &[&Path],
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
-    written: u64,
+    total_written: u64,
     dir_usage: &TrackedDir,
 ) -> Result<DownloadStatus> {
     match sig {
@@ -563,7 +960,7 @@ async fn finish_signal(
             file.flush().await?;
             drop(file);
             job.status = DownloadStatus::Paused;
-            job.bytes_downloaded = written;
+            job.bytes_downloaded = total_written;
             job.speed_bps = 0;
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
@@ -572,12 +969,9 @@ async fn finish_signal(
         }
         ControlSignal::Cancel => {
             drop(file);
-            let removed_len = fs::metadata(part_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(written);
-            if fs::remove_file(part_path).await.is_ok() {
-                dir_usage.record_reclaimed(removed_len);
+            remove_file_and_record(part_path, dir_usage).await;
+            for path in extra_cleanup_paths {
+                remove_file_and_record(path, dir_usage).await;
             }
             job.status = DownloadStatus::Cancelled;
             job.speed_bps = 0;
@@ -594,7 +988,7 @@ async fn apply_early_signal(
     sig: ControlSignal,
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
-    part_path: &Path,
+    cleanup_paths: &[&Path],
     dir_usage: &TrackedDir,
 ) -> Result<DownloadStatus> {
     match sig {
@@ -607,9 +1001,8 @@ async fn apply_early_signal(
             Ok(DownloadStatus::Paused)
         }
         ControlSignal::Cancel => {
-            let removed_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
-            if fs::remove_file(part_path).await.is_ok() {
-                dir_usage.record_reclaimed(removed_len);
+            for path in cleanup_paths {
+                remove_file_and_record(path, dir_usage).await;
             }
             job.status = DownloadStatus::Cancelled;
             job.speed_bps = 0;
@@ -626,11 +1019,11 @@ async fn handle_early_signal(
     signal_rx: &watch::Receiver<ControlSignal>,
     store: &Arc<DownloadStore>,
     job: &mut DownloadJob,
-    part_path: &Path,
+    cleanup_paths: &[&Path],
     dir_usage: &TrackedDir,
 ) -> Result<Option<DownloadStatus>> {
     if let Some(sig) = check_signal_nonblocking(signal_rx) {
-        let status = apply_early_signal(sig, store, job, part_path, dir_usage).await?;
+        let status = apply_early_signal(sig, store, job, cleanup_paths, dir_usage).await?;
         return Ok(Some(status));
     }
     Ok(None)
