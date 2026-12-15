@@ -3,6 +3,7 @@ import { Clock, Info, Play, RefreshCw, Sparkles, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { Button } from "@/components/ui/button";
 import { getReleaseCountdown } from "@/lib/releaseCountdown";
+import { normalizeProseText } from "@/lib/textFormat";
 import {
   resolveMediaImageUrl,
   type HomeTrendingResponse,
@@ -178,7 +179,7 @@ export function HomePage({
 
               {hero.overview ? (
                 <p className="line-clamp-3 max-w-[58ch] text-[15px] leading-relaxed text-ink/85">
-                  {hero.overview}
+                  {normalizeProseText(hero.overview)}
                 </p>
               ) : null}
 
@@ -479,8 +480,8 @@ export function HomePage({
               <h2 className="font-display text-[28px] font-semibold leading-tight text-ink">
                 {featureSpotlight.name ?? featureSpotlight.title}
               </h2>
-              <p className="max-w-[52ch] text-[15px] leading-relaxed text-ink-muted">
-                {featureSpotlight.overview ??
+              <p className="line-clamp-4 max-w-[52ch] text-[15px] leading-relaxed text-ink-muted">
+                {normalizeProseText(featureSpotlight.overview) ||
                   "Curated series and Japanese animation tracked across seasons."}
               </p>
               <div className="flex items-center gap-5 text-[13px] text-ink-muted tabular-nums">
