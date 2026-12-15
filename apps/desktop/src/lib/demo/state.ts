@@ -29,8 +29,9 @@ export interface DemoRuntimeState {
 }
 
 export function createInitialDemoState(): DemoRuntimeState {
+  const isShowcaseMode = hasDemoQueryFlag() || hasLiveProxyQueryFlag();
   return {
-    hasTmdbToken: hasDemoQueryFlag() || hasLiveProxyQueryFlag(),
+    hasTmdbToken: isShowcaseMode,
     tmdbLanguage: "en-US",
     doh: {
       enabled: false,
@@ -38,7 +39,7 @@ export function createInitialDemoState(): DemoRuntimeState {
       custom_url: "",
     },
     addons: [],
-    watchProgress: hasDemoQueryFlag()
+    watchProgress: isShowcaseMode
       ? {
           "movie:693134": {
             key: "movie:693134",
@@ -70,7 +71,7 @@ export function createInitialDemoState(): DemoRuntimeState {
           },
         }
       : {},
-    downloadJobs: hasDemoQueryFlag()
+    downloadJobs: isShowcaseMode
       ? [
           {
             id: "demo-dl-1",
@@ -86,8 +87,8 @@ export function createInitialDemoState(): DemoRuntimeState {
             file_idx: null,
             poster_path: "/demo-art/poster-dune.jpg",
             output_path: "C:\\Users\\Demo\\Downloads\\Streambert\\Dune_Part_Two.mp4",
-            bytes_downloaded: 1_840_000_000,
-            total_bytes: 1_840_000_000,
+            bytes_downloaded: 1_420_000_000,
+            total_bytes: 1_420_000_000,
             segments_done: 0,
             segments_total: null,
             peers: 0,
@@ -97,6 +98,31 @@ export function createInitialDemoState(): DemoRuntimeState {
             created_at: 1_700_000_000,
             updated_at: 1_700_000_500,
           },
+          {
+            id: "demo-dl-2",
+            title: "Frieren: Beyond Journey's End — S01E01",
+            url: "https://cdn.example.invalid/frieren-s01e01/master.m3u8",
+            referer: null,
+            kind: "hls",
+            status: "completed",
+            media_kind: "Tv",
+            tmdb_id: 209867,
+            season: 1,
+            episode: 1,
+            file_idx: null,
+            poster_path: "/demo-art/poster-frieren.jpg",
+            output_path: "C:\\Users\\Demo\\Downloads\\Streambert\\Frieren_S01E01.mp4",
+            bytes_downloaded: 380_000_000,
+            total_bytes: 380_000_000,
+            segments_done: 142,
+            segments_total: 142,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: null,
+            created_at: 1_700_000_600,
+            updated_at: 1_700_000_900,
+          },
         ]
       : [],
     downloadSettings: {
@@ -104,7 +130,7 @@ export function createInitialDemoState(): DemoRuntimeState {
       max_concurrent: 2,
       disk_quota_mb: 0,
     },
-    libraryEntries: hasDemoQueryFlag()
+    libraryEntries: isShowcaseMode
       ? [
           {
             id: "tmdb:movie:693134",
@@ -148,14 +174,25 @@ export function createInitialDemoState(): DemoRuntimeState {
           },
         ]
       : [],
-    collections: [],
+    collections: isShowcaseMode
+      ? [
+          {
+            id: "demo-col-weekend",
+            name: "Weekend Cinema",
+            description: "High-priority sci-fi and fantasy picks",
+            entry_ids: ["tmdb:movie:693134", "tmdb:tv:209867"],
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_400,
+          },
+        ]
+      : [],
     syncStatuses: [
       { provider: "anilist", connected: false, last_synced_at: null, last_summary: null, client_id: null },
       { provider: "trakt", connected: false, last_synced_at: null, last_summary: null, client_id: null },
     ],
     privacyStats: {
       enabled: true,
-      blocked_total: hasDemoQueryFlag() ? 12 : 0,
+      blocked_total: isShowcaseMode ? 12 : 0,
       builtin_rule_count: 45,
       custom_domains: [],
       recent_blocked: [],
@@ -199,7 +236,7 @@ export function cloneBootstrapStatus(state = getDemoState()): BootstrapStatus {
     has_tmdb_token: state.hasTmdbToken,
     tmdb_language: state.tmdbLanguage,
     doh: { ...state.doh },
-    app_version: "0.5.4-demo",
+    app_version: "0.6.0-demo",
     secret_storage_backend: "os_keyring",
   };
 }

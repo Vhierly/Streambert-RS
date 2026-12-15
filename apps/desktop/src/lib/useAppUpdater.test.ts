@@ -29,7 +29,7 @@ function makeFakeUpdate(
 ) {
   return {
     available: true,
-    currentVersion: "0.5.4",
+    currentVersion: "0.6.0",
     version,
     date: "2026-12-08T12:00:00Z",
     body: `Release ${version}`,
@@ -56,7 +56,7 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
 
   it("serializes silent and manual checkNow calls without concurrent overlap", async () => {
     const firstCheck = createDeferred<Update | null>();
-    const secondUpdate = makeFakeUpdate("0.6.0");
+    const secondUpdate = makeFakeUpdate("0.7.0");
     checkMock
       .mockReturnValueOnce(firstCheck.promise)
       .mockResolvedValueOnce(secondUpdate);
@@ -85,18 +85,18 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
 
     expect(checkMock).toHaveBeenCalledTimes(2);
     expect(result.current.state.status).toBe("available");
-    expect(result.current.state.info?.version).toBe("0.6.0");
+    expect(result.current.state.info?.version).toBe("0.7.0");
   });
 
   it("does not close active installing handle or overwrite downloading state when stale checkNow resolves", async () => {
     const installDeferred = createDeferred<void>();
-    const activeUpdate = makeFakeUpdate("0.6.0", async (onEvent) => {
+    const activeUpdate = makeFakeUpdate("0.7.0", async (onEvent) => {
       onEvent?.({ event: "Started", data: { contentLength: 100 } });
       onEvent?.({ event: "Progress", data: { chunkLength: 50 } });
       await installDeferred.promise;
     });
     const staleCheck = createDeferred<Update | null>();
-    const staleUpdate = makeFakeUpdate("0.7.0");
+    const staleUpdate = makeFakeUpdate("0.8.0");
 
     checkMock
       .mockResolvedValueOnce(activeUpdate)
@@ -125,7 +125,7 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
     expect(staleUpdate.close).toHaveBeenCalledTimes(1);
     expect(activeUpdate.close).not.toHaveBeenCalled();
     expect(result.current.state.status).toBe("downloading");
-    expect(result.current.state.info?.version).toBe("0.6.0");
+    expect(result.current.state.info?.version).toBe("0.7.0");
 
     await act(async () => {
       installDeferred.resolve();
@@ -138,13 +138,13 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
 
   it("does not overwrite installing state when stale checkNow resolves", async () => {
     const installDeferred = createDeferred<void>();
-    const activeUpdate = makeFakeUpdate("0.6.0", async (onEvent) => {
+    const activeUpdate = makeFakeUpdate("0.7.0", async (onEvent) => {
       onEvent?.({ event: "Started", data: { contentLength: 100 } });
       onEvent?.({ event: "Finished" });
       await installDeferred.promise;
     });
     const staleCheck = createDeferred<Update | null>();
-    const staleUpdate = makeFakeUpdate("0.7.0");
+    const staleUpdate = makeFakeUpdate("0.8.0");
 
     checkMock
       .mockResolvedValueOnce(activeUpdate)
@@ -182,9 +182,9 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
   });
 
   it("does not overwrite ready-to-restart state when stale checkNow resolves", async () => {
-    const activeUpdate = makeFakeUpdate("0.6.0");
+    const activeUpdate = makeFakeUpdate("0.7.0");
     const staleCheck = createDeferred<Update | null>();
-    const staleUpdate = makeFakeUpdate("0.7.0");
+    const staleUpdate = makeFakeUpdate("0.8.0");
 
     checkMock
       .mockResolvedValueOnce(activeUpdate)
@@ -212,12 +212,12 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
 
     expect(staleUpdate.close).toHaveBeenCalledTimes(1);
     expect(result.current.state.status).toBe("ready-to-restart");
-    expect(result.current.state.info?.version).toBe("0.6.0");
+    expect(result.current.state.info?.version).toBe("0.7.0");
   });
 
   it("calls downloadAndInstall once on rapid double installUpdate()", async () => {
     const installDeferred = createDeferred<void>();
-    const fakeUpdate = makeFakeUpdate("0.6.0", async () => {
+    const fakeUpdate = makeFakeUpdate("0.7.0", async () => {
       await installDeferred.promise;
     });
     checkMock.mockResolvedValueOnce(fakeUpdate);
@@ -245,7 +245,7 @@ describe("useAppUpdater concurrency and handle lifecycle", () => {
   });
 
   it("ignores checkNow while in ready-to-restart state", async () => {
-    const fakeUpdate = makeFakeUpdate("0.6.0");
+    const fakeUpdate = makeFakeUpdate("0.7.0");
     checkMock.mockResolvedValueOnce(fakeUpdate);
     relaunchMock.mockRejectedValueOnce(new Error("restart deferred"));
 

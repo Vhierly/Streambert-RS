@@ -906,7 +906,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.5.4",
+      app_version: "0.6.0",
     };
 
     const listAddonsSpy = vi
@@ -966,12 +966,12 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.5.4",
+      app_version: "0.6.0",
     };
 
     const fakeHandle = {
-      version: "0.6.0",
-      currentVersion: "0.5.4",
+      version: "0.7.0",
+      currentVersion: "0.6.0",
       close: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -979,8 +979,8 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       supported: true,
       update: fakeHandle as never,
       info: {
-        version: "0.6.0",
-        currentVersion: "0.5.4",
+        version: "0.7.0",
+        currentVersion: "0.6.0",
         date: "2026-12-08",
         body: "- In-app GitHub Releases updater\n- Faster playback startup",
       },
@@ -1004,10 +1004,10 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       />,
     );
 
-    expect(screen.getByText(/Current version v0\.5\.4/i)).toBeInTheDocument();
+    expect(screen.getByText(/Current version v0\.6\.0/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
 
-    expect(await screen.findByText("Update available: v0.6.0")).toBeInTheDocument();
+    expect(await screen.findByText("Update available: v0.7.0")).toBeInTheDocument();
     expect(screen.getByText(/In-app GitHub Releases updater/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Download & Install/i }));
@@ -1017,7 +1017,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       expect(relaunchSpy).toHaveBeenCalledTimes(1);
     });
     expect(
-      await screen.findByText(/Update v0\.6\.0 installed\. Restart to apply\./i),
+      await screen.findByText(/Update v0\.7\.0 installed\. Restart to apply\./i),
     ).toBeInTheDocument();
   });
 
@@ -1027,7 +1027,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.5.4",
+      app_version: "0.6.0",
     });
     vi.spyOn(api, "fetchHomeTrending").mockResolvedValue({
       hero: null,
@@ -1051,16 +1051,16 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     vi.spyOn(api, "checkNewEpisodes").mockResolvedValue([]);
 
     const fakeHandle = {
-      version: "0.6.0",
-      currentVersion: "0.5.4",
+      version: "0.7.0",
+      currentVersion: "0.6.0",
       close: vi.fn().mockResolvedValue(undefined),
     };
     const checkSpy = vi.spyOn(updaterModule, "checkForAppUpdate").mockResolvedValue({
       supported: true,
       update: fakeHandle as never,
       info: {
-        version: "0.6.0",
-        currentVersion: "0.5.4",
+        version: "0.7.0",
+        currentVersion: "0.6.0",
         date: "2026-12-08",
         body: "Release notes",
       },
@@ -1071,7 +1071,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     await waitFor(
       () => {
         expect(checkSpy).toHaveBeenCalledTimes(1);
-        expect(screen.getByText(/Update available: Streambert-RS v0\.6\.0/i)).toBeInTheDocument();
+        expect(screen.getByText(/Update available: Streambert-RS v0\.7\.0/i)).toBeInTheDocument();
       },
       { timeout: 3500 },
     );
@@ -1079,7 +1079,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(screen.getByLabelText("App update available")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Dismiss update notification" }));
-    expect(screen.queryByText(/Update available: Streambert-RS v0\.6\.0/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Update available: Streambert-RS v0\.7\.0/i)).not.toBeInTheDocument();
   });
 
   it("exports redacted diagnostic logs from SettingsPage", async () => {
@@ -1087,7 +1087,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.5.4",
+      app_version: "0.6.0",
     };
 
     const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
@@ -1117,7 +1117,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.5.4",
+      app_version: "0.6.0",
       secret_storage_backend: "encrypted_file_fallback",
     };
 

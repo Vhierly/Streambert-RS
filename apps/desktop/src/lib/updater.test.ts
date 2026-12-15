@@ -69,8 +69,8 @@ describe("GitHub Releases auto-updater adapter", () => {
 
     const fakeUpdate = {
       available: true,
-      currentVersion: "0.5.4",
-      version: "0.6.0",
+      currentVersion: "0.6.0",
+      version: "0.7.0",
       date: "2026-12-08T12:00:00Z",
       body: "Added automatic GitHub updates.",
       rawJson: {},
@@ -90,8 +90,8 @@ describe("GitHub Releases auto-updater adapter", () => {
     const checked = await checkForAppUpdate();
     expect(checked.supported).toBe(true);
     expect(checked.info).toEqual({
-      version: "0.6.0",
-      currentVersion: "0.5.4",
+      version: "0.7.0",
+      currentVersion: "0.6.0",
       date: "2026-12-08T12:00:00Z",
       body: "Added automatic GitHub updates.",
     });

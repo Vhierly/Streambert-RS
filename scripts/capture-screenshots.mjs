@@ -31,7 +31,7 @@ const MIME_TYPES = {
 };
 
 function printHelp() {
-  console.log(`Streambert-RS Automated Screenshot Generator
+  console.log(`Streambert-RS Automated Screenshot Generator (7 desktop views)
 
 Usage:
   node scripts/capture-screenshots.mjs [options]
@@ -612,7 +612,49 @@ async function main() {
       await page.evaluate(() => window.scrollTo(0, 0));
     }
 
-    // 5. Settings & Live Anti-ISP DoH Probe
+    // 5. Library 2.0 (Shelf, Collections, Calendar, Stats & Sync)
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: "Library" })
+      .click();
+    await page
+      .locator("main h1")
+      .filter({ hasText: /Library 2\.0/i })
+      .waitFor({ state: "visible" });
+    await page
+      .locator('section[aria-label="Library shelf"]')
+      .waitFor({ state: "visible" });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(300);
+    await saveScreenshot(page, options.outDir, "library.png");
+
+    // 6. Offline Download Manager (Queue + Storage & Tools)
+    await page
+      .getByRole("navigation", { name: "Main navigation" })
+      .getByRole("button", { name: "Downloads" })
+      .click();
+    await page
+      .locator("main h1")
+      .filter({ hasText: /^Downloads$/i })
+      .waitFor({ state: "visible" });
+    const concurrencyBtn = page.getByRole("button", { name: "Concurrency 2x" });
+    await concurrencyBtn.waitFor({ state: "visible" });
+    await page.waitForFunction(
+      () => {
+        const btn = document.querySelector('button[aria-label="Concurrency 2x"]');
+        return btn instanceof HTMLButtonElement && !btn.disabled;
+      },
+      { timeout: 10000 },
+    );
+    await page.getByRole("button", { name: /Settings & Tools/i }).click();
+    await page
+      .locator('section[aria-label="Queue Settings and Tools"]')
+      .waitFor({ state: "visible" });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(250);
+    await saveScreenshot(page, options.outDir, "downloads.png");
+
+    // 7. Settings & Live Anti-ISP DoH Probe
     await page
       .getByRole("navigation", { name: "Main navigation" })
       .getByRole("button", { name: "Settings" })
