@@ -18,7 +18,7 @@ use super::{
 use crate::error::{MediaError, Result};
 use crate::ffmpeg::{
     can_copy_audio_track, container_needs_aac_adtstoasc, filename_suggests_hevc,
-    probe_hw_h264_encoder, spawn_remux_process_with_options,
+    invalidate_hw_h264_encoder, probe_hw_h264_encoder, spawn_remux_process_with_options,
     spawn_subtitle_extract_process_with_hint, RemuxOptions,
 };
 
@@ -190,16 +190,80 @@ pub(super) async fn serve_remux(
     let headers = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
     );
-    stream_ffmpeg_chunked_response(
+    match wait_for_ffmpeg_first_chunk(
         stream,
         child,
-        &headers,
         REMUX_CHUNK_BYTES,
-        FFMPEG_REMUX_IDLE_TIMEOUT,
         allowed_origin,
         shutdown_rx,
     )
-    .await
+    .await?
+    {
+        FfmpegStartup::Ready(ready) => {
+            stream_ready_ffmpeg_response(
+                stream,
+                *ready,
+                &headers,
+                FFMPEG_REMUX_IDLE_TIMEOUT,
+                shutdown_rx,
+            )
+            .await
+        }
+        FfmpegStartup::Handled => Ok(()),
+        FfmpegStartup::ExitedWithoutOutput {
+            exit_code,
+            stderr_msg,
+        } => {
+            if let Some(failed_hw) = hw_encoder {
+                tracing::warn!(
+                    encoder = failed_hw.as_str(),
+                    exit_code = ?exit_code,
+                    stderr = %stderr_msg,
+                    "Hardware H.264 encoder exited before producing initial output; demoting cache and retrying with libx264"
+                );
+                invalidate_hw_h264_encoder(&ffmpeg_bin, failed_hw);
+                let retry_child = match spawn_remux_process_with_options(
+                    &ffmpeg_bin,
+                    &source_url,
+                    start_secs,
+                    audio_idx,
+                    vtranscode,
+                    is_hevc,
+                    prefer_sequential,
+                    RemuxOptions {
+                        copy_audio,
+                        needs_aac_adtstoasc,
+                        hw_encoder: None,
+                    },
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to start libx264 fallback FFmpeg remux response");
+                        write_simple_response(
+                            stream,
+                            500,
+                            "Internal Server Error",
+                            err.to_string().as_bytes(),
+                            allowed_origin,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+                return stream_ffmpeg_chunked_response(
+                    stream,
+                    retry_child,
+                    &headers,
+                    REMUX_CHUNK_BYTES,
+                    FFMPEG_REMUX_IDLE_TIMEOUT,
+                    allowed_origin,
+                    shutdown_rx,
+                )
+                .await;
+            }
+            write_ffmpeg_empty_startup_error(stream, exit_code, &stderr_msg, allowed_origin).await
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -363,15 +427,71 @@ pub(super) async fn wait_for_client_disconnect(stream: &TcpStream) {
     }
 }
 
-pub(super) async fn stream_ffmpeg_chunked_response(
+struct ReadyFfmpegStream {
+    child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+    stderr_handle: Option<JoinHandle<String>>,
+    first_buf: Vec<u8>,
+    first_len: usize,
+}
+
+enum FfmpegStartup {
+    Ready(Box<ReadyFfmpegStream>),
+    ExitedWithoutOutput {
+        exit_code: Option<i32>,
+        stderr_msg: String,
+    },
+    Handled,
+}
+
+async fn collect_stderr(stderr_handle: Option<JoinHandle<String>>) -> String {
+    let Some(h) = stderr_handle else {
+        return String::new();
+    };
+    let abort = h.abort_handle();
+    match tokio::time::timeout(Duration::from_millis(250), h).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            abort.abort();
+            String::new()
+        }
+    }
+}
+
+async fn write_ffmpeg_empty_startup_error(
+    stream: &mut TcpStream,
+    exit_code: Option<i32>,
+    stderr_msg: &str,
+    allowed_origin: Option<&str>,
+) -> Result<()> {
+    tracing::error!(
+        exit_code = ?exit_code,
+        stderr = %stderr_msg,
+        "FFmpeg exited without producing initial output"
+    );
+    let msg = if stderr_msg.is_empty() {
+        "FFmpeg exited without producing output".to_owned()
+    } else {
+        format!("FFmpeg failed: {stderr_msg}")
+    };
+    write_simple_response(
+        stream,
+        500,
+        "Internal Server Error",
+        msg.as_bytes(),
+        allowed_origin,
+    )
+    .await
+}
+
+async fn wait_for_ffmpeg_first_chunk(
     stream: &mut TcpStream,
     mut child: tokio::process::Child,
-    ok_headers: &str,
     chunk_size: usize,
-    idle_timeout: Duration,
     allowed_origin: Option<&str>,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<FfmpegStartup> {
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill().await;
         write_simple_response(
@@ -382,7 +502,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
             allowed_origin,
         )
         .await?;
-        return Ok(());
+        return Ok(FfmpegStartup::Handled);
     };
 
     let stderr_handle = child.stderr.take().map(|mut stderr| {
@@ -404,47 +524,35 @@ pub(super) async fn stream_ffmpeg_chunked_response(
         })
     });
 
-    let mut buf = vec![0u8; chunk_size];
+    let mut first_buf = vec![0u8; chunk_size];
     let first_read = tokio::select! {
         _ = wait_for_shutdown(shutdown_rx) => {
             terminate_ffmpeg_child(&mut child, stderr_handle).await;
             write_simple_response(stream, 503, "Service Unavailable", b"Server shutting down", allowed_origin).await?;
-            return Ok(());
+            return Ok(FfmpegStartup::Handled);
         }
         _ = wait_for_client_disconnect(stream) => {
             terminate_ffmpeg_child(&mut child, stderr_handle).await;
-            return Ok(());
+            return Ok(FfmpegStartup::Handled);
         }
-        res = tokio::time::timeout(FFMPEG_STARTUP_TIMEOUT, stdout.read(&mut buf)) => res,
+        res = tokio::time::timeout(FFMPEG_STARTUP_TIMEOUT, stdout.read(&mut first_buf)) => res,
     };
 
-    let first_len = match first_read {
-        Ok(Ok(n)) if n > 0 => n,
+    match first_read {
+        Ok(Ok(n)) if n > 0 => Ok(FfmpegStartup::Ready(Box::new(ReadyFfmpegStream {
+            child,
+            stdout,
+            stderr_handle,
+            first_buf,
+            first_len: n,
+        }))),
         Ok(Ok(_)) => {
             let status = child.wait().await.ok();
-            let stderr_msg = match stderr_handle {
-                Some(h) => h.await.unwrap_or_default(),
-                None => String::new(),
-            };
-            tracing::error!(
-                exit_code = ?status.and_then(|s| s.code()),
-                stderr = %stderr_msg,
-                "FFmpeg exited without producing initial output"
-            );
-            let msg = if stderr_msg.is_empty() {
-                "FFmpeg exited without producing output".to_owned()
-            } else {
-                format!("FFmpeg failed: {stderr_msg}")
-            };
-            write_simple_response(
-                stream,
-                500,
-                "Internal Server Error",
-                msg.as_bytes(),
-                allowed_origin,
-            )
-            .await?;
-            return Ok(());
+            let stderr_msg = collect_stderr(stderr_handle).await;
+            Ok(FfmpegStartup::ExitedWithoutOutput {
+                exit_code: status.and_then(|s| s.code()),
+                stderr_msg,
+            })
         }
         Ok(Err(err)) => {
             tracing::error!(error = %err, "FFmpeg stdout read failed during startup");
@@ -457,7 +565,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
                 allowed_origin,
             )
             .await?;
-            return Ok(());
+            Ok(FfmpegStartup::Handled)
         }
         Err(_) => {
             tracing::warn!("FFmpeg timed out waiting for initial output");
@@ -470,9 +578,25 @@ pub(super) async fn stream_ffmpeg_chunked_response(
                 allowed_origin,
             )
             .await?;
-            return Ok(());
+            Ok(FfmpegStartup::Handled)
         }
-    };
+    }
+}
+
+async fn stream_ready_ffmpeg_response(
+    stream: &mut TcpStream,
+    ready: ReadyFfmpegStream,
+    ok_headers: &str,
+    idle_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    let ReadyFfmpegStream {
+        mut child,
+        mut stdout,
+        stderr_handle,
+        first_buf,
+        first_len,
+    } = ready;
 
     let header_write = tokio::select! {
         _ = wait_for_shutdown(shutdown_rx) => Err(std::io::Error::new(
@@ -489,7 +613,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
         }
     };
     if header_write.is_err()
-        || write_chunk(stream, &buf[..first_len], shutdown_rx)
+        || write_chunk(stream, &first_buf[..first_len], shutdown_rx)
             .await
             .is_err()
     {
@@ -497,6 +621,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
         return Ok(());
     }
 
+    let mut buf = first_buf;
     loop {
         let read_res = tokio::select! {
             _ = wait_for_shutdown(shutdown_rx) => {
@@ -534,19 +659,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
 
     let _ = write_stream_all(stream, b"0\r\n\r\n", shutdown_rx).await;
     let exit_status = child.wait().await.ok();
-    let stderr_msg = if let Some(h) = stderr_handle {
-        let abort = h.abort_handle();
-        match tokio::time::timeout(Duration::from_millis(250), h).await {
-            Ok(Ok(msg)) => msg,
-            Ok(Err(_)) => String::new(),
-            Err(_) => {
-                abort.abort();
-                String::new()
-            }
-        }
-    } else {
-        String::new()
-    };
+    let stderr_msg = collect_stderr(stderr_handle).await;
     if let Some(status) = exit_status {
         if !status.success() {
             tracing::warn!(
@@ -557,6 +670,30 @@ pub(super) async fn stream_ffmpeg_chunked_response(
         }
     }
     Ok(())
+}
+
+pub(super) async fn stream_ffmpeg_chunked_response(
+    stream: &mut TcpStream,
+    child: tokio::process::Child,
+    ok_headers: &str,
+    chunk_size: usize,
+    idle_timeout: Duration,
+    allowed_origin: Option<&str>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    match wait_for_ffmpeg_first_chunk(stream, child, chunk_size, allowed_origin, shutdown_rx)
+        .await?
+    {
+        FfmpegStartup::Ready(ready) => {
+            stream_ready_ffmpeg_response(stream, *ready, ok_headers, idle_timeout, shutdown_rx)
+                .await
+        }
+        FfmpegStartup::ExitedWithoutOutput {
+            exit_code,
+            stderr_msg,
+        } => write_ffmpeg_empty_startup_error(stream, exit_code, &stderr_msg, allowed_origin).await,
+        FfmpegStartup::Handled => Ok(()),
+    }
 }
 
 pub(super) async fn write_chunk(
