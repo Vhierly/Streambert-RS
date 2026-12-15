@@ -134,20 +134,45 @@ impl SkipClient {
     }
 
     async fn fetch_bounded_json(&self, url: Url) -> Option<Value> {
-        let resp = self
+        let host = url.host_str().unwrap_or("unknown").to_owned();
+        let resp = match self
             .http
             .get(url)
             .timeout(SKIP_REQUEST_TIMEOUT)
             .send()
             .await
-            .ok()?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(host = %host, error = %err, "Skip segment request failed");
+                return None;
+            }
+        };
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            if status != 404 {
+                tracing::debug!(
+                    host = %host,
+                    status = status,
+                    "Skip segment provider returned non-success status"
+                );
+            }
             return None;
         }
-        let bytes = read_bounded_bytes(resp, MAX_SKIP_RESPONSE_BYTES)
-            .await
-            .ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let bytes = match read_bounded_bytes(resp, MAX_SKIP_RESPONSE_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::debug!(host = %host, error = %err, "Failed reading skip segment response");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                tracing::debug!(host = %host, error = %err, "Failed parsing skip segment JSON");
+                None
+            }
+        }
     }
 }
 

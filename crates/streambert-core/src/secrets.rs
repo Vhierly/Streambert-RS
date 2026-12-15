@@ -687,11 +687,16 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
             }
             Ok(None) => match self.fallback.get(key)? {
                 Some(secret) => {
-                    if self.primary.set(key, secret.expose()).is_ok() {
+                    if let Err(err) = self.primary.set(key, secret.expose()) {
+                        tracing::warn!(
+                            key = key,
+                            error = %err,
+                            "Primary secret store failed migrating fallback entry; keeping fallback active"
+                        );
+                        self.using_fallback.store(true, Ordering::Release);
+                    } else {
                         let _ = self.fallback.delete(key);
                         self.using_fallback.store(false, Ordering::Release);
-                    } else {
-                        self.using_fallback.store(true, Ordering::Release);
                     }
                     Ok(Some(secret))
                 }
@@ -700,7 +705,12 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                     Ok(None)
                 }
             },
-            Err(_) => {
+            Err(err) => {
+                tracing::warn!(
+                    key = key,
+                    error = %err,
+                    "Primary secret store read failed; falling back to local encrypted store"
+                );
                 self.using_fallback.store(true, Ordering::Release);
                 self.fallback.get(key)
             }
@@ -720,10 +730,23 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
             }
             Err(primary_err) => match self.fallback.set(key, value) {
                 Ok(()) => {
+                    tracing::warn!(
+                        key = key,
+                        error = %primary_err,
+                        "Primary secret store write failed; stored secret in fallback store"
+                    );
                     self.using_fallback.store(true, Ordering::Release);
                     Ok(())
                 }
-                Err(_) => Err(primary_err),
+                Err(fallback_err) => {
+                    tracing::error!(
+                        key = key,
+                        primary_error = %primary_err,
+                        fallback_error = %fallback_err,
+                        "Primary and fallback secret store writes failed"
+                    );
+                    Err(primary_err)
+                }
             },
         }
     }
@@ -745,11 +768,23 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                     Ok(())
                 }
             }
-            (Err(_), Ok(())) if had_fallback => {
+            (Err(primary_err), Ok(())) if had_fallback => {
+                tracing::warn!(
+                    key = key,
+                    error = %primary_err,
+                    "Primary secret store delete failed while removing fallback entry"
+                );
                 self.using_fallback.store(true, Ordering::Release);
                 Ok(())
             }
-            (Err(primary_err), _) => Err(primary_err),
+            (Err(primary_err), _) => {
+                tracing::warn!(
+                    key = key,
+                    error = %primary_err,
+                    "Secret store delete failed"
+                );
+                Err(primary_err)
+            }
         }
     }
 

@@ -15,6 +15,7 @@ streambert-core = { path = "../streambert-core" }
 streambert-media = { path = "../streambert-media" }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

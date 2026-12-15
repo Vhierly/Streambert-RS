@@ -684,4 +684,207 @@ mod tests {
         assert!(exported.logs_text.contains("[REDACTED]"));
         assert!(PathBuf::from(&exported.saved_path).is_file());
     }
+
+    #[test]
+    fn filter_enables_all_four_domain_crates_by_default() {
+        let default_filter = LogFilter::parse(None);
+        let debug_filter = LogFilter::parse(Some("streambert=debug"));
+
+        for target in [
+            "streambert_core::doh::resolver",
+            "streambert_media::ffmpeg",
+            "streambert_downloads::http_dl",
+            "streambert_library::oauth",
+        ] {
+            assert!(default_filter.enabled_for(target, &Level::WARN));
+            assert!(default_filter.enabled_for(target, &Level::INFO));
+            assert!(!default_filter.enabled_for(target, &Level::DEBUG));
+
+            assert!(debug_filter.enabled_for(target, &Level::DEBUG));
+            assert!(!debug_filter.enabled_for(target, &Level::TRACE));
+        }
+    }
+
+    #[test]
+    fn diagnostic_export_captures_domain_events_without_leaking_secrets() {
+        struct FailingPrimarySecretStore;
+
+        impl streambert_core::secrets::SecretStore for FailingPrimarySecretStore {
+            fn get(
+                &self,
+                _key: &str,
+            ) -> streambert_core::error::Result<Option<streambert_core::secrets::SecretString>>
+            {
+                Err(streambert_core::error::CoreError::SecretStore(
+                    "simulated keyring outage".to_owned(),
+                ))
+            }
+
+            fn set(&self, _key: &str, _value: &str) -> streambert_core::error::Result<()> {
+                Err(streambert_core::error::CoreError::SecretStore(
+                    "simulated keyring outage".to_owned(),
+                ))
+            }
+
+            fn delete(&self, _key: &str) -> streambert_core::error::Result<()> {
+                Err(streambert_core::error::CoreError::SecretStore(
+                    "simulated keyring outage".to_owned(),
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        let subscriber = RotatingSubscriber::new(&logs_dir, 64 * 1024, 3, None, false);
+        let dispatch = tracing_core::Dispatch::new(subscriber);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let secret_fallback = "super_secret_fallback_val_111";
+        let secret_refresh = "super_secret_refresh_222";
+        let secret_code = "super_secret_code_333";
+        let secret_verifier = "super_secret_verifier_444";
+
+        tracing_core::dispatcher::with_default(&dispatch, || {
+            rt.block_on(async {
+                // 1. streambert-core: primary keyring read failure falling back to local store.
+                let fallback = streambert_core::secrets::MemorySecretStore::default();
+                streambert_core::secrets::SecretStore::set(&fallback, "api_token", secret_fallback)
+                    .unwrap();
+                let composite = streambert_core::secrets::FallbackSecretStore::new(
+                    FailingPrimarySecretStore,
+                    fallback,
+                );
+                let recovered =
+                    streambert_core::secrets::SecretStore::get(&composite, "api_token").unwrap();
+                assert_eq!(
+                    recovered.as_ref().map(|s| s.expose()),
+                    Some(secret_fallback)
+                );
+
+                // 2. streambert-media: disallowed FFmpeg probe protocol warning.
+                let probe = streambert_media::ffmpeg::probe_media_with_hint(
+                    Path::new("nonexistent-ffmpeg"),
+                    "concat:http://127.0.0.1/blocked",
+                    false,
+                )
+                .await;
+                assert!(probe.audio_tracks.is_empty());
+
+                // 3 & 4. streambert-downloads + streambert-library against local wiremock server.
+                let server = wiremock::MockServer::start().await;
+                wiremock::Mock::given(wiremock::matchers::method("GET"))
+                    .and(wiremock::matchers::path("/download.mp4"))
+                    .respond_with(
+                        wiremock::ResponseTemplate::new(500).set_body_string("upstream error"),
+                    )
+                    .mount(&server)
+                    .await;
+                wiremock::Mock::given(wiremock::matchers::method("POST"))
+                    .and(wiremock::matchers::path("/oauth/token"))
+                    .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(
+                        serde_json::json!({
+                            "error": "invalid_grant",
+                            "refresh_token": secret_refresh
+                        }),
+                    ))
+                    .mount(&server)
+                    .await;
+
+                let http = reqwest::Client::new();
+                let dl_store = std::sync::Arc::new(
+                    streambert_downloads::DownloadStore::open_in_memory().unwrap(),
+                );
+                let now = Utc::now().timestamp();
+                let job = streambert_downloads::DownloadJob {
+                    id: "diag-dl-1".to_owned(),
+                    title: "Diagnostic Test".to_owned(),
+                    url: format!("{}/download.mp4", server.uri()),
+                    referer: None,
+                    kind: streambert_downloads::DownloadKind::Http,
+                    status: streambert_downloads::DownloadStatus::Downloading,
+                    media_kind: None,
+                    tmdb_id: None,
+                    season: None,
+                    episode: None,
+                    file_idx: None,
+                    poster_path: None,
+                    output_path: temp
+                        .path()
+                        .join("download.mp4")
+                        .to_string_lossy()
+                        .into_owned(),
+                    bytes_downloaded: 0,
+                    total_bytes: None,
+                    segments_done: 0,
+                    segments_total: None,
+                    peers: 0,
+                    speed_bps: 0,
+                    retries: 0,
+                    error_message: None,
+                    etag: None,
+                    last_modified: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let (_tx, rx) =
+                    tokio::sync::watch::channel(streambert_downloads::http_dl::ControlSignal::Run);
+                let dl_res = streambert_downloads::http_dl::download_http_job_with_policy(
+                    &http,
+                    &dl_store,
+                    job,
+                    temp.path(),
+                    None,
+                    rx,
+                    streambert_core::url_guard::UrlPolicy::AllowLoopbackForTests,
+                )
+                .await;
+                assert!(dl_res.is_err());
+
+                let lib_secrets = streambert_core::secrets::MemorySecretStore::default();
+                streambert_core::secrets::SecretStore::set(
+                    &lib_secrets,
+                    "oauth_trakt_refresh",
+                    secret_refresh,
+                )
+                .unwrap();
+                let token_url = format!("{}/oauth/token", server.uri());
+                let refresh_res = streambert_library::oauth::refresh_access_token(
+                    streambert_library::types::SyncProvider::Trakt,
+                    "diag-client-id",
+                    &token_url,
+                    &http,
+                    &lib_secrets,
+                )
+                .await;
+                assert!(refresh_res.is_err());
+
+                let exchange_res = streambert_library::oauth::exchange_authorization_code(
+                    streambert_library::types::SyncProvider::Trakt,
+                    "diag-client-id",
+                    secret_code,
+                    secret_verifier,
+                    "http://127.0.0.1:45555/callback",
+                    &token_url,
+                    &http,
+                    &lib_secrets,
+                )
+                .await;
+                assert!(exchange_res.is_err());
+            });
+        });
+
+        let exported = export_diagnostic_logs(&logs_dir, "0.5.4").unwrap();
+        assert!(exported.logs_text.contains("streambert_core::"));
+        assert!(exported.logs_text.contains("streambert_media::"));
+        assert!(exported.logs_text.contains("streambert_downloads::"));
+        assert!(exported.logs_text.contains("streambert_library::"));
+        assert!(!exported.logs_text.contains(secret_fallback));
+        assert!(!exported.logs_text.contains(secret_refresh));
+        assert!(!exported.logs_text.contains(secret_code));
+        assert!(!exported.logs_text.contains(secret_verifier));
+    }
 }

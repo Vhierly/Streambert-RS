@@ -149,6 +149,10 @@ impl DohResolver {
                         if let Some(cached) = self.get_cached(&key) {
                             return Ok(cached);
                         }
+                        tracing::warn!(
+                            host = %key,
+                            "DoH singleflight leader ended before resolving; retrying lookup"
+                        );
                         continue;
                     }
                 },
@@ -162,11 +166,18 @@ impl DohResolver {
                 key: key.clone(),
             };
             let res = self.resolve_uncached(&key).await;
+            if let Err(ref err) = res {
+                tracing::warn!(host = %key, error = %err, "DoH host resolution failed");
+            }
             drop(in_flight_guard);
             let _ = tx.send(res.as_ref().cloned().map_err(|e| e.to_string()));
             return res;
         }
 
+        tracing::warn!(
+            host = %key,
+            "DoH singleflight resolution exhausted retries after leader cancellations"
+        );
         Err(CoreError::Dns(format!(
             "DoH resolution cancelled for {key}"
         )))
@@ -196,6 +207,13 @@ impl DohResolver {
         if ips.is_empty() {
             return Err(first_err
                 .unwrap_or_else(|| CoreError::Dns(format!("no DNS records found for {key}"))));
+        }
+        if let Some(ref partial_err) = first_err {
+            tracing::debug!(
+                host = %key,
+                error = %partial_err,
+                "DoH partial record query failed; continuing with remaining answers"
+            );
         }
 
         validate_resolved_ips(&ips, self.policy)?;
@@ -254,20 +272,47 @@ impl DohResolver {
             .body(wire_query)
             .send()
             .await
-            .map_err(|e| CoreError::Dns(format!("DoH request failed: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(
+                    host = %host,
+                    record_type = ?qtype,
+                    error = %e,
+                    "DoH query HTTP request failed"
+                );
+                CoreError::Dns(format!("DoH request failed: {e}"))
+            })?;
 
         if !response.status().is_success() {
-            return Err(CoreError::Dns(format!(
-                "DoH server returned HTTP {}",
-                response.status().as_u16()
-            )));
+            let status = response.status().as_u16();
+            tracing::warn!(
+                host = %host,
+                record_type = ?qtype,
+                status = status,
+                "DoH server returned non-success HTTP status"
+            );
+            return Err(CoreError::Dns(format!("DoH server returned HTTP {status}")));
         }
 
         let body = read_bounded_bytes(response, MAX_DNS_RESPONSE_BYTES)
             .await
-            .map_err(|e| CoreError::Dns(format!("failed reading DoH response body: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(
+                    host = %host,
+                    record_type = ?qtype,
+                    error = %e,
+                    "Failed reading DoH response body"
+                );
+                CoreError::Dns(format!("failed reading DoH response body: {e}"))
+            })?;
 
-        decode_response_for_id(&body, id)
+        decode_response_for_id(&body, id).inspect_err(|err| {
+            tracing::warn!(
+                host = %host,
+                record_type = ?qtype,
+                error = %err,
+                "DoH DNS wire response decode failed"
+            );
+        })
     }
 }
 
@@ -402,6 +447,11 @@ pub async fn probe_doh_connection(
     let result = client.get(probe_url).timeout(timeout).send().await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
+    let probe_host = Url::parse(probe_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "<invalid>".to_owned());
+
     match result {
         Ok(resp) if resp.status().is_success() => DohProbeResult {
             ok: true,
@@ -409,18 +459,35 @@ pub async fn probe_doh_connection(
             active_server,
             error: None,
         },
-        Ok(resp) => DohProbeResult {
-            ok: false,
-            latency_ms,
-            active_server,
-            error: Some(format!("HTTP {}", resp.status().as_u16())),
-        },
-        Err(err) => DohProbeResult {
-            ok: false,
-            latency_ms,
-            active_server,
-            error: Some(err.to_string()),
-        },
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            tracing::warn!(
+                probe_host = %probe_host,
+                status = status,
+                latency_ms = latency_ms,
+                "DoH connectivity probe returned non-success HTTP status"
+            );
+            DohProbeResult {
+                ok: false,
+                latency_ms,
+                active_server,
+                error: Some(format!("HTTP {status}")),
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                probe_host = %probe_host,
+                latency_ms = latency_ms,
+                error = %err,
+                "DoH connectivity probe request failed"
+            );
+            DohProbeResult {
+                ok: false,
+                latency_ms,
+                active_server,
+                error: Some(err.to_string()),
+            }
+        }
     }
 }
 

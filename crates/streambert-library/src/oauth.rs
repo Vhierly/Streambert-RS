@@ -339,6 +339,7 @@ async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) ->
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
+            tracing::warn!("Timed out waiting for OAuth callback");
             tasks.abort_all();
             return Err(LibraryError::OAuth(
                 "timed out waiting for OAuth callback".to_owned(),
@@ -356,6 +357,7 @@ async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) ->
                 let (socket, _) = match accepted {
                     Ok(res) => res?,
                     Err(_) => {
+                        tracing::warn!("Timed out waiting for OAuth callback");
                         tasks.abort_all();
                         return Err(LibraryError::OAuth(
                             "timed out waiting for OAuth callback".to_owned(),
@@ -363,6 +365,7 @@ async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) ->
                     }
                 };
                 let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    tracing::warn!("Dropped OAuth callback connection because concurrency limit was reached");
                     drop(socket);
                     continue;
                 };
@@ -384,6 +387,7 @@ async fn handle_oauth_callback_connection(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return None,
         Err(_) => {
+            tracing::warn!("Malformed or timed-out OAuth callback request");
             let _ = write_http_response(
                 &mut socket,
                 "400 Bad Request",
@@ -402,6 +406,7 @@ async fn handle_oauth_callback_connection(
     let target = parts.next().unwrap_or_default();
 
     if !method.eq_ignore_ascii_case("GET") {
+        tracing::warn!(method = method, "Rejected non-GET OAuth callback request");
         let _ = write_http_response(
             &mut socket,
             "405 Method Not Allowed",
@@ -455,6 +460,7 @@ async fn handle_oauth_callback_connection(
         .map(|s| constant_time_eq(s.as_bytes(), expected_state.as_bytes()))
         .unwrap_or(false);
     if !state_ok {
+        tracing::warn!("OAuth callback state parameter missing or mismatched");
         let _ = write_http_response(
             &mut socket,
             "400 Bad Request",
@@ -467,6 +473,7 @@ async fn handle_oauth_callback_connection(
 
     if let Some(err) = params.get("error") {
         let safe_err = sanitize_single_line(err, 200);
+        tracing::warn!(oauth_error = %safe_err, "OAuth authorization denied by provider");
         let body = format!("OAuth authorization denied: {safe_err}");
         let _ = write_http_response(
             &mut socket,
@@ -751,6 +758,10 @@ async fn exchange_code_http(
     )
     .await?;
     if !status.is_success() {
+        tracing::warn!(
+            status = status.as_u16(),
+            "OAuth authorization code exchange failed"
+        );
         return Err(LibraryError::HttpStatus {
             status: status.as_u16(),
             body: sanitize_error_body(&body),
@@ -810,6 +821,11 @@ async fn refresh_access_token_with_policy(
     )
     .await?;
     if !status.is_success() {
+        tracing::warn!(
+            provider = provider.as_str(),
+            status = status.as_u16(),
+            "OAuth access token refresh failed"
+        );
         return Err(LibraryError::HttpStatus {
             status: status.as_u16(),
             body: sanitize_error_body(&body),
@@ -978,6 +994,10 @@ pub async fn sync_provider_from_endpoints_with_arc(
     let items = match fetch_res {
         Ok(items) => items,
         Err(LibraryError::HttpStatus { status: 401, .. }) => {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "Library sync received HTTP 401; attempting OAuth token refresh"
+            );
             let refresh = stored_refresh
                 .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
             let (validated_token_url, parsed) = refresh_token_http(
@@ -1018,7 +1038,14 @@ pub async fn sync_provider_from_endpoints_with_arc(
                 }
             }
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = %err,
+                "Library provider sync failed"
+            );
+            return Err(err);
+        }
     };
 
     persist_synced_entries_async(store, provider, items).await
@@ -1051,6 +1078,10 @@ async fn refresh_token_http(
     )
     .await?;
     if !status.is_success() {
+        tracing::warn!(
+            status = status.as_u16(),
+            "OAuth access token refresh failed"
+        );
         return Err(LibraryError::HttpStatus {
             status: status.as_u16(),
             body: sanitize_error_body(&body),
@@ -1158,6 +1189,10 @@ pub async fn sync_provider_from_endpoints_with_policy(
     let items = match fetch_res {
         Ok(items) => items,
         Err(LibraryError::HttpStatus { status: 401, .. }) => {
+            tracing::warn!(
+                provider = provider.as_str(),
+                "Library sync received HTTP 401; attempting OAuth token refresh"
+            );
             let has_refresh = secrets
                 .get(&refresh_key_for_provider(provider))?
                 .is_some_and(|s| !s.expose().trim().is_empty());
@@ -1188,7 +1223,14 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 }
             }
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = %err,
+                "Library provider sync failed"
+            );
+            return Err(err);
+        }
     };
 
     persist_synced_entries_async(store, provider, items).await
@@ -1201,16 +1243,20 @@ async fn send_json_post_with_retry(
     payload: &serde_json::Value,
     max_body_bytes: usize,
 ) -> Result<(reqwest::StatusCode, String)> {
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
     let mut attempt = 0usize;
     loop {
         let mut req = http.post(url).json(payload);
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| LibraryError::Network(e.to_string()))?;
+        let resp = req.send().await.map_err(|e| {
+            tracing::warn!(host = %host, error = %e, "OAuth/sync POST request failed");
+            LibraryError::Network(e.to_string())
+        })?;
         let status = resp.status();
         let retry_delay = parse_retry_after_delay(resp.headers());
         let text = read_bounded_text(resp, max_body_bytes).await?;
@@ -1218,6 +1264,13 @@ async fn send_json_post_with_retry(
         if (status.as_u16() == 429 || status.as_u16() == 503) && attempt < MAX_RATE_LIMIT_RETRIES {
             attempt += 1;
             let delay = retry_delay.unwrap_or_else(|| Duration::from_millis(250 * attempt as u64));
+            tracing::warn!(
+                host = %host,
+                status = status.as_u16(),
+                attempt = attempt,
+                delay_ms = delay.as_millis() as u64,
+                "OAuth/sync POST rate-limited or unavailable; retrying"
+            );
             tokio::time::sleep(delay).await;
             continue;
         }
@@ -1231,6 +1284,10 @@ async fn send_trakt_get_with_retry(
     client_id: &str,
     access_token: &str,
 ) -> Result<(reqwest::StatusCode, String)> {
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
     let mut attempt = 0usize;
     loop {
         let resp = http
@@ -1240,7 +1297,10 @@ async fn send_trakt_get_with_retry(
             .header("trakt-api-key", client_id)
             .send()
             .await
-            .map_err(|e| LibraryError::Network(e.to_string()))?;
+            .map_err(|e| {
+                tracing::warn!(host = %host, error = %e, "Trakt GET request failed");
+                LibraryError::Network(e.to_string())
+            })?;
         let status = resp.status();
         let retry_delay = parse_retry_after_delay(resp.headers());
         let text = read_bounded_text(resp, MAX_SYNC_API_BODY_BYTES).await?;
@@ -1248,6 +1308,13 @@ async fn send_trakt_get_with_retry(
         if (status.as_u16() == 429 || status.as_u16() == 503) && attempt < MAX_RATE_LIMIT_RETRIES {
             attempt += 1;
             let delay = retry_delay.unwrap_or_else(|| Duration::from_millis(250 * attempt as u64));
+            tracing::warn!(
+                host = %host,
+                status = status.as_u16(),
+                attempt = attempt,
+                delay_ms = delay.as_millis() as u64,
+                "Trakt GET rate-limited or unavailable; retrying"
+            );
             tokio::time::sleep(delay).await;
             continue;
         }

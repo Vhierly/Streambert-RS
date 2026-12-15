@@ -497,6 +497,11 @@ pub(crate) async fn download_hls_job_with_aligner(
                         }
                     }
                     Some(Err(join_err)) => {
+                        tracing::error!(
+                            job_id = %job.id,
+                            error = %join_err,
+                            "HLS segment prefetch task failed"
+                        );
                         join_set.abort_all();
                         persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false).await;
                         return Err(DownloadError::Http(format!(
@@ -518,6 +523,12 @@ pub(crate) async fn download_hls_job_with_aligner(
             let prefetched = match entry {
                 Ok(data) => data,
                 Err(err) => {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        segment_idx = write_cursor,
+                        error = %err,
+                        "HLS segment fetch failed"
+                    );
                     join_set.abort_all();
                     persist_hls_error_checkpoint(
                         file,
@@ -538,6 +549,12 @@ pub(crate) async fn download_hls_job_with_aligner(
                 .map_or(0u64, |b| b.len() as u64);
             let combined_len = init_len.saturating_add(prefetched.segment_bytes.len() as u64);
             if let Err(err) = check_hls_quota(&dir_usage, combined_len, quota_bytes).await {
+                tracing::warn!(
+                    job_id = %job.id,
+                    segment_idx = write_cursor,
+                    error = %err,
+                    "HLS download paused due to disk quota"
+                );
                 join_set.abort_all();
                 persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, true)
                     .await;
@@ -555,6 +572,13 @@ pub(crate) async fn download_hls_job_with_aligner(
             )
             .await
             {
+                tracing::warn!(
+                    job_id = %job.id,
+                    segment_idx = write_cursor,
+                    rolled_back_len = prev_written,
+                    error = %err,
+                    "HLS atomic segment write failed; rolled back .part file"
+                );
                 join_set.abort_all();
                 persist_hls_error_checkpoint(file, &part_path, store, &mut job, written, false)
                     .await;
@@ -1050,6 +1074,7 @@ async fn fetch_text_with_retry(
     url_policy: UrlPolicy,
 ) -> Result<FetchOutcome<(Url, String)>> {
     validate_http_url(url.as_str(), false, url_policy)?;
+    let host = url.host_str().unwrap_or("unknown").to_owned();
     'attempts: for attempt in 0..MAX_HLS_ATTEMPTS {
         if let Some(sig) = check_signal_nonblocking(signal_rx) {
             return Ok(FetchOutcome::Signal(sig));
@@ -1074,11 +1099,23 @@ async fn fetch_text_with_retry(
             Ok(r) => r,
             Err(e) => {
                 if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                    tracing::warn!(
+                        host = %host,
+                        attempt = attempt + 1,
+                        error = %e,
+                        "HLS playlist fetch failed; retrying"
+                    );
                     if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                         return Ok(FetchOutcome::Signal(sig));
                     }
                     continue;
                 }
+                tracing::warn!(
+                    host = %host,
+                    attempt = attempt + 1,
+                    error = %e,
+                    "HLS playlist fetch failed permanently"
+                );
                 return Err(DownloadError::from_reqwest(&e));
             }
         };
@@ -1088,11 +1125,22 @@ async fn fetch_text_with_retry(
         if !status.is_success() {
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt + 1 < MAX_HLS_ATTEMPTS {
+                tracing::warn!(
+                    host = %host,
+                    status = status.as_u16(),
+                    attempt = attempt + 1,
+                    "HLS playlist returned retryable status; retrying"
+                );
                 if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                     return Ok(FetchOutcome::Signal(sig));
                 }
                 continue;
             }
+            tracing::warn!(
+                host = %host,
+                status = status.as_u16(),
+                "HLS playlist returned non-success HTTP status"
+            );
             return Err(DownloadError::Http(format!("HTTP {status} for {url}")));
         }
 
@@ -1135,6 +1183,12 @@ async fn fetch_text_with_retry(
                 Ok(None) => break,
                 Err(e) => {
                     if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                        tracing::warn!(
+                            host = %host,
+                            attempt = attempt + 1,
+                            error = %e,
+                            "HLS playlist stream interrupted; retrying"
+                        );
                         if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                             return Ok(FetchOutcome::Signal(sig));
                         }
@@ -1148,6 +1202,13 @@ async fn fetch_text_with_retry(
         if let Some(expected) = expected_len {
             if (buf.len() as u64) != expected {
                 if attempt + 1 < MAX_HLS_ATTEMPTS {
+                    tracing::warn!(
+                        host = %host,
+                        attempt = attempt + 1,
+                        received = buf.len(),
+                        expected = expected,
+                        "HLS playlist truncated; retrying"
+                    );
                     if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                         return Ok(FetchOutcome::Signal(sig));
                     }
@@ -1199,6 +1260,7 @@ async fn fetch_bytes_with_retry(
         }
     }
 
+    let host = url.host_str().unwrap_or("unknown").to_owned();
     'attempts: for attempt in 0..MAX_HLS_ATTEMPTS {
         if let Some(sig) = check_signal_nonblocking(signal_rx) {
             return Ok(FetchOutcome::Signal(sig));
@@ -1227,6 +1289,12 @@ async fn fetch_bytes_with_retry(
             Ok(r) => r,
             Err(e) => {
                 if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                    tracing::warn!(
+                        host = %host,
+                        attempt = attempt + 1,
+                        error = %e,
+                        "HLS segment request failed; retrying"
+                    );
                     if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                         return Ok(FetchOutcome::Signal(sig));
                     }
@@ -1241,6 +1309,12 @@ async fn fetch_bytes_with_retry(
         if !status.is_success() {
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt + 1 < MAX_HLS_ATTEMPTS {
+                tracing::warn!(
+                    host = %host,
+                    status = status.as_u16(),
+                    attempt = attempt + 1,
+                    "HLS segment returned retryable status; retrying"
+                );
                 if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                     return Ok(FetchOutcome::Signal(sig));
                 }
@@ -1284,6 +1358,13 @@ async fn fetch_bytes_with_retry(
                     }
                     if cl < br.length {
                         if attempt + 1 < MAX_HLS_ATTEMPTS {
+                            tracing::warn!(
+                                host = %host,
+                                attempt = attempt + 1,
+                                content_length = cl,
+                                expected = br.length,
+                                "HLS byte-range 206 Content-Length shorter than requested; retrying"
+                            );
                             if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await
                             {
                                 return Ok(FetchOutcome::Signal(sig));
@@ -1325,6 +1406,12 @@ async fn fetch_bytes_with_retry(
                         Ok(None) => break,
                         Err(e) => {
                             if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                                tracing::warn!(
+                                    host = %host,
+                                    attempt = attempt + 1,
+                                    error = %e,
+                                    "HLS byte-range 206 stream interrupted; retrying"
+                                );
                                 if let Some(sig) =
                                     wait_backoff_or_signal(attempt + 1, signal_rx).await
                                 {
@@ -1339,6 +1426,13 @@ async fn fetch_bytes_with_retry(
 
                 if (buf.len() as u64) != br.length {
                     if attempt + 1 < MAX_HLS_ATTEMPTS {
+                        tracing::warn!(
+                            host = %host,
+                            attempt = attempt + 1,
+                            received = buf.len(),
+                            expected = br.length,
+                            "HLS byte-range 206 response truncated; retrying"
+                        );
                         if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await {
                             return Ok(FetchOutcome::Signal(sig));
                         }
@@ -1487,6 +1581,12 @@ async fn fetch_bytes_with_retry(
                         Ok(None) => break,
                         Err(e) => {
                             if !e.is_redirect() && attempt + 1 < MAX_HLS_ATTEMPTS {
+                                tracing::warn!(
+                                    host = %host,
+                                    attempt = attempt + 1,
+                                    error = %e,
+                                    "HLS segment stream interrupted; retrying"
+                                );
                                 if let Some(sig) =
                                     wait_backoff_or_signal(attempt + 1, signal_rx).await
                                 {
@@ -1502,6 +1602,13 @@ async fn fetch_bytes_with_retry(
                 if let Some(expected) = resp_content_length {
                     if (buf.len() as u64) != expected {
                         if attempt + 1 < MAX_HLS_ATTEMPTS {
+                            tracing::warn!(
+                                host = %host,
+                                attempt = attempt + 1,
+                                received = buf.len(),
+                                expected = expected,
+                                "HLS segment truncated at EOF; retrying"
+                            );
                             if let Some(sig) = wait_backoff_or_signal(attempt + 1, signal_rx).await
                             {
                                 return Ok(FetchOutcome::Signal(sig));

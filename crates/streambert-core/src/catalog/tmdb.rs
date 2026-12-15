@@ -267,6 +267,10 @@ impl TmdbClient {
                         if let Some(cached) = self.get_cached(&localized_path) {
                             return Ok(cached);
                         }
+                        tracing::warn!(
+                            route = %localized_path.split('?').next().unwrap_or(&localized_path),
+                            "TMDB singleflight leader ended before completing; retrying"
+                        );
                         continue;
                     }
                 },
@@ -285,12 +289,17 @@ impl TmdbClient {
             return res;
         }
 
+        tracing::warn!(
+            route = %localized_path.split('?').next().unwrap_or(&localized_path),
+            "TMDB singleflight resolution exhausted retries after leader cancellations"
+        );
         Err(CoreError::Network(format!(
             "TMDB request cancelled for {localized_path}"
         )))
     }
 
     async fn fetch_value_uncached(&self, localized_path: &str) -> Result<serde_json::Value> {
+        let route = localized_path.split('?').next().unwrap_or(localized_path);
         let persistent_key = format!("{TMDB_CACHE_KEY_PREFIX}{localized_path}");
         if let Some(ref storage) = self.storage {
             let storage_read = storage.clone();
@@ -304,6 +313,10 @@ impl TmdbClient {
                     match serde_json::from_str::<serde_json::Value>(&raw) {
                         Ok(val) => Ok(Some(val)),
                         Err(_) => {
+                            tracing::warn!(
+                                cache_key = %key_read,
+                                "Discarding corrupted TMDB SQLite cache entry"
+                            );
                             let _ = storage_read.delete_cache(&key_read);
                             Ok(None)
                         }
@@ -345,9 +358,22 @@ impl TmdbClient {
                     if (err.is_connect() || err.is_timeout()) && attempt < MAX_RETRY_ATTEMPTS {
                         let delay = Duration::from_millis(250 * (attempt as u64 + 1));
                         attempt += 1;
+                        tracing::warn!(
+                            route = %route,
+                            attempt = attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "TMDB transport error; retrying"
+                        );
                         tokio::time::sleep(delay).await;
                         continue;
                     }
+                    tracing::warn!(
+                        route = %route,
+                        attempt = attempt + 1,
+                        error = %err,
+                        "TMDB request failed"
+                    );
                     return Err(CoreError::Network(err.to_string()));
                 }
             };
@@ -357,6 +383,13 @@ impl TmdbClient {
             if retryable && attempt < MAX_RETRY_ATTEMPTS {
                 let delay = parse_retry_after(resp.headers(), attempt);
                 attempt += 1;
+                tracing::warn!(
+                    route = %route,
+                    status = status,
+                    attempt = attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "TMDB rate-limited or transient server error; retrying"
+                );
                 tokio::time::sleep(delay).await;
                 continue;
             }
@@ -365,6 +398,7 @@ impl TmdbClient {
 
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
+            tracing::warn!(route = %route, status = status, "TMDB rejected request as unauthorized");
             return Err(CoreError::Unauthorized(status));
         }
         if !response.status().is_success() {
@@ -372,6 +406,7 @@ impl TmdbClient {
                 .await
                 .unwrap_or_default();
             let body = String::from_utf8_lossy(&raw).into_owned();
+            tracing::warn!(route = %route, status = status, "TMDB returned HTTP error");
             return Err(CoreError::HttpStatus { status, body });
         }
 
