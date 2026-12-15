@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-15
+
+UI Typography & Scrollable Modal Hotfix.
+
+### Fixed
+- **Long biography, overview, and scrollable modal typography polish** (`apps/desktop/src/lib/textFormat.ts`, `apps/desktop/src/components/{ExpandableText,PersonFilmographyModal,BatchDownloadModal,StreamSourceModal,SearchModal}.tsx`, `apps/desktop/src/pages/{DetailPage,HomePage,LibraryPage,DownloadsPage}.tsx`, `apps/desktop/src/pages/settings/AboutSection.tsx`, `apps/desktop/src/styles/theme.css`): Added deterministic prose normalization and paragraph splitting (`normalizeProseText`, `splitReadableParagraphs`, `formatPersonDate`) with reusable collapsible `ExpandableText`, redesigned the Actor Filmography modal (`PersonFilmographyModal`) with a pinned portrait header, collapsible multi-paragraph biography, and structured credits list, clamped/normalized long overviews, collection descriptions, and download error strings, bounded modal scroll containers to the viewport, and styled subtle obsidian/brass custom scrollbars globally.
+
+---
+
 ## [0.6.0] - 2026-12-15
 
 PR [#113](https://github.com/Vhierly/Streambert-RS/pull/113) through PR [#137](https://github.com/Vhierly/Streambert-RS/pull/137) — Workspace & Monolith Modularization, Windows DPAPI Key Protection, Structured Tracing, React Error Boundaries, Hardware Encoder Runtime Probing, Backpressure-Safe Streaming, Demuxed HLS Audio & Security Hardening.

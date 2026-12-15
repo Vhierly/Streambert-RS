@@ -236,7 +236,7 @@ export function cloneBootstrapStatus(state = getDemoState()): BootstrapStatus {
     has_tmdb_token: state.hasTmdbToken,
     tmdb_language: state.tmdbLanguage,
     doh: { ...state.doh },
-    app_version: "0.6.0-demo",
+    app_version: "0.6.1-demo",
     secret_storage_backend: "os_keyring",
   };
 }
