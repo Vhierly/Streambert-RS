@@ -552,12 +552,12 @@ where
         stream.write_all(headers.as_bytes()).await?;
         if !head_only {
             for ((start, end), hdr) in ranges.iter().zip(part_headers.iter()) {
-                stream.write_all(hdr.as_bytes()).await?;
+                write_stream_all(stream, hdr.as_bytes(), shutdown_rx).await?;
                 reader.seek(SeekFrom::Start(*start)).await?;
                 stream_file_range(stream, reader, end - start + 1, shutdown_rx).await?;
-                stream.write_all(b"\r\n").await?;
+                write_stream_all(stream, b"\r\n", shutdown_rx).await?;
             }
-            stream.write_all(closing.as_bytes()).await?;
+            write_stream_all(stream, closing.as_bytes(), shutdown_rx).await?;
         }
         return Ok(keep_alive);
     }
@@ -675,22 +675,43 @@ where
                 "underlying media stream ended before promised Content-Length",
             )));
         }
-        tokio::select! {
-            _ = wait_for_shutdown(shutdown_rx) => {
-                return Err(MediaError::Io(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "media server shutting down",
-                )));
-            }
-            res = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&buf[..read])) => {
-                res.map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "socket write timed out")
-                })??;
-            }
-        }
+        write_stream_all(stream, &buf[..read], shutdown_rx).await?;
         remaining -= read as u64;
     }
     Ok(())
+}
+
+pub(super) async fn wait_for_read_half_disconnect(read_half: &mut tokio::net::tcp::ReadHalf<'_>) {
+    let mut peek_buf = [0u8; 64];
+    match read_half.peek(&mut peek_buf).await {
+        Ok(0) | Err(_) => (),
+        // Peer still open (e.g. pipelined keep-alive bytes); suspend without consuming them.
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
+pub(super) async fn write_stream_all(
+    stream: &mut TcpStream,
+    data: &[u8],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let (mut read_half, mut write_half) = stream.split();
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "media server shutting down",
+            ))
+        }
+        _ = wait_for_read_half_disconnect(&mut read_half) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "client disconnected",
+            ))
+        }
+        res = write_half.write_all(data) => res,
+    }
 }
 
 pub(super) async fn write_simple_response(
@@ -705,10 +726,21 @@ pub(super) async fn write_simple_response(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(headers.as_bytes()).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
-    }
+    let write_fut = async {
+        stream.write_all(headers.as_bytes()).await?;
+        if !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_fut)
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "control response write timed out",
+            )
+        })??;
     Ok(())
 }
 

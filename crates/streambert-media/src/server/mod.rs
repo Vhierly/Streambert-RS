@@ -35,6 +35,7 @@ pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const MAX_REQUESTS_PER_CONNECTION: usize = 100;
 pub(super) const STREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bounds control, response header, and error writes only (not active media stream payloads subject to client pause/backpressure).
 pub(super) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const FFMPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const FFMPEG_REMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
