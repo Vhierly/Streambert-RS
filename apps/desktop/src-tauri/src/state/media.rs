@@ -1,0 +1,716 @@
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use streambert_core::discover::MediaKind;
+use streambert_core::error::CoreError;
+use streambert_core::privacy::{check_and_record_urls, FilterDecision, PrivacyFilterSettings};
+use streambert_downloads::normalize_for_prefix_cmp;
+use streambert_media::error::MediaError;
+use streambert_media::external::{
+    detect_external_players as detect_host_players, launch_external_player_with_allowed_origin,
+    ExternalPlayerInfo, ExternalPlayerKind,
+};
+use streambert_media::ffmpeg::{
+    container_requires_remux, ensure_ffmpeg as download_or_resolve_ffmpeg,
+    extract_embedded_subtitle_vtt, filename_suggests_audio_remux, probe_media, resolve_ffmpeg_path,
+    FfmpegStatus,
+};
+use streambert_media::progress::{
+    clear_watch_progress as wipe_watch_progress, get_watch_progress as read_watch_progress,
+    list_watch_progress as read_all_watch_progress, progress_key,
+    remove_watch_progress as delete_watch_progress, save_watch_progress as write_watch_progress,
+    WatchProgress,
+};
+use streambert_media::server::{LocalMediaServer, RegisteredMedia};
+use streambert_media::skip::SkipSegment;
+use streambert_media::stremio::{
+    load_addons, normalize_addon_url, remove_addon, toggle_addon, upsert_addon, AddonHealthResult,
+    ResolvedStream, StremioAddon,
+};
+use streambert_media::subtitles::{srt_to_vtt, OnlineSubtitleItem};
+use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
+
+use super::AppState;
+
+impl AppState {
+    /// Returns all persisted Stremio addons.
+    pub fn list_stremio_addons(&self) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        load_addons(&self.storage)
+    }
+
+    /// Fetches, validates, and saves a Stremio addon manifest URL.
+    pub async fn add_stremio_addon(
+        &self,
+        url: &str,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        let (manifest_url, _) = normalize_addon_url(url)?;
+        let state_check = self.clone();
+        let url_owned = manifest_url.clone();
+        tokio::task::spawn_blocking(move || state_check.enforce_privacy_url_media(&url_owned))
+            .await
+            .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
+
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let addon = stremio.fetch_manifest(&manifest_url).await?;
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || upsert_addon(&storage, addon))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon upsert task failed: {err}")))?
+    }
+
+    /// Removes an installed Stremio addon by ID.
+    pub fn remove_stremio_addon(
+        &self,
+        addon_id: &str,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        remove_addon(&self.storage, addon_id)
+    }
+
+    /// Toggles whether a Stremio addon is enabled.
+    pub fn toggle_stremio_addon(
+        &self,
+        addon_id: &str,
+        enabled: bool,
+    ) -> std::result::Result<Vec<StremioAddon>, MediaError> {
+        toggle_addon(&self.storage, addon_id, enabled)
+    }
+
+    /// Probes latency and health of an installed Stremio addon manifest endpoint.
+    pub async fn ping_stremio_addon(
+        &self,
+        addon_id: &str,
+    ) -> std::result::Result<AddonHealthResult, MediaError> {
+        let storage = self.storage.clone();
+        let addons = tokio::task::spawn_blocking(move || load_addons(&storage))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon load task failed: {err}")))??;
+        let addon = addons
+            .into_iter()
+            .find(|a| a.id == addon_id)
+            .ok_or_else(|| MediaError::NotFound(format!("addon not found: {addon_id}")))?;
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(stremio.ping_addon(&addon).await)
+    }
+
+    /// Queries enabled Stremio addons for matching streams for a movie or episode.
+    pub async fn fetch_stremio_streams(
+        &self,
+        media_kind: MediaKind,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> std::result::Result<Vec<ResolvedStream>, MediaError> {
+        let storage = self.storage.clone();
+        let addons = tokio::task::spawn_blocking(move || load_addons(&storage))
+            .await
+            .map_err(|err| CoreError::Storage(format!("addon load task failed: {err}")))??;
+        let stremio = self
+            .stremio
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let streams = stremio
+            .fetch_streams(&addons, media_kind, imdb_id, season, episode)
+            .await?;
+
+        let storage_privacy = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let privacy = PrivacyFilterSettings::load(&storage_privacy)?;
+            let now = Utc::now().timestamp();
+            let mut urls_to_check: Vec<&str> = Vec::with_capacity(streams.len() * 2);
+            for stream in &streams {
+                if let Some(ref url) = stream.url {
+                    urls_to_check.push(url.as_str());
+                }
+                if let Some(ref ext_url) = stream.external_url {
+                    urls_to_check.push(ext_url.as_str());
+                }
+            }
+            let decisions = check_and_record_urls(&storage_privacy, &privacy, &urls_to_check, now)?;
+            let mut idx = 0usize;
+            let mut filtered = Vec::with_capacity(streams.len());
+            for stream in streams {
+                let mut blocked = false;
+                if stream.url.is_some() {
+                    if matches!(decisions[idx], FilterDecision::Blocked { .. }) {
+                        blocked = true;
+                    }
+                    idx += 1;
+                }
+                if stream.external_url.is_some() {
+                    if matches!(decisions[idx], FilterDecision::Blocked { .. }) {
+                        blocked = true;
+                    }
+                    idx += 1;
+                }
+                if !blocked {
+                    filtered.push(stream);
+                }
+            }
+            Ok(filtered)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("privacy filter task failed: {err}")))?
+    }
+
+    /// Fetches Intro/Outro/Recap/Preview skip segments via AniSkip, SkipDB, and TheIntroDB.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_skip_segments(
+        &self,
+        tmdb_id: u64,
+        season: u32,
+        episode: u32,
+        mal_id: Option<u64>,
+        episode_length_secs: Option<u32>,
+        imdb_id: Option<&str>,
+        is_anime: Option<bool>,
+    ) -> Vec<SkipSegment> {
+        let skip = self.skip.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let anime_mode = is_anime.unwrap_or(false) || mal_id.is_some();
+
+        if anime_mode {
+            if let Some(mal) = mal_id {
+                let anime_skips = skip.fetch_aniskip(mal, episode, episode_length_secs).await;
+                if !anime_skips.is_empty() {
+                    return anime_skips;
+                }
+            }
+            if let Some(imdb) = imdb_id {
+                let skipdb_skips = skip
+                    .fetch_skipdb(imdb, season, episode, episode_length_secs)
+                    .await;
+                if !skipdb_skips.is_empty() {
+                    return skipdb_skips;
+                }
+            }
+            return skip.fetch_introdb(tmdb_id, season, episode).await;
+        }
+
+        if let Some(imdb) = imdb_id {
+            let skipdb_skips = skip
+                .fetch_skipdb(imdb, season, episode, episode_length_secs)
+                .await;
+            if !skipdb_skips.is_empty() {
+                return skipdb_skips;
+            }
+        }
+        let introdb_skips = skip.fetch_introdb(tmdb_id, season, episode).await;
+        if !introdb_skips.is_empty() {
+            return introdb_skips;
+        }
+        if let Some(mal) = mal_id {
+            return skip.fetch_aniskip(mal, episode, episode_length_secs).await;
+        }
+        Vec::new()
+    }
+
+    /// Lazily starts the loopback HTTP 206 media server and registers a validated local video file.
+    pub async fn register_local_media(
+        &self,
+        file_path: &str,
+    ) -> std::result::Result<RegisteredMedia, MediaError> {
+        let state_check = self.clone();
+        let path_owned = file_path.to_owned();
+        let validated_path =
+            tokio::task::spawn_blocking(move || state_check.validate_local_media_path(&path_owned))
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("local media validation task failed: {err}"))
+                })??;
+        let server = self.ensure_media_server().await?;
+        if server.ffmpeg_bin().is_none() {
+            if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+                server.set_ffmpeg_bin(ffmpeg_bin);
+            } else if !self.url_policy.allows_loopback() {
+                let _ = self.ensure_ffmpeg().await;
+            }
+        }
+        let server_reg = Arc::clone(server);
+        let reg_path = validated_path.clone();
+        let mut reg =
+            tokio::task::spawn_blocking(move || server_reg.register_media_file(&reg_path))
+                .await
+                .map_err(|err| {
+                    CoreError::Storage(format!("media registration task failed: {err}"))
+                })??;
+        let probe_path = validated_path.to_string_lossy().into_owned();
+        if let Some(ffmpeg_bin) = server.ffmpeg_bin() {
+            let probe = probe_media(&ffmpeg_bin, &probe_path).await;
+            if !probe.video_codec.is_empty() {
+                server.set_token_video_codec(&reg.token, &probe.video_codec);
+            }
+            if !probe.audio_tracks.is_empty() {
+                server.set_token_audio_tracks(&reg.token, &probe.audio_tracks);
+            }
+            reg.duration_secs = probe.duration_secs;
+            reg.needs_audio_remux = probe.needs_audio_remux
+                || probe.audio_tracks.len() > 1
+                || container_requires_remux(&reg.file_name)
+                || (probe.audio_tracks.is_empty() && filename_suggests_audio_remux(&reg.file_name));
+            reg.needs_video_transcode = probe.needs_video_transcode;
+            reg.audio_tracks = probe.audio_tracks;
+            reg.embedded_subs = probe.embedded_subs;
+        } else if container_requires_remux(&reg.file_name)
+            || filename_suggests_audio_remux(&reg.file_name)
+        {
+            reg.needs_audio_remux = true;
+        }
+        Ok(reg)
+    }
+
+    /// Starts sequential P2P streaming for a magnet URI and returns its loopback HTTP URL.
+    pub async fn start_magnet_stream(
+        &self,
+        magnet_uri: &str,
+        file_idx: Option<usize>,
+    ) -> std::result::Result<MagnetStreamInfo, MediaError> {
+        let server = self.ensure_media_server().await?;
+        if server.ffmpeg_bin().is_none() {
+            let _ = self.ensure_ffmpeg().await;
+        }
+        let info = self
+            .magnet_streamer
+            .start_stream(magnet_uri, file_idx, server)
+            .await?;
+        if let Ok(status) = self.magnet_streamer.get_status(&info.token) {
+            if let Ok(payload) = serde_json::to_value(&status) {
+                self.emit_event("magnet://status", payload);
+            }
+        }
+        self.spawn_magnet_watcher(info.token.clone());
+        Ok(info)
+    }
+
+    fn spawn_magnet_watcher(&self, token: String) {
+        if !self.has_event_emitter() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let magnet_streamer = Arc::clone(&self.magnet_streamer);
+        let event_emitter = Arc::clone(&self.event_emitter);
+        let watchers = Arc::clone(&self.magnet_watchers);
+        let token_for_task = token.clone();
+
+        let join = runtime.spawn(async move {
+            let mut last_sent: Option<MagnetStreamStatus> = None;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let Ok(status) = magnet_streamer.get_status(&token_for_task) else {
+                    break;
+                };
+                let changed = last_sent.as_ref().is_none_or(|prev| prev != &status);
+                if changed {
+                    if let Ok(payload) = serde_json::to_value(&status) {
+                        let emitter = event_emitter
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Some(cb) = emitter {
+                            cb("magnet://status", payload);
+                        }
+                    }
+                    last_sent = Some(status);
+                }
+            }
+            if let Ok(mut guard) = watchers.lock() {
+                guard.remove(&token_for_task);
+            }
+        });
+
+        if let Ok(mut guard) = self.magnet_watchers.lock() {
+            if let Some(previous) = guard.insert(token, join.abort_handle()) {
+                previous.abort();
+            }
+        }
+    }
+
+    /// Reads live peer count and download speed for an active magnet stream.
+    pub fn get_magnet_stream_status(
+        &self,
+        token: &str,
+    ) -> std::result::Result<MagnetStreamStatus, MediaError> {
+        self.magnet_streamer.get_status(token)
+    }
+
+    /// Stops an active magnet stream and releases its HTTP token and temporary P2P files.
+    pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
+        if let Ok(mut guard) = self.magnet_watchers.lock() {
+            if let Some(handle) = guard.remove(token) {
+                handle.abort();
+            }
+        }
+        let server = self.media_server.get().map(|arc| arc.as_ref());
+        self.magnet_streamer.stop_stream(token, server).await?;
+        let stopped = MagnetStreamStatus {
+            token: token.to_owned(),
+            file_name: String::new(),
+            peers: 0,
+            download_speed_bps: 0,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            progress_pct: 0.0,
+            state: "stopped".to_owned(),
+        };
+        if let Ok(payload) = serde_json::to_value(&stopped) {
+            self.emit_event("magnet://status", payload);
+        }
+        Ok(())
+    }
+
+    /// Checks whether FFmpeg is currently available on the host or inside app storage.
+    pub fn get_ffmpeg_status(&self) -> FfmpegStatus {
+        let path = resolve_ffmpeg_path(&self.data_dir);
+        FfmpegStatus {
+            available: path.is_some(),
+            executable_path: path.map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Resolves or downloads the standalone FFmpeg binary and attaches it to the media server.
+    pub async fn ensure_ffmpeg(&self) -> std::result::Result<FfmpegStatus, MediaError> {
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let bin = download_or_resolve_ffmpeg(&http, &self.data_dir).await?;
+        if let Some(server) = self.media_server.get() {
+            server.set_ffmpeg_bin(bin.clone());
+        }
+        self.downloads.invalidate_tools_cache();
+        self.downloads.notify_snapshot();
+        Ok(FfmpegStatus {
+            available: true,
+            executable_path: Some(bin.to_string_lossy().into_owned()),
+        })
+    }
+
+    /// Searches free OpenSubtitles v3 and enabled Stremio addon subtitle endpoints.
+    pub async fn search_online_subtitles(
+        &self,
+        media_kind: MediaKind,
+        imdb_id: &str,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> Vec<OnlineSubtitleItem> {
+        let storage = self.storage.clone();
+        let extra_bases: Vec<String> = tokio::task::spawn_blocking(move || {
+            load_addons(&storage)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.base_url)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        let client = self
+            .subtitles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        client
+            .search(media_kind, imdb_id, season, episode, &extra_bases)
+            .await
+    }
+
+    /// Downloads an online subtitle URL and converts SRT/ASS to WebVTT.
+    pub async fn fetch_subtitle_vtt(&self, url: &str) -> std::result::Result<String, MediaError> {
+        let state_check = self.clone();
+        let url_owned = url.to_owned();
+        tokio::task::spawn_blocking(move || state_check.enforce_privacy_url_media(&url_owned))
+            .await
+            .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
+        let client = self
+            .subtitles
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        client.fetch_vtt(url).await
+    }
+
+    /// Extracts an embedded subtitle track from an active registered media or torrent token.
+    pub async fn extract_embedded_subtitle(
+        &self,
+        token: &str,
+        sub_idx: usize,
+    ) -> std::result::Result<String, MediaError> {
+        let server = self.ensure_media_server().await?;
+        let Some(ffmpeg_bin) = server.ffmpeg_bin() else {
+            return Err(MediaError::Process(
+                "FFmpeg executable not found".to_owned(),
+            ));
+        };
+        let Some(source_url) = server.resolve_token_loopback_url(token) else {
+            return Err(MediaError::NotFound(format!(
+                "media stream token not found: {token}"
+            )));
+        };
+        let _ffmpeg_permit = server.acquire_ffmpeg_permit().await?;
+        extract_embedded_subtitle_vtt(&ffmpeg_bin, &source_url, sub_idx).await
+    }
+
+    /// Converts SRT/ASS/VTT subtitle text into WebVTT.
+    pub fn convert_subtitle_text(&self, raw: &str) -> String {
+        srt_to_vtt(raw)
+    }
+
+    /// Detects locally installed external media players (MPV and VLC).
+    pub fn detect_external_players(&self) -> Vec<ExternalPlayerInfo> {
+        detect_host_players()
+    }
+
+    /// Launches MPV or VLC cleanly in the background.
+    pub fn launch_external_player(
+        &self,
+        kind: ExternalPlayerKind,
+        target: &str,
+        start_secs: Option<f64>,
+        title: Option<&str>,
+        referer: Option<&str>,
+    ) -> std::result::Result<(), MediaError> {
+        let allowed_origin = self.media_server.get().map(|s| s.base_url());
+        let trimmed_target = target.trim();
+        let lower_target = trimmed_target.to_ascii_lowercase();
+        if lower_target.starts_with("http://") || lower_target.starts_with("https://") {
+            let is_local_stream = allowed_origin
+                .as_deref()
+                .is_some_and(|origin| trimmed_target.starts_with(origin));
+            if !is_local_stream {
+                self.enforce_privacy_url_media(trimmed_target)?;
+            }
+        } else {
+            let _ = self.validate_local_media_path(trimmed_target)?;
+        }
+        if let Some(ref_url) = referer {
+            let trimmed_ref = ref_url.trim();
+            if !trimmed_ref.is_empty() {
+                self.enforce_privacy_url_media(trimmed_ref)?;
+            }
+        }
+        launch_external_player_with_allowed_origin(
+            kind,
+            target,
+            start_secs,
+            title,
+            referer,
+            allowed_origin.as_deref(),
+        )
+    }
+
+    /// Lists all saved watch progress entries ordered most-recent first.
+    pub fn list_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        read_all_watch_progress(&self.storage)
+    }
+
+    /// Removes a watch progress entry by canonical key.
+    pub fn remove_watch_progress(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        let remaining = delete_watch_progress(&self.storage, key)?;
+        self.invalidate_new_episodes_cache();
+        Ok(remaining)
+    }
+
+    /// Clears all persisted watch progress entries.
+    pub fn clear_watch_progress(&self) -> std::result::Result<Vec<WatchProgress>, MediaError> {
+        wipe_watch_progress(&self.storage)?;
+        self.invalidate_new_episodes_cache();
+        Ok(Vec::new())
+    }
+
+    /// Reads saved watch progress for a movie or episode.
+    pub fn get_watch_progress(
+        &self,
+        media_kind: MediaKind,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+    ) -> std::result::Result<Option<WatchProgress>, MediaError> {
+        let key = progress_key(media_kind, tmdb_id, season, episode);
+        read_watch_progress(&self.storage, &key)
+    }
+
+    /// Persists watch progress and rich card metadata for Continue Watching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_watch_progress(
+        &self,
+        media_kind: MediaKind,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+        position_secs: f64,
+        duration_secs: f64,
+        title: Option<String>,
+        poster_path: Option<String>,
+        backdrop_path: Option<String>,
+        episode_name: Option<String>,
+    ) -> std::result::Result<WatchProgress, MediaError> {
+        let entry = WatchProgress {
+            key: progress_key(media_kind, tmdb_id, season, episode),
+            media_kind,
+            tmdb_id,
+            season,
+            episode,
+            position_secs,
+            duration_secs,
+            updated_at: Utc::now().timestamp(),
+            title: title.unwrap_or_default(),
+            poster_path,
+            backdrop_path,
+            episode_name,
+        };
+        let saved = write_watch_progress(&self.storage, entry)?;
+        self.invalidate_new_episodes_cache();
+        Ok(saved)
+    }
+
+    pub(super) async fn ensure_media_server(
+        &self,
+    ) -> std::result::Result<&Arc<LocalMediaServer>, MediaError> {
+        self.media_server
+            .get_or_try_init(|| async {
+                let server = LocalMediaServer::start().await?;
+                if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+                    server.set_ffmpeg_bin(ffmpeg_bin);
+                }
+                Ok::<_, MediaError>(Arc::new(server))
+            })
+            .await
+    }
+
+    pub(super) fn validate_local_media_path(
+        &self,
+        file_path: &str,
+    ) -> std::result::Result<PathBuf, MediaError> {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() || file_path.contains('\0') {
+            return Err(CoreError::InvalidConfig(
+                "media file path must not be empty or contain null bytes".to_owned(),
+            )
+            .into());
+        }
+        let raw = Path::new(trimmed);
+        if !raw.is_absolute() {
+            return Err(
+                CoreError::InvalidConfig("media file path must be absolute".to_owned()).into(),
+            );
+        }
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(CoreError::InvalidConfig(
+                "media file path must not contain '..' components".to_owned(),
+            )
+            .into());
+        }
+        let canonical = std::fs::canonicalize(raw)
+            .map_err(|err| CoreError::InvalidConfig(format!("cannot access media file: {err}")))?;
+        if !canonical.is_file() {
+            return Err(CoreError::InvalidConfig(
+                "media path must point to an existing file".to_owned(),
+            )
+            .into());
+        }
+        if is_forbidden_system_path(&canonical) {
+            return Err(CoreError::InvalidConfig(
+                "access to system directory files is not permitted".to_owned(),
+            )
+            .into());
+        }
+        let norm_canonical = normalize_for_prefix_cmp(&canonical);
+        let data_dir_canon =
+            std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let norm_data_dir = normalize_for_prefix_cmp(&data_dir_canon);
+        if norm_canonical.starts_with(&norm_data_dir) {
+            let norm_downloads = norm_data_dir.join("downloads");
+            if !norm_canonical.starts_with(&norm_downloads)
+                || norm_canonical
+                    .strip_prefix(&norm_downloads)
+                    .is_ok_and(has_p2p_staging_component)
+            {
+                return Err(CoreError::InvalidConfig(
+                    "access to internal application data files is not permitted".to_owned(),
+                )
+                .into());
+            }
+        }
+        if let Ok(dl_settings) = self.downloads.settings() {
+            let active_dl_raw = PathBuf::from(&dl_settings.download_dir);
+            let active_dl_canon = std::fs::canonicalize(&active_dl_raw).unwrap_or(active_dl_raw);
+            let norm_active_dl = normalize_for_prefix_cmp(&active_dl_canon);
+            if norm_canonical
+                .strip_prefix(&norm_active_dl)
+                .is_ok_and(has_p2p_staging_component)
+            {
+                return Err(CoreError::InvalidConfig(
+                    "access to internal application data files is not permitted".to_owned(),
+                )
+                .into());
+            }
+        }
+        Ok(canonical)
+    }
+}
+
+fn has_p2p_staging_component(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        Component::Normal(name) => name.to_string_lossy().eq_ignore_ascii_case(".p2p"),
+        _ => false,
+    })
+}
+
+fn is_forbidden_system_path(canonical: &Path) -> bool {
+    let raw_str = canonical.to_string_lossy();
+    let normalized = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+
+    #[cfg(windows)]
+    {
+        let lower = normalized.replace('/', "\\").to_ascii_lowercase();
+        let mut forbidden: Vec<String> = vec![
+            r"c:\windows".to_owned(),
+            r"c:\program files".to_owned(),
+            r"c:\program files (x86)".to_owned(),
+            r"c:\programdata".to_owned(),
+            r"c:\$recycle.bin".to_owned(),
+            r"c:\system volume information".to_owned(),
+        ];
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let clean = sys_root.trim().replace('/', "\\").to_ascii_lowercase();
+            if !clean.is_empty() && !forbidden.contains(&clean) {
+                forbidden.push(clean);
+            }
+        }
+        forbidden
+            .iter()
+            .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}\\")))
+    }
+
+    #[cfg(not(windows))]
+    {
+        const UNIX_FORBIDDEN: &[&str] = &[
+            "/etc",
+            "/private/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/boot",
+            "/sbin",
+            "/usr/sbin",
+            "/bin",
+            "/usr/bin",
+            "/System",
+            "/Library",
+        ];
+        UNIX_FORBIDDEN
+            .iter()
+            .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
+    }
+}

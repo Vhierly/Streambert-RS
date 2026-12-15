@@ -1,0 +1,1307 @@
+import type {
+  AppBackupExport,
+  AppBackupPreview,
+  AppBackupRestoreResult,
+  LocalBackupEntry,
+} from "../../types/backup";
+import type {
+  BootstrapStatus,
+  DiscoverResponse,
+  DohApplyResult,
+  DohProbeDto,
+  DohSettings,
+  ExploreFilters,
+  HomeTrendingResponse,
+  MediaItem,
+  MediaKind,
+  NewEpisodeAlert,
+  SearchTab,
+  SmartSearchResponse,
+  TvSeasonDetail,
+} from "../../types/catalog";
+import type {
+  DownloadJob,
+  DownloadQueueSnapshot,
+  DownloadSettings,
+  EnqueueDownloadRequest,
+} from "../../types/downloads";
+import type {
+  AiringCalendarItem,
+  CustomCollection,
+  ImportFormat,
+  ImportSummary,
+  LibraryEntry,
+  LibraryStats,
+  LibraryStatus,
+  OAuthStartResult,
+  SyncProvider,
+  SyncProviderStatus,
+  SyncRunResult,
+  UpsertLibraryEntryRequest,
+} from "../../types/library";
+import type {
+  AddonHealthResult,
+  ExternalPlayerInfo,
+  FfmpegStatus,
+  MagnetStreamInfo,
+  MagnetStreamStatus,
+  OnlineSubtitleItem,
+  RegisteredMedia,
+  ResolvedStream,
+  SkipSegment,
+  StremioAddon,
+  WatchProgress,
+} from "../../types/player";
+import type {
+  DiscordActivity,
+  DiscordRpcSettings,
+  DiscordRpcStatus,
+  PrivacyBlockStats,
+  PrivacyFilterSettings,
+} from "../../types/privacy";
+import { DEMO_ALL_MEDIA, DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE, DEMO_TV_SEASONS, DEMO_TV_SERIES } from "../demoData";
+import type { DiagnosticLogExport } from "../ipc";
+import { hasDemoQueryFlag, isLiveProxyMode } from "../runtimeEnv";
+import { srtToVttClient } from "../subtitles";
+import { buildDemoBackupRecord, computeSha256Hex, parseDemoBackup } from "./backup";
+import {
+  annotateMediaItem,
+  buildLiveDiscoverPath,
+  fetchProxyAnilistSeasons,
+  filterDemoDiscover,
+  filterDemoSearch,
+  isAnimeItem,
+  proxyTmdbGet,
+  resolveDemoDohEndpoint,
+} from "./catalog";
+import {
+  cloneBootstrapStatus,
+  getDemoState,
+  resetDemoRuntimeState,
+  syncDemoResetEpoch,
+} from "./state";
+
+export { resetDemoRuntimeState, syncDemoResetEpoch };
+
+export const demoApi = {
+  async bootstrap(): Promise<BootstrapStatus> {
+    return cloneBootstrapStatus();
+  },
+
+  async setTmdbToken(token: string): Promise<BootstrapStatus> {
+    if (!token.trim()) {
+      throw new Error("TMDB token cannot be empty");
+    }
+    getDemoState().hasTmdbToken = true;
+    return cloneBootstrapStatus();
+  },
+
+  async clearTmdbToken(): Promise<BootstrapStatus> {
+    getDemoState().hasTmdbToken = false;
+    return cloneBootstrapStatus();
+  },
+
+  async setTmdbLanguage(language: string): Promise<string> {
+    const trimmed = language.trim();
+    if (!trimmed) {
+      throw new Error("TMDB language cannot be empty");
+    }
+    getDemoState().tmdbLanguage = trimmed;
+    return trimmed;
+  },
+
+  async getDohSettings(): Promise<DohSettings> {
+    return { ...getDemoState().doh };
+  },
+
+  async setDohSettings(settings: DohSettings): Promise<DohApplyResult> {
+    const normalized: DohSettings = {
+      enabled: settings.enabled,
+      provider: settings.provider,
+      custom_url: settings.custom_url.trim(),
+    };
+    const activeServer = resolveDemoDohEndpoint(normalized);
+    getDemoState().doh = normalized;
+    return {
+      ok: true,
+      active_server: activeServer,
+      settings: { ...normalized },
+    };
+  },
+
+  async testDohConnection(): Promise<DohProbeDto> {
+    const demoState = getDemoState();
+    const activeServer = resolveDemoDohEndpoint(demoState.doh);
+    return {
+      ok: true,
+      latency_ms: demoState.doh.enabled ? 24 : 18,
+      active_server: activeServer,
+      error: null,
+    };
+  },
+
+  async fetchHomeTrending(): Promise<HomeTrendingResponse> {
+    if (isLiveProxyMode()) {
+      const [allRes, movieRes, tvRes] = await Promise.all([
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/all/day"),
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/movie/day"),
+        proxyTmdbGet<{ results?: MediaItem[] }>("/trending/tv/day"),
+      ]);
+      const trendingAll = (allRes.results ?? []).map((item) => annotateMediaItem(item));
+      const trendingMovies = (movieRes.results ?? []).map((item) =>
+        annotateMediaItem(item, "movie"),
+      );
+      const trendingTv = (tvRes.results ?? []).map((item) => annotateMediaItem(item, "tv"));
+      const hero =
+        trendingAll.find((item) => !!item.backdrop_path) ??
+        trendingAll[0] ??
+        trendingMovies[0] ??
+        null;
+      return {
+        hero,
+        trending_all: trendingAll,
+        trending_movies: trendingMovies,
+        trending_tv: trendingTv,
+      };
+    }
+    const trendingAll = [
+      DEMO_MOVIES[0],
+      DEMO_ANIME[0],
+      DEMO_TV_SERIES[0],
+      DEMO_TV_SERIES[1],
+      DEMO_MOVIES[1],
+      DEMO_ANIME[2],
+    ];
+    return {
+      hero: DEMO_MOVIES[0],
+      trending_all: trendingAll,
+      trending_movies: [...DEMO_MOVIES, DEMO_ANIME[3]],
+      trending_tv: [...DEMO_TV_SERIES, DEMO_ANIME[0], DEMO_ANIME[1]],
+    };
+  },
+
+  async discoverCatalog(
+    filters: ExploreFilters,
+    page = 1,
+    watchRegion = "US",
+    todayYmd: string | null = null,
+  ): Promise<DiscoverResponse> {
+    if (isLiveProxyMode()) {
+      const today = todayYmd ?? new Date().toISOString().slice(0, 10);
+      const { path, mediaKind } = buildLiveDiscoverPath(filters, page, watchRegion, today);
+      const fallbackType = mediaKind === "Movie" ? "movie" : "tv";
+      const data = await proxyTmdbGet<{
+        page?: number;
+        total_pages?: number;
+        results?: MediaItem[];
+      }>(path);
+      return {
+        media_kind: mediaKind,
+        page: data.page ?? Math.max(1, page),
+        total_pages: data.total_pages ?? 1,
+        results: (data.results ?? []).map((item) => annotateMediaItem(item, fallbackType)),
+      };
+    }
+    const media_kind: MediaKind =
+      filters.mode === "Movie" || filters.mode === "AnimeMovie" ? "Movie" : "Tv";
+    return {
+      media_kind,
+      page: Math.max(1, page),
+      total_pages: 1,
+      results: filterDemoDiscover(filters),
+    };
+  },
+
+  async smartSearch(
+    query: string,
+    page = 1,
+    tab: SearchTab = "All",
+  ): Promise<SmartSearchResponse> {
+    if (isLiveProxyMode()) {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        return { page: Math.max(1, page), total_pages: 0, results: [] };
+      }
+      const qs = new URLSearchParams({
+        query: trimmed,
+        page: String(Math.max(1, page)),
+        include_adult: "false",
+      });
+      const data = await proxyTmdbGet<{
+        page?: number;
+        total_pages?: number;
+        results?: MediaItem[];
+      }>(`/search/multi?${qs.toString()}`);
+      const valid = (data.results ?? [])
+        .filter(
+          (item) =>
+            item.media_type === "movie" ||
+            item.media_type === "tv" ||
+            item.media_type === "person",
+        )
+        .map((item) => annotateMediaItem(item));
+      const filtered = valid.filter((item) => {
+        if (tab === "All") return true;
+        if (tab === "Movie") return item.media_type === "movie";
+        if (tab === "Tv") return item.media_type === "tv";
+        if (tab === "Person") return item.media_type === "person";
+        if (tab === "Anime") return (item.media_type === "movie" || item.media_type === "tv") && !!item.is_anime;
+        return false;
+      });
+      return {
+        page: data.page ?? Math.max(1, page),
+        total_pages: data.total_pages ?? 1,
+        results: filtered,
+      };
+    }
+    const results = filterDemoSearch(query, tab);
+    return {
+      page: Math.max(1, page),
+      total_pages: results.length > 0 ? 1 : 0,
+      results,
+    };
+  },
+
+  async fetchMediaDetail(mediaKind: MediaKind, id: number): Promise<MediaItem> {
+    if (isLiveProxyMode()) {
+      const kindPath = mediaKind === "Movie" ? "movie" : "tv";
+      const append =
+        mediaKind === "Movie"
+          ? "credits,recommendations,videos,external_ids"
+          : "credits,recommendations,videos,episode_groups,external_ids";
+      const raw = await proxyTmdbGet<MediaItem>(
+        `/${kindPath}/${id}?append_to_response=${append}`,
+      );
+      const enriched = annotateMediaItem(raw, kindPath);
+      if (enriched.is_anime) {
+        const title = enriched.title ?? enriched.name ?? "";
+        const anilistSeasons = await fetchProxyAnilistSeasons(title);
+        if (anilistSeasons.length > 0) {
+          enriched.anilist_seasons = anilistSeasons;
+        }
+      }
+      return enriched;
+    }
+    const targetType = mediaKind === "Movie" ? "movie" : "tv";
+    const found =
+      DEMO_ALL_MEDIA.find((item) => item.id === id && item.media_type === targetType) ??
+      DEMO_ALL_MEDIA.find((item) => item.id === id);
+
+    if (!found) {
+      throw new Error(`Demo media not found: ${mediaKind} #${id}`);
+    }
+
+    return {
+      ...found,
+      is_anime: isAnimeItem(found),
+      credits: {
+        cast: DEMO_PEOPLE,
+        crew: [DEMO_PEOPLE[0]],
+      },
+      recommendations: {
+        results: DEMO_ALL_MEDIA.filter((m) => m.id !== found.id).slice(0, 4),
+      },
+    };
+  },
+
+  async fetchTvSeason(tvId: number, seasonNumber: number): Promise<TvSeasonDetail> {
+    if (isLiveProxyMode()) {
+      return proxyTmdbGet<TvSeasonDetail>(`/tv/${tvId}/season/${seasonNumber}`);
+    }
+    const key = `${tvId}:${seasonNumber}`;
+    if (DEMO_TV_SEASONS[key]) {
+      return DEMO_TV_SEASONS[key];
+    }
+    const show = DEMO_ALL_MEDIA.find((m) => m.id === tvId && m.media_type === "tv");
+    const showTitle = show?.name ?? show?.title ?? `Series #${tvId}`;
+    return {
+      id: tvId * 100 + seasonNumber,
+      name: `Season ${seasonNumber}`,
+      season_number: seasonNumber,
+      overview: `Demo season ${seasonNumber} episodes for ${showTitle}.`,
+      episodes: [
+        {
+          id: tvId * 1000 + seasonNumber * 10 + 1,
+          name: "Episode 1",
+          overview: `Opening episode of ${showTitle} Season ${seasonNumber}.`,
+          episode_number: 1,
+          season_number: seasonNumber,
+          air_date: show?.first_air_date ?? "2024-01-01",
+          runtime: 24,
+          vote_average: show?.vote_average ?? 8.2,
+          still_path: "/demo-art/still-frieren-1.jpg",
+        },
+      ],
+    };
+  },
+
+  async fetchPersonCredits(personId: number): Promise<MediaItem> {
+    if (isLiveProxyMode()) {
+      const raw = await proxyTmdbGet<MediaItem>(
+        `/person/${personId}?append_to_response=combined_credits`,
+      );
+      return { ...raw, media_type: "person" };
+    }
+    const person = DEMO_PEOPLE.find((p) => p.id === personId);
+    if (!person) {
+      throw new Error(`Demo person not found: #${personId}`);
+    }
+    return person;
+  },
+
+  async listStremioAddons(): Promise<StremioAddon[]> {
+    return [...getDemoState().addons];
+  },
+
+  async addStremioAddon(url: string): Promise<StremioAddon[]> {
+    const demoState = getDemoState();
+    const trimmed = url.trim().replace(/^stremio:\/\//i, "https://");
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    const manifestPath = cleanPath.endsWith("/manifest.json")
+      ? cleanPath
+      : `${cleanPath}/manifest.json`;
+    const manifestUrl = `${parsed.origin}${manifestPath}`;
+    const baseUrl = `${parsed.origin}${manifestPath.slice(0, -"/manifest.json".length)}`;
+    const id = `demo.${parsed.hostname}`;
+    const addon: StremioAddon = {
+      id,
+      name: `${parsed.hostname} (Addon)`,
+      version: "1.0.0",
+      description: "Configured Stremio v1 stream addon.",
+      logo: null,
+      manifest_url: manifestUrl,
+      base_url: baseUrl,
+      types: ["movie", "series"],
+      enabled: true,
+    };
+    const next = demoState.addons.filter((a) => a.id !== id);
+    next.push(addon);
+    demoState.addons = next;
+    return [...demoState.addons];
+  },
+
+  async removeStremioAddon(addonId: string): Promise<StremioAddon[]> {
+    const demoState = getDemoState();
+    demoState.addons = demoState.addons.filter((a) => a.id !== addonId);
+    return [...demoState.addons];
+  },
+
+  async toggleStremioAddon(addonId: string, enabled: boolean): Promise<StremioAddon[]> {
+    const demoState = getDemoState();
+    demoState.addons = demoState.addons.map((a) =>
+      a.id === addonId ? { ...a, enabled } : a,
+    );
+    return [...demoState.addons];
+  },
+
+  async pingStremioAddon(addonId: string): Promise<AddonHealthResult> {
+    return { addon_id: addonId, ok: true, latency_ms: 19, error: null };
+  },
+
+  async fetchStremioStreams(
+    mediaKind: MediaKind,
+    imdbId: string,
+    season?: number,
+    episode?: number,
+  ): Promise<ResolvedStream[]> {
+    const enabled = getDemoState().addons.filter((a) => a.enabled);
+    if (enabled.length === 0) {
+      return [];
+    }
+    return enabled.map((addon, idx) => ({
+      id: `${addon.id}:${idx}`,
+      addon_id: addon.id,
+      addon_name: addon.name,
+      title:
+        mediaKind === "Tv"
+          ? `${imdbId} S${season ?? 1}E${episode ?? 1} 1080p`
+          : `${imdbId} 1080p Direct`,
+      description: "Demo stream resolved via Stremio Addon Protocol v1",
+      quality: "1080p",
+      url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      external_url: null,
+      info_hash: null,
+      magnet_uri: null,
+      headers: {},
+      is_hls: false,
+      seeds: 0,
+      score: 1030,
+    }));
+  },
+
+  async fetchSkipSegments(): Promise<SkipSegment[]> {
+    if (isLiveProxyMode()) {
+      return [];
+    }
+    return [
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+      { kind: "outro", start_secs: 1320, end_secs: 1410 },
+    ];
+  },
+
+  async registerLocalMedia(filePath: string): Promise<RegisteredMedia> {
+    const demoJob = getDemoState().downloadJobs.find((j) => j.output_path === filePath);
+    if (demoJob) {
+      return {
+        token: `demo-local-${demoJob.id}`,
+        url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+        file_name: demoJob.title || "Offline_Video.mp4",
+        mime_type: "video/mp4",
+        size_bytes: demoJob.bytes_downloaded || 158_000_000,
+        duration_secs: 596,
+        remux_url: null,
+        needs_audio_remux: false,
+        needs_video_transcode: false,
+        audio_tracks: [],
+        embedded_subs: [],
+      };
+    }
+    throw new Error("Local path streaming requires the desktop Tauri runtime. Use the file picker instead.");
+  },
+
+  async convertSubtitleText(raw: string): Promise<string> {
+    return srtToVttClient(raw);
+  },
+
+  async detectExternalPlayers(): Promise<ExternalPlayerInfo[]> {
+    return [];
+  },
+
+  async launchExternalPlayer(): Promise<void> {
+    return undefined;
+  },
+
+  async getWatchProgress(
+    mediaKind: MediaKind,
+    tmdbId: number,
+    season?: number,
+    episode?: number,
+  ): Promise<WatchProgress | null> {
+    const key =
+      mediaKind === "Movie"
+        ? `movie:${tmdbId}`
+        : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
+    return getDemoState().watchProgress[key] ?? null;
+  },
+
+  async startMagnetStream(): Promise<MagnetStreamInfo> {
+    return {
+      token: "demo-magnet-token",
+      torrent_id: 1,
+      stream_url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      remux_url: null,
+      file_name: "Demo.P2P.1080p.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 158_000_000,
+      duration_secs: 596,
+      needs_audio_remux: false,
+      needs_video_transcode: false,
+      audio_tracks: [],
+      embedded_subs: [],
+      peers: 12,
+      download_speed_bps: 2_600_000,
+      downloaded_bytes: 8_400_000,
+      progress_pct: 5.3,
+    };
+  },
+
+  async getMagnetStreamStatus(token: string): Promise<MagnetStreamStatus> {
+    return {
+      token,
+      file_name: "Demo.P2P.1080p.mp4",
+      peers: 14,
+      download_speed_bps: 3_100_000,
+      downloaded_bytes: 16_000_000,
+      total_bytes: 158_000_000,
+      progress_pct: 10.1,
+      state: "live",
+    };
+  },
+
+  async stopMagnetStream(): Promise<void> {
+    return undefined;
+  },
+
+  async getFfmpegStatus(): Promise<FfmpegStatus> {
+    return { available: true, executable_path: "ffmpeg (demo)" };
+  },
+
+  async ensureFfmpeg(): Promise<FfmpegStatus> {
+    return { available: true, executable_path: "ffmpeg (demo)" };
+  },
+
+  async searchOnlineSubtitles(): Promise<OnlineSubtitleItem[]> {
+    return [
+      {
+        id: "demo-sub-id",
+        lang: "id",
+        lang_label: "Indonesian",
+        url: "https://subs.example.invalid/id.srt",
+        source: "OpenSubtitles v3",
+      },
+      {
+        id: "demo-sub-en",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/en.srt",
+        source: "OpenSubtitles v3",
+      },
+    ];
+  },
+
+  async fetchSubtitleVtt(): Promise<string> {
+    return "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nDemo subtitle line\n";
+  },
+
+  async extractEmbeddedSubtitle(): Promise<string> {
+    return "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nEmbedded demo subtitle\n";
+  },
+
+  async listWatchProgress(): Promise<WatchProgress[]> {
+    return Object.values(getDemoState().watchProgress).sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async removeWatchProgress(key: string): Promise<WatchProgress[]> {
+    const demoState = getDemoState();
+    delete demoState.watchProgress[key];
+    return Object.values(demoState.watchProgress).sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async clearWatchProgress(): Promise<WatchProgress[]> {
+    getDemoState().watchProgress = {};
+    return [];
+  },
+
+  async checkNewEpisodes(): Promise<NewEpisodeAlert[]> {
+    if (hasDemoQueryFlag()) {
+      return [
+        {
+          tmdb_id: 209867,
+          title: "Frieren: Beyond Journey's End",
+          poster_path: "/demo-art/poster-frieren.jpg",
+          backdrop_path: "/demo-art/backdrop-frieren.jpg",
+          season_number: 1,
+          episode_number: 2,
+          episode_name: "It Didn't Have to Be Magic",
+          air_date: "2026-12-06",
+          next_air_date: "2026-12-13",
+        },
+      ];
+    }
+    return [];
+  },
+
+  async saveWatchProgress(
+    mediaKind: MediaKind,
+    tmdbId: number,
+    season: number | undefined,
+    episode: number | undefined,
+    positionSecs: number,
+    durationSecs: number,
+    meta?: {
+      title?: string;
+      posterPath?: string | null;
+      backdropPath?: string | null;
+      episodeName?: string | null;
+    },
+  ): Promise<WatchProgress> {
+    const key =
+      mediaKind === "Movie"
+        ? `movie:${tmdbId}`
+        : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
+    const entry: WatchProgress = {
+      key,
+      media_kind: mediaKind,
+      tmdb_id: tmdbId,
+      season: mediaKind === "Tv" ? (season ?? 1) : null,
+      episode: mediaKind === "Tv" ? (episode ?? 1) : null,
+      position_secs: positionSecs,
+      duration_secs: durationSecs,
+      updated_at: Math.floor(Date.now() / 1000),
+      title: meta?.title ?? "",
+      poster_path: meta?.posterPath ?? null,
+      backdrop_path: meta?.backdropPath ?? null,
+      episode_name: meta?.episodeName ?? null,
+    };
+    getDemoState().watchProgress[key] = entry;
+    return entry;
+  },
+
+  async getDownloadsSnapshot(): Promise<DownloadQueueSnapshot> {
+    const demoState = getDemoState();
+    const diskUsed = demoState.downloadJobs.reduce((acc, j) => acc + j.bytes_downloaded, 0);
+    const quotaMb = demoState.downloadSettings.disk_quota_mb;
+    return {
+      jobs: [...demoState.downloadJobs].sort((a, b) => b.created_at - a.created_at),
+      settings: { ...demoState.downloadSettings },
+      disk_used_bytes: diskUsed,
+      disk_quota_bytes: quotaMb > 0 ? quotaMb * 1024 * 1024 : null,
+      tools: {
+        ffmpeg_available: true,
+        ffmpeg_path: "ffmpeg (demo)",
+        yt_dlp_available: true,
+        yt_dlp_path: "yt-dlp (demo)",
+      },
+    };
+  },
+
+  async enqueueDownload(req: EnqueueDownloadRequest): Promise<DownloadJob> {
+    const batch = await demoApi.enqueueBatchDownloads([req]);
+    return batch[0];
+  },
+
+  async enqueueBatchDownloads(reqs: EnqueueDownloadRequest[]): Promise<DownloadJob[]> {
+    const demoState = getDemoState();
+    if (reqs.length === 0) {
+      throw new Error("at least one download item is required");
+    }
+    const used = demoState.downloadJobs.reduce((acc, j) => acc + j.bytes_downloaded, 0);
+    const quotaMb = demoState.downloadSettings.disk_quota_mb;
+    if (quotaMb > 0 && used >= quotaMb * 1024 * 1024) {
+      throw new Error("disk quota exceeded");
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const created: DownloadJob[] = reqs.map((req, idx) => {
+      const trimmedUrl = req.url.trim();
+      const isMagnet = trimmedUrl.toLowerCase().startsWith("magnet:?");
+      if (
+        !isMagnet &&
+        !trimmedUrl.startsWith("http://") &&
+        !trimmedUrl.startsWith("https://")
+      ) {
+        throw new Error(`Unsupported URL protocol: ${trimmedUrl}`);
+      }
+      const isHls = !isMagnet && trimmedUrl.toLowerCase().includes(".m3u8");
+      const safeName = req.title.replace(/[^a-zA-Z0-9._-]+/g, "_") || `download_${idx + 1}`;
+      const ext = isMagnet ? "mkv" : isHls ? "ts" : "mp4";
+      return {
+        id: `demo-dl-${now}-${Math.random().toString(36).slice(2, 7)}`,
+        title: req.title.trim(),
+        url: trimmedUrl,
+        referer: req.referer ?? null,
+        kind: isMagnet ? "magnet" : isHls ? "hls" : "http",
+        status: "queued",
+        media_kind: req.media_kind ?? null,
+        tmdb_id: req.tmdb_id ?? null,
+        season: req.season ?? null,
+        episode: req.episode ?? null,
+        file_idx: req.file_idx ?? null,
+        poster_path: req.poster_path ?? null,
+        output_path: `${demoState.downloadSettings.download_dir}\\${safeName}.${ext}`,
+        bytes_downloaded: 0,
+        total_bytes: null,
+        segments_done: 0,
+        segments_total: isHls ? 10 : null,
+        peers: isMagnet ? 12 : 0,
+        speed_bps: isMagnet ? 4_500_000 : 0,
+        retries: 0,
+        error_message: null,
+        created_at: now + idx,
+        updated_at: now + idx,
+      };
+    });
+    demoState.downloadJobs = [...created, ...demoState.downloadJobs];
+    return created;
+  },
+
+  async pauseDownload(id: string): Promise<DownloadJob> {
+    const found = getDemoState().downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "paused";
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async resumeDownload(id: string): Promise<DownloadJob> {
+    const found = getDemoState().downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "queued";
+    found.error_message = null;
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async retryDownload(id: string): Promise<DownloadJob> {
+    const found = getDemoState().downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.retries += 1;
+    found.status = "queued";
+    found.error_message = null;
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async cancelDownload(id: string): Promise<DownloadJob> {
+    const found = getDemoState().downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    found.status = "cancelled";
+    found.updated_at = Math.floor(Date.now() / 1000);
+    return { ...found };
+  },
+
+  async removeDownload(id: string): Promise<void> {
+    const demoState = getDemoState();
+    demoState.downloadJobs = demoState.downloadJobs.filter((j) => j.id !== id);
+  },
+
+  async clearCompletedDownloads(): Promise<number> {
+    const demoState = getDemoState();
+    const before = demoState.downloadJobs.length;
+    demoState.downloadJobs = demoState.downloadJobs.filter(
+      (j) => j.status !== "completed" && j.status !== "cancelled",
+    );
+    return before - demoState.downloadJobs.length;
+  },
+
+  async updateDownloadSettings(settings: DownloadSettings): Promise<DownloadSettings> {
+    const demoState = getDemoState();
+    const normalized: DownloadSettings = {
+      download_dir: settings.download_dir.trim() || demoState.downloadSettings.download_dir,
+      max_concurrent: Math.max(1, Math.min(4, Math.round(settings.max_concurrent || 2))),
+      disk_quota_mb: Math.max(0, Math.floor(settings.disk_quota_mb || 0)),
+    };
+    demoState.downloadSettings = normalized;
+    return { ...normalized };
+  },
+
+  async listLibraryEntries(status: LibraryStatus | null = null): Promise<LibraryEntry[]> {
+    const demoState = getDemoState();
+    const list = status
+      ? demoState.libraryEntries.filter((e) => e.status === status)
+      : demoState.libraryEntries;
+    return [...list].sort((a, b) => b.updated_at - a.updated_at);
+  },
+
+  async getLibraryEntry(id: string): Promise<LibraryEntry | null> {
+    return getDemoState().libraryEntries.find((e) => e.id === id) ?? null;
+  },
+
+  async upsertLibraryEntry(req: UpsertLibraryEntryRequest): Promise<LibraryEntry> {
+    const demoState = getDemoState();
+    const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
+    const id =
+      req.id?.trim() ||
+      (req.tmdb_id
+        ? `tmdb:${kindStr}:${req.tmdb_id}`
+        : req.external_id
+          ? `ext:${req.external_id.toLowerCase()}`
+          : `custom:${req.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+    const now = Math.floor(Date.now() / 1000);
+    const existingIdx = demoState.libraryEntries.findIndex((e) => e.id === id);
+    const existing = existingIdx >= 0 ? demoState.libraryEntries[existingIdx] : null;
+    const saved: LibraryEntry = {
+      id,
+      media_kind: req.media_kind,
+      tmdb_id: req.tmdb_id ?? existing?.tmdb_id ?? null,
+      external_id: req.external_id ?? existing?.external_id ?? null,
+      title: req.title.trim(),
+      poster_path: req.poster_path ?? existing?.poster_path ?? null,
+      backdrop_path: req.backdrop_path ?? existing?.backdrop_path ?? null,
+      status: req.status,
+      rating: req.rating !== undefined ? req.rating : existing?.rating ?? null,
+      episodes_watched: req.episodes_watched ?? existing?.episodes_watched ?? 0,
+      total_episodes: req.total_episodes ?? existing?.total_episodes ?? null,
+      runtime_mins: req.runtime_mins ?? existing?.runtime_mins ?? null,
+      genres: req.genres && req.genres.length > 0 ? req.genres : existing?.genres ?? [],
+      next_air_date: req.next_air_date ?? existing?.next_air_date ?? null,
+      notes: req.notes ?? existing?.notes ?? null,
+      source: req.source ?? existing?.source ?? "manual",
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    if (existingIdx >= 0) {
+      demoState.libraryEntries[existingIdx] = saved;
+    } else {
+      demoState.libraryEntries.unshift(saved);
+    }
+    return saved;
+  },
+
+  async deleteLibraryEntry(id: string): Promise<void> {
+    const demoState = getDemoState();
+    demoState.libraryEntries = demoState.libraryEntries.filter((e) => e.id !== id);
+    demoState.collections = demoState.collections.map((c) => ({
+      ...c,
+      entry_ids: c.entry_ids.filter((eid) => eid !== id),
+    }));
+  },
+
+  async listCustomCollections(): Promise<CustomCollection[]> {
+    return [...getDemoState().collections];
+  },
+
+  async createCustomCollection(
+    name: string,
+    description: string | null = null,
+  ): Promise<CustomCollection> {
+    const now = Math.floor(Date.now() / 1000);
+    const col: CustomCollection = {
+      id: `demo-col-${now}-${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim(),
+      description,
+      entry_ids: [],
+      created_at: now,
+      updated_at: now,
+    };
+    getDemoState().collections.unshift(col);
+    return col;
+  },
+
+  async deleteCustomCollection(collectionId: string): Promise<void> {
+    const demoState = getDemoState();
+    demoState.collections = demoState.collections.filter((c) => c.id !== collectionId);
+  },
+
+  async addEntryToCollection(collectionId: string, entryId: string): Promise<void> {
+    const col = getDemoState().collections.find((c) => c.id === collectionId);
+    if (col && !col.entry_ids.includes(entryId)) {
+      col.entry_ids = [...col.entry_ids, entryId];
+    }
+  },
+
+  async removeEntryFromCollection(collectionId: string, entryId: string): Promise<void> {
+    const col = getDemoState().collections.find((c) => c.id === collectionId);
+    if (col) {
+      col.entry_ids = col.entry_ids.filter((id) => id !== entryId);
+    }
+  },
+
+  async getLibraryStats(): Promise<LibraryStats> {
+    const entries = getDemoState().libraryEntries;
+    const statusCounts = {
+      watching: 0,
+      plan_to_watch: 0,
+      completed: 0,
+      on_hold: 0,
+      dropped: 0,
+    };
+    let moviesCount = 0;
+    let tvCount = 0;
+    let totalEpisodes = 0;
+    let totalMins = 0;
+    let ratingSum = 0;
+    let ratingCount = 0;
+    const genreMap = new Map<string, number>();
+
+    for (const e of entries) {
+      statusCounts[e.status] += 1;
+      totalEpisodes += e.episodes_watched;
+      if (e.media_kind === "Movie") {
+        moviesCount += 1;
+        if (e.status === "completed" || e.episodes_watched > 0) {
+          totalMins += e.runtime_mins ?? 110;
+        }
+      } else {
+        tvCount += 1;
+        totalMins += e.episodes_watched * (e.runtime_mins ?? 24);
+      }
+      if (e.rating) {
+        ratingSum += e.rating;
+        ratingCount += 1;
+      }
+      for (const g of e.genres) {
+        genreMap.set(g, (genreMap.get(g) ?? 0) + 1);
+      }
+    }
+
+    const topGenres = Array.from(genreMap.entries())
+      .map(([genre, count]) => ({ genre, count }))
+      .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre))
+      .slice(0, 12);
+
+    return {
+      total_entries: entries.length,
+      movies_count: moviesCount,
+      tv_count: tvCount,
+      status_counts: statusCounts,
+      total_episodes_watched: totalEpisodes,
+      estimated_watch_hours: Math.round((totalMins / 60) * 10) / 10,
+      average_rating: ratingCount > 0 ? Math.round((ratingSum / ratingCount) * 10) / 10 : null,
+      top_genres: topGenres,
+    };
+  },
+
+  async getAiringCalendar(
+    fromYmd: string | null = null,
+    toYmd: string | null = null,
+  ): Promise<AiringCalendarItem[]> {
+    return getDemoState().libraryEntries
+      .filter((e) => {
+        if (!e.next_air_date) {
+          return false;
+        }
+        if (fromYmd && e.next_air_date < fromYmd) {
+          return false;
+        }
+        if (toYmd && e.next_air_date > toYmd) {
+          return false;
+        }
+        return true;
+      })
+      .map((e) => ({
+        entry_id: e.id,
+        title: e.title,
+        media_kind: e.media_kind,
+        status: e.status,
+        air_date: e.next_air_date!,
+        poster_path: e.poster_path,
+        episodes_watched: e.episodes_watched,
+        total_episodes: e.total_episodes,
+      }))
+      .sort((a, b) => a.air_date.localeCompare(b.air_date));
+  },
+
+  async importLibraryFile(format: ImportFormat, content: string): Promise<ImportSummary> {
+    const demoState = getDemoState();
+    let imported = 0;
+    let updated = 0;
+    const lines = content
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    if (format === "mal_xml") {
+      const blocks = content.match(/<anime>[\s\S]*?<\/anime>/g) ?? [];
+      for (const blk of blocks) {
+        const title = (blk.match(/<series_title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/series_title>/)?.[1] ?? "").trim();
+        if (!title) {
+          continue;
+        }
+        const malId = (blk.match(/<series_animedb_id>(.*?)<\/series_animedb_id>/)?.[1] ?? "").trim();
+        const ext = malId ? `mal:${malId}` : undefined;
+        const existed = ext && demoState.libraryEntries.some((e) => e.external_id === ext);
+        await demoApi.upsertLibraryEntry({
+          media_kind: "Tv",
+          external_id: ext,
+          title,
+          status: "watching",
+          source: "mal",
+        });
+        if (existed) updated += 1;
+        else imported += 1;
+      }
+    } else if (lines.length > 1) {
+      for (const row of lines.slice(1)) {
+        const cols = row.split(",");
+        const title = (format === "imdb_csv" ? cols[2] ?? cols[3] : cols[1] ?? cols[0] ?? "")
+          .replace(/^"|"$/g, "")
+          .trim();
+        if (!title) {
+          continue;
+        }
+        const ext = (cols[0] ?? "").trim() || undefined;
+        const existed = demoState.libraryEntries.some((e) => e.title === title);
+        await demoApi.upsertLibraryEntry({
+          media_kind: "Movie",
+          external_id: ext,
+          title,
+          status: "completed",
+          source: format === "imdb_csv" ? "imdb" : "letterboxd",
+        });
+        if (existed) updated += 1;
+        else imported += 1;
+      }
+    }
+    return { format, imported, updated, skipped: 0, errors: [] };
+  },
+
+  async getSyncStatuses(): Promise<SyncProviderStatus[]> {
+    return getDemoState().syncStatuses.map((s) => ({ ...s }));
+  },
+
+  async startOAuthPkce(provider: SyncProvider, clientId: string): Promise<OAuthStartResult> {
+    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = true;
+      found.client_id = clientId.trim() || null;
+    }
+    return {
+      provider,
+      authorize_url: `https://oauth.example.invalid/${provider}?client_id=${encodeURIComponent(clientId)}&code_challenge_method=S256`,
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "demo-pkce-state",
+    };
+  },
+
+  async completeOAuthCode(provider: SyncProvider): Promise<void> {
+    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = true;
+    }
+  },
+
+  async syncCloudProvider(provider: SyncProvider, clientId: string): Promise<SyncRunResult> {
+    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    const effectiveClientId = clientId.trim() || found?.client_id?.trim() || "";
+    if (!effectiveClientId) {
+      throw new Error("OAuth client ID is required; reconnect or provide a client ID");
+    }
+    const now = Math.floor(Date.now() / 1000);
+    if (found) {
+      found.connected = true;
+      found.client_id = effectiveClientId;
+      found.last_synced_at = now;
+      found.last_summary = "1 imported, 0 updated";
+    }
+    return { provider, imported: 1, updated: 0, synced_at: now };
+  },
+
+  async disconnectCloudProvider(provider: SyncProvider): Promise<void> {
+    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    if (found) {
+      found.connected = false;
+      found.last_synced_at = null;
+      found.last_summary = null;
+      found.client_id = null;
+    }
+  },
+
+  async getPrivacyStats(): Promise<PrivacyBlockStats> {
+    const demoState = getDemoState();
+    return {
+      ...demoState.privacyStats,
+      custom_domains: [...demoState.privacyStats.custom_domains],
+      recent_blocked: demoState.privacyStats.recent_blocked.map((e) => ({ ...e })),
+    };
+  },
+
+  async setPrivacySettings(settings: PrivacyFilterSettings): Promise<PrivacyBlockStats> {
+    const demoState = getDemoState();
+    const cleaned = Array.from(
+      new Set(
+        settings.custom_blocked_domains
+          .map((d) =>
+            d
+              .trim()
+              .toLowerCase()
+              .replace(/^https?:\/\//, "")
+              .split("/")[0]
+              .split(":")[0]
+              .replace(/^\*\./, "")
+              .replace(/^\.+|\.+$/g, ""),
+          )
+          .filter((d) => d.includes(".") && !/\s/.test(d)),
+      ),
+    );
+    demoState.privacyStats = {
+      ...demoState.privacyStats,
+      enabled: settings.enabled,
+      custom_domains: cleaned,
+    };
+    return demoApi.getPrivacyStats();
+  },
+
+  async resetPrivacyStats(): Promise<PrivacyBlockStats> {
+    const demoState = getDemoState();
+    demoState.privacyStats = {
+      ...demoState.privacyStats,
+      blocked_total: 0,
+      recent_blocked: [],
+    };
+    return demoApi.getPrivacyStats();
+  },
+
+  async checkPrivacyUrl(url: string): Promise<boolean> {
+    const demoState = getDemoState();
+    if (!demoState.privacyStats.enabled) {
+      return false;
+    }
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      const matched = demoState.privacyStats.custom_domains.some(
+        (d) => host === d || host.endsWith(`.${d}`),
+      );
+      if (matched || host.includes("doubleclick") || host.includes("googlesyndication")) {
+        demoState.privacyStats.blocked_total += 1;
+        demoState.privacyStats.recent_blocked.unshift({
+          domain: host,
+          reason: matched ? "Custom blocklist" : "Built-in ad/tracker filter",
+          blocked_at: Math.floor(Date.now() / 1000),
+        });
+        demoState.privacyStats.recent_blocked = demoState.privacyStats.recent_blocked.slice(0, 25);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  },
+
+  async getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
+    return { ...getDemoState().discordStatus };
+  },
+
+  async setDiscordRpcSettings(settings: DiscordRpcSettings): Promise<DiscordRpcStatus> {
+    const demoState = getDemoState();
+    demoState.discordStatus = {
+      ...demoState.discordStatus,
+      enabled: settings.enabled,
+      client_id: settings.client_id.trim() || "1522558650076627076",
+      show_timestamps: settings.show_timestamps,
+      current_activity: settings.enabled ? demoState.discordStatus.current_activity : null,
+      last_error: null,
+    };
+    return demoApi.getDiscordRpcStatus();
+  },
+
+  async updateDiscordActivity(activity: DiscordActivity): Promise<DiscordRpcStatus> {
+    const demoState = getDemoState();
+    if (demoState.discordStatus.enabled) {
+      demoState.discordStatus.current_activity = { ...activity };
+    }
+    return demoApi.getDiscordRpcStatus();
+  },
+
+  async clearDiscordActivity(): Promise<DiscordRpcStatus> {
+    getDemoState().discordStatus.current_activity = null;
+    return demoApi.getDiscordRpcStatus();
+  },
+
+  async exportAppBackup(): Promise<AppBackupExport> {
+    const demoState = getDemoState();
+    const { record, exportResult } = await buildDemoBackupRecord(demoState);
+    demoState.localBackups = [record, ...demoState.localBackups].slice(0, 20);
+    return exportResult;
+  },
+
+  async previewAppBackup(backupJson: string): Promise<AppBackupPreview> {
+    const parsed = parseDemoBackup(backupJson);
+    const { sha256, ...withoutHash } = parsed;
+    const expectedHash = await computeSha256Hex(JSON.stringify(withoutHash));
+    const settingsCount = Object.keys(parsed.settings ?? {}).length;
+    return {
+      version: parsed.version,
+      exported_at: parsed.exported_at,
+      sha256_verified: typeof sha256 === "string" && sha256.length > 0 && sha256 === expectedHash,
+      settings_count: settingsCount,
+      library_entries_count: parsed.library_entries.length,
+      collections_count: parsed.collections.length,
+      has_download_settings: Boolean(parsed.download_settings),
+    };
+  },
+
+  async restoreAppBackup(
+    backupJson: string,
+    replaceExisting: boolean,
+  ): Promise<AppBackupRestoreResult> {
+    const demoState = getDemoState();
+    const parsed = parseDemoBackup(backupJson);
+    const safety = await buildDemoBackupRecord(demoState, "safety-backup");
+    demoState.localBackups = [safety.record, ...demoState.localBackups].slice(0, 20);
+
+    let settingsRestored = 0;
+    if (parsed.settings?.tmdb_language) {
+      demoState.tmdbLanguage = parsed.settings.tmdb_language;
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.doh) {
+      demoState.doh = { ...parsed.settings.doh };
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.privacy) {
+      demoState.privacyStats = {
+        ...demoState.privacyStats,
+        enabled: Boolean(parsed.settings.privacy.enabled),
+        custom_domains: Array.isArray(parsed.settings.privacy.custom_domains)
+          ? [...parsed.settings.privacy.custom_domains]
+          : [],
+      };
+      settingsRestored += 1;
+    }
+    if (parsed.settings?.discord) {
+      demoState.discordStatus = {
+        ...demoState.discordStatus,
+        enabled: Boolean(parsed.settings.discord.enabled),
+        client_id: parsed.settings.discord.client_id || "1522558650076627076",
+        show_timestamps: Boolean(parsed.settings.discord.show_timestamps),
+      };
+      settingsRestored += 1;
+    }
+    if (parsed.download_settings) {
+      demoState.downloadSettings = { ...parsed.download_settings };
+    }
+
+    if (replaceExisting) {
+      demoState.libraryEntries = parsed.library_entries.map((e) => ({
+        ...e,
+        genres: [...(e.genres ?? [])],
+      }));
+      demoState.collections = parsed.collections.map((c) => ({
+        ...c,
+        entry_ids: [...(c.entry_ids ?? [])],
+      }));
+    } else {
+      const entryMap = new Map(demoState.libraryEntries.map((e) => [e.id, e]));
+      for (const e of parsed.library_entries) {
+        entryMap.set(e.id, { ...e, genres: [...(e.genres ?? [])] });
+      }
+      demoState.libraryEntries = Array.from(entryMap.values());
+
+      const colMap = new Map(demoState.collections.map((c) => [c.id, c]));
+      for (const c of parsed.collections) {
+        const existing = colMap.get(c.id);
+        if (existing) {
+          const mergedIds = Array.from(new Set([...existing.entry_ids, ...(c.entry_ids ?? [])]));
+          colMap.set(c.id, { ...c, entry_ids: mergedIds });
+        } else {
+          colMap.set(c.id, { ...c, entry_ids: [...(c.entry_ids ?? [])] });
+        }
+      }
+      demoState.collections = Array.from(colMap.values());
+    }
+
+    return {
+      settings_restored: settingsRestored,
+      library_entries_restored: parsed.library_entries.length,
+      collections_restored: parsed.collections.length,
+      safety_backup_path: safety.exportResult.saved_path,
+    };
+  },
+
+  async listLocalBackups(): Promise<LocalBackupEntry[]> {
+    return getDemoState().localBackups.map(({ file_name, size_bytes, modified_at }) => ({
+      file_name,
+      size_bytes,
+      modified_at,
+    }));
+  },
+
+  async restoreLocalBackup(
+    fileName: string,
+    replaceExisting: boolean,
+  ): Promise<AppBackupRestoreResult> {
+    const found = getDemoState().localBackups.find((b) => b.file_name === fileName);
+    if (!found) {
+      throw new Error(`Backup file not found: ${fileName}`);
+    }
+    return demoApi.restoreAppBackup(found.backup_json, replaceExisting);
+  },
+
+  async exportDiagnosticLogs(): Promise<DiagnosticLogExport> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const fileName = `streambert-diagnostics-${stamp}.log`;
+    const logsDir = "C:\\Users\\Demo\\AppData\\Roaming\\Streambert\\logs";
+    const logsText = [
+      "# Streambert-RS Diagnostic Logs (demo mode)",
+      "2026-12-09T12:00:00Z INFO streambert_desktop_lib: initialized app state",
+      "2026-12-09T12:00:01Z WARN streambert_desktop_lib::state: demo mode active, local log files simulated",
+    ].join("\n");
+    return {
+      logs_text: logsText,
+      saved_path: `${logsDir}\\${fileName}`,
+      file_name: fileName,
+      logs_dir: logsDir,
+      file_count: 1,
+      line_count: 2,
+    };
+  },
+};

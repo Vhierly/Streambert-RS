@@ -559,4 +559,33 @@ describe("IPC layer and Demo Mode bridge", () => {
 
     vi.doUnmock("@tauri-apps/api/core");
   });
+
+  it("never initializes Demo Mode in Tauri runtime when calling api.bootstrap()", async () => {
+    vi.resetModules();
+    const invokeMock = vi.fn().mockResolvedValue({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.5.4",
+    });
+    const demoRuntimeFactory = vi.fn(() => {
+      throw new Error("Demo runtime must not be loaded in Tauri production mode");
+    });
+
+    vi.doMock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+    vi.doMock("./demo/runtime", demoRuntimeFactory);
+
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const freshIpc = await import("./ipc");
+    expect(freshIpc.isTauriRuntime()).toBe(true);
+    expect(freshIpc.isDemoMode()).toBe(false);
+
+    const boot = await freshIpc.api.bootstrap();
+    expect(boot.app_version).toBe("0.5.4");
+    expect(invokeMock).toHaveBeenCalledWith("bootstrap", {});
+    expect(demoRuntimeFactory).not.toHaveBeenCalled();
+
+    vi.doUnmock("./demo/runtime");
+    vi.doUnmock("@tauri-apps/api/core");
+  });
 });
