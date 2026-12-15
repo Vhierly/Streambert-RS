@@ -30,6 +30,8 @@ const TEXT_SUB_CODECS: &[&str] = &["subrip", "srt", "ass", "ssa", "webvtt", "mov
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
 const HW_ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HW_PROBE_STDERR_BYTES: u64 = 8 * 1024;
+const VAAPI_RENDER_DEVICE: &str = "/dev/dri/renderD128";
 const MAX_HTTP_ERROR_BYTES: usize = 16 * 1024;
 const MAX_FFMPEG_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PROBE_STDERR_BYTES: u64 = 64 * 1024;
@@ -949,11 +951,11 @@ pub const fn os_hw_h264_encoder_candidates() -> &'static [HwH264Encoder] {
     }
 }
 
-/// Parses `ffmpeg -hide_banner -encoders` stdout and picks the highest-priority encoder in `candidates`.
-pub fn parse_hw_h264_encoder_output_for(
+/// Parses `ffmpeg -hide_banner -encoders` stdout and returns all matching encoders in `candidates` priority order.
+pub fn parse_hw_h264_encoder_candidates_for(
     encoders_stdout: &str,
     candidates: &[HwH264Encoder],
-) -> Option<HwH264Encoder> {
+) -> Vec<HwH264Encoder> {
     let mut found = Vec::new();
     for line in encoders_stdout.lines() {
         let mut parts = line.split_whitespace();
@@ -967,15 +969,125 @@ pub fn parse_hw_h264_encoder_output_for(
             continue;
         };
         if let Some(enc) = HwH264Encoder::from_name(name) {
-            found.push(enc);
+            if !found.contains(&enc) {
+                found.push(enc);
+            }
         }
     }
-    candidates.iter().copied().find(|c| found.contains(c))
+    let mut ordered = Vec::new();
+    for &candidate in candidates {
+        if found.contains(&candidate) && !ordered.contains(&candidate) {
+            ordered.push(candidate);
+        }
+    }
+    ordered
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` stdout for all current OS hardware H.264 encoders in priority order.
+pub fn parse_hw_h264_encoder_candidates(encoders_stdout: &str) -> Vec<HwH264Encoder> {
+    parse_hw_h264_encoder_candidates_for(encoders_stdout, os_hw_h264_encoder_candidates())
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` stdout and picks the highest-priority encoder in `candidates`.
+pub fn parse_hw_h264_encoder_output_for(
+    encoders_stdout: &str,
+    candidates: &[HwH264Encoder],
+) -> Option<HwH264Encoder> {
+    parse_hw_h264_encoder_candidates_for(encoders_stdout, candidates)
+        .into_iter()
+        .next()
 }
 
 /// Parses `ffmpeg -hide_banner -encoders` stdout for the current OS's hardware H.264 encoders.
 pub fn parse_hw_h264_encoder_output(encoders_stdout: &str) -> Option<HwH264Encoder> {
     parse_hw_h264_encoder_output_for(encoders_stdout, os_hw_h264_encoder_candidates())
+}
+
+fn append_hw_encoder_output_args(args: &mut Vec<String>, encoder: HwH264Encoder) {
+    match encoder {
+        HwH264Encoder::Nvenc => args.extend([
+            "-c:v".to_owned(),
+            "h264_nvenc".to_owned(),
+            "-preset".to_owned(),
+            "fast".to_owned(),
+            "-cq".to_owned(),
+            "23".to_owned(),
+            "-pix_fmt".to_owned(),
+            "yuv420p".to_owned(),
+        ]),
+        HwH264Encoder::Qsv => args.extend([
+            "-c:v".to_owned(),
+            "h264_qsv".to_owned(),
+            "-preset".to_owned(),
+            "veryfast".to_owned(),
+            "-global_quality".to_owned(),
+            "23".to_owned(),
+            "-pix_fmt".to_owned(),
+            "nv12".to_owned(),
+        ]),
+        HwH264Encoder::Amf => args.extend([
+            "-c:v".to_owned(),
+            "h264_amf".to_owned(),
+            "-quality".to_owned(),
+            "speed".to_owned(),
+            "-rc".to_owned(),
+            "cqp".to_owned(),
+            "-qp_i".to_owned(),
+            "23".to_owned(),
+            "-qp_p".to_owned(),
+            "23".to_owned(),
+            "-pix_fmt".to_owned(),
+            "yuv420p".to_owned(),
+        ]),
+        HwH264Encoder::VideoToolbox => args.extend([
+            "-c:v".to_owned(),
+            "h264_videotoolbox".to_owned(),
+            "-realtime".to_owned(),
+            "true".to_owned(),
+            "-q:v".to_owned(),
+            "65".to_owned(),
+            "-pix_fmt".to_owned(),
+            "yuv420p".to_owned(),
+        ]),
+        HwH264Encoder::Vaapi => args.extend([
+            "-vf".to_owned(),
+            "format=nv12,hwupload".to_owned(),
+            "-c:v".to_owned(),
+            "h264_vaapi".to_owned(),
+            "-qp".to_owned(),
+            "23".to_owned(),
+        ]),
+    }
+}
+
+/// Builds FFmpeg arguments for a fast 1-frame null self-test of a hardware H.264 encoder.
+pub fn build_hw_encoder_probe_args(encoder: HwH264Encoder) -> Vec<String> {
+    build_hw_encoder_probe_args_with_vaapi_device(encoder, VAAPI_RENDER_DEVICE)
+}
+
+fn build_hw_encoder_probe_args_with_vaapi_device(
+    encoder: HwH264Encoder,
+    vaapi_device: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+    ];
+    if encoder == HwH264Encoder::Vaapi {
+        args.extend(["-vaapi_device".to_owned(), vaapi_device.to_owned()]);
+    }
+    args.extend([
+        "-f".to_owned(),
+        "lavfi".to_owned(),
+        "-i".to_owned(),
+        "color=c=black:s=256x256:d=0.04:r=25".to_owned(),
+        "-frames:v".to_owned(),
+        "1".to_owned(),
+    ]);
+    append_hw_encoder_output_args(&mut args, encoder);
+    args.extend(["-f".to_owned(), "null".to_owned(), "-".to_owned()]);
+    args
 }
 
 fn cached_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<Option<HwH264Encoder>> {
@@ -987,8 +1099,116 @@ fn cached_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<Option<HwH264Encoder>> {
         .copied()
 }
 
-/// Probes available platform hardware H.264 encoders via `ffmpeg -hide_banner -encoders`, cached by path.
+/// Demotes a cached hardware encoder entry to software `libx264` (`None`) if it matches `failed_encoder`.
+pub fn invalidate_hw_h264_encoder(ffmpeg_bin: &Path, failed_encoder: HwH264Encoder) {
+    let mut cache = HW_H264_ENCODER_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.get(ffmpeg_bin).copied().flatten() == Some(failed_encoder) {
+        cache.insert(ffmpeg_bin.to_path_buf(), None);
+    }
+}
+
+async fn verify_hw_h264_encoder_runtime(
+    ffmpeg_bin: &Path,
+    encoder: HwH264Encoder,
+    vaapi_device: &Path,
+) -> bool {
+    if encoder == HwH264Encoder::Vaapi && !vaapi_device.exists() {
+        tracing::debug!(
+            encoder = encoder.as_str(),
+            vaapi_device = %vaapi_device.display(),
+            "Skipping VAAPI hardware encoder because render device is missing"
+        );
+        return false;
+    }
+
+    let args =
+        build_hw_encoder_probe_args_with_vaapi_device(encoder, &vaapi_device.to_string_lossy());
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_hidden_window(&mut cmd);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(
+                ffmpeg_bin = %ffmpeg_bin.display(),
+                encoder = encoder.as_str(),
+                error = %err,
+                "Failed to spawn FFmpeg hardware encoder runtime self-test"
+            );
+            return false;
+        }
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill().await;
+        return false;
+    };
+
+    let mut stderr_bytes = Vec::new();
+    let probe_fut = async {
+        let mut limited = stderr_pipe.take(MAX_HW_PROBE_STDERR_BYTES);
+        let _ = limited.read_to_end(&mut stderr_bytes).await;
+        let mut remainder = limited.into_inner();
+        let _ = tokio::io::copy(&mut remainder, &mut tokio::io::sink()).await;
+        child.wait().await
+    };
+
+    let status = match tokio::time::timeout(HW_ENCODER_PROBE_TIMEOUT, probe_fut).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            tracing::debug!(
+                encoder = encoder.as_str(),
+                error = %err,
+                "FFmpeg hardware encoder runtime self-test wait failed"
+            );
+            return false;
+        }
+        Err(_) => {
+            tracing::warn!(
+                encoder = encoder.as_str(),
+                "FFmpeg hardware H.264 encoder runtime self-test timed out"
+            );
+            let _ = child.kill().await;
+            return false;
+        }
+    };
+
+    if status.success() {
+        return true;
+    }
+
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    tracing::debug!(
+        encoder = encoder.as_str(),
+        exit_code = ?status.code(),
+        stderr = %stderr.trim(),
+        "Hardware H.264 encoder failed runtime self-test"
+    );
+    false
+}
+
+/// Probes available platform hardware H.264 encoders via `ffmpeg -hide_banner -encoders` and runtime self-test, cached by path.
 pub async fn probe_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<HwH264Encoder> {
+    probe_hw_h264_encoder_with(
+        ffmpeg_bin,
+        os_hw_h264_encoder_candidates(),
+        Path::new(VAAPI_RENDER_DEVICE),
+    )
+    .await
+}
+
+async fn probe_hw_h264_encoder_with(
+    ffmpeg_bin: &Path,
+    candidates: &[HwH264Encoder],
+    vaapi_device: &Path,
+) -> Option<HwH264Encoder> {
     if let Some(cached) = cached_hw_h264_encoder(ffmpeg_bin) {
         return cached;
     }
@@ -1038,16 +1258,33 @@ pub async fn probe_hw_h264_encoder(ffmpeg_bin: &Path) -> Option<HwH264Encoder> {
         return None;
     }
 
-    let encoder = parse_hw_h264_encoder_output(&String::from_utf8_lossy(&stdout_bytes));
-    if let Some(enc) = encoder {
-        tracing::debug!(encoder = ?enc, "Detected hardware H.264 encoder");
+    let compiled_candidates =
+        parse_hw_h264_encoder_candidates_for(&String::from_utf8_lossy(&stdout_bytes), candidates);
+    let mut selected = None;
+    for candidate in &compiled_candidates {
+        if verify_hw_h264_encoder_runtime(ffmpeg_bin, *candidate, vaapi_device).await {
+            selected = Some(*candidate);
+            break;
+        }
     }
+
+    if let Some(enc) = selected {
+        tracing::debug!(
+            encoder = enc.as_str(),
+            "Verified hardware H.264 encoder at runtime"
+        );
+    } else if !compiled_candidates.is_empty() {
+        tracing::info!(
+            "No compiled hardware H.264 encoder passed runtime verification; using software libx264"
+        );
+    }
+
     HW_H264_ENCODER_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(ffmpeg_bin.to_path_buf(), encoder);
-    encoder
+        .insert(ffmpeg_bin.to_path_buf(), selected);
+    selected
 }
 
 /// Builds FFmpeg arguments for fragmented MP4 remuxing with scoped whitelists and seek policy.
@@ -1112,7 +1349,7 @@ pub fn build_remux_args_with_options(
         }
     }
     if vtranscode && options.hw_encoder == Some(HwH264Encoder::Vaapi) {
-        args.extend(["-vaapi_device".to_owned(), "/dev/dri/renderD128".to_owned()]);
+        args.extend(["-vaapi_device".to_owned(), VAAPI_RENDER_DEVICE.to_owned()]);
     }
     args.extend([
         "-i".to_owned(),
@@ -1126,60 +1363,10 @@ pub fn build_remux_args_with_options(
     ]);
 
     if vtranscode {
-        match options.hw_encoder {
-            Some(HwH264Encoder::Nvenc) => args.extend([
-                "-c:v".to_owned(),
-                "h264_nvenc".to_owned(),
-                "-preset".to_owned(),
-                "fast".to_owned(),
-                "-cq".to_owned(),
-                "23".to_owned(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-            ]),
-            Some(HwH264Encoder::Qsv) => args.extend([
-                "-c:v".to_owned(),
-                "h264_qsv".to_owned(),
-                "-preset".to_owned(),
-                "veryfast".to_owned(),
-                "-global_quality".to_owned(),
-                "23".to_owned(),
-                "-pix_fmt".to_owned(),
-                "nv12".to_owned(),
-            ]),
-            Some(HwH264Encoder::Amf) => args.extend([
-                "-c:v".to_owned(),
-                "h264_amf".to_owned(),
-                "-quality".to_owned(),
-                "speed".to_owned(),
-                "-rc".to_owned(),
-                "cqp".to_owned(),
-                "-qp_i".to_owned(),
-                "23".to_owned(),
-                "-qp_p".to_owned(),
-                "23".to_owned(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-            ]),
-            Some(HwH264Encoder::VideoToolbox) => args.extend([
-                "-c:v".to_owned(),
-                "h264_videotoolbox".to_owned(),
-                "-realtime".to_owned(),
-                "true".to_owned(),
-                "-q:v".to_owned(),
-                "65".to_owned(),
-                "-pix_fmt".to_owned(),
-                "yuv420p".to_owned(),
-            ]),
-            Some(HwH264Encoder::Vaapi) => args.extend([
-                "-vf".to_owned(),
-                "format=nv12,hwupload".to_owned(),
-                "-c:v".to_owned(),
-                "h264_vaapi".to_owned(),
-                "-qp".to_owned(),
-                "23".to_owned(),
-            ]),
-            None => args.extend([
+        if let Some(hw_encoder) = options.hw_encoder {
+            append_hw_encoder_output_args(&mut args, hw_encoder);
+        } else {
+            args.extend([
                 "-c:v".to_owned(),
                 "libx264".to_owned(),
                 "-preset".to_owned(),
@@ -1188,7 +1375,7 @@ pub fn build_remux_args_with_options(
                 "23".to_owned(),
                 "-pix_fmt".to_owned(),
                 "yuv420p".to_owned(),
-            ]),
+            ]);
         }
     } else {
         args.extend(["-c:v".to_owned(), "copy".to_owned()]);
@@ -1637,5 +1824,223 @@ mod tests {
             err.to_string().contains("exceeded limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_parse_hw_h264_encoder_candidates_preserves_priority_order() {
+        let encoders = r#"
+Encoders:
+ V..... = Video
+ ------
+ V....D libx264              libx264 H.264 / AVC (codec h264)
+ V..... h264_amf             AMD AMF H.264 encoder (codec h264)
+ V..... h264_qsv             Intel QSV H.264 encoder (codec h264)
+ V..... h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)
+ V..... h264_vaapi           H.264/AVC (VAAPI) (codec h264)
+ V..... h264_videotoolbox    VideoToolbox H.264 Encoder (codec h264)
+"#;
+
+        assert_eq!(
+            parse_hw_h264_encoder_candidates_for(
+                encoders,
+                &[HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf],
+            ),
+            vec![HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf]
+        );
+        assert_eq!(
+            parse_hw_h264_encoder_candidates_for(
+                encoders,
+                &[
+                    HwH264Encoder::Nvenc,
+                    HwH264Encoder::Vaapi,
+                    HwH264Encoder::Qsv
+                ],
+            ),
+            vec![
+                HwH264Encoder::Nvenc,
+                HwH264Encoder::Vaapi,
+                HwH264Encoder::Qsv
+            ]
+        );
+        assert_eq!(
+            parse_hw_h264_encoder_candidates_for(encoders, &[HwH264Encoder::VideoToolbox]),
+            vec![HwH264Encoder::VideoToolbox]
+        );
+        assert_eq!(
+            parse_hw_h264_encoder_candidates_for(
+                " V....D libx264   libx264 (not h264_nvenc)\n A..... aac       AAC\n",
+                &[HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf],
+            ),
+            Vec::<HwH264Encoder>::new()
+        );
+    }
+
+    #[test]
+    fn test_build_hw_encoder_probe_args_for_all_backends() {
+        for (enc, expected_codec) in [
+            (HwH264Encoder::Nvenc, "h264_nvenc"),
+            (HwH264Encoder::Qsv, "h264_qsv"),
+            (HwH264Encoder::Amf, "h264_amf"),
+            (HwH264Encoder::VideoToolbox, "h264_videotoolbox"),
+            (HwH264Encoder::Vaapi, "h264_vaapi"),
+        ] {
+            let args = build_hw_encoder_probe_args(enc);
+            assert!(args.windows(2).any(|w| w == ["-f", "lavfi"]));
+            assert!(args
+                .windows(2)
+                .any(|w| w == ["-i", "color=c=black:s=256x256:d=0.04:r=25"]));
+            assert!(args.windows(2).any(|w| w == ["-frames:v", "1"]));
+            assert!(args.windows(2).any(|w| w == ["-c:v", expected_codec]));
+            assert!(args.windows(2).any(|w| w == ["-f", "null"]));
+            assert_eq!(args.last().map(String::as_str), Some("-"));
+
+            if enc == HwH264Encoder::Vaapi {
+                let dev_pos = args
+                    .iter()
+                    .position(|a| a == "-vaapi_device")
+                    .expect("vaapi probe args must include -vaapi_device");
+                let input_pos = args
+                    .iter()
+                    .position(|a| a == "-i")
+                    .expect("probe args must include -i");
+                assert!(dev_pos < input_pos, "-vaapi_device must precede -i");
+                assert!(args
+                    .windows(2)
+                    .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_probe_hw_h264_encoder_falls_back_to_next_working_candidate_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_count = dir.path().join("probe_count.txt");
+        let selftest_log = dir.path().join("selftest_log.txt");
+        let missing_vaapi_dev = dir.path().join("missing_renderD128");
+
+        let fake_ffmpeg = if cfg!(target_os = "windows") {
+            let p = dir.path().join("fake_ffmpeg_fallback.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\necho %* | findstr /C:\"-encoders\" >nul\r\nif not errorlevel 1 (\r\n  echo x>>\"{}\"\r\n  echo  V..... h264_nvenc           NVENC\r\n  echo  V..... h264_qsv             QSV\r\n  echo  V..... h264_amf             AMF\r\n  exit /b 0\r\n)\r\necho %*>>\"{}\"\r\necho %* | findstr /C:\"h264_qsv\" >nul\r\nif not errorlevel 1 (\r\n  exit /b 0\r\n)\r\necho Cannot initialize encoder 1>&2\r\nexit /b 1\r\n",
+                    probe_count.display(),
+                    selftest_log.display(),
+                ),
+            )
+            .unwrap();
+            p
+        } else {
+            let p = dir.path().join("fake_ffmpeg_fallback.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*)\n    printf 'x' >> \"{}\"\n    printf ' V..... h264_nvenc           NVENC\\n V..... h264_qsv             QSV\\n V..... h264_amf             AMF\\n'\n    exit 0\n    ;;\nesac\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \" $* \" in\n  *\" h264_qsv \"*) exit 0 ;;\nesac\necho 'Cannot initialize encoder' >&2\nexit 1\n",
+                    probe_count.display(),
+                    selftest_log.display(),
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+
+        let candidates = [HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf];
+        assert_eq!(
+            probe_hw_h264_encoder_with(&fake_ffmpeg, &candidates, &missing_vaapi_dev).await,
+            Some(HwH264Encoder::Qsv)
+        );
+        // Second probe hits cache without re-running `-encoders` or self-tests.
+        assert_eq!(
+            probe_hw_h264_encoder_with(&fake_ffmpeg, &candidates, &missing_vaapi_dev).await,
+            Some(HwH264Encoder::Qsv)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&probe_count).unwrap().trim().len(),
+            1
+        );
+        let log = std::fs::read_to_string(&selftest_log).unwrap();
+        assert!(log.contains("h264_nvenc"));
+        assert!(log.contains("h264_qsv"));
+        assert!(!log.contains("h264_amf"));
+
+        // Demoting a non-matching encoder leaves the cached encoder intact; demoting Qsv sets None.
+        invalidate_hw_h264_encoder(&fake_ffmpeg, HwH264Encoder::Nvenc);
+        assert_eq!(
+            cached_hw_h264_encoder(&fake_ffmpeg),
+            Some(Some(HwH264Encoder::Qsv))
+        );
+        invalidate_hw_h264_encoder(&fake_ffmpeg, HwH264Encoder::Qsv);
+        assert_eq!(cached_hw_h264_encoder(&fake_ffmpeg), Some(None));
+    }
+
+    #[tokio::test]
+    async fn test_probe_hw_h264_encoder_skips_vaapi_when_render_device_missing_and_returns_none_when_all_fail(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let invocations_missing = dir.path().join("invocations_missing.txt");
+        let invocations_present = dir.path().join("invocations_present.txt");
+        let missing_dev = dir.path().join("nonexistent_renderD128");
+        let existing_dev = dir.path().join("renderD128");
+        std::fs::write(&existing_dev, b"").unwrap();
+
+        let write_fake = |name: &str, log_path: &Path| -> PathBuf {
+            if cfg!(target_os = "windows") {
+                let p = dir.path().join(format!("{name}.cmd"));
+                std::fs::write(
+                    &p,
+                    format!(
+                        "@echo off\r\necho %* | findstr /C:\"-encoders\" >nul\r\nif not errorlevel 1 (\r\n  echo  V..... h264_nvenc           NVENC\r\n  echo  V..... h264_vaapi           VAAPI\r\n  echo  V..... h264_qsv             QSV\r\n  exit /b 0\r\n)\r\necho %*>>\"{}\"\r\necho %* | findstr /C:\"h264_vaapi\" >nul\r\nif not errorlevel 1 (\r\n  exit /b 0\r\n)\r\necho device unavailable 1>&2\r\nexit /b 1\r\n",
+                        log_path.display(),
+                    ),
+                )
+                .unwrap();
+                p
+            } else {
+                let p = dir.path().join(format!("{name}.sh"));
+                std::fs::write(
+                    &p,
+                    format!(
+                        "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*)\n    printf ' V..... h264_nvenc           NVENC\\n V..... h264_vaapi           VAAPI\\n V..... h264_qsv             QSV\\n'\n    exit 0\n    ;;\nesac\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \" $* \" in\n  *\" h264_vaapi \"*) exit 0 ;;\nesac\necho 'device unavailable' >&2\nexit 1\n",
+                        log_path.display(),
+                    ),
+                )
+                .unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                p
+            }
+        };
+
+        let candidates = [
+            HwH264Encoder::Nvenc,
+            HwH264Encoder::Vaapi,
+            HwH264Encoder::Qsv,
+        ];
+
+        let ffmpeg_missing_dev = write_fake("fake_vaapi_missing", &invocations_missing);
+        assert_eq!(
+            probe_hw_h264_encoder_with(&ffmpeg_missing_dev, &candidates, &missing_dev).await,
+            None
+        );
+        let log_missing = std::fs::read_to_string(&invocations_missing).unwrap();
+        assert!(log_missing.contains("h264_nvenc"));
+        assert!(log_missing.contains("h264_qsv"));
+        assert!(!log_missing.contains("h264_vaapi"));
+
+        let ffmpeg_existing_dev = write_fake("fake_vaapi_present", &invocations_present);
+        assert_eq!(
+            probe_hw_h264_encoder_with(&ffmpeg_existing_dev, &candidates, &existing_dev).await,
+            Some(HwH264Encoder::Vaapi)
+        );
+        let log_present = std::fs::read_to_string(&invocations_present).unwrap();
+        assert!(log_present.contains("h264_vaapi"));
     }
 }

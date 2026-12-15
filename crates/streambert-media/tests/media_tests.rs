@@ -2496,6 +2496,116 @@ async fn test_probe_hw_h264_encoder_caches_by_path_and_serve_remux_applies_copy_
 }
 
 #[tokio::test]
+async fn test_serve_remux_falls_back_to_libx264_and_demotes_cache_when_hw_encoder_exits_empty() {
+    use streambert_media::ffmpeg::{os_hw_h264_encoder_candidates, probe_hw_h264_encoder};
+
+    let dir = tempdir().unwrap();
+    let hw_fail_count = dir.path().join("hw_fail_count.txt");
+    let ts_path = dir.path().join("sample.ts");
+    let mut ts_bytes = vec![0u8; 188 * 2];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    std::fs::write(&ts_path, ts_bytes).unwrap();
+
+    let expected_hw = os_hw_h264_encoder_candidates()[0];
+    let hw_name = expected_hw.as_str();
+
+    // Fake FFmpeg: passes `-encoders` and `-f null` runtime self-test, but fails with empty stdout
+    // when invoked for real remuxing with the hardware encoder, and succeeds with `libx264`.
+    let fake_ffmpeg = if cfg!(target_os = "windows") {
+        let p = dir.path().join("ffmpeg_hw_startup_fail.cmd");
+        std::fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho %* | findstr /C:\"-encoders\" >nul\r\nif not errorlevel 1 (\r\n  echo  V..... {hw_name}           HW encoder\r\n  exit /b 0\r\n)\r\necho %* | findstr /C:\"-f null\" >nul\r\nif not errorlevel 1 (\r\n  exit /b 0\r\n)\r\necho %* | findstr /C:\"{hw_name}\" >nul\r\nif not errorlevel 1 (\r\n  echo x>>\"{}\"\r\n  echo hw encoder init failed 1>&2\r\n  exit /b 1\r\n)\r\necho %*\r\n",
+                hw_fail_count.display()
+            ),
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.path().join("ffmpeg_hw_startup_fail.sh");
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" -encoders \"*)\n    printf ' V..... {hw_name}           HW encoder\\n'\n    exit 0\n    ;;\n  *\" -f null \"*)\n    exit 0\n    ;;\n  *\" {hw_name} \"*)\n    printf 'x' >> \"{}\"\n    echo 'hw encoder init failed' >&2\n    exit 1\n    ;;\nesac\nprintf '%s\\n' \"$*\"\n",
+                hw_fail_count.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    assert_eq!(probe_hw_h264_encoder(&fake_ffmpeg).await, Some(expected_hw));
+
+    let server = LocalMediaServer::start().await.unwrap();
+    let media = server.register_media_file(&ts_path).unwrap();
+    server.set_ffmpeg_bin(fake_ffmpeg.clone());
+
+    let client = reqwest::Client::new();
+
+    // First remux request: HW encoder exits without stdout; serve_remux demotes cache and retries with libx264.
+    let first_resp = client
+        .get(format!(
+            "{}/remux/{}?vtranscode=1",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_resp.status(), reqwest::StatusCode::OK);
+    let first_body = first_resp.text().await.unwrap();
+    assert!(
+        first_body.contains("-c:v libx264"),
+        "expected libx264 fallback, got: {first_body}"
+    );
+    assert!(
+        !first_body.contains(&format!("-c:v {hw_name}")),
+        "unexpected hw encoder in fallback response: {first_body}"
+    );
+    assert_eq!(probe_hw_h264_encoder(&fake_ffmpeg).await, None);
+    assert_eq!(
+        std::fs::read_to_string(&hw_fail_count)
+            .unwrap()
+            .trim()
+            .len(),
+        1
+    );
+
+    // Second remux request goes straight to libx264 without re-attempting the failed HW encoder.
+    let second_resp = client
+        .get(format!(
+            "{}/remux/{}?vtranscode=1",
+            server.base_url(),
+            media.token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_resp.status(), reqwest::StatusCode::OK);
+    let second_body = second_resp.text().await.unwrap();
+    assert!(
+        second_body.contains("-c:v libx264"),
+        "expected libx264 on subsequent request, got: {second_body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hw_fail_count)
+            .unwrap()
+            .trim()
+            .len(),
+        1
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_local_media_server_unregister_and_bounded_eviction_caps() {
     let dir = tempdir().unwrap();
     let video_path = dir.path().join("cap.mp4");
