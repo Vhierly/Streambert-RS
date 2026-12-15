@@ -1,13 +1,18 @@
 use super::registry::BoundedLruMap;
+use super::remux::stream_ffmpeg_chunked_response;
 use super::transport::{
     handle_connection_with_limits, match_allowed_origin_with_dev, parse_connection_keep_alive,
     serve_seekable_response, stream_file_range_with_idle_timeout, verify_mpeg_ts_magic,
 };
 use super::*;
 use std::io::SeekFrom;
+use std::path::Path;
 use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWriteExt};
+use tokio::process::Command;
 use tokio::sync::OwnedSemaphorePermit;
 
 struct BlockingPermitReader {
@@ -563,4 +568,469 @@ async fn test_handle_connection_keep_alive_idle_timeout_and_max_requests() {
     assert_eq!(all_str.matches("Connection: keep-alive").count(), 1);
     assert_eq!(all_str.matches("Connection: close").count(), 1);
     srv2.await.unwrap();
+}
+
+const BACKPRESSURE_PATTERN_LEN: usize = 512 * 1024;
+const REMUX_CHUNK_REPEAT_COUNT: usize = 64;
+const RANGE_BACKPRESSURE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+fn build_backpressure_pattern() -> Vec<u8> {
+    (0..BACKPRESSURE_PATTERN_LEN)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect()
+}
+
+fn create_fake_ffmpeg_producers(dir: &Path, pattern: &[u8]) -> (PathBuf, PathBuf) {
+    let chunk_path = dir.join("chunk.bin");
+    std::fs::write(&chunk_path, pattern).unwrap();
+
+    if cfg!(target_os = "windows") {
+        let finite = dir.join("finite_ffmpeg.cmd");
+        std::fs::write(
+            &finite,
+            format!(
+                "@echo off\r\nfor /L %%i in (1,1,{REMUX_CHUNK_REPEAT_COUNT}) do type \"%~dp0chunk.bin\"\r\n"
+            ),
+        )
+        .unwrap();
+
+        let infinite = dir.join("infinite_ffmpeg.cmd");
+        std::fs::write(
+            &infinite,
+            "@echo off\r\n:loop\r\ntype \"%~dp0chunk.bin\"\r\ngoto loop\r\n",
+        )
+        .unwrap();
+        (finite, infinite)
+    } else {
+        let finite = dir.join("finite_ffmpeg.sh");
+        std::fs::write(
+            &finite,
+            format!(
+                "#!/bin/sh\nfor i in $(seq 1 {REMUX_CHUNK_REPEAT_COUNT}); do cat \"$(dirname \"$0\")/chunk.bin\"; done\n"
+            ),
+        )
+        .unwrap();
+
+        let infinite = dir.join("infinite_ffmpeg.sh");
+        std::fs::write(
+            &infinite,
+            "#!/bin/sh\nwhile cat \"$(dirname \"$0\")/chunk.bin\"; do :; done\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&finite, &infinite] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+        (finite, infinite)
+    }
+}
+
+fn decode_http_chunked_body(raw: &[u8]) -> (String, Vec<u8>, bool) {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response missing header terminator")
+        + 4;
+    let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut cursor = &raw[header_end..];
+    let mut out = Vec::new();
+    let mut saw_terminal = false;
+
+    while !cursor.is_empty() {
+        let line_end = cursor
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("missing chunk size CRLF");
+        let size_line = std::str::from_utf8(&cursor[..line_end]).unwrap();
+        let hex_size = size_line.split(';').next().unwrap().trim();
+        let chunk_len = usize::from_str_radix(hex_size, 16).expect("invalid hex chunk size");
+        cursor = &cursor[line_end + 2..];
+        if chunk_len == 0 {
+            assert!(
+                cursor.starts_with(b"\r\n"),
+                "missing CRLF after terminal 0-size chunk"
+            );
+            saw_terminal = true;
+            break;
+        }
+        assert!(
+            cursor.len() >= chunk_len + 2,
+            "truncated chunk payload: need {}, got {}",
+            chunk_len + 2,
+            cursor.len()
+        );
+        out.extend_from_slice(&cursor[..chunk_len]);
+        assert_eq!(
+            &cursor[chunk_len..chunk_len + 2],
+            b"\r\n",
+            "missing CRLF after chunk payload"
+        );
+        cursor = &cursor[chunk_len + 2..];
+    }
+
+    (headers, out, saw_terminal)
+}
+
+async fn read_http_headers_and_initial_bytes(stream: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for HTTP headers and initial body bytes"
+        );
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+            .await
+            .expect("client initial read timed out")
+            .expect("client initial read failed");
+        assert!(n > 0, "stream closed before delivering initial payload");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if buf.len() > pos + 4 {
+                return buf;
+            }
+        }
+    }
+}
+
+struct BackpressureReader {
+    pattern: Arc<Vec<u8>>,
+    total_len: u64,
+    pos: u64,
+    bytes_read: Arc<AtomicU64>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl AsyncRead for BackpressureReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos >= self.total_len {
+            return Poll::Ready(Ok(()));
+        }
+        let remaining = (self.total_len - self.pos) as usize;
+        let to_copy = remaining.min(buf.remaining());
+        let pat_len = self.pattern.len();
+        let mut offset = (self.pos as usize) % pat_len;
+        let mut copied = 0usize;
+        while copied < to_copy {
+            let chunk = (pat_len - offset).min(to_copy - copied);
+            buf.put_slice(&self.pattern[offset..offset + chunk]);
+            copied += chunk;
+            offset = (offset + chunk) % pat_len;
+        }
+        self.pos += copied as u64;
+        self.bytes_read.store(self.pos, Ordering::Release);
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn wait_until_backpressure_stalled(bytes_read: &AtomicU64, total_len: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut last = bytes_read.load(Ordering::Acquire);
+    let mut stable_ticks = 0usize;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let cur = bytes_read.load(Ordering::Acquire);
+        assert!(
+            cur < total_len,
+            "reader reached EOF ({cur}) before TCP backpressure stalled the writer"
+        );
+        if cur > 0 && cur == last {
+            stable_ticks += 1;
+            if stable_ticks >= 3 {
+                return;
+            }
+        } else {
+            stable_ticks = 0;
+            last = cur;
+        }
+    }
+    panic!("writer never stalled under TCP backpressure (bytes_read={last})");
+}
+
+#[tokio::test]
+async fn test_remux_chunked_stream_survives_paused_consumer_backpressure_past_30s() {
+    let dir = tempfile::tempdir().unwrap();
+    let pattern = build_backpressure_pattern();
+    let (finite_ffmpeg, _) = create_fake_ffmpeg_producers(dir.path(), &pattern);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let mut cmd = Command::new(&finite_ffmpeg);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream_ffmpeg_chunked_response(
+            &mut stream,
+            child,
+            headers,
+            REMUX_CHUNK_BYTES,
+            FFMPEG_REMUX_IDLE_TIMEOUT,
+            None,
+            &mut shutdown_rx,
+        )
+        .await
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut raw = read_http_headers_and_initial_bytes(&mut client).await;
+
+    // Stop reading so the producer fills the loopback TCP buffers and write_chunk blocks.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !server_handle.is_finished(),
+        "server finished unexpectedly before pause check"
+    );
+
+    // Simulate >30s playback pause while socket write is backpressured.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::time::resume();
+
+    assert!(
+        !server_handle.is_finished(),
+        "remux stream must not abort after 30s of consumer pause/backpressure"
+    );
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut rest))
+        .await
+        .expect("resumed client read_to_end timed out")
+        .unwrap();
+    raw.extend_from_slice(&rest);
+
+    let (headers, decoded, saw_terminal) = decode_http_chunked_body(&raw);
+    assert!(headers.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        saw_terminal,
+        "resumed stream must emit terminal 0-byte chunk"
+    );
+    assert_eq!(
+        decoded.len(),
+        REMUX_CHUNK_REPEAT_COUNT * BACKPRESSURE_PATTERN_LEN
+    );
+    let (chunks, remainder) = decoded.as_chunks::<BACKPRESSURE_PATTERN_LEN>();
+    assert!(
+        remainder.is_empty(),
+        "decoded length not aligned to pattern"
+    );
+    for (idx, chunk) in chunks.iter().enumerate() {
+        assert_eq!(
+            chunk.as_slice(),
+            pattern.as_slice(),
+            "mismatch at pattern block {idx}"
+        );
+    }
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_remux_chunked_stream_abrupt_disconnect_during_backpressure_kills_child_and_releases_permit(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let video_path = dir.path().join("backpressure.mkv");
+    std::fs::write(&video_path, b"dummy-mkv").unwrap();
+    let pattern = build_backpressure_pattern();
+    let (_, infinite_ffmpeg) = create_fake_ffmpeg_producers(dir.path(), &pattern);
+
+    let server = LocalMediaServer::start().await.unwrap();
+    server.set_ffmpeg_bin(infinite_ffmpeg);
+    let media = server.register_media_file(&video_path).unwrap();
+    assert_eq!(server.available_ffmpeg_permits(), MAX_FFMPEG_PROCESSES);
+
+    let addr = server.base_url().replace("http://", "");
+    let mut client = TcpStream::connect(&addr).await.unwrap();
+    let req = format!(
+        "GET /remux/{} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        media.token
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let _initial = read_http_headers_and_initial_bytes(&mut client).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(server.available_ffmpeg_permits(), MAX_FFMPEG_PROCESSES - 1);
+
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.available_ffmpeg_permits() < MAX_FFMPEG_PROCESSES {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(
+        "abrupt client disconnect during backpressure must kill FFmpeg and release permit promptly",
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_remux_chunked_stream_shutdown_during_backpressure_kills_child_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pattern = build_backpressure_pattern();
+    let (_, infinite_ffmpeg) = create_fake_ffmpeg_producers(dir.path(), &pattern);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let mut cmd = Command::new(&infinite_ffmpeg);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream_ffmpeg_chunked_response(
+            &mut stream,
+            child,
+            headers,
+            REMUX_CHUNK_BYTES,
+            FFMPEG_REMUX_IDLE_TIMEOUT,
+            None,
+            &mut shutdown_rx,
+        )
+        .await
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let _initial = read_http_headers_and_initial_bytes(&mut client).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!server_handle.is_finished());
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("server shutdown must terminate backpressured remux stream promptly")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_and_cancels_on_disconnect(
+) {
+    let pattern = Arc::new(build_backpressure_pattern());
+
+    // 1. Paused consumer (>30s backpressure) resumes cleanly without data loss.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let bytes_read = Arc::new(AtomicU64::new(0));
+
+    let mut reader = BackpressureReader {
+        pattern: Arc::clone(&pattern),
+        total_len: RANGE_BACKPRESSURE_TOTAL_BYTES,
+        pos: 0,
+        bytes_read: Arc::clone(&bytes_read),
+        _permit: None,
+    };
+
+    let server_handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream_file_range_with_idle_timeout(
+            &mut stream,
+            &mut reader,
+            RANGE_BACKPRESSURE_TOTAL_BYTES,
+            &mut shutdown_rx,
+            STREAM_READ_IDLE_TIMEOUT,
+        )
+        .await
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    wait_until_backpressure_stalled(&bytes_read, RANGE_BACKPRESSURE_TOTAL_BYTES).await;
+    assert!(!server_handle.is_finished());
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::time::resume();
+
+    assert!(
+        !server_handle.is_finished(),
+        "range stream must not abort after 30s of consumer pause/backpressure"
+    );
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut received))
+        .await
+        .expect("resumed range read_to_end timed out")
+        .unwrap();
+    assert_eq!(received.len() as u64, RANGE_BACKPRESSURE_TOTAL_BYTES);
+    let (chunks, remainder) = received.as_chunks::<BACKPRESSURE_PATTERN_LEN>();
+    assert!(
+        remainder.is_empty(),
+        "received length not aligned to pattern"
+    );
+    for (idx, chunk) in chunks.iter().enumerate() {
+        assert_eq!(
+            chunk.as_slice(),
+            pattern.as_slice(),
+            "mismatch at range block {idx}"
+        );
+    }
+    server_handle.await.unwrap().unwrap();
+
+    // 2. Abrupt disconnect during TCP backpressure cancels write_stream_all and releases permit.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let (_shutdown_tx2, mut shutdown_rx2) = watch::channel(false);
+    let permits = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+    let bytes_read2 = Arc::new(AtomicU64::new(0));
+
+    let mut reader2 = BackpressureReader {
+        pattern: Arc::clone(&pattern),
+        total_len: RANGE_BACKPRESSURE_TOTAL_BYTES,
+        pos: 0,
+        bytes_read: Arc::clone(&bytes_read2),
+        _permit: Some(permit),
+    };
+
+    let server_handle2 = tokio::spawn(async move {
+        let (mut stream, _) = listener2.accept().await.unwrap();
+        stream_file_range_with_idle_timeout(
+            &mut stream,
+            &mut reader2,
+            RANGE_BACKPRESSURE_TOTAL_BYTES,
+            &mut shutdown_rx2,
+            STREAM_READ_IDLE_TIMEOUT,
+        )
+        .await
+    });
+
+    let client2 = TcpStream::connect(addr2).await.unwrap();
+    wait_until_backpressure_stalled(&bytes_read2, RANGE_BACKPRESSURE_TOTAL_BYTES).await;
+    assert_eq!(permits.available_permits(), 0);
+
+    drop(client2);
+
+    let err = tokio::time::timeout(Duration::from_secs(2), server_handle2)
+        .await
+        .expect("abrupt client disconnect during backpressure must cancel range stream promptly")
+        .unwrap()
+        .expect_err("disconnected range stream should return Io error");
+    assert!(matches!(err, MediaError::Io(_)));
+    assert_eq!(permits.available_permits(), 1);
 }

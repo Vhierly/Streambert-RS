@@ -7,7 +7,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::registry::{resolve_ffmpeg_input_for_token, ServerRegistry};
-use super::transport::{format_cors_headers, write_simple_response};
+use super::transport::{
+    format_cors_headers, wait_for_read_half_disconnect, write_simple_response, write_stream_all,
+};
 use super::{
     wait_for_shutdown, FFMPEG_REMUX_IDLE_TIMEOUT, FFMPEG_STARTUP_TIMEOUT,
     FFMPEG_SUBTITLE_IDLE_TIMEOUT, MAX_STDERR_CAPTURE_BYTES, REMUX_CHUNK_BYTES,
@@ -477,10 +479,17 @@ pub(super) async fn stream_ffmpeg_chunked_response(
             std::io::ErrorKind::ConnectionAborted,
             "media server shutting down",
         )),
-        res = stream.write_all(ok_headers.as_bytes()) => res,
+        res = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(ok_headers.as_bytes())) => {
+            res.unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "response header write timed out",
+                ))
+            })
+        }
     };
     if header_write.is_err()
-        || write_chunk_with_timeout(stream, &buf[..first_len], shutdown_rx)
+        || write_chunk(stream, &buf[..first_len], shutdown_rx)
             .await
             .is_err()
     {
@@ -514,7 +523,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
                 return Ok(());
             }
         };
-        if write_chunk_with_timeout(stream, &buf[..read], shutdown_rx)
+        if write_chunk(stream, &buf[..read], shutdown_rx)
             .await
             .is_err()
         {
@@ -523,7 +532,7 @@ pub(super) async fn stream_ffmpeg_chunked_response(
         }
     }
 
-    let _ = tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(b"0\r\n\r\n")).await;
+    let _ = write_stream_all(stream, b"0\r\n\r\n", shutdown_rx).await;
     let exit_status = child.wait().await.ok();
     let stderr_msg = if let Some(h) = stderr_handle {
         let abort = h.abort_handle();
@@ -550,29 +559,35 @@ pub(super) async fn stream_ffmpeg_chunked_response(
     Ok(())
 }
 
-pub(super) async fn write_chunk_with_timeout(
+pub(super) async fn write_chunk(
     stream: &mut TcpStream,
     data: &[u8],
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     let chunk_header = format!("{:X}\r\n", data.len());
+    let (mut read_half, mut write_half) = stream.split();
     let write_fut = async {
-        stream.write_all(chunk_header.as_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.write_all(b"\r\n").await?;
+        write_half.write_all(chunk_header.as_bytes()).await?;
+        write_half.write_all(data).await?;
+        write_half.write_all(b"\r\n").await?;
         Ok::<(), std::io::Error>(())
     };
     tokio::select! {
+        biased;
         _ = wait_for_shutdown(shutdown_rx) => {
             Err(MediaError::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "media server shutting down",
             )))
         }
-        res = tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_fut) => {
-            res.map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "chunk write timed out")
-            })??;
+        _ = wait_for_read_half_disconnect(&mut read_half) => {
+            Err(MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "client disconnected",
+            )))
+        }
+        res = write_fut => {
+            res?;
             Ok(())
         }
     }
