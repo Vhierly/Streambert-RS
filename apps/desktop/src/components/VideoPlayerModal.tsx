@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { SkipForward, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { loadPlayerPreferences, savePlayerPreferences } from "@/lib/playerPrefs";
 import { formatSkipButtonLabel } from "@/lib/skipSafety";
+import { formatSubOffset } from "@/lib/subtitles";
 import { PlayerBottomHud } from "./player/PlayerBottomHud";
 import { PlayerSettingsMenu } from "./player/PlayerSettingsMenu";
 import { PlayerSubtitlesMenu } from "./player/PlayerSubtitlesMenu";
 import { PlayerTopHud } from "./player/PlayerTopHud";
-import type { VideoPlayerModalProps } from "./player/types";
+import { SUB_COLORS, type VideoPlayerModalProps } from "./player/types";
 import { usePlayerControls } from "./player/usePlayerControls";
 import { useSkipSegments } from "./player/useSkipSegments";
 import { useStreamLifecycle } from "./player/useStreamLifecycle";
@@ -30,6 +31,27 @@ export function VideoPlayerModal({
   const [muted, setMuted] = useState(initialPrefs.muted);
   const [playbackRate, setPlaybackRate] = useState(initialPrefs.playbackRate);
   const [openMenu, setOpenMenu] = useState<"cc" | "settings" | null>(null);
+  const [subFeedback, setSubFeedback] = useState<string | null>(null);
+  const subFeedbackTimerRef = useRef<number | null>(null);
+
+  const showSubFeedback = useCallback((message: string) => {
+    if (subFeedbackTimerRef.current !== null) {
+      window.clearTimeout(subFeedbackTimerRef.current);
+    }
+    setSubFeedback(message);
+    subFeedbackTimerRef.current = window.setTimeout(() => {
+      subFeedbackTimerRef.current = null;
+      setSubFeedback(null);
+    }, 1600);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (subFeedbackTimerRef.current !== null) {
+        window.clearTimeout(subFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const stream = useStreamLifecycle({
     session,
@@ -45,6 +67,10 @@ export function VideoPlayerModal({
     session,
     initialSubLangFilter: initialPrefs.subLangFilter,
     initialSubSizePx: initialPrefs.subSizePx,
+    initialAutoSelectSubtitles: initialPrefs.autoSelectSubtitles,
+    initialSubColor: initialPrefs.subColor,
+    initialSubBgOpacity: initialPrefs.subBgOpacity,
+    initialSubBottomOffsetPx: initialPrefs.subBottomOffsetPx,
     currentTime: stream.currentTime,
     mountedRef,
     effectiveDurationRef: stream.effectiveDurationRef,
@@ -83,6 +109,14 @@ export function VideoPlayerModal({
     persistProgress: stream.persistProgress,
     seekBy: stream.seekBy,
     toggleCaptionsShortcut: subtitles.toggleCaptionsShortcut,
+    adjustSubtitleOffsetShortcut: (delta) => {
+      const next = subtitles.adjustSubOffset(delta);
+      showSubFeedback(`Subtitle offset: ${formatSubOffset(next)}`);
+    },
+    resetSubtitleOffsetShortcut: () => {
+      subtitles.resetSubOffset();
+      showSubFeedback("Subtitle offset: 0s (Reset)");
+    },
     abortEmbeddedSub: subtitles.abortEmbeddedSub,
     setError: stream.setError,
     onClose,
@@ -97,8 +131,22 @@ export function VideoPlayerModal({
       playbackRate,
       subLangFilter: subtitles.subLangFilter,
       subSizePx: subtitles.subSizePx,
+      autoSelectSubtitles: subtitles.autoSelectSubtitles,
+      subColor: subtitles.subColor,
+      subBgOpacity: subtitles.subBgOpacity,
+      subBottomOffsetPx: subtitles.subBottomOffsetPx,
     });
-  }, [volume, muted, playbackRate, subtitles.subLangFilter, subtitles.subSizePx]);
+  }, [
+    volume,
+    muted,
+    playbackRate,
+    subtitles.subLangFilter,
+    subtitles.subSizePx,
+    subtitles.autoSelectSubtitles,
+    subtitles.subColor,
+    subtitles.subBgOpacity,
+    subtitles.subBottomOffsetPx,
+  ]);
 
   const playedPct =
     stream.effectiveDuration > 0
@@ -110,6 +158,13 @@ export function VideoPlayerModal({
       : 0;
   const probedAudioTracks = session.audioTracks ?? [];
   const embeddedSubs = session.embeddedSubs ?? [];
+  const subBaseBottomPx = controls.hudVisible ? 112 : 40;
+  const activeSubColor =
+    SUB_COLORS.find((c) => c.id === subtitles.subColor)?.textColor ?? "#ffffff";
+  const subTextShadow =
+    subtitles.subBgOpacity === 0
+      ? "0 2px 4px rgba(0, 0, 0, 0.98), 0 0 3px rgba(0, 0, 0, 0.98), 1px 1px 0 rgba(0, 0, 0, 0.95), -1px -1px 0 rgba(0, 0, 0, 0.95)"
+      : "0 2px 6px rgba(0, 0, 0, 0.95)";
 
   const modalContent = (
     <div
@@ -283,16 +338,35 @@ export function VideoPlayerModal({
         </div>
       ) : null}
 
+      {/* Brief On-Screen Subtitle Timing Feedback */}
+      {subFeedback ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none absolute top-16 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-black/80 px-4 py-1.5 text-[13px] font-medium text-ink shadow-lg tabular-nums"
+        >
+          {subFeedback}
+        </div>
+      ) : null}
+
       {/* Custom Subtitle Overlay */}
       {subtitles.activeCueText ? (
         <div
-          className={`pointer-events-none absolute inset-x-0 z-30 [transform:translateZ(0)] flex justify-center px-6 transition-[bottom] duration-200 ${
-            controls.hudVisible ? "bottom-28" : "bottom-10"
-          }`}
+          className="pointer-events-none absolute inset-x-0 z-30 [transform:translateZ(0)] flex justify-center px-6 transition-[bottom] duration-200"
+          style={{ bottom: `${subBaseBottomPx + subtitles.subBottomOffsetPx}px` }}
         >
           <div
-            className="max-w-3xl whitespace-pre-line rounded-[4px] bg-black/75 px-4 py-1.5 text-center font-sans font-medium text-white shadow-lg [text-shadow:0_2px_6px_rgba(0,0,0,0.95)]"
-            style={{ fontSize: `${subtitles.subSizePx}px`, lineHeight: 1.35 }}
+            className={`max-w-3xl whitespace-pre-line rounded-[4px] px-4 py-1.5 text-center font-sans font-medium ${
+              subtitles.subBgOpacity > 0 ? "shadow-lg" : ""
+            }`}
+            style={{
+              fontSize: `${subtitles.subSizePx}px`,
+              lineHeight: 1.35,
+              color: activeSubColor,
+              backgroundColor:
+                subtitles.subBgOpacity === 0 ? "transparent" : `rgba(0, 0, 0, ${subtitles.subBgOpacity})`,
+              textShadow: subTextShadow,
+            }}
           >
             {subtitles.activeCueText}
           </div>
@@ -366,24 +440,35 @@ export function VideoPlayerModal({
             filteredOnlineSubs={subtitles.filteredOnlineSubs}
             loadingOnlineSubs={subtitles.loadingOnlineSubs}
             subLangFilter={subtitles.subLangFilter}
+            autoSelectSubtitles={subtitles.autoSelectSubtitles}
             loadingSubId={subtitles.loadingSubId}
             embeddedSubs={embeddedSubs}
             embeddedStreaming={subtitles.embeddedStreaming}
             subOffsetSecs={subtitles.subOffsetSecs}
             subSizePx={subtitles.subSizePx}
+            subColor={subtitles.subColor}
+            subBgOpacity={subtitles.subBgOpacity}
+            subBottomOffsetPx={subtitles.subBottomOffsetPx}
             onSubtitleFileChange={(e) => void subtitles.handleSubtitleFileChange(e)}
             onDisableSubtitles={subtitles.disableSubtitles}
             onSelectLoadedTrack={subtitles.selectLoadedTrack}
             onSetSubLangFilter={subtitles.setSubLangFilter}
+            onToggleAutoSelect={() => subtitles.setAutoSelectSubtitles((prev) => !prev)}
             onRetryOnlineSubtitles={() => void subtitles.fetchOnlineSubtitles()}
             onSelectOnlineSub={(sub) => void subtitles.handleSelectOnlineSub(sub)}
             onSelectEmbeddedSub={(subIdx, label) =>
               void subtitles.handleSelectEmbeddedSub(subIdx, label)
             }
-            onAdjustSubOffset={(delta) =>
-              subtitles.setSubOffsetSecs((s) => Number((s + delta).toFixed(1)))
-            }
+            onAdjustSubOffset={(delta) => {
+              subtitles.adjustSubOffset(delta);
+            }}
+            onResetSubOffset={() => {
+              subtitles.resetSubOffset();
+            }}
             onSetSubSizePx={subtitles.setSubSizePx}
+            onSetSubColor={subtitles.setSubColor}
+            onSetSubBgOpacity={subtitles.setSubBgOpacity}
+            onSetSubBottomOffsetPx={subtitles.setSubBottomOffsetPx}
           />
         ) : null}
 

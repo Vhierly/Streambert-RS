@@ -1,4 +1,106 @@
-import type { SubtitleCue } from "@/types/player";
+import type { EmbeddedSubtitleInfo, OnlineSubtitleItem, SubtitleCue } from "@/types/player";
+
+const SUBTITLE_LANG_ALIASES: Record<string, string> = {
+  ind: "id",
+  id: "id",
+  indonesian: "id",
+  eng: "en",
+  en: "en",
+  english: "en",
+  may: "ms",
+  msa: "ms",
+  ms: "ms",
+  malay: "ms",
+  jpn: "ja",
+  ja: "ja",
+  jp: "ja",
+  japanese: "ja",
+  kor: "ko",
+  ko: "ko",
+  chi: "zh",
+  zho: "zh",
+  zh: "zh",
+  spa: "es",
+  es: "es",
+  ara: "ar",
+  ar: "ar",
+  fre: "fr",
+  fra: "fr",
+  fr: "fr",
+  ger: "de",
+  deu: "de",
+  de: "de",
+  por: "pt",
+  pob: "pt",
+  pt: "pt",
+  vie: "vi",
+  vi: "vi",
+  tha: "th",
+  th: "th",
+  ita: "it",
+  it: "it",
+  rus: "ru",
+  ru: "ru",
+  tur: "tr",
+  tr: "tr",
+  dut: "nl",
+  nld: "nl",
+  nl: "nl",
+};
+
+export function normalizeSubtitleLangCode(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) {
+    return "";
+  }
+  const direct = SUBTITLE_LANG_ALIASES[lower];
+  if (direct) {
+    return direct;
+  }
+  const base = lower.split(/[-_]/)[0] ?? lower;
+  return SUBTITLE_LANG_ALIASES[base] ?? base;
+}
+
+export function findBestEmbeddedSubtitle(
+  embeddedSubs: EmbeddedSubtitleInfo[],
+  langFilter: string,
+): EmbeddedSubtitleInfo | null {
+  if (langFilter === "all" || embeddedSubs.length === 0) {
+    return null;
+  }
+  const targetLang = normalizeSubtitleLangCode(langFilter);
+  if (!targetLang) {
+    return null;
+  }
+  const matches = embeddedSubs.filter((sub) => normalizeSubtitleLangCode(sub.lang) === targetLang);
+  if (matches.length === 0) {
+    return null;
+  }
+  return matches.find((sub) => !sub.label.toLowerCase().includes("(forced)")) ?? matches[0];
+}
+
+export function findBestOnlineSubtitle(
+  onlineSubs: OnlineSubtitleItem[],
+  langFilter: string,
+): OnlineSubtitleItem | null {
+  if (langFilter === "all" || onlineSubs.length === 0) {
+    return null;
+  }
+  const targetLang = normalizeSubtitleLangCode(langFilter);
+  if (!targetLang) {
+    return null;
+  }
+  return onlineSubs.find((sub) => normalizeSubtitleLangCode(sub.lang) === targetLang) ?? null;
+}
+
+export function formatSubOffset(secs: number): string {
+  const rounded = Number(secs.toFixed(2));
+  const normalized = Object.is(rounded, -0) || Math.abs(rounded) < 0.001 ? 0 : rounded;
+  if (normalized === 0) {
+    return "0s";
+  }
+  return `${normalized > 0 ? "+" : ""}${normalized}s`;
+}
 
 function parseTimestamp(raw: string): number | null {
   const clean = raw.trim().replace(",", ".");

@@ -66,6 +66,10 @@ describe("playerPrefs", () => {
       playbackRate: 1.5,
       subLangFilter: "en",
       subSizePx: 26,
+      autoSelectSubtitles: false,
+      subColor: "yellow",
+      subBgOpacity: 0.9,
+      subBottomOffsetPx: 32,
     });
 
     const raw = window.localStorage.getItem(PLAYER_PREFS_STORAGE_KEY);
@@ -76,6 +80,35 @@ describe("playerPrefs", () => {
       playbackRate: 1.5,
       subLangFilter: "en",
       subSizePx: 26,
+      autoSelectSubtitles: false,
+      subColor: "yellow",
+      subBgOpacity: 0.9,
+      subBottomOffsetPx: 32,
+    });
+  });
+
+  it("hydrates legacy v1 preferences with default subtitle ergonomics fields", () => {
+    window.localStorage.setItem(
+      PLAYER_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        volume: 0.8,
+        muted: false,
+        playbackRate: 1.25,
+        subLangFilter: "id",
+        subSizePx: 21,
+      }),
+    );
+
+    expect(loadPlayerPreferences()).toEqual({
+      volume: 0.8,
+      muted: false,
+      playbackRate: 1.25,
+      subLangFilter: "id",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
     });
   });
 
@@ -87,6 +120,10 @@ describe("playerPrefs", () => {
         playbackRate: 0.1,
         subLangFilter: "   ",
         subSizePx: 99.6,
+        autoSelectSubtitles: "nope",
+        subColor: "neon-pink",
+        subBgOpacity: 0.33,
+        subBottomOffsetPx: 400.4,
       }),
     ).toEqual({
       volume: 1,
@@ -94,6 +131,10 @@ describe("playerPrefs", () => {
       playbackRate: 0.5,
       subLangFilter: "all",
       subSizePx: 36,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 160,
     });
 
     expect(
@@ -103,6 +144,10 @@ describe("playerPrefs", () => {
         playbackRate: Number.POSITIVE_INFINITY,
         subLangFilter: "x".repeat(32),
         subSizePx: 8.2,
+        autoSelectSubtitles: false,
+        subColor: "cream",
+        subBgOpacity: 0,
+        subBottomOffsetPx: -25,
       }),
     ).toEqual({
       volume: 1,
@@ -110,6 +155,10 @@ describe("playerPrefs", () => {
       playbackRate: 1,
       subLangFilter: "all",
       subSizePx: 14,
+      autoSelectSubtitles: false,
+      subColor: "cream",
+      subBgOpacity: 0,
+      subBottomOffsetPx: 0,
     });
   });
 
@@ -132,6 +181,10 @@ describe("playerPrefs", () => {
       playbackRate: 1.25,
       subLangFilter: "ja",
       subSizePx: 32,
+      autoSelectSubtitles: false,
+      subColor: "cream",
+      subBgOpacity: 0.5,
+      subBottomOffsetPx: 16,
     });
 
     expect(loadPlayerPreferences()).toEqual({
@@ -140,6 +193,10 @@ describe("playerPrefs", () => {
       playbackRate: 1.25,
       subLangFilter: "ja",
       subSizePx: 32,
+      autoSelectSubtitles: false,
+      subColor: "cream",
+      subBgOpacity: 0.5,
+      subBottomOffsetPx: 16,
     });
   });
 });

@@ -1,11 +1,23 @@
 export const PLAYER_PREFS_STORAGE_KEY = "streambert_player_prefs_v1";
 
+export type SubtitleColor = "white" | "yellow" | "cream";
+export type SubtitleBgOpacity = 0 | 0.5 | 0.75 | 0.9;
+
+export const SUB_COLOR_VALUES: readonly SubtitleColor[] = ["white", "yellow", "cream"];
+export const SUB_BG_OPACITY_VALUES: readonly SubtitleBgOpacity[] = [0, 0.5, 0.75, 0.9];
+export const SUB_BOTTOM_OFFSET_MIN = 0;
+export const SUB_BOTTOM_OFFSET_MAX = 160;
+
 export interface PlayerPreferences {
   volume: number;
   muted: boolean;
   playbackRate: number;
   subLangFilter: string;
   subSizePx: number;
+  autoSelectSubtitles: boolean;
+  subColor: SubtitleColor;
+  subBgOpacity: SubtitleBgOpacity;
+  subBottomOffsetPx: number;
 }
 
 export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
@@ -14,6 +26,10 @@ export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
   playbackRate: 1,
   subLangFilter: "all",
   subSizePx: 21,
+  autoSelectSubtitles: true,
+  subColor: "white",
+  subBgOpacity: 0.75,
+  subBottomOffsetPx: 0,
 };
 
 let memoryPlayerPreferences: PlayerPreferences = { ...DEFAULT_PLAYER_PREFERENCES };
@@ -41,6 +57,28 @@ export function sanitizePlayerPreferences(raw: unknown): PlayerPreferences {
   const subSizePx = Math.round(
     clampNumber(obj.subSizePx, 14, 36, DEFAULT_PLAYER_PREFERENCES.subSizePx),
   );
+  const autoSelectSubtitles =
+    typeof obj.autoSelectSubtitles === "boolean"
+      ? obj.autoSelectSubtitles
+      : DEFAULT_PLAYER_PREFERENCES.autoSelectSubtitles;
+  const subColor =
+    typeof obj.subColor === "string" && SUB_COLOR_VALUES.includes(obj.subColor as SubtitleColor)
+      ? (obj.subColor as SubtitleColor)
+      : DEFAULT_PLAYER_PREFERENCES.subColor;
+  const subBgOpacity =
+    typeof obj.subBgOpacity === "number" &&
+    Number.isFinite(obj.subBgOpacity) &&
+    SUB_BG_OPACITY_VALUES.includes(obj.subBgOpacity as SubtitleBgOpacity)
+      ? (obj.subBgOpacity as SubtitleBgOpacity)
+      : DEFAULT_PLAYER_PREFERENCES.subBgOpacity;
+  const subBottomOffsetPx = Math.round(
+    clampNumber(
+      obj.subBottomOffsetPx,
+      SUB_BOTTOM_OFFSET_MIN,
+      SUB_BOTTOM_OFFSET_MAX,
+      DEFAULT_PLAYER_PREFERENCES.subBottomOffsetPx,
+    ),
+  );
 
   return {
     volume,
@@ -48,6 +86,10 @@ export function sanitizePlayerPreferences(raw: unknown): PlayerPreferences {
     playbackRate,
     subLangFilter,
     subSizePx,
+    autoSelectSubtitles,
+    subColor,
+    subBgOpacity,
+    subBottomOffsetPx,
   };
 }
 
