@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **#142 — Automatic preferred subtitle selection, customizable subtitle styling, and keyboard timing sync** (`apps/desktop/src/lib/{playerPrefs,subtitles}.ts`, `apps/desktop/src/components/player/{types,useSubtitles,usePlayerControls,PlayerSubtitlesMenu}.tsx`, `apps/desktop/src/components/VideoPlayerModal.tsx`, `apps/desktop/src/lib/{playerPrefs,subtitles}.test.ts`, `apps/desktop/src/components/VideoPlayerModal.subtitles.test.tsx`): Extended `PlayerPreferences` with persisted `autoSelectSubtitles`, `subColor` (`white` / `yellow` / `cream`), `subBgOpacity` (`0` / `0.5` / `0.75` / `0.9`), and `subBottomOffsetPx` (`0`–`160px`), added automatic language-matched embedded (preferring non-forced) and online subtitle activation across playback sessions and episode transitions while respecting manual user overrides, added live keyboard subtitle timing shortcuts (`G` `-0.25s`, `H` `+0.25s`, `Shift+G` reset) with an on-screen `role="status"` feedback pill and CC menu `Reset` button, and added subtitle color, background opacity, and vertical position controls with Vitest coverage.
+
 ## [0.6.0] - 2026-12-15
 
 PR [#113](https://github.com/Vhierly/Streambert-RS/pull/113) through PR [#137](https://github.com/Vhierly/Streambert-RS/pull/137) — Workspace & Monolith Modularization, Windows DPAPI Key Protection, Structured Tracing, React Error Boundaries, Hardware Encoder Runtime Probing, Backpressure-Safe Streaming, Demuxed HLS Audio & Security Hardening.

@@ -1,12 +1,26 @@
 import type { RefObject } from "react";
 import { Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  SUB_BOTTOM_OFFSET_MAX,
+  SUB_BOTTOM_OFFSET_MIN,
+  type SubtitleBgOpacity,
+  type SubtitleColor,
+} from "@/lib/playerPrefs";
+import { formatSubOffset } from "@/lib/subtitles";
 import type {
   EmbeddedSubtitleInfo,
   LoadedSubtitleTrack,
   OnlineSubtitleItem,
 } from "@/types/player";
-import { SUB_LANG_FILTERS, SUB_SIZES } from "./types";
+import {
+  SUB_BG_OPACITIES,
+  SUB_BOTTOM_OFFSET_STEP,
+  SUB_COLORS,
+  SUB_LANG_FILTERS,
+  SUB_OFFSET_STEP_MENU,
+  SUB_SIZES,
+} from "./types";
 
 interface PlayerSubtitlesMenuProps {
   subInputRef: RefObject<HTMLInputElement>;
@@ -18,20 +32,29 @@ interface PlayerSubtitlesMenuProps {
   filteredOnlineSubs: OnlineSubtitleItem[];
   loadingOnlineSubs: boolean;
   subLangFilter: string;
+  autoSelectSubtitles: boolean;
   loadingSubId: string | null;
   embeddedSubs: EmbeddedSubtitleInfo[];
   embeddedStreaming: boolean;
   subOffsetSecs: number;
   subSizePx: number;
+  subColor: SubtitleColor;
+  subBgOpacity: SubtitleBgOpacity;
+  subBottomOffsetPx: number;
   onSubtitleFileChange: (event: React.ChangeEvent<HTMLInputElement>) => void;
   onDisableSubtitles: () => void;
   onSelectLoadedTrack: (track: LoadedSubtitleTrack) => void;
   onSetSubLangFilter: (filterId: string) => void;
+  onToggleAutoSelect: () => void;
   onRetryOnlineSubtitles: () => void;
   onSelectOnlineSub: (sub: OnlineSubtitleItem) => void;
   onSelectEmbeddedSub: (subIdx: number, label: string) => void;
   onAdjustSubOffset: (delta: number) => void;
+  onResetSubOffset: () => void;
   onSetSubSizePx: (px: number) => void;
+  onSetSubColor: (color: SubtitleColor) => void;
+  onSetSubBgOpacity: (opacity: SubtitleBgOpacity) => void;
+  onSetSubBottomOffsetPx: (px: number) => void;
 }
 
 export function PlayerSubtitlesMenu({
@@ -44,21 +67,32 @@ export function PlayerSubtitlesMenu({
   filteredOnlineSubs,
   loadingOnlineSubs,
   subLangFilter,
+  autoSelectSubtitles,
   loadingSubId,
   embeddedSubs,
   embeddedStreaming,
   subOffsetSecs,
   subSizePx,
+  subColor,
+  subBgOpacity,
+  subBottomOffsetPx,
   onSubtitleFileChange,
   onDisableSubtitles,
   onSelectLoadedTrack,
   onSetSubLangFilter,
+  onToggleAutoSelect,
   onRetryOnlineSubtitles,
   onSelectOnlineSub,
   onSelectEmbeddedSub,
   onAdjustSubOffset,
+  onResetSubOffset,
   onSetSubSizePx,
+  onSetSubColor,
+  onSetSubBgOpacity,
+  onSetSubBottomOffsetPx,
 }: PlayerSubtitlesMenuProps) {
+  const preferredLangLabel =
+    SUB_LANG_FILTERS.find((lf) => lf.id === subLangFilter)?.label ?? subLangFilter.toUpperCase();
   return (
     <div
       role="region"
@@ -118,30 +152,56 @@ export function PlayerSubtitlesMenu({
         ))}
       </div>
 
+      <div className="flex items-center justify-between gap-2 rounded-[4px] bg-surface/60 px-2.5 py-1.5">
+        <div className="flex flex-col">
+          <span className="text-[12px] font-medium text-ink">Auto-select</span>
+          <span className="text-[11px] text-ink-muted">
+            {subLangFilter === "all" ? "Select language below" : `Prefer ${preferredLangLabel}`}
+          </span>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoSelectSubtitles}
+          aria-label="Auto-select subtitles"
+          onClick={onToggleAutoSelect}
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+            autoSelectSubtitles ? "bg-brass" : "bg-white/20"
+          }`}
+        >
+          <span
+            className={`inline-block h-3.5 w-3.5 rounded-full bg-void transition-transform ${
+              autoSelectSubtitles ? "translate-x-[18px]" : "translate-x-[3px]"
+            }`}
+          />
+        </button>
+      </div>
+
       {/* Keep Online Subtitles rendered above the bounded scrollable Embedded Tracks list */}
       <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
             Online Subtitles
           </span>
-          {onlineSubs.length > 0 ? (
-            <div className="flex gap-1">
-              {SUB_LANG_FILTERS.map((lf) => (
-                <button
-                  key={lf.id}
-                  type="button"
-                  onClick={() => onSetSubLangFilter(lf.id)}
-                  className={`rounded-[3px] px-1.5 py-0.5 text-[11px] ${
-                    subLangFilter === lf.id
-                      ? "bg-brass text-void font-medium"
-                      : "bg-surface text-ink-muted hover:text-ink"
-                  }`}
-                >
-                  {lf.label}
-                </button>
-              ))}
-            </div>
-          ) : imdbId && !loadingOnlineSubs ? (
+          <div className="flex items-center gap-1">
+            {SUB_LANG_FILTERS.map((lf) => (
+              <button
+                key={lf.id}
+                type="button"
+                onClick={() => onSetSubLangFilter(lf.id)}
+                className={`rounded-[3px] px-1.5 py-0.5 text-[11px] ${
+                  subLangFilter === lf.id
+                    ? "bg-brass text-void font-medium"
+                    : "bg-surface text-ink-muted hover:text-ink"
+                }`}
+              >
+                {lf.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {onlineSubs.length === 0 && imdbId && !loadingOnlineSubs ? (
+          <div className="flex justify-end">
             <button
               type="button"
               onClick={onRetryOnlineSubtitles}
@@ -149,8 +209,8 @@ export function PlayerSubtitlesMenu({
             >
               Retry
             </button>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
 
         {loadingOnlineSubs ? (
           <p className="text-[12px] text-ink-muted">Searching OpenSubtitles...</p>
@@ -225,25 +285,38 @@ export function PlayerSubtitlesMenu({
         </div>
       ) : null}
 
-      <div className="flex items-center justify-between border-t border-white/[0.08] pt-2">
-        <span className="text-ink-muted">Timing offset</span>
-        <div className="flex items-center gap-1.5 tabular-nums">
-          <button
-            type="button"
-            onClick={() => onAdjustSubOffset(-0.5)}
-            className="rounded-[4px] bg-surface px-2 py-1 text-ink hover:bg-white/10"
-          >
-            -0.5s
-          </button>
-          <span className="w-10 text-center text-ink">{subOffsetSecs}s</span>
-          <button
-            type="button"
-            onClick={() => onAdjustSubOffset(0.5)}
-            className="rounded-[4px] bg-surface px-2 py-1 text-ink hover:bg-white/10"
-          >
-            +0.5s
-          </button>
+      <div className="flex flex-col gap-2 border-t border-white/[0.08] pt-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-ink-muted">Timing offset</span>
+          <div className="flex items-center gap-1 tabular-nums">
+            <button
+              type="button"
+              onClick={() => onAdjustSubOffset(-SUB_OFFSET_STEP_MENU)}
+              className="rounded-[4px] bg-surface px-2 py-1 text-ink hover:bg-white/10"
+            >
+              -0.5s
+            </button>
+            <span className="w-14 text-center text-ink">{formatSubOffset(subOffsetSecs)}</span>
+            <button
+              type="button"
+              onClick={() => onAdjustSubOffset(SUB_OFFSET_STEP_MENU)}
+              className="rounded-[4px] bg-surface px-2 py-1 text-ink hover:bg-white/10"
+            >
+              +0.5s
+            </button>
+            <button
+              type="button"
+              aria-label="Reset subtitle timing"
+              title="Reset to 0s (Shift+G)"
+              disabled={subOffsetSecs === 0}
+              onClick={onResetSubOffset}
+              className="rounded-[4px] bg-surface px-1.5 py-1 text-[11px] text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-40"
+            >
+              Reset
+            </button>
+          </div>
         </div>
+        <span className="text-[11px] text-ink-muted">Keys: G -0.25s · H +0.25s · Shift+G reset</span>
       </div>
 
       <div className="flex items-center justify-between">
@@ -263,6 +336,84 @@ export function PlayerSubtitlesMenu({
               {sz.id}
             </button>
           ))}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ink-muted">Text color</span>
+        <div className="flex items-center gap-1">
+          {SUB_COLORS.map((color) => (
+            <button
+              key={color.id}
+              type="button"
+              onClick={() => onSetSubColor(color.id)}
+              className={`flex items-center gap-1.5 rounded-[4px] px-2 py-1 text-[12px] ${
+                subColor === color.id
+                  ? "bg-brass text-void font-medium"
+                  : "bg-surface text-ink-muted hover:text-ink"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="inline-block h-2.5 w-2.5 rounded-full border border-black/30"
+                style={{ backgroundColor: color.textColor }}
+              />
+              <span>{color.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ink-muted">Background</span>
+        <div className="flex items-center gap-1">
+          {SUB_BG_OPACITIES.map((opt) => (
+            <button
+              key={opt.label}
+              type="button"
+              onClick={() => onSetSubBgOpacity(opt.value)}
+              className={`rounded-[4px] px-1.5 py-1 text-[12px] tabular-nums ${
+                subBgOpacity === opt.value
+                  ? "bg-brass text-void font-medium"
+                  : "bg-surface text-ink-muted hover:text-ink"
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-ink-muted">Position</span>
+        <div className="flex items-center gap-1.5 tabular-nums">
+          <button
+            type="button"
+            aria-label="Lower subtitle position"
+            disabled={subBottomOffsetPx <= SUB_BOTTOM_OFFSET_MIN}
+            onClick={() =>
+              onSetSubBottomOffsetPx(
+                Math.max(SUB_BOTTOM_OFFSET_MIN, subBottomOffsetPx - SUB_BOTTOM_OFFSET_STEP),
+              )
+            }
+            className="rounded-[4px] bg-surface px-2.5 py-1 text-ink hover:bg-white/10 disabled:opacity-40"
+          >
+            -
+          </button>
+          <span className="w-12 text-center text-ink">{subBottomOffsetPx}px</span>
+          <button
+            type="button"
+            aria-label="Raise subtitle position"
+            disabled={subBottomOffsetPx >= SUB_BOTTOM_OFFSET_MAX}
+            onClick={() =>
+              onSetSubBottomOffsetPx(
+                Math.min(SUB_BOTTOM_OFFSET_MAX, subBottomOffsetPx + SUB_BOTTOM_OFFSET_STEP),
+              )
+            }
+            className="rounded-[4px] bg-surface px-2.5 py-1 text-ink hover:bg-white/10 disabled:opacity-40"
+          >
+            +
+          </button>
         </div>
       </div>
     </div>

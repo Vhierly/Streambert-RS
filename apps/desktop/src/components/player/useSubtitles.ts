@@ -1,17 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { api } from "@/lib/ipc";
+import type { SubtitleBgOpacity, SubtitleColor } from "@/lib/playerPrefs";
 import {
   mergeCoverageRanges,
   needsEmbeddedSubRestart,
   type SubtitleCoverageRange,
 } from "@/lib/skipSafety";
-import { mergeVttTracks, parseVttCues, shiftVttClient } from "@/lib/subtitles";
+import {
+  findBestEmbeddedSubtitle,
+  findBestOnlineSubtitle,
+  mergeVttTracks,
+  parseVttCues,
+  shiftVttClient,
+} from "@/lib/subtitles";
 import type { LoadedSubtitleTrack, OnlineSubtitleItem, PlaybackSession } from "@/types/player";
+import { SUB_OFFSET_MAX, SUB_OFFSET_MIN } from "./types";
 
 interface UseSubtitlesOptions {
   session: PlaybackSession;
   initialSubLangFilter: string;
   initialSubSizePx: number;
+  initialAutoSelectSubtitles: boolean;
+  initialSubColor: SubtitleColor;
+  initialSubBgOpacity: SubtitleBgOpacity;
+  initialSubBottomOffsetPx: number;
   currentTime: number;
   mountedRef: MutableRefObject<boolean>;
   effectiveDurationRef: MutableRefObject<number>;
@@ -22,6 +34,10 @@ export function useSubtitles({
   session,
   initialSubLangFilter,
   initialSubSizePx,
+  initialAutoSelectSubtitles,
+  initialSubColor,
+  initialSubBgOpacity,
+  initialSubBottomOffsetPx,
   currentTime,
   mountedRef,
   effectiveDurationRef,
@@ -46,18 +62,42 @@ export function useSubtitles({
   >(new Map());
   const lastSelectedSubIdRef = useRef<string | null>(null);
   const onlineSubReqRef = useRef(0);
+  const onlineSearchReqRef = useRef(0);
   const subTracksRef = useRef<LoadedSubtitleTrack[]>([]);
+  const subOffsetSecsRef = useRef(0);
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const sessionStartPendingRef = useRef(false);
+  const userOverrodeSubRef = useRef(false);
+  const autoSelectedSessionRef = useRef<string | null>(null);
+
+  const sessionKey = `${session.streamUrl}|${session.remuxToken ?? ""}|${session.magnetToken ?? ""}`;
+  const onlineSearchKey = `${session.mediaKind}|${session.imdbId ?? ""}|${session.season ?? ""}|${session.episode ?? ""}`;
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
-  const [onlineSubs, setOnlineSubs] = useState<OnlineSubtitleItem[]>([]);
+  const [onlineSubsState, setOnlineSubsState] = useState<{
+    key: string;
+    items: OnlineSubtitleItem[];
+  }>({ key: "", items: [] });
   const [loadingOnlineSubs, setLoadingOnlineSubs] = useState(false);
   const [subLangFilter, setSubLangFilter] = useState<string>(initialSubLangFilter);
+  const [autoSelectSubtitles, setAutoSelectSubtitles] = useState<boolean>(
+    initialAutoSelectSubtitles,
+  );
   const [loadingSubId, setLoadingSubId] = useState<string | null>(null);
   const [embeddedStreaming, setEmbeddedStreaming] = useState<boolean>(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
   const [subOffsetSecs, setSubOffsetSecs] = useState(0);
   const [subSizePx, setSubSizePx] = useState(initialSubSizePx);
+  const [subColor, setSubColor] = useState<SubtitleColor>(initialSubColor);
+  const [subBgOpacity, setSubBgOpacity] = useState<SubtitleBgOpacity>(initialSubBgOpacity);
+  const [subBottomOffsetPx, setSubBottomOffsetPx] = useState<number>(initialSubBottomOffsetPx);
+
+  const onlineSubs = useMemo(
+    () => (onlineSubsState.key === onlineSearchKey ? onlineSubsState.items : []),
+    [onlineSubsState, onlineSearchKey],
+  );
 
   useEffect(() => {
     subTracksRef.current = subTracks;
@@ -77,18 +117,23 @@ export function useSubtitles({
     embeddedStreamingRef.current = false;
     embeddedMetaRef.current.clear();
     lastSelectedSubIdRef.current = null;
+    subOffsetSecsRef.current = 0;
+    sessionStartPendingRef.current = true;
+    userOverrodeSubRef.current = false;
+    autoSelectedSessionRef.current = null;
     setEmbeddedStreaming(false);
     setLoadingSubId(null);
     setSubError(null);
     setSubTracks([]);
     setSelectedSubId("off");
     setSubOffsetSecs(0);
-  }, [session.streamUrl, session.remuxToken, session.magnetToken]);
+  }, [sessionKey]);
 
   const fetchOnlineSubtitles = useCallback(async () => {
+    const searchReqId = ++onlineSearchReqRef.current;
     if (!session.imdbId) {
       if (mountedRef.current) {
-        setOnlineSubs([]);
+        setOnlineSubsState({ key: onlineSearchKey, items: [] });
       }
       return;
     }
@@ -100,21 +145,29 @@ export function useSubtitles({
         session.season,
         session.episode,
       );
-      if (mountedRef.current) {
-        setOnlineSubs(subs);
+      if (mountedRef.current && searchReqId === onlineSearchReqRef.current) {
+        setOnlineSubsState({ key: onlineSearchKey, items: subs });
       }
     } catch {
       // Preserve UI state when subtitle endpoints time out.
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && searchReqId === onlineSearchReqRef.current) {
         setLoadingOnlineSubs(false);
       }
     }
-  }, [session.mediaKind, session.imdbId, session.season, session.episode, mountedRef]);
+  }, [
+    session.mediaKind,
+    session.imdbId,
+    session.season,
+    session.episode,
+    onlineSearchKey,
+    mountedRef,
+  ]);
 
   useEffect(() => {
     let active = true;
-    setOnlineSubs([]);
+    const searchReqId = ++onlineSearchReqRef.current;
+    setOnlineSubsState({ key: onlineSearchKey, items: [] });
     setSubError(null);
 
     if (session.imdbId) {
@@ -122,13 +175,13 @@ export function useSubtitles({
       api
         .searchOnlineSubtitles(session.mediaKind, session.imdbId, session.season, session.episode)
         .then((subs) => {
-          if (active) {
-            setOnlineSubs(subs);
+          if (active && searchReqId === onlineSearchReqRef.current) {
+            setOnlineSubsState({ key: onlineSearchKey, items: subs });
           }
         })
         .catch(() => {})
         .finally(() => {
-          if (active) {
+          if (active && searchReqId === onlineSearchReqRef.current) {
             setLoadingOnlineSubs(false);
           }
         });
@@ -139,7 +192,7 @@ export function useSubtitles({
     return () => {
       active = false;
     };
-  }, [session.mediaKind, session.imdbId, session.season, session.episode]);
+  }, [session.mediaKind, session.imdbId, session.season, session.episode, onlineSearchKey]);
 
   const startEmbeddedSubStream = useCallback(
     async (subIdx: number, label: string, startSecs: number) => {
@@ -381,6 +434,7 @@ export function useSubtitles({
   );
 
   const disableSubtitles = useCallback(() => {
+    userOverrodeSubRef.current = true;
     onlineSubReqRef.current += 1;
     embeddedSubAbortRef.current?.abort();
     activeEmbeddedRef.current = null;
@@ -392,6 +446,7 @@ export function useSubtitles({
 
   const selectLoadedTrack = useCallback(
     (track: LoadedSubtitleTrack) => {
+      userOverrodeSubRef.current = true;
       if (track.id.startsWith("emb-")) {
         const subIdx = Number.parseInt(track.id.slice(4), 10);
         if (Number.isFinite(subIdx)) {
@@ -412,6 +467,7 @@ export function useSubtitles({
 
   const toggleCaptionsShortcut = useCallback(
     (curSelectedSubId: string, curTracks: LoadedSubtitleTrack[], curTime: number) => {
+      userOverrodeSubRef.current = true;
       if (curSelectedSubId !== "off") {
         disableSubtitles();
       } else if (curTracks.length > 0) {
@@ -444,6 +500,7 @@ export function useSubtitles({
       if (!file) {
         return;
       }
+      userOverrodeSubRef.current = true;
       onlineSubReqRef.current += 1;
       embeddedSubAbortRef.current?.abort();
       activeEmbeddedRef.current = null;
@@ -467,7 +524,7 @@ export function useSubtitles({
     [setOpenMenu],
   );
 
-  const handleSelectOnlineSub = useCallback(
+  const selectOnlineSubInternal = useCallback(
     async (sub: OnlineSubtitleItem) => {
       const reqId = ++onlineSubReqRef.current;
       embeddedSubAbortRef.current?.abort();
@@ -508,12 +565,76 @@ export function useSubtitles({
     [mountedRef],
   );
 
+  const handleSelectOnlineSub = useCallback(
+    async (sub: OnlineSubtitleItem) => {
+      userOverrodeSubRef.current = true;
+      await selectOnlineSubInternal(sub);
+    },
+    [selectOnlineSubInternal],
+  );
+
   const handleSelectEmbeddedSub = useCallback(
     async (subIdx: number, label: string) => {
+      userOverrodeSubRef.current = true;
       await activateEmbeddedSub(subIdx, label, currentTime);
     },
     [activateEmbeddedSub, currentTime],
   );
+
+  useEffect(() => {
+    if (
+      !autoSelectSubtitles ||
+      subLangFilter === "all" ||
+      userOverrodeSubRef.current ||
+      autoSelectedSessionRef.current === sessionKey
+    ) {
+      return;
+    }
+
+    if (session.remuxToken ?? session.magnetToken) {
+      const bestEmbedded = findBestEmbeddedSubtitle(session.embeddedSubs ?? [], subLangFilter);
+      if (bestEmbedded) {
+        const startSecs = sessionStartPendingRef.current ? 0 : currentTimeRef.current;
+        sessionStartPendingRef.current = false;
+        autoSelectedSessionRef.current = sessionKey;
+        void activateEmbeddedSub(bestEmbedded.sub_idx, bestEmbedded.label, startSecs);
+        return;
+      }
+    }
+
+    const bestOnline = findBestOnlineSubtitle(onlineSubs, subLangFilter);
+    if (bestOnline) {
+      sessionStartPendingRef.current = false;
+      autoSelectedSessionRef.current = sessionKey;
+      void selectOnlineSubInternal(bestOnline);
+    }
+  }, [
+    autoSelectSubtitles,
+    subLangFilter,
+    sessionKey,
+    session.remuxToken,
+    session.magnetToken,
+    session.embeddedSubs,
+    onlineSubs,
+    activateEmbeddedSub,
+    selectOnlineSubInternal,
+  ]);
+
+  const adjustSubOffset = useCallback((deltaSecs: number): number => {
+    const raw = subOffsetSecsRef.current + deltaSecs;
+    const clamped = Math.min(SUB_OFFSET_MAX, Math.max(SUB_OFFSET_MIN, raw));
+    const rounded = Number(clamped.toFixed(2));
+    const next = Object.is(rounded, -0) || Math.abs(rounded) < 0.001 ? 0 : rounded;
+    subOffsetSecsRef.current = next;
+    setSubOffsetSecs(next);
+    return next;
+  }, []);
+
+  const resetSubOffset = useCallback((): number => {
+    subOffsetSecsRef.current = 0;
+    setSubOffsetSecs(0);
+    return 0;
+  }, []);
 
   const activeCues = useMemo(() => {
     if (selectedSubId === "off") {
@@ -556,14 +677,24 @@ export function useSubtitles({
     loadingOnlineSubs,
     subLangFilter,
     setSubLangFilter,
+    autoSelectSubtitles,
+    setAutoSelectSubtitles,
     loadingSubId,
     embeddedStreaming,
     subError,
     selectedSubId,
     subOffsetSecs,
     setSubOffsetSecs,
+    adjustSubOffset,
+    resetSubOffset,
     subSizePx,
     setSubSizePx,
+    subColor,
+    setSubColor,
+    subBgOpacity,
+    setSubBgOpacity,
+    subBottomOffsetPx,
+    setSubBottomOffsetPx,
     activeCueText,
     filteredOnlineSubs,
     fetchOnlineSubtitles,

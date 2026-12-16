@@ -1,0 +1,431 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { api, resetDemoState } from "../lib/ipc";
+import { resetPlayerPreferences, savePlayerPreferences } from "../lib/playerPrefs";
+import type { OnlineSubtitleItem, PlaybackSession } from "../types/player";
+import { VideoPlayerModal } from "./VideoPlayerModal";
+
+function makeSession(overrides: Partial<PlaybackSession> = {}): PlaybackSession {
+  return {
+    title: "Subtitle Ergonomics Test",
+    streamUrl: "http://127.0.0.1:4444/local/ep1",
+    isHls: false,
+    mediaKind: "Tv",
+    tmdbId: 142,
+    season: 1,
+    episode: 1,
+    imdbId: "tt0000142",
+    durationHintSecs: 1400,
+    ...overrides,
+  };
+}
+
+describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    delete (window as unknown as Record<string, unknown>).__TAURI__;
+    resetDemoState();
+    resetPlayerPreferences();
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    vi.spyOn(api, "updateDiscordActivity");
+    vi.spyOn(api, "clearDiscordActivity");
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("auto-selects matching non-forced embedded subtitle on start and across episode switch", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+    });
+
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy = vi.spyOn(api, "fetchSubtitleVtt");
+
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/extract-sub/ep1/2.vtt")) {
+        return new Response("WEBVTT\n\n00:00:08.000 --> 00:00:15.000\nEp1 Embedded Full\n", {
+          status: 200,
+          headers: { "Content-Type": "text/vtt" },
+        });
+      }
+      if (url.includes("/extract-sub/ep2/1.vtt")) {
+        return new Response("WEBVTT\n\n00:00:08.000 --> 00:00:15.000\nEp2 Embedded Full\n", {
+          status: 200,
+          headers: { "Content-Type": "text/vtt" },
+        });
+      }
+      return new Response("WEBVTT\n\n", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rerender } = render(
+      <VideoPlayerModal
+        session={makeSession({
+          remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+          remuxToken: "ep1",
+          embeddedSubs: [
+            { sub_idx: 0, lang: "jpn", codec: "ass", label: "Embedded • JPN" },
+            { sub_idx: 1, lang: "eng", codec: "ass", label: "Embedded • ENG (Forced)" },
+            { sub_idx: 2, lang: "eng", codec: "ass", label: "Embedded • ENG" },
+          ],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:4444/extract-sub/ep1/2.vtt?start=0",
+        expect.any(Object),
+      );
+    });
+    expect(await within(dialog).findByText("Ep1 Embedded Full")).toBeInTheDocument();
+    expect(fetchSubSpy).not.toHaveBeenCalled();
+
+    rerender(
+      <VideoPlayerModal
+        session={makeSession({
+          streamUrl: "http://127.0.0.1:4444/local/ep2",
+          remuxUrl: "http://127.0.0.1:4444/remux/ep2",
+          remuxToken: "ep2",
+          episode: 2,
+          embeddedSubs: [
+            { sub_idx: 0, lang: "jpn", codec: "ass", label: "Embedded • JPN" },
+            { sub_idx: 1, lang: "eng", codec: "ass", label: "Embedded • ENG" },
+          ],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:4444/extract-sub/ep2/1.vtt?start=0",
+        expect.any(Object),
+      );
+    });
+    expect(await within(dialog).findByText("Ep2 Embedded Full")).toBeInTheDocument();
+    expect(fetchSubSpy).not.toHaveBeenCalled();
+  });
+
+  it("auto-selects matching online subtitle and ignores previous episode results during transition", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "id",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+    });
+
+    const ep1Online: OnlineSubtitleItem[] = [
+      {
+        id: "ep1-en",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/ep1-en.vtt",
+        source: "OpenSubtitles",
+      },
+      {
+        id: "ep1-id",
+        lang: "id",
+        lang_label: "Indonesian Ep1",
+        url: "https://subs.example.invalid/ep1-id.vtt",
+        source: "SubDL",
+      },
+    ];
+    const ep2Online: OnlineSubtitleItem[] = [
+      {
+        id: "ep2-id",
+        lang: "id",
+        lang_label: "Indonesian Ep2",
+        url: "https://subs.example.invalid/ep2-id.vtt",
+        source: "SubDL",
+      },
+    ];
+
+    vi.spyOn(api, "searchOnlineSubtitles").mockImplementation(async (_kind, _imdb, _s, episode) => {
+      return episode === 2 ? ep2Online : ep1Online;
+    });
+    const fetchSubSpy = vi.spyOn(api, "fetchSubtitleVtt").mockImplementation(async (url) => {
+      if (url.includes("ep1-id")) {
+        return "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nHalo Ep1\n";
+      }
+      if (url.includes("ep2-id")) {
+        return "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nHalo Ep2\n";
+      }
+      return "WEBVTT\n\n";
+    });
+
+    const { rerender } = render(
+      <VideoPlayerModal session={makeSession({ episode: 1 })} externalPlayers={[]} onClose={vi.fn()} />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    await waitFor(() => {
+      expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/ep1-id.vtt");
+    });
+    expect(await within(dialog).findByText("Halo Ep1")).toBeInTheDocument();
+
+    rerender(
+      <VideoPlayerModal
+        session={makeSession({
+          streamUrl: "http://127.0.0.1:4444/local/ep2",
+          episode: 2,
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/ep2-id.vtt");
+    });
+    expect(await within(dialog).findByText("Halo Ep2")).toBeInTheDocument();
+    expect(fetchSubSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("respects manual user override and disabled auto-select preference", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+    });
+
+    let resolveSearch!: (subs: OnlineSubtitleItem[]) => void;
+    vi.spyOn(api, "searchOnlineSubtitles").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSearch = resolve;
+        }),
+    );
+    const fetchSubSpy = vi.spyOn(api, "fetchSubtitleVtt");
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+
+    // User manually turns subtitles Off before online search settles.
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Off$/i }));
+
+    await act(async () => {
+      resolveSearch([
+        {
+          id: "sub-en",
+          lang: "en",
+          lang_label: "English",
+          url: "https://subs.example.invalid/en.vtt",
+          source: "OpenSubtitles",
+        },
+      ]);
+    });
+
+    expect(fetchSubSpy).not.toHaveBeenCalled();
+
+    // Turning Auto-select off persists and prevents auto-load on next mount.
+    const autoSwitch = within(dialog).getByRole("switch", { name: /Auto-select subtitles/i });
+    expect(autoSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoSwitch);
+    expect(autoSwitch).toHaveAttribute("aria-checked", "false");
+
+    cleanup();
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "sub-en-2",
+        lang: "en",
+        lang_label: "English 2",
+        url: "https://subs.example.invalid/en2.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy2 = vi.spyOn(api, "fetchSubtitleVtt");
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect(api.searchOnlineSubtitles).toHaveBeenCalled();
+    });
+    expect(fetchSubSpy2).not.toHaveBeenCalled();
+  });
+
+  it("customizes subtitle color, background opacity, and vertical position and persists across remounts", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "sub-en",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    vi.spyOn(api, "fetchSubtitleVtt").mockResolvedValue(
+      "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nStyled Subtitle Line\n",
+    );
+
+    const firstRender = render(
+      <VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />,
+    );
+    const dialog1 = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl1 = dialog1.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl1, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl1);
+
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(dialog1).findByRole("button", { name: /English/i }));
+    const cueEl1 = await within(dialog1).findByText("Styled Subtitle Line");
+
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Yellow/i }));
+    fireEvent.click(within(dialog1).getByRole("button", { name: "0%" }));
+    fireEvent.click(within(dialog1).getByRole("button", { name: /Raise subtitle position/i }));
+
+    expect(cueEl1).toHaveStyle({
+      color: "rgb(250, 204, 21)",
+      backgroundColor: "rgba(0, 0, 0, 0)",
+    });
+    expect(cueEl1.style.textShadow).toContain("1px 1px 0");
+    // HUD is visible (112px base) + 16px offset = 128px.
+    expect(cueEl1.parentElement).toHaveStyle({ bottom: "128px" });
+    expect(within(dialog1).getByText("16px")).toBeInTheDocument();
+
+    firstRender.unmount();
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({ streamUrl: "http://127.0.0.1:4444/local/ep2", episode: 2 })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+    const dialog2 = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    fireEvent.click(within(dialog2).getByRole("button", { name: /Subtitles/i }));
+    expect(within(dialog2).getByRole("button", { name: /Yellow/i })).toHaveClass("bg-brass");
+    expect(within(dialog2).getByRole("button", { name: "0%" })).toHaveClass("bg-brass");
+    expect(within(dialog2).getByText("16px")).toBeInTheDocument();
+  });
+
+  it("adjusts and resets subtitle timing via G, H, Shift+G shortcuts and Reset button without colliding with Ctrl+G/inputs", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "sub-en",
+        lang: "en",
+        lang_label: "English",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    vi.spyOn(api, "fetchSubtitleVtt").mockResolvedValue(
+      "WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nSynced Cue\n",
+    );
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 12.15, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(dialog).findByRole("button", { name: /English/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole("button", { name: /English \(OpenSubtitles\)/i })).toBeInTheDocument();
+    });
+    // Cue ends at 12.0s; at t=12.15s it is not visible yet.
+    expect(within(dialog).queryByText("Synced Cue")).not.toBeInTheDocument();
+
+    // Close menu first to verify shortcuts work live while watching without CC menu open.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(within(dialog).queryByRole("region", { name: /Subtitle controls/i })).not.toBeInTheDocument();
+
+    // Press H (+0.25s): cue shifts to 10.25..12.25s and becomes visible at t=12.15s.
+    fireEvent.keyDown(window, { key: "h" });
+    expect(await within(dialog).findByText("Synced Cue")).toBeInTheDocument();
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Subtitle offset: +0.25s");
+
+    // Ctrl+H must be ignored.
+    fireEvent.keyDown(window, { key: "h", ctrlKey: true });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Subtitle offset: +0.25s");
+
+    // Press G (-0.25s) back to 0s, then G again to -0.25s.
+    fireEvent.keyDown(window, { key: "g" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Subtitle offset: 0s");
+    expect(within(dialog).queryByText("Synced Cue")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "g" });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Subtitle offset: -0.25s");
+
+    // Shift+G resets offset back to 0s.
+    fireEvent.keyDown(window, { key: "G", shiftKey: true });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Subtitle offset: 0s (Reset)");
+
+    // Open CC menu, nudge with +0.5s, and reset via Reset button.
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    const resetBtn = within(dialog).getByRole("button", { name: /Reset subtitle timing/i });
+    expect(resetBtn).toBeDisabled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "+0.5s" }));
+    expect(within(dialog).getAllByText("+0.5s").length).toBeGreaterThanOrEqual(2);
+    expect(resetBtn).not.toBeDisabled();
+
+    fireEvent.click(resetBtn);
+    expect(within(resetBtn.parentElement!).getByText("0s")).toBeInTheDocument();
+    expect(resetBtn).toBeDisabled();
+
+    // Verify feedback pill auto-dismisses after timeout.
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        fireEvent.keyDown(window, { key: "h" });
+      });
+      expect(within(dialog).getByRole("status")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(1700);
+      });
+      expect(within(dialog).queryByRole("status")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api, isTauriRuntime } from "@/lib/ipc";
 import type { ExternalPlayerInfo, LoadedSubtitleTrack, PlaybackSession } from "@/types/player";
-import { isRangeInputElement, isTextInputElement } from "./types";
+import { isRangeInputElement, isTextInputElement, SUB_OFFSET_STEP_KEYBOARD } from "./types";
 
 interface UsePlayerControlsOptions {
   session: PlaybackSession;
@@ -30,6 +30,8 @@ interface UsePlayerControlsOptions {
     subTracks: LoadedSubtitleTrack[],
     currentTime: number,
   ) => void;
+  adjustSubtitleOffsetShortcut: (deltaSecs: number) => void;
+  resetSubtitleOffsetShortcut: () => void;
   abortEmbeddedSub: () => void;
   setError: (err: string | null) => void;
   onClose: () => void;
@@ -56,6 +58,8 @@ export function usePlayerControls({
   persistProgress,
   seekBy,
   toggleCaptionsShortcut,
+  adjustSubtitleOffsetShortcut,
+  resetSubtitleOffsetShortcut,
   abortEmbeddedSub,
   setError,
   onClose,
@@ -432,6 +436,8 @@ export function usePlayerControls({
     subTracks,
     currentTime,
     toggleCaptionsShortcut,
+    adjustSubtitleOffsetShortcut,
+    resetSubtitleOffsetShortcut,
   });
   keyStateRef.current = {
     openMenu,
@@ -447,6 +453,8 @@ export function usePlayerControls({
     subTracks,
     currentTime,
     toggleCaptionsShortcut,
+    adjustSubtitleOffsetShortcut,
+    resetSubtitleOffsetShortcut,
   };
 
   useEffect(() => {
@@ -560,6 +568,23 @@ export function usePlayerControls({
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
         st.toggleCaptionsShortcut(st.selectedSubId, st.subTracks, st.currentTime);
+        return;
+      }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+        const lowerKey = event.key.toLowerCase();
+        if (lowerKey === "g") {
+          event.preventDefault();
+          if (event.shiftKey) {
+            st.resetSubtitleOffsetShortcut();
+          } else {
+            st.adjustSubtitleOffsetShortcut(-SUB_OFFSET_STEP_KEYBOARD);
+          }
+          return;
+        }
+        if (lowerKey === "h" && !event.shiftKey) {
+          event.preventDefault();
+          st.adjustSubtitleOffsetShortcut(SUB_OFFSET_STEP_KEYBOARD);
+        }
       }
     }
 

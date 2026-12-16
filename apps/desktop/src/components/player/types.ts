@@ -1,3 +1,4 @@
+import type { SubtitleBgOpacity, SubtitleColor } from "@/lib/playerPrefs";
 import type { ExternalPlayerInfo, PlaybackSession } from "@/types/player";
 
 export interface VideoPlayerModalProps {
@@ -34,6 +35,25 @@ export const SUB_LANG_FILTERS = [
   { id: "ms", label: "MS" },
   { id: "ja", label: "JP" },
 ];
+
+export const SUB_COLORS: { id: SubtitleColor; label: string; textColor: string }[] = [
+  { id: "white", label: "White", textColor: "#ffffff" },
+  { id: "yellow", label: "Yellow", textColor: "#facc15" },
+  { id: "cream", label: "Cream", textColor: "#f5ebd1" },
+];
+
+export const SUB_BG_OPACITIES: { value: SubtitleBgOpacity; label: string }[] = [
+  { value: 0, label: "0%" },
+  { value: 0.5, label: "50%" },
+  { value: 0.75, label: "75%" },
+  { value: 0.9, label: "90%" },
+];
+
+export const SUB_BOTTOM_OFFSET_STEP = 16;
+export const SUB_OFFSET_MIN = -60;
+export const SUB_OFFSET_MAX = 60;
+export const SUB_OFFSET_STEP_KEYBOARD = 0.25;
+export const SUB_OFFSET_STEP_MENU = 0.5;
 
 export function formatClock(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) {
