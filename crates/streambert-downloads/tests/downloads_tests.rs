@@ -4770,3 +4770,75 @@ async fn test_startup_auto_resume_toggle_behavior() {
         manager.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn test_count_active_jobs_and_manager_active_download_count() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let store = DownloadStore::open_in_memory().expect("store");
+    let make_job = |id: &str, status: DownloadStatus| DownloadJob {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        url: format!("https://cdn.example.invalid/{id}.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir
+            .join(format!("{id}.mp4"))
+            .to_string_lossy()
+            .into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 10,
+        updated_at: 10,
+    };
+
+    assert_eq!(store.count_active_jobs().unwrap(), 0);
+
+    store
+        .insert_jobs_batch(&[
+            make_job("j-queued", DownloadStatus::Queued),
+            make_job("j-downloading", DownloadStatus::Downloading),
+            make_job("j-paused", DownloadStatus::Paused),
+            make_job("j-completed", DownloadStatus::Completed),
+            make_job("j-failed", DownloadStatus::Failed),
+            make_job("j-cancelled", DownloadStatus::Cancelled),
+        ])
+        .expect("insert jobs");
+
+    assert_eq!(store.count_active_jobs().unwrap(), 2);
+
+    store
+        .update_job_status("j-downloading", DownloadStatus::Completed, None)
+        .unwrap();
+    assert_eq!(store.count_active_jobs().unwrap(), 1);
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    // Startup resets interrupted Downloading/Queued if auto_resume is off? Actually Downloading was completed,
+    // Queued stays Queued and gets picked up or paused; pause_all drops active count to 0.
+    let _ = manager.pause_all();
+    assert_eq!(manager.active_download_count().unwrap(), 0);
+    manager.shutdown().await;
+}

@@ -631,6 +631,13 @@ export const api = {
     return callDemo((d) => d.updateDownloadSettings(settings));
   },
 
+  async confirmAppExit(pauseDownloads: boolean): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("confirm_app_exit", { pauseDownloads });
+    }
+    return callDemo((d) => d.confirmAppExit(pauseDownloads));
+  },
+
   async listLibraryEntries(status: LibraryStatus | null = null): Promise<LibraryEntry[]> {
     if (!isDemoMode()) {
       return invoke<LibraryEntry[]>("list_library_entries", { status });

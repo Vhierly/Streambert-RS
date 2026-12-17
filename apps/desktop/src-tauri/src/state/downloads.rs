@@ -13,6 +13,11 @@ use streambert_media::torrent::{enrich_magnet_uri_with_filter, extract_magnet_ne
 use super::AppState;
 
 impl AppState {
+    /// Returns the count of active (`queued` or `downloading`) download jobs.
+    pub fn active_download_count(&self) -> std::result::Result<usize, DownloadError> {
+        self.downloads.active_download_count()
+    }
+
     /// Returns the offline download queue snapshot, disk usage metrics, and detected tools.
     pub fn get_downloads_snapshot(
         &self,

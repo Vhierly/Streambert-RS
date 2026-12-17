@@ -3231,3 +3231,63 @@ async fn test_open_download_folder_validates_completed_path_and_backup_preserves
     state.shutdown().await;
     state_2.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_active_download_count_tracks_queue_pause_and_resume() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/slow.mp4"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(vec![b'A'; 4096])
+                .set_delay(std::time::Duration::from_secs(2)),
+        )
+        .mount(&server)
+        .await;
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let dl_dir = app_dir.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(storage, secrets, server.uri(), server.uri(), server.uri()).unwrap();
+    state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .unwrap();
+
+    assert_eq!(state.active_download_count().unwrap(), 0);
+
+    let job = state
+        .enqueue_download(streambert_downloads::EnqueueDownloadRequest {
+            title: "Active Count Test".to_owned(),
+            url: format!("{}/slow.mp4", server.uri()),
+            referer: None,
+            filename: Some("slow.mp4".to_owned()),
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(42),
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .unwrap();
+    assert_eq!(state.active_download_count().unwrap(), 1);
+
+    state.pause_download(&job.id).unwrap();
+    assert_eq!(state.active_download_count().unwrap(), 0);
+
+    state.resume_download(&job.id).unwrap();
+    assert_eq!(state.active_download_count().unwrap(), 1);
+
+    state.pause_all_downloads().unwrap();
+    assert_eq!(state.active_download_count().unwrap(), 0);
+
+    state.shutdown().await;
+}

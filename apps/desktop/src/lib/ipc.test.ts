@@ -513,6 +513,7 @@ describe("IPC layer and Demo Mode bridge", () => {
           },
         },
       ],
+      [() => a.confirmAppExit(true), "confirm_app_exit", { pauseDownloads: true }],
       [() => a.listLibraryEntries("watching"), "list_library_entries", { status: "watching" }],
       [() => a.getLibraryEntry("e1"), "get_library_entry", { id: "e1" }],
       [

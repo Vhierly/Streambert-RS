@@ -1,5 +1,4 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   ArrowUpToLine,
   CheckCircle2,
@@ -22,11 +21,13 @@ import {
   type SmoothedSpeedEntry,
   updateSmoothedSpeeds,
 } from "@/lib/downloadMetrics";
+import { countActiveDownloads } from "@/lib/notifications";
+import { useDownloadsMonitor } from "@/lib/useDownloadsMonitor";
 
 const VideoPlayerModal = lazy(() =>
   import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
 );
-import { api, isTauriRuntime } from "@/lib/ipc";
+import { api } from "@/lib/ipc";
 import type {
   DownloadJob,
   DownloadQueueSnapshot,
@@ -37,6 +38,12 @@ import type { ExternalPlayerInfo, PlaybackSession } from "@/types/player";
 interface DownloadsPageProps {
   onQueueChanged?: (activeCount: number) => void;
   onPlaybackClosed?: () => void;
+  managedSnapshot?: DownloadQueueSnapshot | null;
+  managedLoading?: boolean;
+  managedError?: string | null;
+  onRefreshSnapshot?: () => Promise<void>;
+  autoPlayJob?: DownloadJob | null;
+  onAutoPlayHandled?: () => void;
 }
 
 type QueueFilter = "all" | "active" | "completed" | "failed";
@@ -72,9 +79,24 @@ function statusBadgeStyle(status: DownloadStatus): string {
   }
 }
 
-export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPageProps) {
-  const [snapshot, setSnapshot] = useState<DownloadQueueSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
+export function DownloadsPage({
+  onQueueChanged,
+  onPlaybackClosed,
+  managedSnapshot,
+  managedLoading,
+  managedError,
+  onRefreshSnapshot,
+  autoPlayJob,
+  onAutoPlayHandled,
+}: DownloadsPageProps) {
+  const isManaged = typeof onRefreshSnapshot === "function";
+  const standalone = useDownloadsMonitor({ enabled: !isManaged });
+
+  const snapshot = isManaged ? (managedSnapshot ?? null) : standalone.snapshot;
+  const loading = isManaged
+    ? Boolean(managedLoading && !managedSnapshot)
+    : standalone.loading;
+
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<QueueFilter>("all");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -94,114 +116,48 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
   const settingsDirtyRef = useRef(false);
   const smoothedSpeedRef = useRef<Map<string, SmoothedSpeedEntry>>(new Map());
-  const reqIdRef = useRef(0);
-  const mountedRef = useRef(true);
+  const handledAutoPlayKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const applySnapshot = useCallback(
-    (next: DownloadQueueSnapshot) => {
-      setSnapshot(next);
-      if (!settingsDirtyRef.current) {
-        setDirInput(next.settings.download_dir);
-        setQuotaInput(String(next.settings.disk_quota_mb));
-        const kbps = next.settings.speed_limit_kbps ?? 0;
-        if (kbps >= 1024 && kbps % 1024 === 0) {
-          setSpeedUnit("mbps");
-          setSpeedLimitInput(String(kbps / 1024));
-        } else {
-          setSpeedUnit("kbps");
-          setSpeedLimitInput(String(kbps));
-        }
-        setAutoResumeInput(Boolean(next.settings.auto_resume_on_startup));
+    if (!snapshot) {
+      return;
+    }
+    if (!settingsDirtyRef.current) {
+      setDirInput(snapshot.settings.download_dir);
+      setQuotaInput(String(snapshot.settings.disk_quota_mb));
+      const kbps = snapshot.settings.speed_limit_kbps ?? 0;
+      if (kbps >= 1024 && kbps % 1024 === 0) {
+        setSpeedUnit("mbps");
+        setSpeedLimitInput(String(kbps / 1024));
+      } else {
+        setSpeedUnit("kbps");
+        setSpeedLimitInput(String(kbps));
       }
-      const activeCount = next.jobs.filter(
-        (j) => j.status === "queued" || j.status === "downloading",
-      ).length;
-      onQueueChanged?.(activeCount);
-    },
-    [onQueueChanged],
-  );
+      setAutoResumeInput(Boolean(snapshot.settings.auto_resume_on_startup));
+    }
+    onQueueChanged?.(countActiveDownloads(snapshot.jobs));
+  }, [snapshot, onQueueChanged]);
 
   const loadSnapshot = useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    try {
-      const next = await api.getDownloadsSnapshot();
-      if (!mountedRef.current || reqId !== reqIdRef.current) {
-        return;
-      }
-      applySnapshot(next);
-      setError(null);
-    } catch (err) {
-      if (mountedRef.current && reqId === reqIdRef.current) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (mountedRef.current && reqId === reqIdRef.current) {
-        setLoading(false);
-      }
+    if (onRefreshSnapshot) {
+      await onRefreshSnapshot();
+      return;
     }
-  }, [applySnapshot]);
+    await standalone.refresh();
+  }, [onRefreshSnapshot, standalone.refresh]);
 
   useEffect(() => {
-    void loadSnapshot();
+    if (isManaged && onRefreshSnapshot) {
+      void onRefreshSnapshot();
+    }
+  }, [isManaged, onRefreshSnapshot]);
+
+  useEffect(() => {
     void api
       .detectExternalPlayers()
       .then((list) => setExternalPlayers(list))
       .catch(() => {});
-  }, [loadSnapshot]);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) {
-      return;
-    }
-    let active = true;
-    let unlisten: UnlistenFn | null = null;
-    void listen<DownloadQueueSnapshot>("downloads://snapshot", (event) => {
-      if (!active || !mountedRef.current) {
-        return;
-      }
-      reqIdRef.current += 1;
-      applySnapshot(event.payload);
-      setError(null);
-      setLoading(false);
-    })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(() => {});
-
-    return () => {
-      active = false;
-      if (unlisten) {
-        unlisten();
-      }
-    };
-  }, [applySnapshot]);
-
-  const hasInFlight = Boolean(
-    snapshot?.jobs.some((j) => j.status === "queued" || j.status === "downloading"),
-  );
-
-  useEffect(() => {
-    if (!hasInFlight) {
-      return;
-    }
-    const pollMs = isTauriRuntime() ? 10_000 : 1200;
-    const timer = window.setInterval(() => {
-      void loadSnapshot();
-    }, pollMs);
-    return () => window.clearInterval(timer);
-  }, [hasInFlight, loadSnapshot]);
+  }, []);
 
   async function handleConcurrencyChange(cap: number) {
     if (!snapshot) {
@@ -288,7 +244,7 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
     }
   }
 
-  async function handlePlayOffline(job: DownloadJob) {
+  const handlePlayOffline = useCallback(async (job: DownloadJob) => {
     setError(null);
     try {
       const reg = await api.registerLocalMedia(job.output_path);
@@ -316,7 +272,24 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (!autoPlayJob) {
+      handledAutoPlayKeyRef.current = null;
+      return;
+    }
+    const key = `${autoPlayJob.id}:${autoPlayJob.updated_at}`;
+    if (handledAutoPlayKeyRef.current === key) {
+      return;
+    }
+    handledAutoPlayKeyRef.current = key;
+    void handlePlayOffline(autoPlayJob).finally(() => {
+      onAutoPlayHandled?.();
+    });
+  }, [autoPlayJob, handlePlayOffline, onAutoPlayHandled]);
+
+  const displayError = error ?? (isManaged ? managedError ?? null : standalone.error);
 
   async function handleOpenFolder(job: DownloadJob) {
     setError(null);
@@ -620,12 +593,12 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
         </Button>
       </form>
 
-      {error ? (
+      {displayError ? (
         <div
           role="alert"
           className="mt-4 flex items-center justify-between gap-3 rounded-[4px] border border-red-400/25 bg-red-500/10 px-4 py-2.5 text-[13px] text-red-300"
         >
-          <span>{error}</span>
+          <span>{displayError}</span>
           <button
             type="button"
             aria-label="Dismiss download error"

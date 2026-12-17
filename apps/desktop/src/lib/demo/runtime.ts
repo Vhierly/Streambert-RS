@@ -866,6 +866,12 @@ export const demoApi = {
     return { ...normalized };
   },
 
+  async confirmAppExit(pauseDownloads: boolean): Promise<void> {
+    if (pauseDownloads) {
+      await this.pauseAllDownloads();
+    }
+  },
+
   async listLibraryEntries(status: LibraryStatus | null = null): Promise<LibraryEntry[]> {
     const demoState = getDemoState();
     const list = status

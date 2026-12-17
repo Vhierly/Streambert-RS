@@ -9,6 +9,13 @@ import {
   setGamepadEnabled as persistGamepadEnabled,
 } from "@/lib/gamepad";
 import { api } from "@/lib/ipc";
+import {
+  loadNotificationPreferences,
+  NOTIFICATION_PREFS_EVENT_NAME,
+  saveNotificationPreferences,
+  sendDesktopNotification,
+  type NotificationPreferences,
+} from "@/lib/notifications";
 import type { DiscordRpcStatus, PrivacyBlockStats } from "@/types/privacy";
 import { controlClass } from "./shared";
 
@@ -47,6 +54,10 @@ export function PrivacyExperienceSection({
   const [connectedGamepads, setConnectedGamepads] = useState<string[]>(() =>
     getConnectedGamepadNames(),
   );
+  const [notificationPrefs, setNotificationPrefs] = useState<NotificationPreferences>(() =>
+    loadNotificationPreferences(),
+  );
+  const [notificationNotice, setNotificationNotice] = useState<string | null>(null);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyMessage, setHistoryMessage] = useState<string | null>(null);
 
@@ -63,6 +74,18 @@ export function PrivacyExperienceSection({
     return () => {
       window.removeEventListener("gamepadconnected", syncPads);
       window.removeEventListener("gamepaddisconnected", syncPads);
+    };
+  }, []);
+
+  useEffect(() => {
+    function syncNotificationPrefs() {
+      setNotificationPrefs(loadNotificationPreferences());
+    }
+    window.addEventListener(NOTIFICATION_PREFS_EVENT_NAME, syncNotificationPrefs);
+    window.addEventListener("storage", syncNotificationPrefs);
+    return () => {
+      window.removeEventListener(NOTIFICATION_PREFS_EVENT_NAME, syncNotificationPrefs);
+      window.removeEventListener("storage", syncNotificationPrefs);
     };
   }, []);
 
@@ -238,6 +261,30 @@ export function PrivacyExperienceSection({
   function handleToggleGamepad(next: boolean) {
     setGamepadEnabledState(next);
     persistGamepadEnabled(next);
+  }
+
+  function handleUpdateNotificationPrefs(patch: Partial<NotificationPreferences>) {
+    setNotificationNotice(null);
+    const saved = saveNotificationPreferences({
+      ...notificationPrefs,
+      ...patch,
+    });
+    setNotificationPrefs(saved);
+  }
+
+  async function handleTestNotification() {
+    setNotificationNotice(null);
+    const sent = await sendDesktopNotification({
+      title: "Streambert-RS",
+      body: "Desktop notifications are active.",
+      category: "test",
+      force: true,
+    });
+    setNotificationNotice(
+      sent
+        ? "Test notification sent."
+        : "Desktop notifications require the Tauri desktop app or OS permission.",
+    );
   }
 
   return (
@@ -466,6 +513,62 @@ export function PrivacyExperienceSection({
           </a>
           .
         </p>
+      </div>
+
+      <div className="flex flex-col gap-4 border-b border-white/[0.06] pb-6">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-[15px] font-medium text-ink">Desktop Notifications</div>
+            <div className="text-[13px] text-ink-muted">
+              Send native OS alerts while Streambert-RS is unfocused or minimized.
+            </div>
+          </div>
+          <Switch
+            aria-label="Enable Desktop Notifications"
+            checked={notificationPrefs.desktopEnabled}
+            onCheckedChange={(checked) =>
+              handleUpdateNotificationPrefs({ desktopEnabled: checked })
+            }
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="text-[14px] text-ink-muted">Downloads completed or failed</div>
+          <Switch
+            aria-label="Notify on download completion or failure"
+            checked={notificationPrefs.downloadAlerts}
+            disabled={!notificationPrefs.desktopEnabled}
+            onCheckedChange={(checked) =>
+              handleUpdateNotificationPrefs({ downloadAlerts: checked })
+            }
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="text-[14px] text-ink-muted">New episodes available</div>
+          <Switch
+            aria-label="Notify when new episodes are found"
+            checked={notificationPrefs.newEpisodeAlerts}
+            disabled={!notificationPrefs.desktopEnabled}
+            onCheckedChange={(checked) =>
+              handleUpdateNotificationPrefs({ newEpisodeAlerts: checked })
+            }
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => void handleTestNotification()}
+          >
+            Test notification
+          </Button>
+          {notificationNotice ? (
+            <span className="text-[12px] text-ink-muted">{notificationNotice}</span>
+          ) : null}
+        </div>
       </div>
 
       <div className="flex items-center justify-between gap-4">

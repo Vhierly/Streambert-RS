@@ -28,6 +28,7 @@ chrono = { workspace = true }
 tracing = { workspace = true }
 tracing-core = { version = "0.1", default-features = false }
 reqwest = { workspace = true }
+tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 

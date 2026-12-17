@@ -1,9 +1,20 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Download, RotateCcw, Search, X } from "lucide-react";
+import { ActiveDownloadsCloseDialog } from "@/components/ActiveDownloadsCloseDialog";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { NotificationToasts, type DownloadToastItem } from "@/components/NotificationToasts";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
-import { api, isDemoMode, setDemoPreview } from "@/lib/ipc";
+import { api, isDemoMode, isTauriRuntime, setDemoPreview } from "@/lib/ipc";
+import {
+  formatDownloadNotification,
+  formatNewEpisodesNotification,
+  minimizeMainWindow,
+  sendDesktopNotification,
+  type DownloadTransition,
+} from "@/lib/notifications";
+import { useDownloadsMonitor } from "@/lib/useDownloadsMonitor";
 import { useAppUpdater } from "@/lib/useAppUpdater";
 import {
   GAMEPAD_EVENT_NAME,
@@ -18,6 +29,7 @@ import type {
   MediaItem,
   NewEpisodeAlert,
 } from "@/types/catalog";
+import type { DownloadJob } from "@/types/downloads";
 import type { WatchProgress } from "@/types/player";
 
 const ExplorePage = lazy(() =>
@@ -54,12 +66,87 @@ export function App() {
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
-  const [activeDownloadCount, setActiveDownloadCount] = useState(0);
+  const [toasts, setToasts] = useState<DownloadToastItem[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const [pendingOfflinePlayJob, setPendingOfflinePlayJob] = useState<DownloadJob | null>(null);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [closeConfirmFallbackCount, setCloseConfirmFallbackCount] = useState(0);
+  const [closeConfirmBusy, setCloseConfirmBusy] = useState(false);
+  const [closeConfirmError, setCloseConfirmError] = useState<string | null>(null);
   const [gamepadEnabled, setGamepadEnabled] = useState<boolean>(() => isGamepadEnabled());
   const [checkingNewEpisodes, setCheckingNewEpisodes] = useState(false);
   const [newEpisodes, setNewEpisodes] = useState<NewEpisodeAlert[]>([]);
   const [dismissedNewEpisodeIds, setDismissedNewEpisodeIds] = useState<number[]>([]);
+  const notifiedEpisodeKeysRef = useRef<Set<string>>(new Set());
   const updater = useAppUpdater({ autoCheck: true });
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const handleDownloadTransitions = useCallback(
+    (transitions: DownloadTransition[]) => {
+      for (const transition of transitions) {
+        const formatted = formatDownloadNotification(transition);
+        const toastId = `${transition.job.id}-${transition.kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const item: DownloadToastItem = {
+          id: toastId,
+          job: transition.job,
+          kind: transition.kind,
+          title: formatted.title,
+          body: formatted.body,
+        };
+        setToasts((prev) => {
+          const next = [item, ...prev];
+          if (next.length > 4) {
+            const dropped = next.slice(4);
+            for (const d of dropped) {
+              const droppedTimer = toastTimersRef.current.get(d.id);
+              if (droppedTimer !== undefined) {
+                window.clearTimeout(droppedTimer);
+                toastTimersRef.current.delete(d.id);
+              }
+            }
+            return next.slice(0, 4);
+          }
+          return next;
+        });
+        const ttlMs = transition.kind === "completed" ? 8000 : 12000;
+        const timer = window.setTimeout(() => {
+          dismissToast(toastId);
+        }, ttlMs);
+        toastTimersRef.current.set(toastId, timer);
+
+        void sendDesktopNotification({
+          title: formatted.title,
+          body: formatted.body,
+          category: "downloads",
+        });
+      }
+    },
+    [dismissToast],
+  );
+
+  const downloadsMonitor = useDownloadsMonitor({
+    enabled: true,
+    onTransitions: handleDownloadTransitions,
+  });
+  const activeDownloadCount = downloadsMonitor.activeDownloadCount;
 
   const runCheckNewEpisodes = useCallback(async (force = false) => {
     setCheckingNewEpisodes(true);
@@ -68,6 +155,22 @@ export function App() {
       setNewEpisodes(alerts);
       if (force) {
         setDismissedNewEpisodeIds([]);
+      }
+      const unseen: NewEpisodeAlert[] = [];
+      for (const alert of alerts) {
+        const key = `${alert.tmdb_id}:s${alert.season_number}e${alert.episode_number}`;
+        if (!notifiedEpisodeKeysRef.current.has(key)) {
+          notifiedEpisodeKeysRef.current.add(key);
+          unseen.push(alert);
+        }
+      }
+      const formatted = formatNewEpisodesNotification(unseen);
+      if (formatted) {
+        void sendDesktopNotification({
+          title: formatted.title,
+          body: formatted.body,
+          category: "newEpisodes",
+        });
       }
     } catch {
       // Keep episode checks non-blocking on transient network issues.
@@ -108,7 +211,7 @@ export function App() {
         const shouldSurfaceTrendingError = boot.has_tmdb_token || isDemoMode();
         let trendingError: string | null = null;
 
-        const [trending, history, dlSnap] = await Promise.all([
+        const [trending, history] = await Promise.all([
           api.fetchHomeTrending().catch((err) => {
             if (shouldSurfaceTrendingError) {
               trendingError = err instanceof Error ? err.message : String(err);
@@ -116,7 +219,6 @@ export function App() {
             return null;
           }),
           api.listWatchProgress().catch(() => []),
-          api.getDownloadsSnapshot().catch(() => null),
         ]);
         if (!active) {
           return;
@@ -127,11 +229,6 @@ export function App() {
           setAppError(trendingError);
         }
         setContinueWatching(history);
-        if (dlSnap) {
-          setActiveDownloadCount(
-            dlSnap.jobs.filter((j) => j.status === "queued" || j.status === "downloading").length,
-          );
-        }
         if (!boot.has_tmdb_token) {
           setShowTokenModal(true);
         } else {
@@ -226,15 +323,54 @@ export function App() {
   }, []);
 
   const refreshDownloadCount = useCallback(() => {
-    void api
-      .getDownloadsSnapshot()
-      .then((snap) =>
-        setActiveDownloadCount(
-          snap.jobs.filter((j) => j.status === "queued" || j.status === "downloading").length,
-        ),
-      )
-      .catch(() => {});
-  }, []);
+    void downloadsMonitor.refresh();
+  }, [downloadsMonitor.refresh]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    try {
+      const maybePromise = listen<{ active_count?: number }>(
+        "app://close-confirm-requested",
+        (event) => {
+          if (!active) {
+            return;
+          }
+          const payloadCount = event?.payload?.active_count;
+          setCloseConfirmFallbackCount(
+            typeof payloadCount === "number" && payloadCount >= 0 ? payloadCount : 1,
+          );
+          setCloseConfirmError(null);
+          setCloseConfirmOpen(true);
+          void downloadsMonitor.refresh();
+        },
+      );
+      void Promise.resolve(maybePromise)
+        .then((fn) => {
+          if (typeof fn !== "function") {
+            return;
+          }
+          if (!active) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore mocked Tauri runtimes where @tauri-apps/api/event is unavailable.
+    }
+
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [downloadsMonitor.refresh]);
 
   const navigateTo = useCallback(
     (page: BasePage) => {
@@ -597,7 +733,12 @@ export function App() {
 
             {route.page === "downloads" ? (
               <DownloadsPage
-                onQueueChanged={setActiveDownloadCount}
+                managedSnapshot={downloadsMonitor.snapshot}
+                managedLoading={downloadsMonitor.loading}
+                managedError={downloadsMonitor.error}
+                onRefreshSnapshot={downloadsMonitor.refresh}
+                autoPlayJob={pendingOfflinePlayJob}
+                onAutoPlayHandled={() => setPendingOfflinePlayJob(null)}
                 onPlaybackClosed={refreshContinueWatching}
               />
             ) : null}
@@ -625,6 +766,7 @@ export function App() {
                   if (!next.has_tmdb_token) {
                     setNewEpisodes([]);
                     setDismissedNewEpisodeIds([]);
+                    notifiedEpisodeKeysRef.current.clear();
                   }
                   if (prev && next.tmdb_language !== prev.tmdb_language) {
                     void loadHome().catch(() => {});
@@ -662,6 +804,53 @@ export function App() {
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         onSelectItem={handleOpenDetail}
+      />
+
+      <NotificationToasts
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onPlayOffline={(job, toastId) => {
+          dismissToast(toastId);
+          setPendingOfflinePlayJob(job);
+          navigateTo("downloads");
+        }}
+        onViewDownloads={(toastId) => {
+          dismissToast(toastId);
+          navigateTo("downloads");
+        }}
+      />
+
+      <ActiveDownloadsCloseDialog
+        open={closeConfirmOpen}
+        activeCount={
+          downloadsMonitor.snapshot ? activeDownloadCount : closeConfirmFallbackCount
+        }
+        busy={closeConfirmBusy}
+        error={closeConfirmError}
+        onKeepDownloading={() => {
+          setCloseConfirmOpen(false);
+          setCloseConfirmError(null);
+        }}
+        onMinimizeToBackground={() => {
+          setCloseConfirmOpen(false);
+          setCloseConfirmError(null);
+          void minimizeMainWindow();
+        }}
+        onPauseAndQuit={() => {
+          setCloseConfirmBusy(true);
+          setCloseConfirmError(null);
+          const effectiveCount = downloadsMonitor.snapshot
+            ? activeDownloadCount
+            : closeConfirmFallbackCount;
+          void api
+            .confirmAppExit(effectiveCount > 0)
+            .catch((err) => {
+              setCloseConfirmError(err instanceof Error ? err.message : String(err));
+            })
+            .finally(() => {
+              setCloseConfirmBusy(false);
+            });
+        }}
       />
     </div>
   );
