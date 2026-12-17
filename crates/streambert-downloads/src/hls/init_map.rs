@@ -12,6 +12,7 @@ use super::{
 };
 use crate::error::{DownloadError, Result};
 use crate::http_dl::ControlSignal;
+use crate::throttle::BandwidthLimiter;
 
 type InitMapKey = (Url, Option<HlsByteRange>);
 
@@ -86,6 +87,7 @@ impl InitMapCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn get_or_fetch(
         &self,
         http: &reqwest::Client,
@@ -94,6 +96,7 @@ impl InitMapCache {
         remaining_quota: Option<u64>,
         signal_rx: &mut watch::Receiver<ControlSignal>,
         url_policy: UrlPolicy,
+        rate_limiter: Option<&BandwidthLimiter>,
     ) -> Result<FetchOutcome<Arc<Vec<u8>>>> {
         let key = (init_map.url.clone(), init_map.byte_range);
 
@@ -143,6 +146,7 @@ impl InitMapCache {
             remaining_quota,
             signal_rx,
             url_policy,
+            rate_limiter,
         )
         .await;
 

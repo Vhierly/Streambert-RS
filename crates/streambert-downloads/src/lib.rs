@@ -5,6 +5,7 @@ pub mod magnet_dl;
 pub mod manager;
 pub mod quota;
 pub mod store;
+pub mod throttle;
 pub mod tools;
 pub mod types;
 
@@ -13,6 +14,7 @@ pub use manager::{normalize_for_prefix_cmp, DownloadManager};
 pub use quota::{DirUsageTracker, TrackedDir};
 pub use store::DownloadStore;
 pub use streambert_core::url_guard::UrlPolicy;
+pub use throttle::BandwidthLimiter;
 pub use tools::detect_download_tools;
 pub use types::{
     DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,

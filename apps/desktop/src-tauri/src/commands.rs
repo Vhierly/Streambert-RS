@@ -827,6 +827,41 @@ pub async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<usi
     run_blocking_result(&state, |s| s.clear_completed_downloads()).await
 }
 
+/// Atomically pauses all queued and downloading jobs.
+#[tauri::command]
+pub async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    run_blocking_result(&state, |s| s.pause_all_downloads()).await
+}
+
+/// Atomically resumes all paused download jobs.
+#[tauri::command]
+pub async fn resume_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    run_blocking_result(&state, |s| s.resume_all_downloads()).await
+}
+
+/// Atomically retries all failed download jobs.
+#[tauri::command]
+pub async fn retry_all_failed_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    run_blocking_result(&state, |s| s.retry_all_failed_downloads()).await
+}
+
+/// Moves a queued download job to the top of the queue.
+#[tauri::command]
+pub async fn move_download_to_top(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DownloadJob, String> {
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.move_download_to_top(&id)).await
+}
+
+/// Reveals a completed download file in the OS file manager.
+#[tauri::command]
+pub async fn open_download_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    validate_non_empty_bounded(&id, "download ID", MAX_ID_LEN)?;
+    run_blocking_result(&state, move |s| s.open_download_folder(&id)).await
+}
+
 /// Updates download directory, concurrency cap (1x-4x), and disk quota settings.
 #[tauri::command]
 pub async fn update_download_settings(

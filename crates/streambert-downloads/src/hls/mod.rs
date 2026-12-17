@@ -31,6 +31,7 @@ use crate::http_dl::{part_path_for, ControlSignal};
 use crate::magnet_dl::{align_output_for_job, OutputPathAligner};
 use crate::quota::{check_quota_allows, DirUsageTracker, TrackedDir};
 use crate::store::DownloadStore;
+use crate::throttle::BandwidthLimiter;
 use crate::types::{DownloadJob, DownloadStatus};
 use fetcher::{
     fetch_segment_with_init, fetch_text_with_retry, FetchOutcome, PrefetchTaskOutput,
@@ -104,6 +105,7 @@ pub async fn download_hls_job_with_policy(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -120,6 +122,7 @@ pub(crate) async fn download_hls_job_with_aligner(
     aligner: Option<OutputPathAligner>,
     usage_tracker: Option<Arc<DirUsageTracker>>,
     ffmpeg_bin: Option<PathBuf>,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
 ) -> Result<DownloadStatus> {
     let muxer = ffmpeg_bin.map(|bin| FfmpegMuxer { bin });
     download_hls_job_inner(
@@ -133,6 +136,7 @@ pub(crate) async fn download_hls_job_with_aligner(
         aligner,
         usage_tracker,
         muxer.as_ref(),
+        rate_limiter,
     )
     .await
 }
@@ -154,6 +158,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
     aligner: Option<OutputPathAligner>,
     usage_tracker: Option<Arc<DirUsageTracker>>,
     muxer: Option<&M>,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
 ) -> Result<DownloadStatus> {
     let root_url = validate_http_url(&job.url, false, url_policy)?;
     let referer = job
@@ -308,6 +313,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                 &mut signal_rx,
                 url_policy,
                 &dir_usage,
+                rate_limiter.as_ref(),
             )
             .await?
             {
@@ -336,6 +342,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                 &mut signal_rx,
                 url_policy,
                 &dir_usage,
+                rate_limiter.as_ref(),
             )
             .await?
             {
@@ -486,6 +493,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
             &mut signal_rx,
             url_policy,
             &dir_usage,
+            rate_limiter.as_ref(),
         )
         .await?
         {
@@ -559,6 +567,7 @@ async fn download_hls_segment_stream(
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     dir_usage: &TrackedDir,
+    rate_limiter: Option<&Arc<BandwidthLimiter>>,
 ) -> Result<SegmentStreamOutcome> {
     let existing_part_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
 
@@ -642,6 +651,7 @@ async fn download_hls_segment_stream(
                 let referer = referer.map(ToOwned::to_owned);
                 let mut task_signal_rx = signal_rx.clone();
                 let task_cache = Arc::clone(&init_cache);
+                let task_limiter = rate_limiter.cloned();
 
                 join_set.spawn(async move {
                     let outcome = fetch_segment_with_init(
@@ -653,6 +663,7 @@ async fn download_hls_segment_stream(
                         &mut task_signal_rx,
                         url_policy,
                         &task_cache,
+                        task_limiter.as_deref(),
                     )
                     .await;
                     PrefetchTaskOutput { idx, outcome }

@@ -154,6 +154,10 @@ pub struct DownloadSettings {
     pub download_dir: String,
     pub max_concurrent: u8,
     pub disk_quota_mb: u64,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
+    #[serde(default)]
+    pub auto_resume_on_startup: bool,
 }
 
 impl DownloadSettings {
@@ -165,6 +169,8 @@ impl DownloadSettings {
                 .into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         }
     }
 
@@ -188,6 +194,15 @@ impl DownloadSettings {
             None
         } else {
             Some(self.disk_quota_mb.saturating_mul(1024 * 1024))
+        }
+    }
+
+    /// Returns the configured download speed limit in bytes per second, or `None` when unlimited (`0`).
+    pub fn speed_limit_bps(&self) -> Option<u64> {
+        if self.speed_limit_kbps == 0 {
+            None
+        } else {
+            Some(self.speed_limit_kbps.saturating_mul(1024))
         }
     }
 }

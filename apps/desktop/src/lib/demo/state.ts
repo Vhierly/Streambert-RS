@@ -129,6 +129,8 @@ export function createInitialDemoState(): DemoRuntimeState {
       download_dir: "C:\\Users\\Demo\\Downloads\\Streambert",
       max_concurrent: 2,
       disk_quota_mb: 0,
+      speed_limit_kbps: 0,
+      auto_resume_on_startup: false,
     },
     libraryEntries: isShowcaseMode
       ? [

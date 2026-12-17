@@ -547,6 +547,8 @@ async fn app_state_manages_offline_downloads_and_settings() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 9,
             disk_quota_mb: 50,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .unwrap();
     assert_eq!(updated_settings.max_concurrent, 4);
@@ -1870,6 +1872,8 @@ async fn test_validate_local_media_path_ensure_ffmpeg_and_oauth_pkce_guards() {
             download_dir: custom_dl_dir.path().to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .unwrap();
     let custom_p2p_dir = custom_dl_dir.path().join(".p2p");
@@ -2790,6 +2794,8 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
             download_dir: dl_dir_2.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .unwrap();
 
@@ -3062,6 +3068,8 @@ async fn test_stremio_streams_and_magnet_downloads_enforce_url_policy_and_privac
             download_dir: dl_root.path().to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .unwrap();
 
@@ -3110,4 +3118,116 @@ async fn test_stremio_streams_and_magnet_downloads_enforce_url_policy_and_privac
     assert_eq!(stats_after_enqueue.blocked_total, 3);
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_open_download_folder_validates_completed_path_and_backup_preserves_new_settings() {
+    use streambert_downloads::{DownloadStatus, EnqueueDownloadRequest};
+
+    let app_dir = tempfile::tempdir().unwrap();
+    let dl_dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
+
+    let updated = state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: dl_dir.path().to_string_lossy().into_owned(),
+            max_concurrent: 3,
+            disk_quota_mb: 1024,
+            speed_limit_kbps: 2048,
+            auto_resume_on_startup: true,
+        })
+        .unwrap();
+    assert_eq!(updated.speed_limit_kbps, 2048);
+    assert!(updated.auto_resume_on_startup);
+
+    // Enqueue a mock HTTP job and verify reveal rejects non-completed jobs, then accepts completed file.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/reveal.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"REVEAL_OK".to_vec()))
+        .mount(&server)
+        .await;
+
+    let loopback_storage = Storage::open_in_memory().unwrap();
+    let loopback_secrets = Arc::new(MemorySecretStore::new());
+    let loopback_state = AppState::new(
+        loopback_storage,
+        loopback_secrets,
+        server.uri(),
+        server.uri(),
+        server.uri(),
+    )
+    .unwrap();
+    loopback_state
+        .update_download_settings(streambert_downloads::DownloadSettings {
+            download_dir: dl_dir.path().to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 512,
+            auto_resume_on_startup: true,
+        })
+        .unwrap();
+
+    let job = loopback_state
+        .enqueue_download(EnqueueDownloadRequest {
+            title: "Reveal Test".to_owned(),
+            url: format!("{}/reveal.mp4", server.uri()),
+            referer: None,
+            filename: Some("reveal.mp4".to_owned()),
+            media_kind: Some(MediaKind::Movie),
+            tmdb_id: Some(1),
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .unwrap();
+
+    // Missing job must fail.
+    assert!(loopback_state
+        .resolve_completed_download_path_for_reveal("missing-id")
+        .is_err());
+
+    // Wait for completion.
+    let mut completed = false;
+    for _ in 0..80 {
+        let snap = loopback_state.get_downloads_snapshot().unwrap();
+        if snap
+            .jobs
+            .iter()
+            .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(completed, "reveal test job did not complete");
+
+    let resolved = loopback_state
+        .resolve_completed_download_path_for_reveal(&job.id)
+        .expect("completed job must resolve");
+    assert!(resolved.is_file());
+    #[cfg(target_os = "windows")]
+    assert!(
+        !resolved.to_string_lossy().starts_with(r"\\?\"),
+        "verbatim prefix must be stripped: {:?}",
+        resolved
+    );
+
+    // Export and restore backup in fresh state preserves speed_limit_kbps and auto_resume_on_startup.
+    let exported = state.export_app_backup().await.unwrap();
+    let app_dir_2 = tempfile::tempdir().unwrap();
+    let state_2 = AppState::for_app_data_dir(app_dir_2.path()).unwrap();
+    state_2
+        .restore_app_backup(&exported.backup_json, true)
+        .await
+        .unwrap();
+    let restored_dl = state_2.get_downloads_snapshot().unwrap().settings;
+    assert_eq!(restored_dl.speed_limit_kbps, 2048);
+    assert!(restored_dl.auto_resume_on_startup);
+
+    loopback_state.shutdown().await;
+    state.shutdown().await;
+    state_2.shutdown().await;
 }

@@ -687,6 +687,7 @@ async fn test_hls_mixed_and_demuxed_without_muxer_never_completes_mute() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -709,6 +710,7 @@ async fn test_hls_mixed_and_demuxed_without_muxer_never_completes_mute() {
         None,
         rx,
         UrlPolicy::AllowLoopbackForTests,
+        None,
         None,
         None,
         None,
@@ -834,6 +836,7 @@ async fn test_hls_demuxed_download_and_mux_with_fmp4_alignment() {
         None,
         None,
         Some(&muxer),
+        None,
     )
     .await
     .unwrap();
@@ -985,6 +988,7 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         None,
         None,
         Some(&muxer),
+        None,
     )
     .await
     .unwrap();
@@ -1011,6 +1015,7 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         None,
         None,
         Some(&muxer),
+        None,
     )
     .await
     .unwrap();
@@ -1078,6 +1083,7 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         None,
         None,
         Some(&muxer),
+        None,
     )
     .await
     .unwrap();
@@ -1144,6 +1150,7 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         None,
         None,
         Some(&failing_muxer),
+        None,
     )
     .await
     .unwrap_err();
@@ -1196,6 +1203,7 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         None,
         None,
         Some(&muxer),
+        None,
     )
     .await
     .unwrap_err();

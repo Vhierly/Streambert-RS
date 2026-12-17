@@ -589,6 +589,41 @@ export const api = {
     return callDemo((d) => d.clearCompletedDownloads());
   },
 
+  async pauseAllDownloads(): Promise<number> {
+    if (!isDemoMode()) {
+      return invoke<number>("pause_all_downloads", {});
+    }
+    return callDemo((d) => d.pauseAllDownloads());
+  },
+
+  async resumeAllDownloads(): Promise<number> {
+    if (!isDemoMode()) {
+      return invoke<number>("resume_all_downloads", {});
+    }
+    return callDemo((d) => d.resumeAllDownloads());
+  },
+
+  async retryAllFailedDownloads(): Promise<number> {
+    if (!isDemoMode()) {
+      return invoke<number>("retry_all_failed_downloads", {});
+    }
+    return callDemo((d) => d.retryAllFailedDownloads());
+  },
+
+  async moveDownloadToTop(id: string): Promise<DownloadJob> {
+    if (!isDemoMode()) {
+      return invoke<DownloadJob>("move_download_to_top", { id });
+    }
+    return callDemo((d) => d.moveDownloadToTop(id));
+  },
+
+  async openDownloadFolder(id: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("open_download_folder", { id });
+    }
+    return callDemo((d) => d.openDownloadFolder(id));
+  },
+
   async updateDownloadSettings(settings: DownloadSettings): Promise<DownloadSettings> {
     if (!isDemoMode()) {
       return invoke<DownloadSettings>("update_download_settings", { settings });

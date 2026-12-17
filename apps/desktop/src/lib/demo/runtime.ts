@@ -633,8 +633,28 @@ export const demoApi = {
     const demoState = getDemoState();
     const diskUsed = demoState.downloadJobs.reduce((acc, j) => acc + j.bytes_downloaded, 0);
     const quotaMb = demoState.downloadSettings.disk_quota_mb;
+    const statusRank: Record<DownloadJob["status"], number> = {
+      downloading: 0,
+      queued: 1,
+      paused: 2,
+      failed: 3,
+      completed: 4,
+      cancelled: 5,
+    };
+    const jobs = [...demoState.downloadJobs].sort((a, b) => {
+      const rankDiff = statusRank[a.status] - statusRank[b.status];
+      if (rankDiff !== 0) {
+        return rankDiff;
+      }
+      if (a.status === "queued") {
+        const aIdx = demoState.downloadJobs.indexOf(a);
+        const bIdx = demoState.downloadJobs.indexOf(b);
+        return aIdx - bIdx;
+      }
+      return b.created_at - a.created_at;
+    });
     return {
-      jobs: [...demoState.downloadJobs].sort((a, b) => b.created_at - a.created_at),
+      jobs,
       settings: { ...demoState.downloadSettings },
       disk_used_bytes: diskUsed,
       disk_quota_bytes: quotaMb > 0 ? quotaMb * 1024 * 1024 : null,
@@ -763,12 +783,84 @@ export const demoApi = {
     return before - demoState.downloadJobs.length;
   },
 
+  async pauseAllDownloads(): Promise<number> {
+    const now = Math.floor(Date.now() / 1000);
+    let count = 0;
+    for (const job of getDemoState().downloadJobs) {
+      if (job.status === "queued" || job.status === "downloading") {
+        job.status = "paused";
+        job.speed_bps = 0;
+        job.peers = 0;
+        job.updated_at = now;
+        count += 1;
+      }
+    }
+    return count;
+  },
+
+  async resumeAllDownloads(): Promise<number> {
+    const now = Math.floor(Date.now() / 1000);
+    let count = 0;
+    for (const job of getDemoState().downloadJobs) {
+      if (job.status === "paused") {
+        job.status = "queued";
+        job.error_message = null;
+        job.updated_at = now;
+        count += 1;
+      }
+    }
+    return count;
+  },
+
+  async retryAllFailedDownloads(): Promise<number> {
+    const now = Math.floor(Date.now() / 1000);
+    let count = 0;
+    for (const job of getDemoState().downloadJobs) {
+      if (job.status === "failed") {
+        job.retries += 1;
+        job.status = "queued";
+        job.error_message = null;
+        job.updated_at = now;
+        count += 1;
+      }
+    }
+    return count;
+  },
+
+  async moveDownloadToTop(id: string): Promise<DownloadJob> {
+    const jobs = getDemoState().downloadJobs;
+    const idx = jobs.findIndex((j) => j.id === id);
+    if (idx < 0) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    const [job] = jobs.splice(idx, 1);
+    if (job.status !== "queued") {
+      jobs.splice(idx, 0, job);
+      throw new Error(`cannot prioritize job in '${job.status}' state`);
+    }
+    job.updated_at = Math.floor(Date.now() / 1000);
+    jobs.unshift(job);
+    return { ...job };
+  },
+
+  async openDownloadFolder(id: string): Promise<void> {
+    const found = getDemoState().downloadJobs.find((j) => j.id === id);
+    if (!found) {
+      throw new Error(`download job not found: ${id}`);
+    }
+    if (found.status !== "completed") {
+      throw new Error(`cannot open folder for download in '${found.status}' state`);
+    }
+  },
+
   async updateDownloadSettings(settings: DownloadSettings): Promise<DownloadSettings> {
     const demoState = getDemoState();
     const normalized: DownloadSettings = {
       download_dir: settings.download_dir.trim() || demoState.downloadSettings.download_dir,
       max_concurrent: Math.max(1, Math.min(4, Math.round(settings.max_concurrent || 2))),
       disk_quota_mb: Math.max(0, Math.floor(settings.disk_quota_mb || 0)),
+      speed_limit_kbps: Math.max(0, Math.floor(settings.speed_limit_kbps || 0)),
+      auto_resume_on_startup: Boolean(settings.auto_resume_on_startup),
     };
     demoState.downloadSettings = normalized;
     return { ...normalized };

@@ -53,6 +53,8 @@ export interface DownloadSettings {
   download_dir: string;
   max_concurrent: number;
   disk_quota_mb: number;
+  speed_limit_kbps: number;
+  auto_resume_on_startup: boolean;
 }
 
 export interface DownloadToolsStatus {

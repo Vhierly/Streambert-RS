@@ -21,6 +21,7 @@ use crate::magnet_dl::{
 };
 use crate::quota::{check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
+use crate::throttle::BandwidthLimiter;
 use crate::tools::detect_download_tools;
 use crate::types::{
     sanitize_filename, validate_download_source_with_policy_and_filter, DownloadJob, DownloadKind,
@@ -105,6 +106,7 @@ pub struct DownloadManager {
     enqueue_lock: Mutex<()>,
     tools_cache: Mutex<ToolsCacheState>,
     dir_usage_tracker: Arc<DirUsageTracker>,
+    rate_limiter: Arc<BandwidthLimiter>,
     snapshot_listener: RwLock<Option<SnapshotListener>>,
     snapshot_emit_state: Mutex<SnapshotEmitState>,
     progress_watcher: Mutex<ProgressWatcherState>,
@@ -127,7 +129,13 @@ impl DownloadManager {
         data_dir: PathBuf,
         url_policy: UrlPolicy,
     ) -> Result<Arc<Self>> {
-        let _ = store.reset_in_flight_to_paused()?;
+        let settings = store.get_settings(&data_dir)?;
+        if settings.auto_resume_on_startup {
+            let _ = store.reset_in_flight_to_queued()?;
+        } else {
+            let _ = store.reset_in_flight_to_paused()?;
+        }
+        let rate_limiter = Arc::new(BandwidthLimiter::new(settings.speed_limit_bps()));
         let manager = Arc::new(Self {
             store: Arc::new(store),
             http: RwLock::new(http),
@@ -146,6 +154,7 @@ impl DownloadManager {
                 value: None,
             }),
             dir_usage_tracker: Arc::new(DirUsageTracker::new(DIR_USAGE_CACHE_TTL)),
+            rate_limiter,
             snapshot_listener: RwLock::new(None),
             snapshot_emit_state: Mutex::new(SnapshotEmitState::default()),
             progress_watcher: Mutex::new(ProgressWatcherState::default()),
@@ -212,6 +221,7 @@ impl DownloadManager {
             }
         }
         let mut handles: Vec<(String, AbortHandle, JoinHandle<()>)> = Vec::new();
+        let mut was_running_ids: Vec<String> = Vec::new();
         if let Ok(mut coord) = self.coordinator.lock() {
             coord.shutting_down = true;
             for (job_id, worker) in coord.active.iter_mut() {
@@ -221,7 +231,12 @@ impl DownloadManager {
                     | WorkerIntent::Remove { .. } => {
                         let _ = worker.signal_tx.send(ControlSignal::Cancel);
                     }
-                    WorkerIntent::Run | WorkerIntent::Pause | WorkerIntent::Requeue => {
+                    WorkerIntent::Run | WorkerIntent::Requeue => {
+                        was_running_ids.push(job_id.clone());
+                        worker.intent = WorkerIntent::Pause;
+                        let _ = worker.signal_tx.send(ControlSignal::Pause);
+                    }
+                    WorkerIntent::Pause => {
                         worker.intent = WorkerIntent::Pause;
                         let _ = worker.signal_tx.send(ControlSignal::Pause);
                     }
@@ -255,7 +270,26 @@ impl DownloadManager {
             while join_set.join_next().await.is_some() {}
         }
 
-        let _ = self.store.reset_in_flight_to_paused_async().await;
+        let auto_resume = self
+            .store
+            .get_settings(&self.data_dir)
+            .map(|s| s.auto_resume_on_startup)
+            .unwrap_or(false);
+        if auto_resume {
+            let _ = self.store.reset_in_flight_to_queued_async().await;
+            for id in was_running_ids {
+                if let Ok(Some(job)) = self.store.get_job_async(id.clone()).await {
+                    if job.status == DownloadStatus::Paused {
+                        let _ = self
+                            .store
+                            .update_job_status_async(id, DownloadStatus::Queued, None)
+                            .await;
+                    }
+                }
+            }
+        } else {
+            let _ = self.store.reset_in_flight_to_paused_async().await;
+        }
     }
 
     /// Updates the shared HTTP client, e.g. when DNS-over-HTTPS settings change.
@@ -263,6 +297,11 @@ impl DownloadManager {
         if let Ok(mut guard) = self.http.write() {
             *guard = http;
         }
+    }
+
+    /// Returns a single job record by ID if present.
+    pub fn get_job(&self, id: &str) -> Result<Option<DownloadJob>> {
+        self.store.get_job(id)
     }
 
     /// Returns the persisted download settings (download directory, concurrency, and disk quota).
@@ -850,6 +889,88 @@ impl DownloadManager {
         Ok(aligned)
     }
 
+    /// Atomically pauses all queued and downloading jobs, returning the number of paused jobs.
+    pub fn pause_all(&self) -> Result<usize> {
+        let count = {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+            for worker in coord.active.values_mut() {
+                if matches!(worker.intent, WorkerIntent::Run | WorkerIntent::Requeue) {
+                    worker.intent = WorkerIntent::Pause;
+                    let _ = worker.signal_tx.send(ControlSignal::Pause);
+                }
+            }
+            self.store.pause_all_active()?
+        };
+        if count > 0 {
+            self.emit_snapshot_immediate();
+        }
+        Ok(count)
+    }
+
+    /// Atomically re-queues all paused jobs and triggers scheduling, returning the resumed count.
+    pub fn resume_all(self: &Arc<Self>) -> Result<usize> {
+        let count = {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+            let updated = self.store.resume_all_paused()?;
+            for worker in coord.active.values_mut() {
+                if worker.intent == WorkerIntent::Pause {
+                    worker.intent = WorkerIntent::Requeue;
+                }
+            }
+            updated
+        };
+        if count > 0 {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.schedule_next()?;
+            }
+            self.emit_snapshot_immediate();
+        }
+        Ok(count)
+    }
+
+    /// Atomically retries all failed jobs and triggers scheduling, returning the retried count.
+    pub fn retry_all_failed(self: &Arc<Self>) -> Result<usize> {
+        let count = {
+            let mut coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+            let updated = self.store.retry_all_failed()?;
+            for (job_id, worker) in coord.active.iter_mut() {
+                if worker.intent == WorkerIntent::Run {
+                    if let Ok(Some(job)) = self.store.get_job(job_id) {
+                        if job.status == DownloadStatus::Queued {
+                            worker.intent = WorkerIntent::Requeue;
+                        }
+                    }
+                }
+            }
+            updated
+        };
+        if count > 0 {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.schedule_next()?;
+            }
+            self.emit_snapshot_immediate();
+        }
+        Ok(count)
+    }
+
+    /// Moves a queued job to the top of the scheduling queue.
+    pub fn move_to_top(&self, id: &str) -> Result<DownloadJob> {
+        let job = {
+            let _coord = self.coordinator.lock().map_err(|_| {
+                DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
+            })?;
+            self.store.move_job_to_top(id)?
+        };
+        self.emit_snapshot_immediate();
+        Ok(job)
+    }
+
     /// Removes all completed and cancelled jobs from the queue history.
     pub fn clear_completed(&self) -> Result<usize> {
         let count = self.store.clear_completed()?;
@@ -875,6 +996,8 @@ impl DownloadManager {
             validate_and_prepare_download_dir(&normalized.download_dir, &self.data_dir)?;
         normalized.download_dir = validated_dir.to_string_lossy().into_owned();
         self.store.save_settings(&normalized)?;
+        self.rate_limiter
+            .set_limit_bps(normalized.speed_limit_bps());
         self.invalidate_tools_cache();
         self.invalidate_dir_usage_cache();
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -948,6 +1071,7 @@ impl DownloadManager {
             let url_policy = self.url_policy;
             let data_dir_for_job = self.data_dir.clone();
             let usage_tracker = Arc::clone(&self.dir_usage_tracker);
+            let rate_limiter = Arc::clone(&self.rate_limiter);
             let privacy_storage = self
                 .privacy_storage
                 .read()
@@ -973,6 +1097,7 @@ impl DownloadManager {
                             rx,
                             url_policy,
                             Some(usage_tracker),
+                            Some(rate_limiter),
                         )
                         .await
                     }
@@ -1003,6 +1128,7 @@ impl DownloadManager {
                             Some(aligner),
                             Some(usage_tracker),
                             ffmpeg_bin,
+                            Some(rate_limiter),
                         )
                         .await
                     }
@@ -1034,6 +1160,7 @@ impl DownloadManager {
                             Some(aligner),
                             Some(usage_tracker),
                             privacy_settings,
+                            Some(rate_limiter),
                         )
                         .await
                     }
@@ -1709,6 +1836,8 @@ mod tests {
                 download_dir: dl_dir.to_string_lossy().into_owned(),
                 max_concurrent: 1,
                 disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
             })
             .expect("settings");
 
@@ -1828,6 +1957,8 @@ mod tests {
                 download_dir: dl_dir.to_string_lossy().into_owned(),
                 max_concurrent: 1,
                 disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
             })
             .expect("settings");
 

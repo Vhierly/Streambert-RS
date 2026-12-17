@@ -1,8 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  ArrowUpToLine,
   CheckCircle2,
   Download,
+  FolderOpen,
   Pause,
   Play,
   RotateCcw,
@@ -12,6 +14,14 @@ import {
 } from "lucide-react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { Button } from "@/components/ui/button";
+import {
+  estimateEtaSeconds,
+  formatBytes,
+  formatEta,
+  formatSpeedLimit,
+  type SmoothedSpeedEntry,
+  updateSmoothedSpeeds,
+} from "@/lib/downloadMetrics";
 
 const VideoPlayerModal = lazy(() =>
   import("@/components/VideoPlayerModal").then((m) => ({ default: m.VideoPlayerModal })),
@@ -30,21 +40,7 @@ interface DownloadsPageProps {
 }
 
 type QueueFilter = "all" | "active" | "completed" | "failed";
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let idx = 0;
-  while (value >= 1024 && idx < units.length - 1) {
-    value /= 1024;
-    idx += 1;
-  }
-  const decimals = idx >= 2 ? 2 : idx === 1 ? 1 : 0;
-  return `${value.toFixed(decimals)} ${units[idx]}`;
-}
+type SpeedUnit = "kbps" | "mbps";
 
 function progressPercent(job: DownloadJob): number {
   if (job.status === "completed") {
@@ -85,6 +81,9 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
 
   const [dirInput, setDirInput] = useState("");
   const [quotaInput, setQuotaInput] = useState("0");
+  const [speedLimitInput, setSpeedLimitInput] = useState("0");
+  const [speedUnit, setSpeedUnit] = useState<SpeedUnit>("kbps");
+  const [autoResumeInput, setAutoResumeInput] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   const [titleInput, setTitleInput] = useState("");
@@ -94,6 +93,7 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
   const [offlineSession, setOfflineSession] = useState<PlaybackSession | null>(null);
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
   const settingsDirtyRef = useRef(false);
+  const smoothedSpeedRef = useRef<Map<string, SmoothedSpeedEntry>>(new Map());
   const reqIdRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -110,6 +110,15 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
       if (!settingsDirtyRef.current) {
         setDirInput(next.settings.download_dir);
         setQuotaInput(String(next.settings.disk_quota_mb));
+        const kbps = next.settings.speed_limit_kbps ?? 0;
+        if (kbps >= 1024 && kbps % 1024 === 0) {
+          setSpeedUnit("mbps");
+          setSpeedLimitInput(String(kbps / 1024));
+        } else {
+          setSpeedUnit("kbps");
+          setSpeedLimitInput(String(kbps));
+        }
+        setAutoResumeInput(Boolean(next.settings.auto_resume_on_startup));
       }
       const activeCount = next.jobs.filter(
         (j) => j.status === "queued" || j.status === "downloading",
@@ -220,6 +229,14 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
       setError("Disk quota must be 0 (unlimited) or a positive number of MB.");
       return;
     }
+    const parsedSpeed = Number(speedLimitInput);
+    if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0) {
+      setError("Speed limit must be 0 (unlimited) or a positive number.");
+      return;
+    }
+    const speedLimitKbps =
+      speedUnit === "mbps" ? Math.round(parsedSpeed * 1024) : Math.floor(parsedSpeed);
+
     setSavingSettings(true);
     setError(null);
     try {
@@ -227,6 +244,8 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
         download_dir: dirInput.trim() || snapshot.settings.download_dir,
         max_concurrent: snapshot.settings.max_concurrent,
         disk_quota_mb: Math.floor(parsedQuota),
+        speed_limit_kbps: speedLimitKbps,
+        auto_resume_on_startup: autoResumeInput,
       });
       settingsDirtyRef.current = false;
       await loadSnapshot();
@@ -299,7 +318,31 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
     }
   }
 
+  async function handleOpenFolder(job: DownloadJob) {
+    setError(null);
+    try {
+      await api.openDownloadFolder(job.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   const jobs = useMemo(() => snapshot?.jobs ?? [], [snapshot]);
+  const smoothedSpeeds = useMemo(
+    () => updateSmoothedSpeeds(jobs, smoothedSpeedRef.current),
+    [jobs],
+  );
+  const queuedOrderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    let idx = 0;
+    for (const job of jobs) {
+      if (job.status === "queued") {
+        map.set(job.id, idx);
+        idx += 1;
+      }
+    }
+    return map;
+  }, [jobs]);
   const visibleJobs = useMemo(() => {
     switch (filter) {
       case "active":
@@ -318,6 +361,8 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
   const activeTotal = jobs.filter(
     (j) => j.status === "queued" || j.status === "downloading",
   ).length;
+  const pausedTotal = jobs.filter((j) => j.status === "paused").length;
+  const failedTotal = jobs.filter((j) => j.status === "failed").length;
   const completedTotal = jobs.filter((j) => j.status === "completed").length;
   const inputClass =
     "h-9 w-full rounded-[4px] border border-white/15 bg-void px-3 text-[13px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none";
@@ -335,6 +380,9 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
             {snapshot?.disk_quota_bytes
               ? ` / ${formatBytes(snapshot.disk_quota_bytes)}`
               : " • Unlimited"}
+            {snapshot?.settings.speed_limit_kbps
+              ? ` • Limit ${formatSpeedLimit(snapshot.settings.speed_limit_kbps)}`
+              : ""}
           </p>
         </div>
 
@@ -365,6 +413,41 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
               );
             })}
           </div>
+
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={!snapshot || activeTotal === 0}
+            onClick={() => void runJobAction(() => api.pauseAllDownloads())}
+          >
+            <Pause size={14} aria-hidden="true" />
+            <span>Pause All</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={!snapshot || pausedTotal === 0}
+            onClick={() => void runJobAction(() => api.resumeAllDownloads())}
+          >
+            <Play size={14} aria-hidden="true" />
+            <span>Resume All</span>
+          </Button>
+
+          {failedTotal > 0 ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={!snapshot}
+              onClick={() => void runJobAction(() => api.retryAllFailedDownloads())}
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              <span>Retry Failed</span>
+            </Button>
+          ) : null}
 
           <Button
             type="button"
@@ -425,44 +508,88 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
             </div>
           </div>
 
-          <form
-            onSubmit={(e) => void handleSaveSettings(e)}
-            className="mt-4 grid gap-4 sm:grid-cols-[1fr_180px_auto] sm:items-end"
-          >
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-medium text-ink-muted">Download folder</span>
+          <form onSubmit={(e) => void handleSaveSettings(e)} className="mt-4 space-y-4">
+            <div className="grid gap-4 sm:grid-cols-[1fr_180px_220px_auto] sm:items-end">
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-ink-muted">Download folder</span>
+                <input
+                  type="text"
+                  aria-label="Download folder"
+                  value={dirInput}
+                  onChange={(e) => {
+                    settingsDirtyRef.current = true;
+                    setDirInput(e.target.value);
+                  }}
+                  className={inputClass}
+                />
+              </label>
+
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-ink-muted">
+                  Disk quota MB (0 unlimited)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  aria-label="Disk quota MB"
+                  value={quotaInput}
+                  onChange={(e) => {
+                    settingsDirtyRef.current = true;
+                    setQuotaInput(e.target.value);
+                  }}
+                  className={`${inputClass} tabular-nums`}
+                />
+              </label>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-ink-muted">
+                  Speed limit (0 unlimited)
+                </span>
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    aria-label="Speed limit"
+                    value={speedLimitInput}
+                    onChange={(e) => {
+                      settingsDirtyRef.current = true;
+                      setSpeedLimitInput(e.target.value);
+                    }}
+                    className={`${inputClass} tabular-nums`}
+                  />
+                  <select
+                    aria-label="Speed limit unit"
+                    value={speedUnit}
+                    onChange={(e) => {
+                      settingsDirtyRef.current = true;
+                      setSpeedUnit(e.target.value as SpeedUnit);
+                    }}
+                    className="h-9 rounded-[4px] border border-white/15 bg-void px-2 text-[12px] text-ink focus:border-brass focus:outline-none"
+                  >
+                    <option value="kbps">KB/s</option>
+                    <option value="mbps">MB/s</option>
+                  </select>
+                </div>
+              </div>
+
+              <Button type="submit" variant="primary" size="sm" disabled={savingSettings}>
+                {savingSettings ? "Saving..." : "Save Settings"}
+              </Button>
+            </div>
+
+            <label className="inline-flex cursor-pointer items-center gap-2.5 text-[13px] text-ink">
               <input
-                type="text"
-                aria-label="Download folder"
-                value={dirInput}
+                type="checkbox"
+                checked={autoResumeInput}
                 onChange={(e) => {
                   settingsDirtyRef.current = true;
-                  setDirInput(e.target.value);
+                  setAutoResumeInput(e.target.checked);
                 }}
-                className={inputClass}
+                className="h-4 w-4 rounded-[3px] border border-white/25 bg-void accent-brass"
               />
+              <span>Auto-resume interrupted downloads on startup</span>
             </label>
-
-            <label className="flex flex-col gap-1.5">
-              <span className="text-[12px] font-medium text-ink-muted">
-                Disk quota MB (0 unlimited)
-              </span>
-              <input
-                type="number"
-                min={0}
-                aria-label="Disk quota MB"
-                value={quotaInput}
-                onChange={(e) => {
-                  settingsDirtyRef.current = true;
-                  setQuotaInput(e.target.value);
-                }}
-                className={`${inputClass} tabular-nums`}
-              />
-            </label>
-
-            <Button type="submit" variant="primary" size="sm" disabled={savingSettings}>
-              {savingSettings ? "Saving..." : "Save Settings"}
-            </Button>
           </form>
         </section>
       ) : null}
@@ -547,6 +674,10 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
         <div className="mt-4 divide-y divide-white/[0.08] border-y border-white/[0.08]">
           {visibleJobs.map((job) => {
             const pct = progressPercent(job);
+            const displaySpeed =
+              job.status === "downloading" ? smoothedSpeeds.get(job.id) ?? (job.speed_bps ?? 0) : 0;
+            const etaLabel = formatEta(estimateEtaSeconds(job, displaySpeed));
+            const queuedIndex = queuedOrderMap.get(job.id);
             const episodeTag =
               job.season && job.episode
                 ? `S${String(job.season).padStart(2, "0")}E${String(job.episode).padStart(2, "0")}`
@@ -599,9 +730,12 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
                         {job.segments_done}/{job.segments_total} segments
                       </span>
                     ) : null}
-                    {job.kind === "magnet" && (job.peers || job.speed_bps) ? (
+                    {job.kind === "magnet" && job.peers ? (
+                      <span>{job.peers} peers</span>
+                    ) : null}
+                    {job.status === "downloading" && displaySpeed > 0 ? (
                       <span>
-                        {job.peers ?? 0} peers • {formatBytes(job.speed_bps ?? 0)}/s
+                        {formatBytes(displaySpeed)}/s{etaLabel ? ` • ETA ${etaLabel}` : ""}
                       </span>
                     ) : null}
                     {job.retries > 0 ? <span>{job.retries} retries</span> : null}
@@ -613,6 +747,17 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {job.status === "queued" && queuedIndex !== undefined && queuedIndex > 0 ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void runJobAction(() => api.moveDownloadToTop(job.id))}
+                    >
+                      <ArrowUpToLine size={13} aria-hidden="true" />
+                      <span>Move to Top</span>
+                    </Button>
+                  ) : null}
                   {job.status === "queued" || job.status === "downloading" ? (
                     <>
                       <Button
@@ -692,6 +837,15 @@ export function DownloadsPage({ onQueueChanged, onPlaybackClosed }: DownloadsPag
                       >
                         <CheckCircle2 size={13} aria-hidden="true" />
                         <span>Play Offline</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleOpenFolder(job)}
+                      >
+                        <FolderOpen size={13} aria-hidden="true" />
+                        <span>Open Folder</span>
                       </Button>
                       <Button
                         type="button"

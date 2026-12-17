@@ -488,10 +488,30 @@ describe("IPC layer and Demo Mode bridge", () => {
       [() => a.cancelDownload("j1"), "cancel_download", { id: "j1" }],
       [() => a.removeDownload("j1", false), "remove_download", { id: "j1", deleteFile: false }],
       [() => a.clearCompletedDownloads(), "clear_completed_downloads", {}],
+      [() => a.pauseAllDownloads(), "pause_all_downloads", {}],
+      [() => a.resumeAllDownloads(), "resume_all_downloads", {}],
+      [() => a.retryAllFailedDownloads(), "retry_all_failed_downloads", {}],
+      [() => a.moveDownloadToTop("j1"), "move_download_to_top", { id: "j1" }],
+      [() => a.openDownloadFolder("j1"), "open_download_folder", { id: "j1" }],
       [
-        () => a.updateDownloadSettings({ download_dir: "C:\\DL", max_concurrent: 2, disk_quota_mb: 0 }),
+        () =>
+          a.updateDownloadSettings({
+            download_dir: "C:\\DL",
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 512,
+            auto_resume_on_startup: true,
+          }),
         "update_download_settings",
-        { settings: { download_dir: "C:\\DL", max_concurrent: 2, disk_quota_mb: 0 } },
+        {
+          settings: {
+            download_dir: "C:\\DL",
+            max_concurrent: 2,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 512,
+            auto_resume_on_startup: true,
+          },
+        },
       ],
       [() => a.listLibraryEntries("watching"), "list_library_entries", { status: "watching" }],
       [() => a.getLibraryEntry("e1"), "get_library_entry", { id: "e1" }],
