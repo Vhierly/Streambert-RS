@@ -390,4 +390,58 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     );
     expect(syncSpy).not.toHaveBeenCalled();
   });
+
+  it("toggles per-provider auto-scrobble, updates threshold, and flushes pending offline scrobbles (#139)", async () => {
+    const updateScrobbleSpy = vi.spyOn(api, "updateScrobbleSettings");
+    const flushSpy = vi.spyOn(api, "flushScrobbleQueue");
+
+    // Seed an offline scrobble by enabling trakt auto-scrobble while disconnected, then crossing threshold.
+    await api.updateScrobbleSettings({
+      completion_threshold_pct: 85,
+      auto_update_library: true,
+      auto_scrobble_anilist: false,
+      auto_scrobble_trakt: true,
+    });
+    await api.saveWatchProgress("Movie", 99123, undefined, undefined, 95, 100, {
+      title: "Offline Film",
+      imdbId: "tt9912300",
+    });
+
+    // Connect Trakt via PKCE in demo mode so the card shows Connected + pending queue + auto-scrobble toggle.
+    await api.startOAuthPkce("trakt", "trakt-cid-1");
+
+    render(<LibraryPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    expect(within(traktCard).getByText(/1 pending in offline queue/i)).toBeInTheDocument();
+
+    const toggle = within(traktCard).getByRole("switch", {
+      name: /Auto-scrobble watched episodes for Trakt\.tv/i,
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(updateScrobbleSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ auto_scrobble_trakt: false }),
+      );
+    });
+
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Retry Queued" }));
+    await waitFor(() => {
+      expect(flushSpy).toHaveBeenCalledWith("trakt");
+    });
+    expect(await screen.findByText(/Flushed trakt queue: 1 pushed, 0 remaining/i)).toBeInTheDocument();
+
+    // Update completion threshold slider in Import & Sync tab.
+    const slider = screen.getByLabelText("Watch completion threshold");
+    fireEvent.change(slider, { target: { value: "90" } });
+    await waitFor(() => {
+      expect(updateScrobbleSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ completion_threshold_pct: 90 }),
+      );
+    });
+  });
 });

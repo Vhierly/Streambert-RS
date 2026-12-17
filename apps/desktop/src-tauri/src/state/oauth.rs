@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use streambert_library::{
     disconnect_provider, exchange_authorization_code_with_arc,
-    get_sync_statuses as read_sync_statuses, start_loopback_oauth_with_policy,
-    sync_provider_from_endpoints_with_arc, LibraryError, OAuthEndpoints, OAuthStartResult,
-    PendingOAuthSession, SyncProvider, SyncProviderStatus, SyncRunResult,
+    flush_scrobble_queue_for_provider_with_arc, get_sync_statuses as read_sync_statuses,
+    start_loopback_oauth_with_policy, sync_provider_from_endpoints_with_arc, LibraryError,
+    OAuthEndpoints, OAuthStartResult, PendingOAuthSession, ScrobbleFlushResult, SyncProvider,
+    SyncProviderStatus, SyncRunResult,
 };
 
 use super::AppState;
@@ -253,6 +254,141 @@ impl AppState {
             }
         }
         disconnect_provider(provider, &self.library, self.secrets.as_ref())
+    }
+
+    /// Returns whether any outbound scrobble items are waiting in the SQLite queue.
+    pub fn has_pending_scrobbles(&self) -> bool {
+        self.library.has_pending_scrobbles().unwrap_or(false)
+    }
+
+    /// Flushes queued outbound scrobbles for one provider or all connected providers.
+    pub async fn flush_scrobble_queue(
+        &self,
+        provider: Option<SyncProvider>,
+    ) -> std::result::Result<ScrobbleFlushResult, LibraryError> {
+        let targets: Vec<SyncProvider> = match provider {
+            Some(p) => vec![p],
+            None => vec![SyncProvider::AniList, SyncProvider::Trakt],
+        };
+        let statuses = self.get_sync_statuses()?;
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut total = ScrobbleFlushResult::default();
+        let mut first_err: Option<LibraryError> = None;
+
+        for target in targets {
+            let status_opt = statuses.iter().find(|s| s.provider == target);
+            let is_connected = status_opt.is_some_and(|s| s.connected);
+            let client_id = status_opt
+                .and_then(|s| s.client_id.as_deref())
+                .unwrap_or("");
+            if !is_connected || client_id.trim().is_empty() {
+                if provider.is_some() {
+                    return Err(LibraryError::AuthRequired(target.as_str().to_owned()));
+                }
+                continue;
+            }
+            let pending = self.library.count_pending_scrobbles(target)?;
+            if pending == 0 {
+                continue;
+            }
+            let endpoints = OAuthEndpoints::production(target);
+            match flush_scrobble_queue_for_provider_with_arc(
+                target,
+                client_id,
+                &endpoints.api_url,
+                &self.library,
+                Arc::clone(&self.secrets),
+                &http,
+                self.url_policy,
+            )
+            .await
+            {
+                Ok(res) => {
+                    total.pushed += res.pushed;
+                    total.failed += res.failed;
+                    total.remaining += res.remaining;
+                }
+                Err(err) => {
+                    if provider.is_some() {
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    total.remaining += self.library.count_pending_scrobbles(target).unwrap_or(0);
+                }
+            }
+        }
+
+        if total.pushed > 0 || total.failed > 0 {
+            self.emit_event(
+                "library://scrobble-updated",
+                serde_json::json!({
+                    "pushed": total.pushed,
+                    "failed": total.failed,
+                    "remaining": total.remaining,
+                }),
+            );
+        }
+
+        if total.pushed == 0 {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Flushes queued outbound scrobbles against an explicit API endpoint (for wiremock tests).
+    pub async fn flush_scrobble_queue_with_endpoints(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+        api_url: &str,
+    ) -> std::result::Result<ScrobbleFlushResult, LibraryError> {
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let res = flush_scrobble_queue_for_provider_with_arc(
+            provider,
+            client_id,
+            api_url,
+            &self.library,
+            Arc::clone(&self.secrets),
+            &http,
+            self.url_policy,
+        )
+        .await?;
+        if res.pushed > 0 || res.failed > 0 {
+            self.emit_event(
+                "library://scrobble-updated",
+                serde_json::json!({
+                    "pushed": res.pushed,
+                    "failed": res.failed,
+                    "remaining": res.remaining,
+                }),
+            );
+        }
+        Ok(res)
+    }
+
+    pub(super) fn flush_scrobble_queue_background(&self, providers: Vec<SyncProvider>) {
+        if providers.is_empty()
+            || self.url_policy.allows_loopback()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            for provider in providers {
+                if let Err(err) = state.flush_scrobble_queue(Some(provider)).await {
+                    tracing::debug!(
+                        provider = provider.as_str(),
+                        error = %err,
+                        "Background scrobble flush deferred; item remains queued"
+                    );
+                }
+            }
+        });
     }
 }
 

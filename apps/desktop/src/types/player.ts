@@ -135,6 +135,8 @@ export interface PlaybackSession {
   isAnime?: boolean;
   imdbId?: string | null;
   malId?: number | null;
+  anilistId?: number | null;
+  totalEpisodes?: number | null;
   durationHintSecs?: number | null;
   referer?: string | null;
   magnetToken?: string | null;

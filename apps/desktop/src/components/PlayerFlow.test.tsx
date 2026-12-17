@@ -1741,5 +1741,65 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(within(dialog2).getByRole("button", { name: "EN" })).toHaveClass("bg-brass");
     expect(within(dialog2).getByRole("button", { name: "L" })).toHaveClass("bg-brass");
   });
+
+  it("persists 100% watch progress on video ended and forwards external IDs for Library 2.0 auto-update (#139)", async () => {
+    const getProgressSpy = vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const saveSpy = vi.spyOn(api, "saveWatchProgress");
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Frieren",
+          subtitleLabel: "S1 E13",
+          streamUrl: "https://cdn.example.invalid/ep13.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 209867,
+          season: 1,
+          episode: 13,
+          isAnime: true,
+          imdbId: "tt22248376",
+          anilistId: 154587,
+          totalEpisodes: 28,
+          durationHintSecs: 1440,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Frieren/i });
+    await waitFor(() => {
+      expect(getProgressSpy).toHaveBeenCalled();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const video = dialog.querySelector("video") as HTMLVideoElement;
+    fireEvent.ended(video);
+
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledWith(
+        "Tv",
+        209867,
+        1,
+        13,
+        1440,
+        1440,
+        expect.objectContaining({
+          title: "Frieren",
+          imdbId: "tt22248376",
+          anilistId: 154587,
+          isAnime: true,
+          totalEpisodes: 28,
+        }),
+      );
+    });
+
+    const entries = await api.listLibraryEntries(null);
+    const frieren = entries.find((e) => e.tmdb_id === 209867);
+    expect(frieren?.episodes_watched).toBe(13);
+    expect(frieren?.status).toBe("watching");
+  });
 });
 

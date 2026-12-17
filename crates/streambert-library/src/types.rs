@@ -272,6 +272,170 @@ impl SyncProvider {
     }
 }
 
+/// Default completion percentage threshold for automatic Library 2.0 updates and scrobbling.
+pub const DEFAULT_COMPLETION_THRESHOLD_PCT: u8 = 85;
+/// Minimum allowed completion percentage threshold.
+pub const MIN_COMPLETION_THRESHOLD_PCT: u8 = 50;
+/// Maximum allowed completion percentage threshold.
+pub const MAX_COMPLETION_THRESHOLD_PCT: u8 = 99;
+
+fn default_completion_threshold_pct() -> u8 {
+    DEFAULT_COMPLETION_THRESHOLD_PCT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted watch-completion and cloud auto-scrobble preferences.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrobbleSettings {
+    #[serde(default = "default_completion_threshold_pct")]
+    pub completion_threshold_pct: u8,
+    #[serde(default = "default_true")]
+    pub auto_update_library: bool,
+    #[serde(default)]
+    pub auto_scrobble_anilist: bool,
+    #[serde(default)]
+    pub auto_scrobble_trakt: bool,
+}
+
+impl Default for ScrobbleSettings {
+    fn default() -> Self {
+        Self {
+            completion_threshold_pct: DEFAULT_COMPLETION_THRESHOLD_PCT,
+            auto_update_library: true,
+            auto_scrobble_anilist: false,
+            auto_scrobble_trakt: false,
+        }
+    }
+}
+
+impl ScrobbleSettings {
+    /// Clamps `completion_threshold_pct` to the supported `[50, 99]` range.
+    pub fn normalized(self) -> Self {
+        Self {
+            completion_threshold_pct: self
+                .completion_threshold_pct
+                .clamp(MIN_COMPLETION_THRESHOLD_PCT, MAX_COMPLETION_THRESHOLD_PCT),
+            ..self
+        }
+    }
+
+    /// Returns whether automatic outbound scrobbling is enabled for `provider`.
+    pub fn auto_scrobble_enabled(&self, provider: SyncProvider) -> bool {
+        match provider {
+            SyncProvider::AniList => self.auto_scrobble_anilist,
+            SyncProvider::Trakt => self.auto_scrobble_trakt,
+        }
+    }
+}
+
+/// Outbound scrobble payload kind stored in the SQLite retry queue.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrobbleSyncKind {
+    Watch,
+    Rating,
+    LibraryUpdate,
+}
+
+impl ScrobbleSyncKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Rating => "rating",
+            Self::LibraryUpdate => "library_update",
+        }
+    }
+
+    pub fn from_str_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "watch" => Some(Self::Watch),
+            "rating" => Some(Self::Rating),
+            "library_update" => Some(Self::LibraryUpdate),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted outbound scrobble item waiting to be pushed to AniList or Trakt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrobbleQueueItem {
+    pub id: String,
+    pub provider: SyncProvider,
+    pub dedup_key: String,
+    pub sync_kind: ScrobbleSyncKind,
+    pub media_kind: MediaKind,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub anilist_id: Option<u64>,
+    pub title: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub episodes_watched: u32,
+    pub status: LibraryStatus,
+    pub rating: Option<u8>,
+    pub watched_at: i64,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request payload to enqueue or deduplicate an outbound scrobble item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueScrobbleRequest {
+    pub provider: SyncProvider,
+    pub dedup_key: String,
+    pub sync_kind: ScrobbleSyncKind,
+    pub media_kind: MediaKind,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub anilist_id: Option<u64>,
+    pub title: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub episodes_watched: u32,
+    pub status: LibraryStatus,
+    pub rating: Option<u8>,
+    pub watched_at: i64,
+}
+
+/// Input metadata passed when playback crosses the completion threshold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchCompletionInput {
+    pub media_kind: MediaKind,
+    pub tmdb_id: u64,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub title: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub imdb_id: Option<String>,
+    pub anilist_id: Option<u64>,
+    pub is_anime: bool,
+    pub total_episodes: Option<u32>,
+    pub runtime_mins: Option<u32>,
+    pub watched_at: i64,
+}
+
+/// Result returned by [`crate::LibraryStore::record_watch_completion`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchCompletionOutcome {
+    pub already_completed: bool,
+    pub library_entry: Option<LibraryEntry>,
+    pub queued_providers: Vec<SyncProvider>,
+}
+
+/// Counts returned after flushing queued outbound scrobbles.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrobbleFlushResult {
+    pub pushed: usize,
+    pub failed: usize,
+    pub remaining: usize,
+}
+
 /// Connection and sync metadata for one cloud provider.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncProviderStatus {
@@ -281,6 +445,14 @@ pub struct SyncProviderStatus {
     pub last_summary: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub auto_scrobble: bool,
+    #[serde(default)]
+    pub pending_scrobbles: usize,
+    #[serde(default)]
+    pub last_scrobble_at: Option<i64>,
+    #[serde(default)]
+    pub last_scrobble_error: Option<String>,
 }
 
 /// Authorize URL & loopback callback info returned to start OAuth 2.0 PKCE.
@@ -299,6 +471,10 @@ pub struct SyncRunResult {
     pub imported: usize,
     pub updated: usize,
     pub synced_at: i64,
+    #[serde(default)]
+    pub pushed: usize,
+    #[serde(default)]
+    pub push_failed: usize,
 }
 
 /// Persisted non-secret sync metadata record for a cloud provider.
@@ -316,6 +492,8 @@ pub struct LibraryBackupSnapshot {
     pub collections: Vec<CustomCollection>,
     #[serde(default)]
     pub sync_states: Vec<SyncMetadataRecord>,
+    #[serde(default)]
+    pub scrobble_settings: Option<ScrobbleSettings>,
 }
 
 /// Counts returned after restoring a [`LibraryBackupSnapshot`].

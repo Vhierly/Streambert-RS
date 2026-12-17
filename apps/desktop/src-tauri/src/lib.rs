@@ -62,6 +62,12 @@ pub fn run() {
             state.set_event_emitter(Arc::new(move |event, payload| {
                 let _ = emit_handle.emit(event, payload);
             }));
+            if state.has_pending_scrobbles() {
+                let flush_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = flush_state.flush_scrobble_queue(None).await;
+                });
+            }
             app.manage(state);
             Ok(())
         })
@@ -161,6 +167,9 @@ pub fn run() {
             commands::complete_oauth_code,
             commands::sync_cloud_provider,
             commands::disconnect_cloud_provider,
+            commands::get_scrobble_settings,
+            commands::update_scrobble_settings,
+            commands::flush_scrobble_queue,
             commands::get_privacy_stats,
             commands::set_privacy_settings,
             commands::reset_privacy_stats,

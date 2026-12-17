@@ -236,9 +236,16 @@ export function VideoPlayerModal({
             stream.persistProgress(effectivePos, stream.effectiveDuration || vid.duration || 0);
           }
         }}
-        onEnded={() => {
+        onEnded={(e) => {
           stream.setPlaying(false);
           controls.setHudVisible(true);
+          const vid = e.currentTarget;
+          const finalDur =
+            stream.effectiveDuration ||
+            (Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0);
+          if (finalDur > 0) {
+            stream.persistProgress(finalDur, finalDur);
+          }
           if (hasNextEpisode && onNextEpisode) {
             controls.cleanupOverlays();
             onNextEpisode();

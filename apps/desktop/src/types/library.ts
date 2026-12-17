@@ -103,12 +103,29 @@ export interface ImportSummary {
 
 export type SyncProvider = "anilist" | "trakt";
 
+export interface ScrobbleSettings {
+  completion_threshold_pct: number;
+  auto_update_library: boolean;
+  auto_scrobble_anilist: boolean;
+  auto_scrobble_trakt: boolean;
+}
+
+export interface ScrobbleFlushResult {
+  pushed: number;
+  failed: number;
+  remaining: number;
+}
+
 export interface SyncProviderStatus {
   provider: SyncProvider;
   connected: boolean;
   last_synced_at: number | null;
   last_summary: string | null;
   client_id?: string | null;
+  auto_scrobble?: boolean;
+  pending_scrobbles?: number;
+  last_scrobble_at?: number | null;
+  last_scrobble_error?: string | null;
 }
 
 export interface OAuthStartResult {
@@ -123,4 +140,6 @@ export interface SyncRunResult {
   imported: number;
   updated: number;
   synced_at: number;
+  pushed?: number;
+  push_failed?: number;
 }

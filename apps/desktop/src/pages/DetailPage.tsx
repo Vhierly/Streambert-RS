@@ -560,10 +560,17 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const externalIds = (active.external_ids ?? {}) as { imdb_id?: string | null };
   const imdbId = externalIds.imdb_id ?? (active as { imdb_id?: string | null }).imdb_id ?? null;
   const pickerSeasonNum = sourcePickerTarget?.season ?? selectedSeason;
-  const activeMalId =
-    anilistSeasons.find((s) => s.season_num === pickerSeasonNum)?.mal_id ??
-    anilistSeasons[0]?.mal_id ??
-    null;
+  const pickerAniListSeason =
+    anilistSeasons.find((s) => s.season_num === pickerSeasonNum) ?? anilistSeasons[0] ?? null;
+  const activeMalId = pickerAniListSeason?.mal_id ?? null;
+  const activeAnilistId = pickerAniListSeason?.id ?? null;
+  const rawTotalEpisodes = (active as { number_of_episodes?: unknown }).number_of_episodes;
+  const totalEpisodes =
+    mediaKind === "Movie"
+      ? 1
+      : typeof rawTotalEpisodes === "number" && Number.isFinite(rawTotalEpisodes) && rawTotalEpisodes > 0
+        ? rawTotalEpisodes
+        : pickerAniListSeason?.episodes ?? null;
 
   const videosObj = (active.videos ?? {}) as {
     results?: Array<{ key?: string; site?: string; type?: string; official?: boolean }>;
@@ -1446,6 +1453,8 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
         isAnime={Boolean(active.is_anime)}
         imdbId={imdbId}
         malId={activeMalId}
+        anilistId={activeAnilistId}
+        totalEpisodes={totalEpisodes}
         posterPath={active.poster_path ?? null}
         backdropPath={active.backdrop_path ?? null}
         episodeName={sourcePickerTarget?.episodeName ?? null}

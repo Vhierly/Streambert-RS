@@ -9,8 +9,8 @@ use streambert_downloads::{
 };
 use streambert_library::{
     AiringCalendarItem, CustomCollection, ImportFormat, ImportSummary, LibraryEntry, LibraryStats,
-    LibraryStatus, OAuthStartResult, SyncProvider, SyncProviderStatus, SyncRunResult,
-    UpsertLibraryEntryRequest,
+    LibraryStatus, OAuthStartResult, ScrobbleFlushResult, ScrobbleSettings, SyncProvider,
+    SyncProviderStatus, SyncRunResult, UpsertLibraryEntryRequest,
 };
 use streambert_media::external::{ExternalPlayerInfo, ExternalPlayerKind};
 use streambert_media::ffmpeg::FfmpegStatus;
@@ -26,7 +26,7 @@ use crate::logging::DiagnosticLogExport;
 use crate::state::{
     AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, BootstrapStatus,
     DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse, LocalBackupEntry,
-    NewEpisodeAlert, SmartSearchResponse,
+    NewEpisodeAlert, SmartSearchResponse, WatchProgressSyncMeta,
 };
 
 const MAX_ID_LEN: usize = 256;
@@ -593,6 +593,10 @@ pub async fn save_watch_progress(
     poster_path: Option<String>,
     backdrop_path: Option<String>,
     episode_name: Option<String>,
+    imdb_id: Option<String>,
+    anilist_id: Option<u64>,
+    is_anime: Option<bool>,
+    total_episodes: Option<u32>,
 ) -> Result<WatchProgress, String> {
     validate_finite_non_negative(position_secs, "position_secs")?;
     validate_finite_non_negative(duration_secs, "duration_secs")?;
@@ -600,8 +604,15 @@ pub async fn save_watch_progress(
     validate_optional_bounded(poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
     validate_optional_bounded(backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
     validate_optional_bounded(episode_name.as_deref(), "episode_name", MAX_TEXT_LEN)?;
+    validate_optional_bounded(imdb_id.as_deref(), "imdb_id", MAX_ID_LEN)?;
+    let sync_meta = WatchProgressSyncMeta {
+        imdb_id,
+        anilist_id,
+        is_anime: is_anime.unwrap_or(false),
+        total_episodes,
+    };
     run_blocking_result(&state, move |s| {
-        s.save_watch_progress(
+        s.save_watch_progress_with_meta(
             media_kind,
             tmdb_id,
             season,
@@ -612,6 +623,7 @@ pub async fn save_watch_progress(
             poster_path,
             backdrop_path,
             episode_name,
+            sync_meta,
         )
     })
     .await
@@ -1089,6 +1101,33 @@ pub async fn disconnect_cloud_provider(
     provider: SyncProvider,
 ) -> Result<(), String> {
     run_blocking_result(&state, move |s| s.disconnect_cloud_provider(provider)).await
+}
+
+/// Returns persisted watch completion threshold and per-provider auto-scrobble settings.
+#[tauri::command]
+pub async fn get_scrobble_settings(state: State<'_, AppState>) -> Result<ScrobbleSettings, String> {
+    run_blocking_result(&state, |s| s.get_scrobble_settings()).await
+}
+
+/// Updates persisted watch completion threshold and per-provider auto-scrobble settings.
+#[tauri::command]
+pub async fn update_scrobble_settings(
+    state: State<'_, AppState>,
+    settings: ScrobbleSettings,
+) -> Result<ScrobbleSettings, String> {
+    run_blocking_result(&state, move |s| s.update_scrobble_settings(settings)).await
+}
+
+/// Flushes queued outbound scrobbles for one provider or all connected providers.
+#[tauri::command]
+pub async fn flush_scrobble_queue(
+    state: State<'_, AppState>,
+    provider: Option<SyncProvider>,
+) -> Result<ScrobbleFlushResult, String> {
+    state
+        .flush_scrobble_queue(provider)
+        .await
+        .map_err(sanitize_ipc_error)
 }
 
 /// Returns current privacy filter settings and blocked request counter.

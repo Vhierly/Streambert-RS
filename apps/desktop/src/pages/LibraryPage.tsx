@@ -12,6 +12,7 @@ import {
   Upload,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { api, isTauriRuntime } from "@/lib/ipc";
 import type { MediaItem, NewEpisodeAlert } from "@/types/catalog";
 import type {
@@ -22,6 +23,7 @@ import type {
   LibraryEntry,
   LibraryStats,
   LibraryStatus,
+  ScrobbleSettings,
   SyncProvider,
   SyncProviderStatus,
 } from "@/types/library";
@@ -62,6 +64,13 @@ export function LibraryPage({
   const [calendar, setCalendar] = useState<AiringCalendarItem[]>([]);
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [syncStatuses, setSyncStatuses] = useState<SyncProviderStatus[]>([]);
+  const [scrobbleSettings, setScrobbleSettings] = useState<ScrobbleSettings>({
+    completion_threshold_pct: 85,
+    auto_update_library: true,
+    auto_scrobble_anilist: false,
+    auto_scrobble_trakt: false,
+  });
+  const [scrobbleBusy, setScrobbleBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -98,12 +107,13 @@ export function LibraryPage({
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [allEntries, allCols, calItems, libStats, statuses] = await Promise.all([
+      const [allEntries, allCols, calItems, libStats, statuses, loadedScrobble] = await Promise.all([
         api.listLibraryEntries(null),
         api.listCustomCollections(),
         api.getAiringCalendar(),
         api.getLibraryStats(),
         api.getSyncStatuses(),
+        api.getScrobbleSettings().catch(() => null),
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) {
         return;
@@ -113,6 +123,9 @@ export function LibraryPage({
       setCalendar(calItems);
       setStats(libStats);
       setSyncStatuses(statuses);
+      if (loadedScrobble) {
+        setScrobbleSettings(loadedScrobble);
+      }
       setClientIds((prev) => {
         let changed = false;
         const next = { ...prev };
@@ -146,6 +159,7 @@ export function LibraryPage({
     }
     let active = true;
     let unlisten: UnlistenFn | null = null;
+    let unlistenScrobble: UnlistenFn | null = null;
     void listen<OAuthCompletedEvent>("oauth://completed", (event) => {
       if (!active || !mountedRef.current) {
         return;
@@ -169,10 +183,33 @@ export function LibraryPage({
       })
       .catch(() => {});
 
+    void Promise.resolve(
+      listen("library://scrobble-updated", () => {
+        if (!active || !mountedRef.current) {
+          return;
+        }
+        void loadAll();
+      }),
+    )
+      .then((fn) => {
+        if (typeof fn !== "function") {
+          return;
+        }
+        if (!active) {
+          fn();
+        } else {
+          unlistenScrobble = fn;
+        }
+      })
+      .catch(() => {});
+
     return () => {
       active = false;
       if (unlisten) {
         unlisten();
+      }
+      if (unlistenScrobble) {
+        unlistenScrobble();
       }
     };
   }, [loadAll]);
@@ -385,8 +422,49 @@ export function LibraryPage({
     setSyncNotice(null);
     try {
       const res = await api.syncCloudProvider(provider, clientId);
+      const pushedSuffix =
+        (res.pushed ?? 0) > 0 || (res.push_failed ?? 0) > 0
+          ? `, ${res.pushed ?? 0} pushed${(res.push_failed ?? 0) > 0 ? `, ${res.push_failed} still queued` : ""}`
+          : "";
       setSyncNotice(
-        `Synced ${provider}: ${res.imported} imported, ${res.updated} updated.`,
+        `Synced ${provider}: ${res.imported} imported, ${res.updated} updated${pushedSuffix}.`,
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyProvider(null);
+    }
+  }
+
+  async function handleUpdateScrobble(patch: Partial<ScrobbleSettings>, noticeText?: string) {
+    setScrobbleBusy(true);
+    setError(null);
+    try {
+      const next = await api.updateScrobbleSettings({
+        ...scrobbleSettings,
+        ...patch,
+      });
+      setScrobbleSettings(next);
+      if (noticeText) {
+        setSyncNotice(noticeText);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScrobbleBusy(false);
+    }
+  }
+
+  async function handleFlushQueued(provider: SyncProvider) {
+    setBusyProvider(provider);
+    setError(null);
+    setSyncNotice(null);
+    try {
+      const res = await api.flushScrobbleQueue(provider);
+      setSyncNotice(
+        `Flushed ${provider} queue: ${res.pushed} pushed, ${res.remaining} remaining.`,
       );
       await loadAll();
     } catch (err) {
@@ -986,6 +1064,62 @@ export function LibraryPage({
             <h2 className="font-display text-[18px] font-semibold text-ink">
               OAuth 2.0 PKCE Cloud Sync
             </h2>
+            <div className="rounded-[4px] border border-white/10 bg-surface p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-[14px] font-medium text-ink">
+                    Watch Progress & Auto-Scrobble
+                  </h3>
+                  <p className="text-[12px] text-ink-muted">
+                    Automatically mark episodes/movies watched in Library 2.0 and push updates once
+                    playback reaches the completion threshold.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label
+                    htmlFor="library-completion-threshold"
+                    className="text-[12px] text-ink-muted tabular-nums"
+                  >
+                    Completion threshold: {scrobbleSettings.completion_threshold_pct}%
+                  </label>
+                  <input
+                    id="library-completion-threshold"
+                    type="range"
+                    min={50}
+                    max={99}
+                    step={1}
+                    aria-label="Watch completion threshold"
+                    disabled={scrobbleBusy}
+                    value={scrobbleSettings.completion_threshold_pct}
+                    onChange={(e) =>
+                      void handleUpdateScrobble(
+                        { completion_threshold_pct: Number(e.target.value) },
+                        `Completion threshold set to ${e.target.value}%.`,
+                      )
+                    }
+                    className="w-28 accent-brass"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between border-t border-white/[0.06] pt-3">
+                <span className="text-[13px] text-ink">
+                  Auto-update Library 2.0 on playback completion
+                </span>
+                <Switch
+                  aria-label="Auto-update Library 2.0 on playback completion"
+                  disabled={scrobbleBusy}
+                  checked={scrobbleSettings.auto_update_library}
+                  onCheckedChange={(checked) =>
+                    void handleUpdateScrobble(
+                      { auto_update_library: checked },
+                      checked
+                        ? "Library 2.0 auto-update enabled."
+                        : "Library 2.0 auto-update disabled.",
+                    )
+                  }
+                />
+              </div>
+            </div>
             {authUrlNotice ? (
               <p className="rounded-[4px] border border-brass/35 bg-brass/10 px-3.5 py-2 text-[12px] text-brass break-all">
                 {authUrlNotice}
@@ -1041,6 +1175,64 @@ export function LibraryPage({
 
                     {st.last_summary ? (
                       <p className="text-[12px] text-ink-muted">Last sync: {st.last_summary}</p>
+                    ) : null}
+
+                    {st.connected ? (
+                      <div className="space-y-2 rounded-[4px] border border-white/[0.08] bg-void/60 p-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-[13px] text-ink">
+                            Auto-scrobble watched episodes
+                          </span>
+                          <Switch
+                            aria-label={`Auto-scrobble watched episodes for ${label}`}
+                            disabled={scrobbleBusy || busyProvider !== null}
+                            checked={
+                              provider === "anilist"
+                                ? scrobbleSettings.auto_scrobble_anilist
+                                : scrobbleSettings.auto_scrobble_trakt
+                            }
+                            onCheckedChange={(checked) =>
+                              void handleUpdateScrobble(
+                                provider === "anilist"
+                                  ? { auto_scrobble_anilist: checked }
+                                  : { auto_scrobble_trakt: checked },
+                                `${label} auto-scrobble ${checked ? "enabled" : "disabled"}.`,
+                              )
+                            }
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted tabular-nums">
+                          <span>
+                            {(st.pending_scrobbles ?? 0) > 0
+                              ? `${st.pending_scrobbles} pending in offline queue`
+                              : st.last_scrobble_at
+                                ? `Last scrobble: ${new Date(st.last_scrobble_at * 1000).toLocaleString()}`
+                                : provider === "anilist"
+                                  ? scrobbleSettings.auto_scrobble_anilist
+                                    ? "Auto-scrobble active"
+                                    : "Auto-scrobble off"
+                                  : scrobbleSettings.auto_scrobble_trakt
+                                    ? "Auto-scrobble active"
+                                    : "Auto-scrobble off"}
+                          </span>
+                          {(st.pending_scrobbles ?? 0) > 0 ? (
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={busyProvider !== null}
+                              onClick={() => void handleFlushQueued(provider)}
+                            >
+                              Retry Queued
+                            </Button>
+                          ) : null}
+                        </div>
+                        {st.last_scrobble_error ? (
+                          <p className="text-[11px] text-amber-300 break-words">
+                            Last scrobble issue: {st.last_scrobble_error}
+                          </p>
+                        ) : null}
+                      </div>
                     ) : null}
 
                     <div className="flex flex-wrap gap-2">

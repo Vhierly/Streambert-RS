@@ -200,6 +200,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    function handleOnline() {
+      void api.flushScrobbleQueue(null).catch(() => {});
+    }
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     async function init() {
       try {

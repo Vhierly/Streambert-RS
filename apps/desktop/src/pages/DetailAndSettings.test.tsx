@@ -1157,5 +1157,43 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText(/Stored securely in your OS keychain/i)).toBeInTheDocument();
   });
+
+  it("updates Library auto-update toggle and completion threshold from Settings -> Player & Addons (#139)", async () => {
+    const updateScrobbleSpy = vi.spyOn(api, "updateScrobbleSettings");
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.0",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const autoToggle = await screen.findByRole("switch", {
+      name: /Auto-update Library 2\.0 when finishing titles/i,
+    });
+    expect(autoToggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoToggle);
+
+    await waitFor(() => {
+      expect(updateScrobbleSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ auto_update_library: false }),
+      );
+    });
+
+    const thresholdSlider = screen.getByLabelText("Completion threshold percentage");
+    fireEvent.change(thresholdSlider, { target: { value: "92" } });
+    await waitFor(() => {
+      expect(updateScrobbleSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ completion_threshold_pct: 92 }),
+      );
+    });
+  });
 });
 
