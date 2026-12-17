@@ -191,6 +191,8 @@ async fn test_validate_local_media_path_blocks_custom_download_dir_p2p_and_allow
             download_dir: custom_dl_dir.path().to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .unwrap();
 

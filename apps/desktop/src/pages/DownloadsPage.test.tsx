@@ -547,4 +547,252 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     unmount();
     expect(unlistenSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("persists speed limit (KB/s & MB/s) and startup auto-resume settings while preserving dirty edits", async () => {
+    const updateSpy = vi.spyOn(api, "updateDownloadSettings");
+    render(<DownloadsPage />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Settings & Tools/i }));
+    const speedInput = screen.getByLabelText("Speed limit");
+    const unitSelect = screen.getByLabelText("Speed limit unit");
+    const autoResumeCheckbox = screen.getByLabelText(/Auto-resume interrupted downloads on startup/i);
+
+    fireEvent.change(speedInput, { target: { value: "2.5" } });
+    fireEvent.change(unitSelect, { target: { value: "mbps" } });
+    fireEvent.click(autoResumeCheckbox);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          speed_limit_kbps: 2560,
+          auto_resume_on_startup: true,
+        }),
+      );
+    });
+    expect(await screen.findByText(/Limit 2\.5 MB\/s/i)).toBeInTheDocument();
+  });
+
+  it("displays live speed and ETA for active HTTP, HLS, and Magnet downloads and supports bulk/priority/open-folder actions", async () => {
+    const initialSnap = await api.getDownloadsSnapshot();
+    const jobs: Awaited<ReturnType<typeof api.getDownloadsSnapshot>>["jobs"] = [
+      {
+        id: "http-active",
+        title: "HTTP Movie",
+        url: "https://cdn.example.invalid/movie.mp4",
+        referer: null,
+        kind: "http",
+        status: "downloading",
+        media_kind: "Movie",
+        tmdb_id: 1,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/movie.mp4",
+        bytes_downloaded: 500 * 1024,
+        total_bytes: 1500 * 1024,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 250 * 1024,
+        retries: 0,
+        error_message: null,
+        created_at: 10,
+        updated_at: 10,
+      },
+      {
+        id: "hls-active",
+        title: "HLS Episode",
+        url: "https://cdn.example.invalid/ep.m3u8",
+        referer: null,
+        kind: "hls",
+        status: "downloading",
+        media_kind: "Tv",
+        tmdb_id: 2,
+        season: 1,
+        episode: 1,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/ep.ts",
+        bytes_downloaded: 400 * 1024,
+        total_bytes: null,
+        segments_done: 2,
+        segments_total: 10,
+        peers: 0,
+        speed_bps: 200 * 1024,
+        retries: 0,
+        error_message: null,
+        created_at: 20,
+        updated_at: 20,
+      },
+      {
+        id: "q-1",
+        title: "Queued First",
+        url: "https://cdn.example.invalid/q1.mp4",
+        referer: null,
+        kind: "http",
+        status: "queued",
+        media_kind: "Movie",
+        tmdb_id: 3,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/q1.mp4",
+        bytes_downloaded: 0,
+        total_bytes: null,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: null,
+        created_at: 30,
+        updated_at: 30,
+      },
+      {
+        id: "q-2",
+        title: "Queued Second",
+        url: "https://cdn.example.invalid/q2.mp4",
+        referer: null,
+        kind: "http",
+        status: "queued",
+        media_kind: "Movie",
+        tmdb_id: 4,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/q2.mp4",
+        bytes_downloaded: 0,
+        total_bytes: null,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: null,
+        created_at: 40,
+        updated_at: 40,
+      },
+      {
+        id: "paused-1",
+        title: "Paused Job",
+        url: "https://cdn.example.invalid/paused.mp4",
+        referer: null,
+        kind: "http",
+        status: "paused",
+        media_kind: "Movie",
+        tmdb_id: 5,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/paused.mp4",
+        bytes_downloaded: 100,
+        total_bytes: 1000,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: null,
+        created_at: 50,
+        updated_at: 50,
+      },
+      {
+        id: "failed-1",
+        title: "Failed Job",
+        url: "https://cdn.example.invalid/failed.mp4",
+        referer: null,
+        kind: "http",
+        status: "failed",
+        media_kind: "Movie",
+        tmdb_id: 6,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/failed.mp4",
+        bytes_downloaded: 0,
+        total_bytes: null,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 0,
+        retries: 1,
+        error_message: "timeout",
+        created_at: 60,
+        updated_at: 60,
+      },
+      {
+        id: "done-1",
+        title: "Completed Movie",
+        url: "https://cdn.example.invalid/done.mp4",
+        referer: null,
+        kind: "http",
+        status: "completed",
+        media_kind: "Movie",
+        tmdb_id: 7,
+        season: null,
+        episode: null,
+        file_idx: null,
+        poster_path: null,
+        output_path: "C:/DL/done.mp4",
+        bytes_downloaded: 1024,
+        total_bytes: 1024,
+        segments_done: 0,
+        segments_total: null,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: null,
+        created_at: 70,
+        updated_at: 70,
+      },
+    ];
+
+    vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({
+      ...initialSnap,
+      jobs,
+    });
+    const pauseAllSpy = vi.spyOn(api, "pauseAllDownloads").mockResolvedValue(4);
+    const resumeAllSpy = vi.spyOn(api, "resumeAllDownloads").mockResolvedValue(1);
+    const retryFailedSpy = vi.spyOn(api, "retryAllFailedDownloads").mockResolvedValue(1);
+    const moveTopSpy = vi.spyOn(api, "moveDownloadToTop").mockResolvedValue(jobs[3]);
+    const openFolderSpy = vi.spyOn(api, "openDownloadFolder").mockResolvedValue();
+
+    render(<DownloadsPage />);
+
+    const httpRow = (await screen.findByText("HTTP Movie")).closest("[data-download-row]") as HTMLElement;
+    expect(within(httpRow).getByText(/250\.0 KB\/s • ETA 4s/i)).toBeInTheDocument();
+
+    const hlsRow = screen.getByText("HLS Episode").closest("[data-download-row]") as HTMLElement;
+    expect(within(hlsRow).getByText(/200\.0 KB\/s • ETA 8s/i)).toBeInTheDocument();
+
+    const q1Row = screen.getByText("Queued First").closest("[data-download-row]") as HTMLElement;
+    const q2Row = screen.getByText("Queued Second").closest("[data-download-row]") as HTMLElement;
+    expect(within(q1Row).queryByRole("button", { name: /Move to Top/i })).toBeNull();
+    fireEvent.click(within(q2Row).getByRole("button", { name: /Move to Top/i }));
+    await waitFor(() => {
+      expect(moveTopSpy).toHaveBeenCalledWith("q-2");
+    });
+
+    const doneRow = screen.getByText("Completed Movie").closest("[data-download-row]") as HTMLElement;
+    fireEvent.click(within(doneRow).getByRole("button", { name: /Open Folder/i }));
+    await waitFor(() => {
+      expect(openFolderSpy).toHaveBeenCalledWith("done-1");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause All" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume All" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry Failed" }));
+
+    await waitFor(() => {
+      expect(pauseAllSpy).toHaveBeenCalledTimes(1);
+      expect(resumeAllSpy).toHaveBeenCalledTimes(1);
+      expect(retryFailedSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });

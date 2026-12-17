@@ -77,6 +77,7 @@ impl DownloadStore {
                 error_message TEXT,
                 etag TEXT,
                 last_modified TEXT,
+                priority INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -117,6 +118,10 @@ impl DownloadStore {
                 "last_modified",
                 "ALTER TABLE download_jobs ADD COLUMN last_modified TEXT",
             ),
+            (
+                "priority",
+                "ALTER TABLE download_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !existing_cols.contains(col_name) {
                 conn.execute(alter_sql, [])?;
@@ -148,6 +153,108 @@ impl DownloadStore {
                 DownloadStatus::Downloading.as_str()
             ],
         )?;
+        Ok(updated)
+    }
+
+    /// Resets interrupted `Downloading` jobs back to `Queued` when startup auto-resume is enabled.
+    pub fn reset_in_flight_to_queued(&self) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE download_jobs
+             SET status = ?1, error_message = NULL, speed_bps = 0, peers = 0, updated_at = ?2
+             WHERE status = ?3",
+            params![
+                DownloadStatus::Queued.as_str(),
+                now,
+                DownloadStatus::Downloading.as_str()
+            ],
+        )?;
+        Ok(updated)
+    }
+
+    /// Atomically pauses all `Queued` and `Downloading` jobs, returning the updated count.
+    pub fn pause_all_active(&self) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE download_jobs
+             SET status = ?1, speed_bps = 0, peers = 0, updated_at = ?2
+             WHERE status IN (?3, ?4)",
+            params![
+                DownloadStatus::Paused.as_str(),
+                now,
+                DownloadStatus::Queued.as_str(),
+                DownloadStatus::Downloading.as_str()
+            ],
+        )?;
+        Ok(updated)
+    }
+
+    /// Atomically re-queues all `Paused` jobs, returning the updated count.
+    pub fn resume_all_paused(&self) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE download_jobs
+             SET status = ?1, error_message = NULL, speed_bps = 0, peers = 0, updated_at = ?2
+             WHERE status = ?3",
+            params![
+                DownloadStatus::Queued.as_str(),
+                now,
+                DownloadStatus::Paused.as_str()
+            ],
+        )?;
+        Ok(updated)
+    }
+
+    /// Atomically increments retries and re-queues all `Failed` jobs, returning the updated count.
+    pub fn retry_all_failed(&self) -> Result<usize> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE download_jobs
+             SET status = ?1, retries = retries + 1, error_message = NULL, speed_bps = 0, peers = 0, updated_at = ?2
+             WHERE status = ?3",
+            params![
+                DownloadStatus::Queued.as_str(),
+                now,
+                DownloadStatus::Failed.as_str()
+            ],
+        )?;
+        Ok(updated)
+    }
+
+    /// Promotes a queued job to the highest priority so it is scheduled and listed first among queued jobs.
+    pub fn move_job_to_top(&self, id: &str) -> Result<DownloadJob> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select_sql = format!("SELECT {JOB_SELECT_COLUMNS} FROM download_jobs WHERE id = ?1");
+        let job = tx
+            .query_row(&select_sql, params![id], row_to_job)
+            .optional()?
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+
+        if job.status != DownloadStatus::Queued {
+            return Err(DownloadError::InvalidInput(format!(
+                "cannot prioritize job in '{}' state",
+                job.status.as_str()
+            )));
+        }
+
+        let max_priority: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(priority), 0) FROM download_jobs",
+            [],
+            |row| row.get(0),
+        )?;
+        let next_priority = max_priority.saturating_add(1);
+        tx.execute(
+            "UPDATE download_jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, next_priority, now],
+        )?;
+        let updated = tx.query_row(&select_sql, params![id], row_to_job)?;
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -275,11 +382,25 @@ impl DownloadStore {
             .map_err(DownloadError::from)
     }
 
-    /// Lists all download jobs ordered newest first.
+    /// Lists all download jobs ordered by queue activity, priority-ordered queued items, and recency.
     pub fn list_jobs(&self) -> Result<Vec<DownloadJob>> {
         let conn = self.lock_conn()?;
         let sql = format!(
-            "SELECT {JOB_SELECT_COLUMNS} FROM download_jobs ORDER BY created_at DESC, rowid DESC"
+            "SELECT {JOB_SELECT_COLUMNS} FROM download_jobs
+             ORDER BY
+               CASE status
+                 WHEN 'downloading' THEN 0
+                 WHEN 'queued' THEN 1
+                 WHEN 'paused' THEN 2
+                 WHEN 'failed' THEN 3
+                 WHEN 'completed' THEN 4
+                 ELSE 5
+               END ASC,
+               CASE WHEN status = 'queued' THEN priority ELSE 0 END DESC,
+               CASE WHEN status = 'queued' THEN created_at ELSE 0 END ASC,
+               CASE WHEN status = 'queued' THEN rowid ELSE 0 END ASC,
+               created_at DESC,
+               rowid DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_job)?;
@@ -294,6 +415,14 @@ impl DownloadStore {
     pub async fn reset_in_flight_to_paused_async(&self) -> Result<usize> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.reset_in_flight_to_paused())
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Offloads [`Self::reset_in_flight_to_queued`] to `tokio::task::spawn_blocking`.
+    pub async fn reset_in_flight_to_queued_async(&self) -> Result<usize> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.reset_in_flight_to_queued())
             .await
             .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
     }
@@ -345,7 +474,7 @@ impl DownloadStore {
             .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
     }
 
-    /// Returns the oldest queued job in FIFO order whose ID is not in `skip_ids`.
+    /// Returns the next queued job ordered by priority (highest first) then FIFO order whose ID is not in `skip_ids`.
     pub fn next_queued_job_excluding(
         &self,
         skip_ids: &HashSet<String>,
@@ -355,7 +484,7 @@ impl DownloadStore {
             "SELECT {JOB_SELECT_COLUMNS}
              FROM download_jobs
              WHERE status = ?1
-             ORDER BY created_at ASC, rowid ASC"
+             ORDER BY priority DESC, created_at ASC, rowid ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![DownloadStatus::Queued.as_str()], row_to_job)?;

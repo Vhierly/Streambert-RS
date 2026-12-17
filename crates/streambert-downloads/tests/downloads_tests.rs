@@ -201,6 +201,8 @@ async fn test_http_download_complete_and_range_resume() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -322,6 +324,8 @@ async fn test_disk_quota_enforced_rejects_oversized_download() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 1,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -399,6 +403,8 @@ async fn test_hls_master_and_media_playlist_download() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -485,6 +491,8 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -552,6 +560,8 @@ async fn test_retry_and_cancel_cleanup() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -653,6 +663,8 @@ async fn test_magnet_enqueue_and_fast_cancel() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -700,6 +712,8 @@ fn test_enqueue_outside_tokio_runtime_returns_error_without_panic() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("save settings");
 
@@ -793,6 +807,8 @@ async fn test_http_truncated_eof_never_completes_and_retries() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -879,6 +895,8 @@ async fn test_http_etag_mismatch_restarts_and_416_completes() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1016,6 +1034,8 @@ async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1081,6 +1101,8 @@ async fn test_enqueue_batch_atomicity_duplicates_and_state_guards() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1236,6 +1258,8 @@ async fn test_startup_schedules_queued_jobs_and_shutdown_pauses_cleanly() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1314,6 +1338,8 @@ async fn test_public_only_ssrf_blocks_loopback_private_and_hls_playlist_targets(
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1419,6 +1445,8 @@ async fn test_http_and_hls_redirect_to_metadata_ip_rejected() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1498,6 +1526,8 @@ async fn test_update_settings_validates_download_dir() {
             download_dir: "relative/downloads".to_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .is_err());
 
@@ -1508,6 +1538,8 @@ async fn test_update_settings_validates_download_dir() {
             download_dir: traversal.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .is_err());
 
@@ -1519,6 +1551,8 @@ async fn test_update_settings_validates_download_dir() {
             download_dir: file_path.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .is_err());
 
@@ -1540,6 +1574,8 @@ async fn test_update_settings_validates_download_dir() {
                     download_dir: forbidden.to_string_lossy().into_owned(),
                     max_concurrent: 2,
                     disk_quota_mb: 0,
+                    speed_limit_kbps: 0,
+                    auto_resume_on_startup: false,
                 })
                 .is_err(),
             "forbidden dir must be rejected: {}",
@@ -1554,6 +1590,8 @@ async fn test_update_settings_validates_download_dir() {
             download_dir: internal_downloads.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("app_data_dir/downloads should succeed");
     assert!(std::path::Path::new(&saved_internal.download_dir).is_dir());
@@ -1564,6 +1602,8 @@ async fn test_update_settings_validates_download_dir() {
             download_dir: valid_dir.to_string_lossy().into_owned(),
             max_concurrent: 3,
             disk_quota_mb: 256,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("valid external dir");
     assert!(std::path::Path::new(&saved.download_dir).is_dir());
@@ -1672,6 +1712,8 @@ async fn test_shutdown_pauses_in_flight_slow_download_and_preserves_part() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1799,6 +1841,8 @@ async fn test_http_206_wildcard_total_truncation_fails_and_preserves_part() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -1865,6 +1909,8 @@ async fn test_hls_bounded_streaming_rejects_truncated_206_and_oversized_playlist
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2064,6 +2110,8 @@ async fn test_hls_init_map_not_duplicated_on_segment_failure_or_pause_resume() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2238,6 +2286,8 @@ async fn test_http_200_fallback_quota_does_not_double_count_part_and_clears_stal
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 1,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2310,6 +2360,8 @@ async fn test_magnet_concurrent_alignment_and_active_worker_path_sync() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2444,6 +2496,8 @@ async fn test_remove_active_job_and_immediate_reenqueue_does_not_clobber_new_fil
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2555,6 +2609,8 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2686,6 +2742,8 @@ async fn test_hls_parser_strips_utf8_bom_and_rejects_missing_extm3u() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
     let manager = DownloadManager::new_with_policy(
@@ -2762,6 +2820,8 @@ async fn test_http_206_overflowing_content_range_and_content_length_rejected() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2915,6 +2975,8 @@ async fn test_http_download_resets_retry_counter_across_more_than_three_bounded_
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -2985,6 +3047,8 @@ async fn test_cancel_and_remove_magnet_clean_original_p2p_dir_after_download_dir
             download_dir: dir_a.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings a");
 
@@ -3039,6 +3103,8 @@ async fn test_cancel_and_remove_magnet_clean_original_p2p_dir_after_download_dir
             download_dir: dir_b.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("switch download_dir to dir_b");
 
@@ -3147,6 +3213,8 @@ async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3289,6 +3357,8 @@ async fn test_hls_resume_after_non_quota_http_error_does_not_duplicate_segments(
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3392,6 +3462,8 @@ async fn test_hls_parallel_prefetch_out_of_order_responses_write_in_playlist_ord
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3490,6 +3562,8 @@ async fn test_hls_repeated_ext_x_map_fetched_once_and_reused_across_discontinuit
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3616,6 +3690,8 @@ async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_wri
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3777,6 +3853,8 @@ fn test_snapshot_caches_tools_and_invalidates_on_explicit_or_settings_change() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 2,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3837,6 +3915,8 @@ fn test_snapshot_caches_tools_and_invalidates_on_explicit_or_settings_change() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 3,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("update settings");
     let snap_after_settings = manager.snapshot().expect("snapshot after settings");
@@ -3866,6 +3946,8 @@ async fn test_snapshot_caches_dir_usage_and_invalidates_on_completion_and_remova
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -3967,6 +4049,8 @@ async fn test_http_multimegabyte_quota_download_keeps_dir_scans_bounded() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 10,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -4049,6 +4133,8 @@ async fn test_hls_multimegabyte_quota_download_keeps_dir_scans_bounded() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 10,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -4134,6 +4220,8 @@ async fn test_hls_quota_rejects_oversized_download_accurately() {
             download_dir: dl_dir.to_string_lossy().into_owned(),
             max_concurrent: 1,
             disk_quota_mb: 1,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
         })
         .expect("settings");
 
@@ -4204,5 +4292,481 @@ fn test_validate_download_source_with_policy_strips_unsafe_magnet_trackers_and_s
             !sanitized.contains(bad),
             "download magnet kept forbidden target {bad}: {sanitized}"
         );
+    }
+}
+
+#[test]
+fn test_download_settings_persistence_and_legacy_json_defaults() {
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+
+    let legacy_json = serde_json::json!({
+        "download_dir": dl_dir.to_string_lossy().into_owned(),
+        "max_concurrent": 3,
+        "disk_quota_mb": 1024
+    });
+    let parsed_legacy: DownloadSettings =
+        serde_json::from_value(legacy_json).expect("legacy json deserializes");
+    assert_eq!(parsed_legacy.speed_limit_kbps, 0);
+    assert!(!parsed_legacy.auto_resume_on_startup);
+    assert_eq!(parsed_legacy.speed_limit_bps(), None);
+
+    let custom = DownloadSettings {
+        download_dir: dl_dir.to_string_lossy().into_owned(),
+        max_concurrent: 2,
+        disk_quota_mb: 512,
+        speed_limit_kbps: 256,
+        auto_resume_on_startup: true,
+    };
+    store.save_settings(&custom).expect("save custom");
+    let loaded = store.get_settings(temp.path()).expect("load custom");
+    assert_eq!(loaded.speed_limit_kbps, 256);
+    assert!(loaded.auto_resume_on_startup);
+    assert_eq!(loaded.speed_limit_bps(), Some(256 * 1024));
+}
+
+#[tokio::test]
+async fn test_throttled_http_download_respects_cap_and_pauses_promptly() {
+    let server = MockServer::start().await;
+    // 192 KiB payload at 128 KiB/s -> needs ~1.4s total.
+    let payload = vec![b'T'; 192 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/throttled.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 128,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let start = std::time::Instant::now();
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Throttled HTTP".to_owned(),
+            url: format!("{}/throttled.mp4", server.uri()),
+            referer: None,
+            filename: Some("throttled.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&done.output_path).unwrap(), payload);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "expected throttled HTTP download >= 800ms, got {elapsed:?}"
+    );
+
+    // Verify Pause interrupts promptly even under a tight 8 KiB/s limit.
+    let slow_payload = vec![b'P'; 512 * 1024];
+    Mock::given(method("GET"))
+        .and(path("/slow-pause.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(slow_payload))
+        .mount(&server)
+        .await;
+    manager
+        .update_settings(DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 8,
+            auto_resume_on_startup: false,
+        })
+        .expect("tight limit");
+
+    let pause_job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Pause While Throttled".to_owned(),
+            url: format!("{}/slow-pause.mp4", server.uri()),
+            referer: None,
+            filename: Some("slow-pause.mp4".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue pause_job");
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let pause_start = std::time::Instant::now();
+    manager.pause(&pause_job.id).expect("pause");
+    let paused = wait_for_status(&manager, &pause_job.id, &[DownloadStatus::Paused]).await;
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    assert!(
+        pause_start.elapsed() < std::time::Duration::from_secs(2),
+        "pause took too long under throttle: {:?}",
+        pause_start.elapsed()
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_throttled_hls_download_respects_cap_and_pauses_promptly() {
+    let server = MockServer::start().await;
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/t0.ts\n#EXTINF:4.0,\n/t1.ts\n#EXTINF:4.0,\n/t2.ts\n#EXT-X-ENDLIST\n";
+    let seg_bytes = vec![b'H'; 64 * 1024]; // 192 KiB total across 3 segments
+
+    Mock::given(method("GET"))
+        .and(path("/throttled.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .mount(&server)
+        .await;
+    for seg in ["/t0.ts", "/t1.ts", "/t2.ts"] {
+        Mock::given(method("GET"))
+            .and(path(seg))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(seg_bytes.clone()))
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 128,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let start = std::time::Instant::now();
+    let job = manager
+        .enqueue(EnqueueDownloadRequest {
+            title: "Throttled HLS".to_owned(),
+            url: format!("{}/throttled.m3u8", server.uri()),
+            referer: None,
+            filename: Some("throttled-hls.ts".to_owned()),
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+        })
+        .expect("enqueue");
+
+    let done = wait_for_status(
+        &manager,
+        &job.id,
+        &[DownloadStatus::Completed, DownloadStatus::Failed],
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(800),
+        "expected throttled HLS download >= 800ms, got {elapsed:?}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_bulk_pause_resume_retry_and_move_to_top_priority() {
+    let server = MockServer::start().await;
+    let body = vec![b'B'; 64 * 1024];
+    for p in ["/a.mp4", "/b.mp4", "/c.mp4"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body.clone())
+                    .set_delay(std::time::Duration::from_millis(80)),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    // Seed 3 paused jobs and 1 failed job before starting manager so queue stays deterministic.
+    let make_job =
+        |id: &str, title: &str, status: DownloadStatus, url: String, created_at: i64| DownloadJob {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            url,
+            referer: None,
+            kind: DownloadKind::Http,
+            status,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: dl_dir
+                .join(format!("{id}.mp4"))
+                .to_string_lossy()
+                .into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: None,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: if status == DownloadStatus::Failed {
+                Some("network error".to_owned())
+            } else {
+                None
+            },
+            etag: None,
+            last_modified: None,
+            created_at,
+            updated_at: created_at,
+        };
+
+    store
+        .insert_jobs_batch(&[
+            make_job(
+                "q1",
+                "Job 1",
+                DownloadStatus::Queued,
+                format!("{}/a.mp4", server.uri()),
+                10,
+            ),
+            make_job(
+                "q2",
+                "Job 2",
+                DownloadStatus::Queued,
+                format!("{}/b.mp4", server.uri()),
+                20,
+            ),
+            make_job(
+                "q3",
+                "Job 3",
+                DownloadStatus::Queued,
+                format!("{}/c.mp4", server.uri()),
+                30,
+            ),
+            make_job(
+                "f1",
+                "Failed 1",
+                DownloadStatus::Failed,
+                format!("{}/a.mp4", server.uri()),
+                40,
+            ),
+        ])
+        .expect("seed batch");
+
+    // Pause all while q1..q3 are queued.
+    let paused_count = store.pause_all_active().expect("pause_all_active");
+    assert_eq!(paused_count, 3);
+    assert_eq!(store.retry_all_failed().expect("retry_all_failed"), 1);
+    let retried = store.get_job("f1").unwrap().unwrap();
+    assert_eq!(retried.status, DownloadStatus::Queued);
+    assert_eq!(retried.retries, 1);
+    assert_eq!(retried.error_message, None);
+
+    // Promote q3 ahead of q1, q2, f1 when all are queued.
+    assert_eq!(store.resume_all_paused().expect("resume_all_paused"), 3);
+    let promoted = store.move_job_to_top("q3").expect("move q3 to top");
+    assert_eq!(promoted.id, "q3");
+    let listed = store.list_jobs().expect("list jobs");
+    let queued_ids: Vec<&str> = listed
+        .iter()
+        .filter(|j| j.status == DownloadStatus::Queued)
+        .map(|j| j.id.as_str())
+        .collect();
+    assert_eq!(queued_ids[0], "q3");
+
+    // Starting DownloadManager picks q3 first and completes all queued jobs.
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    // Verify bulk pause_all + resume_all through DownloadManager.
+    let paused = manager.pause_all().expect("manager pause_all");
+    assert!(paused >= 1);
+    let resumed = manager.resume_all().expect("manager resume_all");
+    assert!(resumed >= 1);
+
+    for id in ["q3", "q1", "q2", "f1"] {
+        let done = wait_for_status(
+            &manager,
+            id,
+            &[DownloadStatus::Completed, DownloadStatus::Failed],
+        )
+        .await;
+        assert_eq!(
+            done.status,
+            DownloadStatus::Completed,
+            "job {id} failed: {:?}",
+            done.error_message
+        );
+    }
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_startup_auto_resume_toggle_behavior() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/auto.mp4"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"AUTO_OK".to_vec()))
+        .mount(&server)
+        .await;
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+
+    let make_in_flight = |id: &str, status: DownloadStatus| DownloadJob {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        url: format!("{}/auto.mp4", server.uri()),
+        referer: None,
+        kind: DownloadKind::Http,
+        status,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir
+            .join(format!("{id}.mp4"))
+            .to_string_lossy()
+            .into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 10,
+        updated_at: 10,
+    };
+
+    // Case 1: auto_resume_on_startup = false -> interrupted Downloading becomes Paused.
+    {
+        let store = DownloadStore::open(temp.path().join("dl_off.db")).expect("store off");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: dl_dir.to_string_lossy().into_owned(),
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
+            })
+            .expect("settings");
+        store
+            .insert_job(&make_in_flight("off-1", DownloadStatus::Downloading))
+            .expect("insert");
+        let manager = DownloadManager::new_with_policy(
+            store,
+            make_client(),
+            temp.path().to_path_buf(),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .expect("manager off");
+        let j = manager.get_job("off-1").unwrap().unwrap();
+        assert_eq!(j.status, DownloadStatus::Paused);
+        manager.shutdown().await;
+    }
+
+    // Case 2: auto_resume_on_startup = true -> interrupted Downloading re-queues and completes,
+    // while manually Paused job remains Paused.
+    {
+        let store = DownloadStore::open(temp.path().join("dl_on.db")).expect("store on");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: dl_dir.to_string_lossy().into_owned(),
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: true,
+            })
+            .expect("settings");
+        store
+            .insert_jobs_batch(&[
+                make_in_flight("on-inflight", DownloadStatus::Downloading),
+                make_in_flight("on-manual-pause", DownloadStatus::Paused),
+            ])
+            .expect("insert batch");
+
+        let manager = DownloadManager::new_with_policy(
+            store,
+            make_client(),
+            temp.path().to_path_buf(),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .expect("manager on");
+
+        let done = wait_for_status(
+            &manager,
+            "on-inflight",
+            &[DownloadStatus::Completed, DownloadStatus::Failed],
+        )
+        .await;
+        assert_eq!(done.status, DownloadStatus::Completed);
+        let manual_paused = manager.get_job("on-manual-pause").unwrap().unwrap();
+        assert_eq!(manual_paused.status, DownloadStatus::Paused);
+        manager.shutdown().await;
     }
 }

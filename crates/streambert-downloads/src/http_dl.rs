@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use crate::error::{DownloadError, Result};
 use crate::quota::{check_quota_allows, DirUsageTracker, TrackedDir};
 use crate::store::DownloadStore;
+use crate::throttle::BandwidthLimiter;
 use crate::types::{DownloadJob, DownloadStatus};
 
 const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
@@ -80,6 +81,7 @@ pub async fn download_http_job_with_policy(
         signal_rx,
         url_policy,
         None,
+        None,
     )
     .await
 }
@@ -94,6 +96,7 @@ pub(crate) async fn download_http_job_with_tracker(
     mut signal_rx: watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     usage_tracker: Option<Arc<DirUsageTracker>>,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
 ) -> Result<DownloadStatus> {
     validate_http_url(&job.url, false, url_policy)?;
     let output_path = PathBuf::from(&job.output_path);
@@ -550,6 +553,12 @@ pub(crate) async fn download_http_job_with_tracker(
                 let _ = store.update_job_progress_async(job.clone()).await;
                 bytes_since_flush = 0;
                 last_flush = Instant::now();
+            }
+
+            if let Some(limiter) = rate_limiter.as_ref() {
+                if limiter.acquire(chunk_len, &mut signal_rx).await.is_some() {
+                    continue;
+                }
             }
         }
 

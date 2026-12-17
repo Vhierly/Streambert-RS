@@ -322,6 +322,8 @@ impl AppState {
                     download_dir: pre_restore_dl_settings.download_dir.clone(),
                     max_concurrent: dl_settings.max_concurrent,
                     disk_quota_mb: dl_settings.disk_quota_mb,
+                    speed_limit_kbps: dl_settings.speed_limit_kbps,
+                    auto_resume_on_startup: dl_settings.auto_resume_on_startup,
                 };
                 if let Err(err) = self.downloads.update_settings(fallback_settings) {
                     rollback_storage_and_library();

@@ -35,7 +35,13 @@ function mockAppStartup(initialBootstrap: BootstrapStatus) {
   vi.spyOn(api, "listWatchProgress").mockResolvedValue([]);
   vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({
     jobs: [],
-    settings: { download_dir: "/tmp", max_concurrent: 2, disk_quota_mb: 0 },
+    settings: {
+      download_dir: "/tmp",
+      max_concurrent: 2,
+      disk_quota_mb: 0,
+      speed_limit_kbps: 0,
+      auto_resume_on_startup: false,
+    },
     disk_used_bytes: 0,
     disk_quota_bytes: null,
     tools: {

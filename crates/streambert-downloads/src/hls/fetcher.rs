@@ -15,6 +15,7 @@ use super::{
 };
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{parse_content_range, ControlSignal};
+use crate::throttle::BandwidthLimiter;
 
 pub(super) struct PrefetchedSegment {
     pub(super) init_bytes: Option<Arc<Vec<u8>>>,
@@ -36,6 +37,7 @@ pub(super) async fn fetch_segment_with_init(
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     init_cache: &InitMapCache,
+    rate_limiter: Option<&BandwidthLimiter>,
 ) -> Result<FetchOutcome<PrefetchedSegment>> {
     let init_bytes = if need_init_map {
         if let Some(init_map) = &seg.init_map {
@@ -47,6 +49,7 @@ pub(super) async fn fetch_segment_with_init(
                     remaining_quota,
                     signal_rx,
                     url_policy,
+                    rate_limiter,
                 )
                 .await?
             {
@@ -70,6 +73,7 @@ pub(super) async fn fetch_segment_with_init(
         seg_remaining_quota,
         signal_rx,
         url_policy,
+        rate_limiter,
     )
     .await?
     {
@@ -253,6 +257,7 @@ pub(super) async fn fetch_text_with_retry(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_bytes_with_retry(
     http: &reqwest::Client,
     url: &Url,
@@ -261,6 +266,7 @@ pub(super) async fn fetch_bytes_with_retry(
     remaining_quota: Option<u64>,
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
+    rate_limiter: Option<&BandwidthLimiter>,
 ) -> Result<FetchOutcome<Vec<u8>>> {
     validate_http_url(url.as_str(), false, url_policy)?;
     if let Some(br) = byte_range {
@@ -424,6 +430,13 @@ pub(super) async fn fetch_bytes_with_retry(
                                 )));
                             }
                             buf.extend_from_slice(&chunk);
+                            if let Some(limiter) = rate_limiter {
+                                if let Some(sig) =
+                                    limiter.acquire(chunk.len() as u64, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                            }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -509,6 +522,13 @@ pub(super) async fn fetch_bytes_with_retry(
                                 buf.extend_from_slice(&chunk[s..e]);
                             }
                             stream_pos = chunk_end;
+                            if let Some(limiter) = rate_limiter {
+                                if let Some(sig) =
+                                    limiter.acquire(chunk.len() as u64, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                            }
                             if stream_pos >= range_end {
                                 break;
                             }
@@ -599,6 +619,13 @@ pub(super) async fn fetch_bytes_with_retry(
                                 }
                             }
                             buf.extend_from_slice(&chunk);
+                            if let Some(limiter) = rate_limiter {
+                                if let Some(sig) =
+                                    limiter.acquire(chunk.len() as u64, signal_rx).await
+                                {
+                                    return Ok(FetchOutcome::Signal(sig));
+                                }
+                            }
                         }
                         Ok(None) => break,
                         Err(e) => {

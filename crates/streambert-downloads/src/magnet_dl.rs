@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, Session, SessionPersistenceConfig, TorrentStatsState,
 };
@@ -17,6 +19,7 @@ use crate::error::{DownloadError, Result};
 use crate::http_dl::{part_path_for, ControlSignal};
 use crate::quota::{calculate_dir_usage_async, check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
+use crate::throttle::BandwidthLimiter;
 use crate::types::{DownloadJob, DownloadStatus};
 use streambert_media::torrent::{
     default_p2p_session_options, enrich_magnet_uri_with_filter, p2p_privacy_notice,
@@ -61,7 +64,14 @@ async fn stop_session_gracefully(session: &Arc<Session>) {
     }
 }
 
-async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
+fn magnet_download_limit(bps: Option<u64>) -> Option<NonZeroU32> {
+    match bps {
+        None | Some(0) => None,
+        Some(v) => NonZeroU32::new(v.clamp(32_768, u32::MAX as u64) as u32),
+    }
+}
+
+async fn open_job_p2p_session(work_dir: &Path, limit_bps: Option<u64>) -> Result<Arc<Session>> {
     let rqbit_dir = work_dir.join(".rqbit");
     fs::create_dir_all(&rqbit_dir).await?;
     let mut opts = default_p2p_session_options();
@@ -69,6 +79,10 @@ async fn open_job_p2p_session(work_dir: &Path) -> Result<Arc<Session>> {
         folder: Some(rqbit_dir),
     });
     opts.fastresume = true;
+    opts.ratelimits = LimitsConfig {
+        download_bps: magnet_download_limit(limit_bps),
+        upload_bps: None,
+    };
     Session::new_with_opts(work_dir.to_path_buf(), opts)
         .await
         .map_err(|e| DownloadError::Http(format!("P2P session init failed: {e}")))
@@ -91,6 +105,7 @@ pub async fn download_magnet_job(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -105,6 +120,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
     aligner: Option<OutputPathAligner>,
     usage_tracker: Option<Arc<DirUsageTracker>>,
     privacy_settings: Option<PrivacyFilterSettings>,
+    rate_limiter: Option<Arc<BandwidthLimiter>>,
 ) -> Result<DownloadStatus> {
     let enriched = enrich_magnet_uri_with_filter(&job.url, |url| {
         privacy_settings.as_ref().is_none_or(|cfg| {
@@ -125,14 +141,15 @@ pub(crate) async fn download_magnet_job_with_aligner(
         return Ok(early);
     }
 
+    let initial_limit_bps = rate_limiter.as_ref().and_then(|l| l.limit_bps());
     let session = tokio::select! {
         _ = signal_rx.changed() => {
             if let Some(sig) = check_early_signal(&signal_rx, store, &mut job, &work_dir).await? {
                 return Ok(sig);
             }
-            open_job_p2p_session(&work_dir).await?
+            open_job_p2p_session(&work_dir, initial_limit_bps).await?
         }
-        res = open_job_p2p_session(&work_dir) => res?,
+        res = open_job_p2p_session(&work_dir, initial_limit_bps) => res?,
     };
     let mut session_guard = SessionDropGuard {
         session: Some(Arc::clone(&session)),
@@ -423,6 +440,11 @@ pub(crate) async fn download_magnet_job_with_aligner(
         .get(file_id)
         .copied()
         .unwrap_or(initial_stats.progress_bytes);
+    let mut limit_rx = rate_limiter.as_ref().map(|l| {
+        let mut rx = l.subscribe();
+        let _ = *rx.borrow_and_update();
+        rx
+    });
     loop {
         let sig = *signal_rx.borrow();
         if sig == ControlSignal::Pause {
@@ -522,6 +544,19 @@ pub(crate) async fn download_magnet_job_with_aligner(
 
         tokio::select! {
             _ = signal_rx.changed() => {}
+            res = async {
+                match limit_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if limit_rx.is_some() => {
+                if let (Ok(()), Some(rx)) = (res, limit_rx.as_mut()) {
+                    let next_bps = *rx.borrow_and_update();
+                    session
+                        .ratelimits
+                        .set_download_bps(magnet_download_limit(Some(next_bps)));
+                }
+            }
             _ = tokio::time::sleep(MAGNET_POLL_INTERVAL) => {}
         }
     }

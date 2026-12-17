@@ -1,9 +1,12 @@
+use std::path::PathBuf;
+
 use chrono::Utc;
 use streambert_core::privacy::{
     check_and_record_urls, FilterDecision, PrivacyFilter, PrivacyFilterSettings,
 };
 use streambert_downloads::{
-    DownloadError, DownloadJob, DownloadQueueSnapshot, DownloadSettings, EnqueueDownloadRequest,
+    DownloadError, DownloadJob, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,
+    EnqueueDownloadRequest,
 };
 use streambert_media::torrent::{enrich_magnet_uri_with_filter, extract_magnet_network_urls};
 
@@ -95,6 +98,80 @@ impl AppState {
         self.downloads.clear_completed()
     }
 
+    /// Atomically pauses all queued and downloading jobs.
+    pub fn pause_all_downloads(&self) -> std::result::Result<usize, DownloadError> {
+        self.downloads.pause_all()
+    }
+
+    /// Atomically resumes all paused jobs and triggers scheduling.
+    pub fn resume_all_downloads(&self) -> std::result::Result<usize, DownloadError> {
+        self.downloads.resume_all()
+    }
+
+    /// Atomically retries all failed jobs and triggers scheduling.
+    pub fn retry_all_failed_downloads(&self) -> std::result::Result<usize, DownloadError> {
+        self.downloads.retry_all_failed()
+    }
+
+    /// Promotes a queued download job to the top of the queue.
+    pub fn move_download_to_top(
+        &self,
+        id: &str,
+    ) -> std::result::Result<DownloadJob, DownloadError> {
+        self.downloads.move_to_top(id)
+    }
+
+    /// Resolves and validates the completed output path for revealing in the OS file manager.
+    pub fn resolve_completed_download_path_for_reveal(
+        &self,
+        id: &str,
+    ) -> std::result::Result<PathBuf, DownloadError> {
+        let job = self
+            .downloads
+            .get_job(id)?
+            .ok_or_else(|| DownloadError::JobNotFound(id.to_owned()))?;
+        if job.status != DownloadStatus::Completed {
+            return Err(DownloadError::InvalidInput(format!(
+                "cannot open folder for download in '{}' state",
+                job.status.as_str()
+            )));
+        }
+        let validated = self
+            .validate_local_media_path(&job.output_path)
+            .map_err(|err| DownloadError::InvalidInput(err.to_string()))?;
+        Ok(strip_verbatim_for_explorer(validated))
+    }
+
+    /// Opens the OS file manager highlighting the completed download file.
+    pub fn open_download_folder(&self, id: &str) -> std::result::Result<(), DownloadError> {
+        let clean_path = self.resolve_completed_download_path_for_reveal(id)?;
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg("/select,")
+                .arg(&clean_path)
+                .spawn()?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg("--")
+                .arg(&clean_path)
+                .spawn()?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let parent = clean_path.parent().ok_or_else(|| {
+                DownloadError::InvalidInput(
+                    "download output path has no parent directory".to_owned(),
+                )
+            })?;
+            std::process::Command::new("xdg-open").arg(parent).spawn()?;
+        }
+        Ok(())
+    }
+
     /// Updates offline download queue settings (folder, 1x-4x concurrency, and disk quota).
     pub fn update_download_settings(
         &self,
@@ -102,4 +179,21 @@ impl AppState {
     ) -> std::result::Result<DownloadSettings, DownloadError> {
         self.downloads.update_settings(settings)
     }
+}
+
+#[cfg(target_os = "windows")]
+fn strip_verbatim_for_explorer(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+#[cfg(not(target_os = "windows"))]
+fn strip_verbatim_for_explorer(path: PathBuf) -> PathBuf {
+    path
 }
