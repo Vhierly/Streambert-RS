@@ -8,6 +8,9 @@ use streambert_core::secrets::{SecretStore, SecretString};
 use streambert_core::url_guard::{read_bounded_text, validate_http_url, UrlPolicy};
 use url::Url;
 
+use super::scrobble::{
+    flush_scrobble_queue_for_provider_with_arc, flush_scrobble_queue_for_provider_with_policy,
+};
 use super::token::{persist_token_response, refresh_access_token_with_policy, refresh_token_http};
 use super::{
     read_token_metadata, refresh_key_for_provider, resolve_client_id, sanitize_error_body,
@@ -16,7 +19,9 @@ use super::{
 };
 use crate::error::{LibraryError, Result};
 use crate::store::{ImportMergePolicy, LibraryStore};
-use crate::types::{LibraryStatus, SyncProvider, SyncRunResult, UpsertLibraryEntryRequest};
+use crate::types::{
+    LibraryStatus, ScrobbleFlushResult, SyncProvider, SyncRunResult, UpsertLibraryEntryRequest,
+};
 
 /// Synchronizes list items from AniList or Trakt into [`LibraryStore`].
 pub async fn sync_provider(
@@ -95,6 +100,26 @@ pub async fn sync_provider_from_endpoints_with_arc(
     policy: UrlPolicy,
 ) -> Result<SyncRunResult> {
     let validated_api_url = validate_http_url(api_url, !policy.allows_loopback(), policy)?;
+    let store_count = store.clone();
+    let pending_count =
+        tokio::task::spawn_blocking(move || store_count.count_pending_scrobbles(provider))
+            .await
+            .map_err(|e| LibraryError::OAuth(format!("scrobble queue count task failed: {e}")))??;
+    let flush_result = if pending_count > 0 {
+        flush_scrobble_queue_for_provider_with_arc(
+            provider,
+            client_id,
+            validated_api_url.as_str(),
+            store,
+            Arc::clone(&secrets),
+            http,
+            policy,
+        )
+        .await?
+    } else {
+        ScrobbleFlushResult::default()
+    };
+
     let secrets_read = Arc::clone(&secrets);
     let (meta, stored_access, stored_refresh) = tokio::task::spawn_blocking(move || {
         let meta = read_token_metadata(secrets_read.as_ref(), provider);
@@ -223,20 +248,27 @@ pub async fn sync_provider_from_endpoints_with_arc(
         }
     };
 
-    persist_synced_entries_async(store, provider, items).await
+    persist_synced_entries_async(store, provider, items, flush_result).await
 }
 
 async fn persist_synced_entries_async(
     store: &LibraryStore,
     provider: SyncProvider,
     items: Vec<UpsertLibraryEntryRequest>,
+    flush_result: ScrobbleFlushResult,
 ) -> Result<SyncRunResult> {
     let store_owned = store.clone();
     let (outcome, synced_at) = tokio::task::spawn_blocking(move || {
         let outcome =
             store_owned.import_entries_batch(items, ImportMergePolicy::SyncFromTracker)?;
         let synced_at = Utc::now().timestamp();
-        let summary = format!("{} imported, {} updated", outcome.imported, outcome.updated);
+        let mut summary = format!("{} imported, {} updated", outcome.imported, outcome.updated);
+        if flush_result.pushed > 0 || flush_result.failed > 0 {
+            summary.push_str(&format!(", {} pushed", flush_result.pushed));
+            if flush_result.failed > 0 {
+                summary.push_str(&format!(", {} queued", flush_result.failed));
+            }
+        }
         store_owned.set_sync_metadata(provider, synced_at, &summary)?;
         Ok::<_, LibraryError>((outcome, synced_at))
     })
@@ -248,6 +280,8 @@ async fn persist_synced_entries_async(
         imported: outcome.imported,
         updated: outcome.updated,
         synced_at,
+        pushed: flush_result.pushed,
+        push_failed: flush_result.failed,
     })
 }
 
@@ -262,6 +296,20 @@ pub async fn sync_provider_from_endpoints_with_policy(
     policy: UrlPolicy,
 ) -> Result<SyncRunResult> {
     let validated_api_url = validate_http_url(api_url, !policy.allows_loopback(), policy)?;
+    let flush_result = if store.count_pending_scrobbles(provider)? > 0 {
+        flush_scrobble_queue_for_provider_with_policy(
+            provider,
+            client_id,
+            validated_api_url.as_str(),
+            store,
+            secrets,
+            http,
+            policy,
+        )
+        .await?
+    } else {
+        ScrobbleFlushResult::default()
+    };
     let meta = read_token_metadata(secrets, provider);
     let effective_client_id = resolve_client_id(client_id, &meta)?;
     let token_url = meta
@@ -368,7 +416,7 @@ pub async fn sync_provider_from_endpoints_with_policy(
         }
     };
 
-    persist_synced_entries_async(store, provider, items).await
+    persist_synced_entries_async(store, provider, items, flush_result).await
 }
 
 pub(super) async fn send_json_post_with_retry(
@@ -457,7 +505,7 @@ async fn send_trakt_get_with_retry(
     }
 }
 
-fn parse_retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub(super) fn parse_retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get("retry-after")?.to_str().ok()?.trim();
     let secs = raw.parse::<u64>().ok()?;
     Some(Duration::from_secs(secs.min(10)).max(Duration::from_millis(25)))

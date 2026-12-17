@@ -25,6 +25,8 @@ interface StreamSourceModalProps {
   isAnime?: boolean;
   imdbId?: string | null;
   malId?: number | null;
+  anilistId?: number | null;
+  totalEpisodes?: number | null;
   posterPath?: string | null;
   backdropPath?: string | null;
   episodeName?: string | null;
@@ -46,6 +48,8 @@ export function StreamSourceModal({
   isAnime,
   imdbId,
   malId,
+  anilistId,
+  totalEpisodes,
   posterPath,
   backdropPath,
   episodeName,
@@ -202,6 +206,8 @@ export function StreamSourceModal({
       isAnime,
       imdbId,
       malId,
+      anilistId,
+      totalEpisodes,
       posterPath,
       backdropPath,
       episodeName,
@@ -236,6 +242,8 @@ export function StreamSourceModal({
         isAnime,
         imdbId,
         malId,
+        anilistId,
+        totalEpisodes,
         posterPath,
         backdropPath,
         episodeName,
@@ -389,6 +397,8 @@ export function StreamSourceModal({
       isAnime,
       imdbId,
       malId,
+      anilistId,
+      totalEpisodes,
       posterPath,
       backdropPath,
       episodeName,
@@ -425,6 +435,8 @@ export function StreamSourceModal({
         isAnime,
         imdbId,
         malId,
+        anilistId,
+        totalEpisodes,
         posterPath,
         backdropPath,
         episodeName,
@@ -466,6 +478,8 @@ export function StreamSourceModal({
       isAnime,
       imdbId,
       malId,
+      anilistId,
+      totalEpisodes,
       posterPath,
       backdropPath,
       episodeName,

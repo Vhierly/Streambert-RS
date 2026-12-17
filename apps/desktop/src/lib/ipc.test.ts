@@ -535,6 +535,53 @@ describe("IPC layer and Demo Mode bridge", () => {
       [() => a.completeOAuthCode("trakt", "code1"), "complete_oauth_code", { provider: "trakt", code: "code1" }],
       [() => a.syncCloudProvider("trakt", "cid"), "sync_cloud_provider", { provider: "trakt", clientId: "cid" }],
       [() => a.disconnectCloudProvider("trakt"), "disconnect_cloud_provider", { provider: "trakt" }],
+      [() => a.getScrobbleSettings(), "get_scrobble_settings", {}],
+      [
+        () =>
+          a.updateScrobbleSettings({
+            completion_threshold_pct: 90,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: false,
+          }),
+        "update_scrobble_settings",
+        {
+          settings: {
+            completion_threshold_pct: 90,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: false,
+          },
+        },
+      ],
+      [() => a.flushScrobbleQueue("anilist"), "flush_scrobble_queue", { provider: "anilist" }],
+      [
+        () =>
+          a.saveWatchProgress("Tv", 20, 1, 3, 1300, 1440, {
+            title: "Anime",
+            imdbId: "tt22248376",
+            anilistId: 154587,
+            isAnime: true,
+            totalEpisodes: 28,
+          }),
+        "save_watch_progress",
+        {
+          mediaKind: "Tv",
+          tmdbId: 20,
+          season: 1,
+          episode: 3,
+          positionSecs: 1300,
+          durationSecs: 1440,
+          title: "Anime",
+          posterPath: null,
+          backdropPath: null,
+          episodeName: null,
+          imdbId: "tt22248376",
+          anilistId: 154587,
+          isAnime: true,
+          totalEpisodes: 28,
+        },
+      ],
       [() => a.getPrivacyStats(), "get_privacy_stats", {}],
       [
         () => a.setPrivacySettings({ enabled: true, custom_blocked_domains: ["ads.example"] }),

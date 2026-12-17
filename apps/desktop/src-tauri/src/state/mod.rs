@@ -51,6 +51,7 @@ mod tests;
 
 pub use backup::{AppBackupExport, AppBackupPreview, AppBackupRestoreResult, LocalBackupEntry};
 pub use catalog::{DiscoverResponse, HomeTrendingResponse, NewEpisodeAlert, SmartSearchResponse};
+pub use media::WatchProgressSyncMeta;
 pub use oauth::OAuthCompletedEvent;
 
 use oauth::TrackedOAuthSession;

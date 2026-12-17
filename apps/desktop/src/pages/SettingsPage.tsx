@@ -3,6 +3,7 @@ import { api } from "@/lib/ipc";
 import { useAppUpdater, type UseAppUpdaterResult } from "@/lib/useAppUpdater";
 import type { LocalBackupEntry } from "@/types/backup";
 import type { BootstrapStatus, DohSettings } from "@/types/catalog";
+import type { ScrobbleSettings } from "@/types/library";
 import type { ExternalPlayerInfo, FfmpegStatus, StremioAddon } from "@/types/player";
 import type { DiscordRpcStatus, PrivacyBlockStats } from "@/types/privacy";
 import { AboutSection } from "./settings/AboutSection";
@@ -42,6 +43,12 @@ export function SettingsPage({
   const [addons, setAddons] = useState<StremioAddon[]>([]);
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [scrobbleSettings, setScrobbleSettings] = useState<ScrobbleSettings>({
+    completion_threshold_pct: 85,
+    auto_update_library: true,
+    auto_scrobble_anilist: false,
+    auto_scrobble_trakt: false,
+  });
   const [privacyStats, setPrivacyStats] = useState<PrivacyBlockStats>({
     enabled: true,
     blocked_total: 0,
@@ -75,7 +82,8 @@ export function SettingsPage({
       api.getPrivacyStats().catch(() => null),
       api.getDiscordRpcStatus().catch(() => null),
       api.listLocalBackups().catch(() => []),
-    ]).then(([loadedAddons, players, ff, pStats, dStatus, backups]) => {
+      api.getScrobbleSettings().catch(() => null),
+    ]).then(([loadedAddons, players, ff, pStats, dStatus, backups, loadedScrobble]) => {
       if (!active) {
         return;
       }
@@ -89,6 +97,9 @@ export function SettingsPage({
         setDiscordStatus(dStatus);
       }
       setLocalBackups(backups);
+      if (loadedScrobble) {
+        setScrobbleSettings(loadedScrobble);
+      }
     });
     return () => {
       active = false;
@@ -106,14 +117,16 @@ export function SettingsPage({
   }
 
   async function refreshAfterBackupChange() {
-    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups, nextAddons] = await Promise.all([
-      api.bootstrap().catch(() => null),
-      api.getDohSettings().catch(() => null),
-      api.getPrivacyStats().catch(() => null),
-      api.getDiscordRpcStatus().catch(() => null),
-      api.listLocalBackups().catch(() => []),
-      api.listStremioAddons().catch(() => null),
-    ]);
+    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups, nextAddons, nextScrobble] =
+      await Promise.all([
+        api.bootstrap().catch(() => null),
+        api.getDohSettings().catch(() => null),
+        api.getPrivacyStats().catch(() => null),
+        api.getDiscordRpcStatus().catch(() => null),
+        api.listLocalBackups().catch(() => []),
+        api.listStremioAddons().catch(() => null),
+        api.getScrobbleSettings().catch(() => null),
+      ]);
     if (nextBoot) {
       onBootstrapUpdated(nextBoot);
     }
@@ -129,6 +142,9 @@ export function SettingsPage({
     }
     if (nextAddons) {
       setAddons(nextAddons);
+    }
+    if (nextScrobble) {
+      setScrobbleSettings(nextScrobble);
     }
     setLocalBackups(backups);
     onBackupRestored?.();
@@ -209,6 +225,8 @@ export function SettingsPage({
           setExternalPlayers={setExternalPlayers}
           ffmpegStatus={ffmpegStatus}
           setFfmpegStatus={setFfmpegStatus}
+          scrobbleSettings={scrobbleSettings}
+          setScrobbleSettings={setScrobbleSettings}
         />
 
         <PrivacyExperienceSection

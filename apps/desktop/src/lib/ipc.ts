@@ -43,6 +43,8 @@ import type {
   LibraryStats,
   LibraryStatus,
   OAuthStartResult,
+  ScrobbleFlushResult,
+  ScrobbleSettings,
   SyncProvider,
   SyncProviderStatus,
   SyncRunResult,
@@ -505,10 +507,14 @@ export const api = {
       posterPath?: string | null;
       backdropPath?: string | null;
       episodeName?: string | null;
+      imdbId?: string | null;
+      anilistId?: number | null;
+      isAnime?: boolean;
+      totalEpisodes?: number | null;
     },
   ): Promise<WatchProgress> {
     if (!isDemoMode()) {
-      return invoke<WatchProgress>("save_watch_progress", {
+      const payload: Record<string, unknown> = {
         mediaKind,
         tmdbId,
         season: season ?? null,
@@ -519,7 +525,20 @@ export const api = {
         posterPath: meta?.posterPath ?? null,
         backdropPath: meta?.backdropPath ?? null,
         episodeName: meta?.episodeName ?? null,
-      });
+      };
+      if (meta?.imdbId !== undefined) {
+        payload.imdbId = meta.imdbId;
+      }
+      if (meta?.anilistId !== undefined) {
+        payload.anilistId = meta.anilistId;
+      }
+      if (meta?.isAnime !== undefined) {
+        payload.isAnime = meta.isAnime;
+      }
+      if (meta?.totalEpisodes !== undefined) {
+        payload.totalEpisodes = meta.totalEpisodes;
+      }
+      return invoke<WatchProgress>("save_watch_progress", payload);
     }
     return callDemo((d) =>
       d.saveWatchProgress(mediaKind, tmdbId, season, episode, positionSecs, durationSecs, meta),
@@ -761,6 +780,27 @@ export const api = {
       return invoke<void>("disconnect_cloud_provider", { provider });
     }
     return callDemo((d) => d.disconnectCloudProvider(provider));
+  },
+
+  async getScrobbleSettings(): Promise<ScrobbleSettings> {
+    if (!isDemoMode()) {
+      return invoke<ScrobbleSettings>("get_scrobble_settings", {});
+    }
+    return callDemo((d) => d.getScrobbleSettings());
+  },
+
+  async updateScrobbleSettings(settings: ScrobbleSettings): Promise<ScrobbleSettings> {
+    if (!isDemoMode()) {
+      return invoke<ScrobbleSettings>("update_scrobble_settings", { settings });
+    }
+    return callDemo((d) => d.updateScrobbleSettings(settings));
+  },
+
+  async flushScrobbleQueue(provider: SyncProvider | null = null): Promise<ScrobbleFlushResult> {
+    if (!isDemoMode()) {
+      return invoke<ScrobbleFlushResult>("flush_scrobble_queue", { provider });
+    }
+    return callDemo((d) => d.flushScrobbleQueue(provider));
   },
 
   async getPrivacyStats(): Promise<PrivacyBlockStats> {

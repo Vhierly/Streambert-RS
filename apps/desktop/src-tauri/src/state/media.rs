@@ -10,6 +10,7 @@ use streambert_core::privacy::{
     check_and_record_urls, FilterDecision, PrivacyFilter, PrivacyFilterSettings,
 };
 use streambert_downloads::normalize_for_prefix_cmp;
+use streambert_library::WatchCompletionInput;
 use streambert_media::error::MediaError;
 use streambert_media::external::{
     detect_external_players as detect_host_players, launch_external_player_with_allowed_origin,
@@ -39,6 +40,15 @@ use streambert_media::torrent::{
 };
 
 use super::AppState;
+
+/// Optional external identifiers and episode totals used for Library 2.0 auto-updates and cloud scrobbling.
+#[derive(Debug, Clone, Default)]
+pub struct WatchProgressSyncMeta {
+    pub imdb_id: Option<String>,
+    pub anilist_id: Option<u64>,
+    pub is_anime: bool,
+    pub total_episodes: Option<u32>,
+}
 
 impl AppState {
     /// Returns all persisted Stremio addons.
@@ -613,6 +623,39 @@ impl AppState {
         backdrop_path: Option<String>,
         episode_name: Option<String>,
     ) -> std::result::Result<WatchProgress, MediaError> {
+        self.save_watch_progress_with_meta(
+            media_kind,
+            tmdb_id,
+            season,
+            episode,
+            position_secs,
+            duration_secs,
+            title,
+            poster_path,
+            backdrop_path,
+            episode_name,
+            WatchProgressSyncMeta::default(),
+        )
+    }
+
+    /// Persists watch progress and triggers automatic Library 2.0 updates and outbound scrobbles
+    /// when playback crosses the configured completion threshold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_watch_progress_with_meta(
+        &self,
+        media_kind: MediaKind,
+        tmdb_id: u64,
+        season: Option<u32>,
+        episode: Option<u32>,
+        position_secs: f64,
+        duration_secs: f64,
+        title: Option<String>,
+        poster_path: Option<String>,
+        backdrop_path: Option<String>,
+        episode_name: Option<String>,
+        sync_meta: WatchProgressSyncMeta,
+    ) -> std::result::Result<WatchProgress, MediaError> {
+        let now = Utc::now().timestamp();
         let entry = WatchProgress {
             key: progress_key(media_kind, tmdb_id, season, episode),
             media_kind,
@@ -621,14 +664,68 @@ impl AppState {
             episode,
             position_secs,
             duration_secs,
-            updated_at: Utc::now().timestamp(),
-            title: title.unwrap_or_default(),
-            poster_path,
-            backdrop_path,
+            updated_at: now,
+            title: title.clone().unwrap_or_default(),
+            poster_path: poster_path.clone(),
+            backdrop_path: backdrop_path.clone(),
             episode_name,
         };
         let saved = write_watch_progress(&self.storage, entry)?;
         self.invalidate_new_episodes_cache();
+
+        let threshold_pct = self
+            .library
+            .get_scrobble_settings()
+            .unwrap_or_default()
+            .completion_threshold_pct;
+        let completed = tmdb_id > 0
+            && duration_secs.is_finite()
+            && duration_secs > 0.0
+            && position_secs.is_finite()
+            && position_secs >= 0.0
+            && ((position_secs / duration_secs) * 100.0) >= f64::from(threshold_pct);
+
+        if completed {
+            let completion_input = WatchCompletionInput {
+                media_kind,
+                tmdb_id,
+                season,
+                episode,
+                title,
+                poster_path,
+                backdrop_path,
+                imdb_id: sync_meta.imdb_id,
+                anilist_id: sync_meta.anilist_id,
+                is_anime: sync_meta.is_anime,
+                total_episodes: sync_meta.total_episodes,
+                runtime_mins: (media_kind == MediaKind::Movie || duration_secs >= 60.0)
+                    .then(|| (duration_secs / 60.0).round() as u32)
+                    .filter(|&m| m > 0),
+                watched_at: now,
+            };
+            match self.library.record_watch_completion(completion_input) {
+                Ok(outcome) if !outcome.already_completed => {
+                    if outcome.library_entry.is_some() {
+                        self.emit_event(
+                            "library://scrobble-updated",
+                            serde_json::json!({ "tmdb_id": tmdb_id }),
+                        );
+                    }
+                    if !outcome.queued_providers.is_empty() {
+                        self.flush_scrobble_queue_background(outcome.queued_providers);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        tmdb_id = tmdb_id,
+                        error = %err,
+                        "Failed recording automatic watch completion in Library 2.0"
+                    );
+                }
+            }
+        }
+
         Ok(saved)
     }
 

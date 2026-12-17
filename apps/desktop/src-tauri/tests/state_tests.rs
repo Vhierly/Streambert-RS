@@ -3291,3 +3291,142 @@ async fn test_active_download_count_tracks_queue_pause_and_resume() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_watch_completion_auto_updates_library_and_flushes_scrobbles() {
+    use streambert_core::secrets::{SecretStore, ANILIST_TOKEN_KEY, TRAKT_TOKEN_KEY};
+    use streambert_library::{LibraryStatus, ScrobbleSettings, SyncProvider};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-tok"))
+        .and(body_string_contains("SaveMediaListEntry"))
+        .and(body_string_contains("\"mediaId\":154587"))
+        .and(body_string_contains("\"progress\":1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "SaveMediaListEntry": { "id": 1, "status": "CURRENT", "progress": 1, "score": 0 } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-tok"))
+        .and(header("trakt-api-key", "trakt-cid"))
+        .and(body_string_contains("\"tmdb\":209867"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "episodes": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets.set(ANILIST_TOKEN_KEY, "ani-tok").unwrap();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({ "client_id": "trakt-cid" }).to_string(),
+        )
+        .unwrap();
+
+    let state = AppState::new(storage, secrets, server.uri(), server.uri(), server.uri()).unwrap();
+    let saved_settings = state
+        .update_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+    assert_eq!(saved_settings.completion_threshold_pct, 85);
+
+    // Below threshold (50%) -> does NOT create Library 2.0 entry or queue scrobbles.
+    state
+        .save_watch_progress_with_meta(
+            MediaKind::Tv,
+            209867,
+            Some(1),
+            Some(1),
+            700.0,
+            1400.0,
+            Some("Frieren".to_owned()),
+            Some("/frieren.jpg".to_owned()),
+            None,
+            Some("Ep 1".to_owned()),
+            streambert_desktop_lib::state::WatchProgressSyncMeta {
+                imdb_id: Some("tt22248376".to_owned()),
+                anilist_id: Some(154587),
+                is_anime: true,
+                total_episodes: Some(28),
+            },
+        )
+        .unwrap();
+    assert!(state.get_library_entry("tmdb:tv:209867").unwrap().is_none());
+    assert!(!state.has_pending_scrobbles());
+
+    // Crossing threshold (90%) -> creates Library 2.0 entry and queues both AniList & Trakt.
+    state
+        .save_watch_progress_with_meta(
+            MediaKind::Tv,
+            209867,
+            Some(1),
+            Some(1),
+            1260.0,
+            1400.0,
+            Some("Frieren".to_owned()),
+            Some("/frieren.jpg".to_owned()),
+            None,
+            Some("Ep 1".to_owned()),
+            streambert_desktop_lib::state::WatchProgressSyncMeta {
+                imdb_id: Some("tt22248376".to_owned()),
+                anilist_id: Some(154587),
+                is_anime: true,
+                total_episodes: Some(28),
+            },
+        )
+        .unwrap();
+
+    let lib_entry = state
+        .get_library_entry("tmdb:tv:209867")
+        .unwrap()
+        .expect("Library 2.0 entry should be auto-created");
+    assert_eq!(lib_entry.status, LibraryStatus::Watching);
+    assert_eq!(lib_entry.episodes_watched, 1);
+    assert!(state.has_pending_scrobbles());
+
+    let ani_res = state
+        .flush_scrobble_queue_with_endpoints(
+            SyncProvider::AniList,
+            "ani-cid",
+            &format!("{}/graphql", server.uri()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ani_res.pushed, 1);
+
+    let trakt_res = state
+        .flush_scrobble_queue_with_endpoints(SyncProvider::Trakt, "trakt-cid", &server.uri())
+        .await
+        .unwrap();
+    assert_eq!(trakt_res.pushed, 1);
+    assert!(!state.has_pending_scrobbles());
+
+    // Backup export & restore preserves ScrobbleSettings.
+    let backup = state.export_app_backup().await.unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let state_b = AppState::for_app_data_dir(dir_b.path()).unwrap();
+    state_b
+        .restore_app_backup(&backup.backup_json, true)
+        .await
+        .unwrap();
+    assert_eq!(state_b.get_scrobble_settings().unwrap(), saved_settings);
+
+    server.verify().await;
+    state.shutdown().await;
+    state_b.shutdown().await;
+}

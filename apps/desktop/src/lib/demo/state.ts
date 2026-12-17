@@ -1,6 +1,12 @@
 import type { BootstrapStatus, DohSettings } from "../../types/catalog";
 import type { DownloadJob, DownloadSettings } from "../../types/downloads";
-import type { CustomCollection, LibraryEntry, SyncProviderStatus } from "../../types/library";
+import type {
+  CustomCollection,
+  LibraryEntry,
+  ScrobbleSettings,
+  SyncProvider,
+  SyncProviderStatus,
+} from "../../types/library";
 import type { StremioAddon, WatchProgress } from "../../types/player";
 import type { DiscordRpcStatus, PrivacyBlockStats } from "../../types/privacy";
 import { hasDemoQueryFlag, hasLiveProxyQueryFlag } from "../runtimeEnv";
@@ -23,6 +29,9 @@ export interface DemoRuntimeState {
   libraryEntries: LibraryEntry[];
   collections: CustomCollection[];
   syncStatuses: SyncProviderStatus[];
+  scrobbleSettings: ScrobbleSettings;
+  completedScrobbleKeys: Set<string>;
+  pendingScrobbles: Record<SyncProvider, number>;
   privacyStats: PrivacyBlockStats;
   discordStatus: DiscordRpcStatus;
   localBackups: DemoBackupRecord[];
@@ -189,9 +198,40 @@ export function createInitialDemoState(): DemoRuntimeState {
         ]
       : [],
     syncStatuses: [
-      { provider: "anilist", connected: false, last_synced_at: null, last_summary: null, client_id: null },
-      { provider: "trakt", connected: false, last_synced_at: null, last_summary: null, client_id: null },
+      {
+        provider: "anilist",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+        auto_scrobble: false,
+        pending_scrobbles: 0,
+        last_scrobble_at: null,
+        last_scrobble_error: null,
+      },
+      {
+        provider: "trakt",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+        auto_scrobble: false,
+        pending_scrobbles: 0,
+        last_scrobble_at: null,
+        last_scrobble_error: null,
+      },
     ],
+    scrobbleSettings: {
+      completion_threshold_pct: 85,
+      auto_update_library: true,
+      auto_scrobble_anilist: false,
+      auto_scrobble_trakt: false,
+    },
+    completedScrobbleKeys: new Set<string>(),
+    pendingScrobbles: {
+      anilist: 0,
+      trakt: 0,
+    },
     privacyStats: {
       enabled: true,
       blocked_total: isShowcaseMode ? 12 : 0,

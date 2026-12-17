@@ -107,6 +107,33 @@ export function useStreamLifecycle({
         return;
       }
       const safeDur = Number.isFinite(dur) && dur > 0 ? dur : (session.durationHintSecs ?? 0);
+      const meta: {
+        title?: string;
+        posterPath?: string | null;
+        backdropPath?: string | null;
+        episodeName?: string | null;
+        imdbId?: string | null;
+        anilistId?: number | null;
+        isAnime?: boolean;
+        totalEpisodes?: number | null;
+      } = {
+        title: session.title,
+        posterPath: session.posterPath ?? null,
+        backdropPath: session.backdropPath ?? null,
+        episodeName: session.episodeName ?? null,
+      };
+      if (session.imdbId !== undefined) {
+        meta.imdbId = session.imdbId;
+      }
+      if (session.anilistId !== undefined) {
+        meta.anilistId = session.anilistId;
+      }
+      if (session.isAnime !== undefined) {
+        meta.isAnime = session.isAnime;
+      }
+      if (session.totalEpisodes !== undefined) {
+        meta.totalEpisodes = session.totalEpisodes;
+      }
       void api
         .saveWatchProgress(
           session.mediaKind,
@@ -115,12 +142,7 @@ export function useStreamLifecycle({
           session.episode,
           pos,
           safeDur,
-          {
-            title: session.title,
-            posterPath: session.posterPath ?? null,
-            backdropPath: session.backdropPath ?? null,
-            episodeName: session.episodeName ?? null,
-          },
+          meta,
         )
         .catch(() => {});
     },
@@ -134,6 +156,10 @@ export function useStreamLifecycle({
       session.posterPath,
       session.backdropPath,
       session.episodeName,
+      session.imdbId,
+      session.anilistId,
+      session.isAnime,
+      session.totalEpisodes,
     ],
   );
 

@@ -9,12 +9,15 @@ use uuid::Uuid;
 
 use crate::error::{LibraryError, Result};
 use crate::types::{
-    CustomCollection, LibraryBackupSnapshot, LibraryEntry, LibraryRestoreStats, LibraryStatus,
-    SyncMetadataRecord, SyncProvider, UpsertLibraryEntryRequest,
+    CustomCollection, EnqueueScrobbleRequest, LibraryBackupSnapshot, LibraryEntry,
+    LibraryRestoreStats, LibraryStatus, ScrobbleQueueItem, ScrobbleSettings, ScrobbleSyncKind,
+    SyncMetadataRecord, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
+    WatchCompletionOutcome, MAX_COMPLETION_THRESHOLD_PCT, MIN_COMPLETION_THRESHOLD_PCT,
 };
 
 const SCHEMA_VERSION_V1: i64 = 1;
 const SCHEMA_VERSION_V2: i64 = 2;
+const SCHEMA_VERSION_V3: i64 = 3;
 const MAX_SNAPSHOT_ENTRIES: usize = 50_000;
 const MAX_SNAPSHOT_COLLECTIONS: usize = 10_000;
 
@@ -196,13 +199,35 @@ impl LibraryStore {
         Ok(entries)
     }
 
-    /// Deletes a library entry by ID (cascading out of `collection_items`).
+    /// Deletes a library entry by ID (cascading out of `collection_items` and clearing completion dedup markers).
     pub fn delete_entry(&self, id: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        let deleted = conn.execute("DELETE FROM library_entries WHERE id = ?1", params![id])?;
-        if deleted == 0 {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let meta: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT media_kind, tmdb_id FROM library_entries WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((media_kind_str, tmdb_id)) = meta else {
             return Err(LibraryError::NotFound(id.to_owned()));
+        };
+        tx.execute("DELETE FROM library_entries WHERE id = ?1", params![id])?;
+        if let Some(tmdb) = tmdb_id {
+            if media_kind_str == "movie" {
+                tx.execute(
+                    "DELETE FROM scrobble_completions WHERE completion_key = ?1",
+                    params![format!("movie:tmdb:{tmdb}")],
+                )?;
+            } else if media_kind_str == "tv" {
+                tx.execute(
+                    "DELETE FROM scrobble_completions WHERE completion_key LIKE ?1",
+                    params![format!("tv:tmdb:{tmdb}:%")],
+                )?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -368,6 +393,583 @@ impl LibraryStore {
         Ok(())
     }
 
+    /// Loads persisted watch-completion and auto-scrobble settings.
+    pub fn get_scrobble_settings(&self) -> Result<ScrobbleSettings> {
+        let conn = self.lock_conn()?;
+        read_scrobble_settings_with_conn(&conn)
+    }
+
+    /// Validates, normalizes, and persists watch-completion and auto-scrobble settings.
+    pub fn set_scrobble_settings(&self, settings: ScrobbleSettings) -> Result<ScrobbleSettings> {
+        let normalized = settings.normalized();
+        let conn = self.lock_conn()?;
+        write_scrobble_settings_with_conn(&conn, normalized)?;
+        Ok(normalized)
+    }
+
+    /// Enqueues or deduplicates an outbound scrobble item in SQLite.
+    pub fn enqueue_scrobble(&self, req: EnqueueScrobbleRequest) -> Result<ScrobbleQueueItem> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let saved = upsert_scrobble_in_tx(&tx, req)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Lists queued outbound scrobbles ordered oldest-first, optionally filtered by provider.
+    pub fn list_pending_scrobbles(
+        &self,
+        provider: Option<SyncProvider>,
+    ) -> Result<Vec<ScrobbleQueueItem>> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(prov) = provider {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider, dedup_key, sync_kind, media_kind, tmdb_id, imdb_id,
+                        anilist_id, title, season, episode, episodes_watched, status, rating,
+                        watched_at, attempts, last_error, created_at, updated_at
+                 FROM scrobble_queue
+                 WHERE provider = ?1
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            for row in stmt.query_map(params![prov.as_str()], row_to_scrobble_item)? {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider, dedup_key, sync_kind, media_kind, tmdb_id, imdb_id,
+                        anilist_id, title, season, episode, episodes_watched, status, rating,
+                        watched_at, attempts, last_error, created_at, updated_at
+                 FROM scrobble_queue
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            for row in stmt.query_map([], row_to_scrobble_item)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Counts queued outbound scrobbles for a single provider.
+    pub fn count_pending_scrobbles(&self, provider: SyncProvider) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scrobble_queue WHERE provider = ?1",
+            params![provider.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    /// Returns whether any provider currently has queued outbound scrobbles.
+    pub fn has_pending_scrobbles(&self) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let exists: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM scrobble_queue)", [], |r| {
+                r.get(0)
+            })?;
+        Ok(exists)
+    }
+
+    /// Removes a successfully pushed or permanently dropped scrobble item from the queue.
+    pub fn delete_scrobble(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM scrobble_queue WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Records a failed outbound scrobble attempt while retaining the item in the offline queue.
+    pub fn record_scrobble_attempt_failure(&self, id: &str, error: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let now = Utc::now().timestamp();
+        let clean_err: String = error
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
+        conn.execute(
+            "UPDATE scrobble_queue
+             SET attempts = attempts + 1,
+                 last_error = ?2,
+                 updated_at = ?3
+             WHERE id = ?1",
+            params![id, clean_err, now],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the latest outbound scrobble timestamp and error message for `provider`.
+    pub fn get_scrobble_provider_state(
+        &self,
+        provider: SyncProvider,
+    ) -> Result<(Option<i64>, Option<String>)> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT last_scrobble_at, last_scrobble_error
+                 FROM scrobble_provider_state
+                 WHERE provider = ?1",
+                params![provider.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or((None, None)))
+    }
+
+    /// Updates the latest outbound scrobble timestamp and error message for `provider`.
+    pub fn set_scrobble_provider_state(
+        &self,
+        provider: SyncProvider,
+        last_scrobble_at: Option<i64>,
+        last_scrobble_error: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let clean_err = last_scrobble_error.map(|raw| {
+            raw.chars()
+                .filter(|c| !c.is_control())
+                .take(512)
+                .collect::<String>()
+        });
+        conn.execute(
+            "INSERT INTO scrobble_provider_state (provider, last_scrobble_at, last_scrobble_error)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET
+               last_scrobble_at = excluded.last_scrobble_at,
+               last_scrobble_error = excluded.last_scrobble_error",
+            params![provider.as_str(), last_scrobble_at, clean_err],
+        )?;
+        Ok(())
+    }
+
+    /// Clears queued outbound scrobbles, scrobble state, and auto-scrobble flag when disconnecting `provider`.
+    pub fn clear_provider_scrobbles(&self, provider: SyncProvider) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM scrobble_queue WHERE provider = ?1",
+            params![provider.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM scrobble_provider_state WHERE provider = ?1",
+            params![provider.as_str()],
+        )?;
+        let mut settings = read_scrobble_settings_with_conn(&tx)?;
+        match provider {
+            SyncProvider::AniList => settings.auto_scrobble_anilist = false,
+            SyncProvider::Trakt => settings.auto_scrobble_trakt = false,
+        }
+        write_scrobble_settings_with_conn(&tx, settings)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically records a completed movie or episode watch, updates Library 2.0 when enabled,
+    /// and enqueues deduplicated outbound scrobbles for enabled providers.
+    pub fn record_watch_completion(
+        &self,
+        input: WatchCompletionInput,
+    ) -> Result<WatchCompletionOutcome> {
+        if input.tmdb_id == 0 {
+            return Err(LibraryError::InvalidInput(
+                "watch completion requires a positive tmdb_id".to_owned(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let completion_key = match input.media_kind {
+            MediaKind::Movie => format!("movie:tmdb:{}", input.tmdb_id),
+            MediaKind::Tv => format!(
+                "tv:tmdb:{}:s{}e{}",
+                input.tmdb_id,
+                input.season.unwrap_or(1),
+                input.episode.unwrap_or(1)
+            ),
+        };
+
+        let already_completed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scrobble_completions WHERE completion_key = ?1)",
+            params![&completion_key],
+            |r| r.get(0),
+        )?;
+        if already_completed {
+            return Ok(WatchCompletionOutcome {
+                already_completed: true,
+                library_entry: None,
+                queued_providers: Vec::new(),
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO scrobble_completions (completion_key, completed_at) VALUES (?1, ?2)",
+            params![&completion_key, input.watched_at],
+        )?;
+
+        let settings = read_scrobble_settings_with_conn(&tx)?;
+        let clean_imdb = input
+            .imdb_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let input_anilist_ext = input.anilist_id.map(|id| format!("anilist:{id}"));
+        let existing = find_matching_entry_in_tx(
+            &tx,
+            input.media_kind,
+            input.tmdb_id,
+            clean_imdb.as_deref(),
+            input_anilist_ext.as_deref(),
+        )?;
+
+        let clean_input_title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let effective_title = clean_input_title
+            .clone()
+            .or_else(|| existing.as_ref().map(|e| e.title.clone()))
+            .unwrap_or_default();
+        let effective_external_id = existing
+            .as_ref()
+            .and_then(|e| e.external_id.clone())
+            .or_else(|| clean_imdb.clone())
+            .or_else(|| input_anilist_ext.clone());
+
+        let (library_entry, effective_episodes_watched, effective_status, effective_rating) =
+            if settings.auto_update_library {
+                let (next_episodes, next_total, next_status) = match input.media_kind {
+                    MediaKind::Movie => {
+                        let tot = existing.as_ref().and_then(|e| e.total_episodes).or(Some(1));
+                        (1u32, tot, LibraryStatus::Completed)
+                    }
+                    MediaKind::Tv => {
+                        let ep = input.episode.unwrap_or(1).max(1);
+                        let season = input.season.unwrap_or(1);
+                        let prev_watched = existing.as_ref().map_or(0, |e| e.episodes_watched);
+                        let effective_total = input
+                            .total_episodes
+                            .filter(|&v| v > 0)
+                            .or_else(|| existing.as_ref().and_then(|e| e.total_episodes));
+                        let raw_next = if existing.is_some() && season > 1 {
+                            prev_watched.saturating_add(1).max(ep)
+                        } else {
+                            prev_watched.max(ep)
+                        };
+                        let next_watched = match effective_total {
+                            Some(tot) if tot > 0 => raw_next.min(tot),
+                            _ => raw_next,
+                        };
+                        let next_status =
+                            if effective_total.is_some_and(|tot| tot > 0 && next_watched >= tot) {
+                                LibraryStatus::Completed
+                            } else {
+                                match existing.as_ref().map(|e| e.status) {
+                                    None
+                                    | Some(
+                                        LibraryStatus::PlanToWatch
+                                        | LibraryStatus::OnHold
+                                        | LibraryStatus::Dropped,
+                                    ) => LibraryStatus::Watching,
+                                    Some(prev_status) => prev_status,
+                                }
+                            };
+                        (next_watched, effective_total, next_status)
+                    }
+                };
+
+                if existing.is_none() && effective_title.is_empty() {
+                    (None, next_episodes, next_status, None)
+                } else {
+                    let req = UpsertLibraryEntryRequest {
+                        id: existing.as_ref().map(|e| e.id.clone()),
+                        media_kind: input.media_kind,
+                        tmdb_id: Some(input.tmdb_id),
+                        external_id: effective_external_id.clone(),
+                        title: effective_title.clone(),
+                        poster_path: existing
+                            .as_ref()
+                            .and_then(|e| e.poster_path.clone())
+                            .or(input.poster_path.clone()),
+                        backdrop_path: existing
+                            .as_ref()
+                            .and_then(|e| e.backdrop_path.clone())
+                            .or(input.backdrop_path.clone()),
+                        status: next_status,
+                        rating: existing.as_ref().and_then(|e| e.rating),
+                        episodes_watched: next_episodes,
+                        total_episodes: next_total,
+                        runtime_mins: existing
+                            .as_ref()
+                            .and_then(|e| e.runtime_mins)
+                            .or(input.runtime_mins.filter(|&v| v > 0)),
+                        genres: existing
+                            .as_ref()
+                            .map(|e| e.genres.clone())
+                            .unwrap_or_default(),
+                        next_air_date: existing.as_ref().and_then(|e| e.next_air_date.clone()),
+                        notes: existing.as_ref().and_then(|e| e.notes.clone()),
+                        source: Some(
+                            existing
+                                .as_ref()
+                                .map(|e| e.source.clone())
+                                .unwrap_or_else(|| "playback".to_owned()),
+                        ),
+                    };
+                    let saved = upsert_entry_in_tx(&tx, req, None)?;
+                    let rating = saved.rating;
+                    let episodes_watched = saved.episodes_watched;
+                    let status = saved.status;
+                    (Some(saved), episodes_watched, status, rating)
+                }
+            } else {
+                let prev_watched = existing.as_ref().map_or(0, |e| e.episodes_watched);
+                let fallback_ep = match input.media_kind {
+                    MediaKind::Movie => 1,
+                    MediaKind::Tv => prev_watched.max(input.episode.unwrap_or(1).max(1)),
+                };
+                let fallback_status = existing.as_ref().map_or_else(
+                    || match input.media_kind {
+                        MediaKind::Movie => LibraryStatus::Completed,
+                        MediaKind::Tv => LibraryStatus::Watching,
+                    },
+                    |e| e.status,
+                );
+                let fallback_rating = existing.as_ref().and_then(|e| e.rating);
+                (
+                    existing.clone(),
+                    fallback_ep,
+                    fallback_status,
+                    fallback_rating,
+                )
+            };
+
+        let resolved_anilist_id = input.anilist_id.or_else(|| {
+            effective_external_id
+                .as_deref()
+                .and_then(parse_anilist_external_id)
+        });
+        let resolved_imdb_id = clean_imdb.or_else(|| {
+            effective_external_id
+                .as_deref()
+                .filter(|s| s.to_ascii_lowercase().starts_with("tt"))
+                .map(str::to_owned)
+        });
+        let entry_is_anime = library_entry
+            .as_ref()
+            .or(existing.as_ref())
+            .is_some_and(entry_looks_like_anime);
+        let is_anime = input.is_anime || resolved_anilist_id.is_some() || entry_is_anime;
+
+        let mut queued_providers = Vec::new();
+        if settings.auto_scrobble_anilist && is_anime && !effective_title.is_empty() {
+            let dedup_key = if let Some(al_id) = resolved_anilist_id {
+                format!("anime:al:{al_id}")
+            } else {
+                format!(
+                    "anime:tmdb:{}:s{}",
+                    input.tmdb_id,
+                    input.season.unwrap_or(1)
+                )
+            };
+            upsert_scrobble_in_tx(
+                &tx,
+                EnqueueScrobbleRequest {
+                    provider: SyncProvider::AniList,
+                    dedup_key,
+                    sync_kind: ScrobbleSyncKind::Watch,
+                    media_kind: input.media_kind,
+                    tmdb_id: Some(input.tmdb_id),
+                    imdb_id: resolved_imdb_id.clone(),
+                    anilist_id: resolved_anilist_id,
+                    title: effective_title.clone(),
+                    season: input.season,
+                    episode: input.episode,
+                    episodes_watched: effective_episodes_watched,
+                    status: effective_status,
+                    rating: effective_rating,
+                    watched_at: input.watched_at,
+                },
+            )?;
+            queued_providers.push(SyncProvider::AniList);
+        }
+
+        if settings.auto_scrobble_trakt && (input.tmdb_id > 0 || resolved_imdb_id.is_some()) {
+            let dedup_key = match input.media_kind {
+                MediaKind::Movie => format!("movie:tmdb:{}", input.tmdb_id),
+                MediaKind::Tv => format!(
+                    "tv:tmdb:{}:s{}e{}",
+                    input.tmdb_id,
+                    input.season.unwrap_or(1),
+                    input.episode.unwrap_or(1)
+                ),
+            };
+            upsert_scrobble_in_tx(
+                &tx,
+                EnqueueScrobbleRequest {
+                    provider: SyncProvider::Trakt,
+                    dedup_key,
+                    sync_kind: ScrobbleSyncKind::Watch,
+                    media_kind: input.media_kind,
+                    tmdb_id: Some(input.tmdb_id),
+                    imdb_id: resolved_imdb_id,
+                    anilist_id: resolved_anilist_id,
+                    title: if effective_title.is_empty() {
+                        format!("TMDB {}", input.tmdb_id)
+                    } else {
+                        effective_title
+                    },
+                    season: input.season,
+                    episode: input.episode,
+                    episodes_watched: effective_episodes_watched,
+                    status: effective_status,
+                    rating: effective_rating,
+                    watched_at: input.watched_at,
+                },
+            )?;
+            queued_providers.push(SyncProvider::Trakt);
+        }
+
+        tx.commit()?;
+        Ok(WatchCompletionOutcome {
+            already_completed: false,
+            library_entry,
+            queued_providers,
+        })
+    }
+
+    /// Enqueues outbound scrobbles when a user manually updates a Library 2.0 entry's status,
+    /// episode progress, or rating.
+    pub fn enqueue_library_entry_scrobbles(
+        &self,
+        prev: Option<&LibraryEntry>,
+        updated: &LibraryEntry,
+    ) -> Result<Vec<SyncProvider>> {
+        let settings = self.get_scrobble_settings()?;
+        if !settings.auto_scrobble_anilist && !settings.auto_scrobble_trakt {
+            return Ok(Vec::new());
+        }
+
+        let status_changed = prev.is_none_or(|p| p.status != updated.status);
+        let progress_changed = prev.is_none_or(|p| p.episodes_watched != updated.episodes_watched);
+        let rating_changed = prev.is_none_or(|p| p.rating != updated.rating);
+        if !status_changed && !progress_changed && !rating_changed {
+            return Ok(Vec::new());
+        }
+
+        let anilist_id = updated
+            .external_id
+            .as_deref()
+            .and_then(parse_anilist_external_id);
+        let imdb_id = updated
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.to_ascii_lowercase().starts_with("tt"))
+            .map(str::to_owned);
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut queued = Vec::new();
+
+        if settings.auto_scrobble_anilist && entry_looks_like_anime(updated) {
+            let sync_kind = if !status_changed && !progress_changed && rating_changed {
+                ScrobbleSyncKind::Rating
+            } else {
+                ScrobbleSyncKind::LibraryUpdate
+            };
+            let dedup_key = if let Some(al_id) = anilist_id {
+                format!("anime:al:{al_id}")
+            } else if let Some(tmdb) = updated.tmdb_id {
+                format!("anime:tmdb:{tmdb}:s1")
+            } else {
+                format!("anime:entry:{}", updated.id)
+            };
+            upsert_scrobble_in_tx(
+                &tx,
+                EnqueueScrobbleRequest {
+                    provider: SyncProvider::AniList,
+                    dedup_key,
+                    sync_kind,
+                    media_kind: updated.media_kind,
+                    tmdb_id: updated.tmdb_id,
+                    imdb_id: imdb_id.clone(),
+                    anilist_id,
+                    title: updated.title.clone(),
+                    season: (updated.media_kind == MediaKind::Tv).then_some(1),
+                    episode: (updated.media_kind == MediaKind::Tv && updated.episodes_watched > 0)
+                        .then_some(updated.episodes_watched),
+                    episodes_watched: updated.episodes_watched,
+                    status: updated.status,
+                    rating: updated.rating,
+                    watched_at: now,
+                },
+            )?;
+            queued.push(SyncProvider::AniList);
+        }
+
+        if settings.auto_scrobble_trakt && (updated.tmdb_id.is_some() || imdb_id.is_some()) {
+            let movie_newly_completed = updated.media_kind == MediaKind::Movie
+                && updated.status == LibraryStatus::Completed
+                && prev.is_none_or(|p| p.status != LibraryStatus::Completed);
+            let tv_episode_advanced = updated.media_kind == MediaKind::Tv
+                && updated.episodes_watched > prev.map_or(0, |p| p.episodes_watched);
+            let has_rating_update = rating_changed && updated.rating.is_some();
+
+            if movie_newly_completed || tv_episode_advanced || has_rating_update {
+                let sync_kind =
+                    if (movie_newly_completed || tv_episode_advanced) && has_rating_update {
+                        ScrobbleSyncKind::LibraryUpdate
+                    } else if movie_newly_completed || tv_episode_advanced {
+                        ScrobbleSyncKind::Watch
+                    } else {
+                        ScrobbleSyncKind::Rating
+                    };
+                let dedup_key = match (updated.media_kind, updated.tmdb_id, imdb_id.as_deref()) {
+                    (MediaKind::Movie, Some(tmdb), _) => format!("movie:tmdb:{tmdb}"),
+                    (MediaKind::Movie, None, Some(imdb)) => {
+                        format!("movie:imdb:{}", imdb.to_ascii_lowercase())
+                    }
+                    (MediaKind::Tv, Some(tmdb), _) if tv_episode_advanced => {
+                        format!("tv:tmdb:{tmdb}:s1e{}", updated.episodes_watched)
+                    }
+                    (MediaKind::Tv, Some(tmdb), _) => format!("tv:tmdb:{tmdb}:rating"),
+                    (MediaKind::Tv, None, Some(imdb)) => {
+                        format!("tv:imdb:{}:rating", imdb.to_ascii_lowercase())
+                    }
+                    _ => format!("trakt:entry:{}", updated.id),
+                };
+                upsert_scrobble_in_tx(
+                    &tx,
+                    EnqueueScrobbleRequest {
+                        provider: SyncProvider::Trakt,
+                        dedup_key,
+                        sync_kind,
+                        media_kind: updated.media_kind,
+                        tmdb_id: updated.tmdb_id,
+                        imdb_id,
+                        anilist_id,
+                        title: updated.title.clone(),
+                        season: (updated.media_kind == MediaKind::Tv).then_some(1),
+                        episode: (updated.media_kind == MediaKind::Tv && tv_episode_advanced)
+                            .then_some(updated.episodes_watched),
+                        episodes_watched: updated.episodes_watched,
+                        status: updated.status,
+                        rating: updated.rating,
+                        watched_at: now,
+                    },
+                )?;
+                queued.push(SyncProvider::Trakt);
+            }
+        }
+
+        tx.commit()?;
+        Ok(queued)
+    }
+
     /// Exports a consistent snapshot of all entries, collections, and non-secret sync metadata.
     pub fn export_snapshot(&self) -> Result<LibraryBackupSnapshot> {
         let mut conn = self.lock_conn()?;
@@ -415,11 +1017,14 @@ impl LibraryStore {
             }
         }
 
+        let scrobble_settings = read_scrobble_settings_with_conn(&tx)?;
+
         tx.commit()?;
         Ok(LibraryBackupSnapshot {
             entries,
             collections,
             sync_states,
+            scrobble_settings: Some(scrobble_settings),
         })
     }
 
@@ -609,6 +1214,12 @@ impl LibraryStore {
             )?;
         }
 
+        if let Some(scrobble_settings) = snapshot.scrobble_settings {
+            write_scrobble_settings_with_conn(&tx, scrobble_settings.normalized())?;
+        } else if replace_existing {
+            write_scrobble_settings_with_conn(&tx, ScrobbleSettings::default())?;
+        }
+
         tx.commit()?;
         Ok(LibraryRestoreStats {
             entries_restored,
@@ -735,6 +1346,19 @@ fn validate_snapshot_structure(snapshot: &LibraryBackupSnapshot) -> Result<()> {
         }
     }
 
+    if let Some(scrobble) = snapshot.scrobble_settings {
+        if !(MIN_COMPLETION_THRESHOLD_PCT..=MAX_COMPLETION_THRESHOLD_PCT)
+            .contains(&scrobble.completion_threshold_pct)
+        {
+            return Err(LibraryError::InvalidInput(format!(
+                "snapshot scrobble completion_threshold_pct {} out of range {}..={}",
+                scrobble.completion_threshold_pct,
+                MIN_COMPLETION_THRESHOLD_PCT,
+                MAX_COMPLETION_THRESHOLD_PCT
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -831,6 +1455,70 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![SCHEMA_VERSION_V2, Utc::now().timestamp()],
+        )?;
+    }
+
+    let v3_applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        params![SCHEMA_VERSION_V3],
+        |row| row.get(0),
+    )?;
+    if !v3_applied {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scrobble_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                completion_threshold_pct INTEGER NOT NULL DEFAULT 85
+                    CHECK (completion_threshold_pct BETWEEN 50 AND 99),
+                auto_update_library INTEGER NOT NULL DEFAULT 1 CHECK (auto_update_library IN (0, 1)),
+                auto_scrobble_anilist INTEGER NOT NULL DEFAULT 0 CHECK (auto_scrobble_anilist IN (0, 1)),
+                auto_scrobble_trakt INTEGER NOT NULL DEFAULT 0 CHECK (auto_scrobble_trakt IN (0, 1))
+            );
+            INSERT OR IGNORE INTO scrobble_settings (
+                id, completion_threshold_pct, auto_update_library, auto_scrobble_anilist, auto_scrobble_trakt
+            ) VALUES (1, 85, 1, 0, 0);
+
+            CREATE TABLE IF NOT EXISTS scrobble_queue (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL CHECK (provider IN ('anilist', 'trakt')),
+                dedup_key TEXT NOT NULL,
+                sync_kind TEXT NOT NULL DEFAULT 'watch'
+                    CHECK (sync_kind IN ('watch', 'rating', 'library_update')),
+                media_kind TEXT NOT NULL CHECK (media_kind IN ('movie', 'tv')),
+                tmdb_id INTEGER,
+                imdb_id TEXT,
+                anilist_id INTEGER,
+                title TEXT NOT NULL,
+                season INTEGER,
+                episode INTEGER,
+                episodes_watched INTEGER NOT NULL DEFAULT 0 CHECK (episodes_watched >= 0),
+                status TEXT NOT NULL
+                    CHECK (status IN ('watching', 'plan_to_watch', 'completed', 'on_hold', 'dropped')),
+                rating INTEGER CHECK (rating IS NULL OR (rating BETWEEN 1 AND 10)),
+                watched_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE (provider, dedup_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scrobble_queue_provider_created
+                ON scrobble_queue (provider, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS scrobble_completions (
+                completion_key TEXT PRIMARY KEY,
+                completed_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scrobble_provider_state (
+                provider TEXT PRIMARY KEY CHECK (provider IN ('anilist', 'trakt')),
+                last_scrobble_at INTEGER,
+                last_scrobble_error TEXT
+            );
+            PRAGMA user_version = 3;",
+        )?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![SCHEMA_VERSION_V3, Utc::now().timestamp()],
         )?;
     }
 
@@ -1215,4 +1903,356 @@ fn str_to_media_kind_strict(raw: &str) -> Option<MediaKind> {
         "tv" => Some(MediaKind::Tv),
         _ => None,
     }
+}
+
+fn read_scrobble_settings_with_conn(conn: &Connection) -> Result<ScrobbleSettings> {
+    let row = conn
+        .query_row(
+            "SELECT completion_threshold_pct, auto_update_library, auto_scrobble_anilist, auto_scrobble_trakt
+             FROM scrobble_settings
+             WHERE id = 1",
+            [],
+            |r| {
+                let threshold_raw: i64 = r.get(0)?;
+                let auto_update: i64 = r.get(1)?;
+                let auto_anilist: i64 = r.get(2)?;
+                let auto_trakt: i64 = r.get(3)?;
+                let threshold = u8::try_from(threshold_raw).unwrap_or(85);
+                Ok(ScrobbleSettings {
+                    completion_threshold_pct: threshold,
+                    auto_update_library: auto_update != 0,
+                    auto_scrobble_anilist: auto_anilist != 0,
+                    auto_scrobble_trakt: auto_trakt != 0,
+                }
+                .normalized())
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+fn write_scrobble_settings_with_conn(conn: &Connection, settings: ScrobbleSettings) -> Result<()> {
+    let norm = settings.normalized();
+    conn.execute(
+        "INSERT INTO scrobble_settings (
+            id, completion_threshold_pct, auto_update_library, auto_scrobble_anilist, auto_scrobble_trakt
+         ) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+            completion_threshold_pct = excluded.completion_threshold_pct,
+            auto_update_library = excluded.auto_update_library,
+            auto_scrobble_anilist = excluded.auto_scrobble_anilist,
+            auto_scrobble_trakt = excluded.auto_scrobble_trakt",
+        params![
+            i64::from(norm.completion_threshold_pct),
+            i64::from(norm.auto_update_library),
+            i64::from(norm.auto_scrobble_anilist),
+            i64::from(norm.auto_scrobble_trakt),
+        ],
+    )?;
+    Ok(())
+}
+
+fn find_matching_entry_in_tx(
+    tx: &Transaction<'_>,
+    media_kind: MediaKind,
+    tmdb_id: u64,
+    imdb_id: Option<&str>,
+    anilist_ext_id: Option<&str>,
+) -> Result<Option<LibraryEntry>> {
+    let kind_str = media_kind_to_str(media_kind);
+    let canonical = format!("tmdb:{kind_str}:{tmdb_id}");
+    if let Some(found) = get_entry_with_conn(tx, &canonical)? {
+        return Ok(Some(found));
+    }
+
+    let tmdb_i64 = i64::try_from(tmdb_id)
+        .map_err(|_| LibraryError::InvalidInput("tmdb_id exceeds i64 range".to_owned()))?;
+    if let Some(existing_id) = tx
+        .query_row(
+            "SELECT id FROM library_entries WHERE media_kind = ?1 AND tmdb_id = ?2 LIMIT 1",
+            params![kind_str, tmdb_i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return get_entry_with_conn(tx, &existing_id);
+    }
+
+    for ext in [imdb_id, anilist_ext_id].into_iter().flatten() {
+        let clean = ext.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM library_entries
+                 WHERE media_kind = ?1 AND LOWER(external_id) = LOWER(?2)
+                 LIMIT 1",
+                params![kind_str, clean],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return get_entry_with_conn(tx, &existing_id);
+        }
+    }
+
+    Ok(None)
+}
+
+fn parse_anilist_external_id(raw: &str) -> Option<u64> {
+    raw.trim()
+        .strip_prefix("anilist:")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&id| id > 0)
+}
+
+fn entry_looks_like_anime(entry: &LibraryEntry) -> bool {
+    if entry.source.eq_ignore_ascii_case("anilist")
+        || entry.source.eq_ignore_ascii_case("mal")
+        || entry
+            .external_id
+            .as_deref()
+            .is_some_and(|e| parse_anilist_external_id(e).is_some())
+    {
+        return true;
+    }
+    entry
+        .genres
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime"))
+}
+
+fn upsert_scrobble_in_tx(
+    tx: &Transaction<'_>,
+    req: EnqueueScrobbleRequest,
+) -> Result<ScrobbleQueueItem> {
+    let dedup_key = req.dedup_key.trim();
+    if dedup_key.is_empty() {
+        return Err(LibraryError::InvalidInput(
+            "scrobble dedup_key cannot be empty".to_owned(),
+        ));
+    }
+    let clean_title = req.title.trim();
+    if clean_title.is_empty() {
+        return Err(LibraryError::InvalidInput(
+            "scrobble title cannot be empty".to_owned(),
+        ));
+    }
+    let tmdb_i64 = req
+        .tmdb_id
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| LibraryError::InvalidInput("tmdb_id exceeds i64 range".to_owned()))
+        })
+        .transpose()?;
+    let anilist_i64 = req
+        .anilist_id
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| LibraryError::InvalidInput("anilist_id exceeds i64 range".to_owned()))
+        })
+        .transpose()?;
+    let imdb_id = req
+        .imdb_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rating = req.rating.map(|r| r.clamp(1, 10));
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().timestamp();
+
+    tx.execute(
+        "INSERT INTO scrobble_queue (
+            id, provider, dedup_key, sync_kind, media_kind, tmdb_id, imdb_id, anilist_id,
+            title, season, episode, episodes_watched, status, rating, watched_at,
+            attempts, last_error, created_at, updated_at
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+            0, NULL, ?16, ?16
+        )
+        ON CONFLICT(provider, dedup_key) DO UPDATE SET
+            sync_kind = CASE
+                WHEN scrobble_queue.sync_kind = excluded.sync_kind THEN excluded.sync_kind
+                WHEN (scrobble_queue.sync_kind = 'watch' AND excluded.sync_kind = 'rating')
+                  OR (scrobble_queue.sync_kind = 'rating' AND excluded.sync_kind = 'watch')
+                  OR scrobble_queue.sync_kind = 'library_update'
+                  OR excluded.sync_kind = 'library_update'
+                THEN 'library_update'
+                ELSE excluded.sync_kind
+            END,
+            tmdb_id = COALESCE(excluded.tmdb_id, scrobble_queue.tmdb_id),
+            imdb_id = COALESCE(excluded.imdb_id, scrobble_queue.imdb_id),
+            anilist_id = COALESCE(excluded.anilist_id, scrobble_queue.anilist_id),
+            title = excluded.title,
+            season = COALESCE(excluded.season, scrobble_queue.season),
+            episode = CASE
+                WHEN excluded.episode IS NULL THEN scrobble_queue.episode
+                WHEN scrobble_queue.episode IS NULL THEN excluded.episode
+                ELSE MAX(scrobble_queue.episode, excluded.episode)
+            END,
+            episodes_watched = MAX(scrobble_queue.episodes_watched, excluded.episodes_watched),
+            status = CASE
+                WHEN excluded.status = 'completed' THEN 'completed'
+                WHEN scrobble_queue.status = 'completed' AND excluded.sync_kind = 'watch' THEN 'completed'
+                ELSE excluded.status
+            END,
+            rating = COALESCE(excluded.rating, scrobble_queue.rating),
+            watched_at = MAX(scrobble_queue.watched_at, excluded.watched_at),
+            updated_at = excluded.updated_at",
+        params![
+            &id,
+            req.provider.as_str(),
+            dedup_key,
+            req.sync_kind.as_str(),
+            media_kind_to_str(req.media_kind),
+            tmdb_i64,
+            imdb_id,
+            anilist_i64,
+            clean_title,
+            req.season.map(i64::from),
+            req.episode.map(i64::from),
+            i64::from(req.episodes_watched),
+            req.status.as_str(),
+            rating.map(i64::from),
+            req.watched_at,
+            now,
+        ],
+    )?;
+
+    tx.query_row(
+        "SELECT id, provider, dedup_key, sync_kind, media_kind, tmdb_id, imdb_id,
+                anilist_id, title, season, episode, episodes_watched, status, rating,
+                watched_at, attempts, last_error, created_at, updated_at
+         FROM scrobble_queue
+         WHERE provider = ?1 AND dedup_key = ?2",
+        params![req.provider.as_str(), dedup_key],
+        row_to_scrobble_item,
+    )
+    .map_err(LibraryError::from)
+}
+
+fn row_to_scrobble_item(row: &Row<'_>) -> rusqlite::Result<ScrobbleQueueItem> {
+    let provider_raw: String = row.get(1)?;
+    let provider = parse_sync_provider_strict(&provider_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            format!("invalid sync provider '{provider_raw}'").into(),
+        )
+    })?;
+
+    let kind_raw: String = row.get(3)?;
+    let sync_kind = ScrobbleSyncKind::from_str_strict(&kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            format!("invalid scrobble sync_kind '{kind_raw}'").into(),
+        )
+    })?;
+
+    let media_kind_raw: String = row.get(4)?;
+    let media_kind = str_to_media_kind_strict(&media_kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("invalid media_kind '{media_kind_raw}'").into(),
+        )
+    })?;
+
+    let tmdb_id = row
+        .get::<_, Option<i64>>(5)?
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?;
+    let anilist_id = row
+        .get::<_, Option<i64>>(7)?
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                7,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?;
+    let season = row
+        .get::<_, Option<i64>>(9)?
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                9,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?;
+    let episode = row
+        .get::<_, Option<i64>>(10)?
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?;
+    let episodes_watched = u32::try_from(row.get::<_, i64>(11)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+
+    let status_raw: String = row.get(12)?;
+    let status = LibraryStatus::from_str_strict(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            12,
+            rusqlite::types::Type::Text,
+            format!("invalid library status '{status_raw}'").into(),
+        )
+    })?;
+
+    let rating = row
+        .get::<_, Option<i64>>(13)?
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                13,
+                rusqlite::types::Type::Integer,
+                Box::new(e),
+            )
+        })?;
+    let attempts = u32::try_from(row.get::<_, i64>(15)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Integer, Box::new(e))
+    })?;
+
+    Ok(ScrobbleQueueItem {
+        id: row.get(0)?,
+        provider,
+        dedup_key: row.get(2)?,
+        sync_kind,
+        media_kind,
+        tmdb_id,
+        imdb_id: row.get(6)?,
+        anilist_id,
+        title: row.get(8)?,
+        season,
+        episode,
+        episodes_watched,
+        status,
+        rating,
+        watched_at: row.get(14)?,
+        attempts,
+        last_error: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
 }

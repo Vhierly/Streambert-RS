@@ -3,6 +3,7 @@ import { RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/ipc";
+import type { ScrobbleSettings } from "@/types/library";
 import type { ExternalPlayerInfo, FfmpegStatus, StremioAddon } from "@/types/player";
 
 interface PlayerAddonsSectionProps {
@@ -13,6 +14,8 @@ interface PlayerAddonsSectionProps {
   setExternalPlayers: Dispatch<SetStateAction<ExternalPlayerInfo[]>>;
   ffmpegStatus: FfmpegStatus | null;
   setFfmpegStatus: Dispatch<SetStateAction<FfmpegStatus | null>>;
+  scrobbleSettings: ScrobbleSettings;
+  setScrobbleSettings: Dispatch<SetStateAction<ScrobbleSettings>>;
 }
 
 export function PlayerAddonsSection({
@@ -23,12 +26,15 @@ export function PlayerAddonsSection({
   setExternalPlayers,
   ffmpegStatus,
   setFfmpegStatus,
+  scrobbleSettings,
+  setScrobbleSettings,
 }: PlayerAddonsSectionProps) {
   const [addonInput, setAddonInput] = useState("");
   const [addonBusy, setAddonBusy] = useState(false);
   const [addonError, setAddonError] = useState<string | null>(null);
   const [addonPingStatus, setAddonPingStatus] = useState<Record<string, string>>({});
   const [ffmpegBusy, setFfmpegBusy] = useState(false);
+  const [scrobbleBusy, setScrobbleBusy] = useState(false);
 
   async function handleAddAddon(event: React.FormEvent) {
     event.preventDefault();
@@ -99,6 +105,22 @@ export function PlayerAddonsSection({
       setAddonError(err instanceof Error ? err.message : String(err));
     } finally {
       setFfmpegBusy(false);
+    }
+  }
+
+  async function handleUpdateScrobble(patch: Partial<ScrobbleSettings>) {
+    setScrobbleBusy(true);
+    setAddonError(null);
+    try {
+      const next = await api.updateScrobbleSettings({
+        ...scrobbleSettings,
+        ...patch,
+      });
+      setScrobbleSettings(next);
+    } catch (err) {
+      setAddonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScrobbleBusy(false);
     }
   }
 
@@ -229,6 +251,53 @@ export function PlayerAddonsSection({
           <RefreshCw size={14} aria-hidden="true" />
           <span>Rescan players</span>
         </Button>
+      </div>
+
+      <div className="flex flex-col gap-4 border-t border-white/[0.06] pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="text-[15px] font-medium text-ink">
+              Auto-update Library 2.0 when finishing titles
+            </div>
+            <div className="text-[13px] text-ink-muted">
+              Increment episodes watched and mark completed titles automatically once playback
+              passes the completion threshold.
+            </div>
+          </div>
+          <Switch
+            aria-label="Auto-update Library 2.0 when finishing titles"
+            disabled={scrobbleBusy}
+            checked={scrobbleSettings.auto_update_library}
+            onCheckedChange={(checked) =>
+              void handleUpdateScrobble({ auto_update_library: checked })
+            }
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <label
+            htmlFor="settings-completion-threshold"
+            className="text-[14px] text-ink-muted tabular-nums"
+          >
+            Completion threshold ({scrobbleSettings.completion_threshold_pct}%)
+          </label>
+          <input
+            id="settings-completion-threshold"
+            type="range"
+            min={50}
+            max={99}
+            step={1}
+            aria-label="Completion threshold percentage"
+            disabled={scrobbleBusy}
+            value={scrobbleSettings.completion_threshold_pct}
+            onChange={(e) =>
+              void handleUpdateScrobble({
+                completion_threshold_pct: Number(e.target.value),
+              })
+            }
+            className="w-40 accent-brass"
+          />
+        </div>
       </div>
     </section>
   );

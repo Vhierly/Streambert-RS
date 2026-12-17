@@ -1,8 +1,13 @@
 mod loopback;
+mod scrobble;
 mod sync;
 mod token;
 
 pub use loopback::{start_loopback_oauth, start_loopback_oauth_with_policy};
+pub use scrobble::{
+    flush_scrobble_queue_for_provider_with_arc, flush_scrobble_queue_for_provider_with_policy,
+    flush_scrobble_queue_from_endpoints,
+};
 pub use sync::{
     sync_provider, sync_provider_from_endpoints, sync_provider_from_endpoints_with_arc,
     sync_provider_from_endpoints_with_policy, sync_provider_with_arc,
@@ -203,6 +208,7 @@ pub fn get_sync_statuses(
     secrets: &dyn SecretStore,
 ) -> Result<Vec<SyncProviderStatus>> {
     let now = Utc::now().timestamp();
+    let scrobble_settings = store.get_scrobble_settings()?;
     let mut out = Vec::with_capacity(2);
     for provider in [SyncProvider::AniList, SyncProvider::Trakt] {
         let has_access = secrets
@@ -221,12 +227,19 @@ pub fn get_sync_statuses(
         let client_id = meta_info.client_id.and_then(|c| clean_non_empty(&c));
 
         let meta = store.get_sync_metadata(provider)?;
+        let pending_scrobbles = store.count_pending_scrobbles(provider)?;
+        let (last_scrobble_at, last_scrobble_error) =
+            store.get_scrobble_provider_state(provider)?;
         out.push(SyncProviderStatus {
             provider,
             connected,
             last_synced_at: meta.as_ref().map(|(ts, _)| *ts),
             last_summary: meta.map(|(_, summary)| summary),
             client_id,
+            auto_scrobble: scrobble_settings.auto_scrobble_enabled(provider),
+            pending_scrobbles,
+            last_scrobble_at,
+            last_scrobble_error,
         });
     }
     Ok(out)
@@ -242,6 +255,7 @@ pub fn disconnect_provider(
     secrets.delete(&refresh_key_for_provider(provider))?;
     secrets.delete(&meta_key_for_provider(provider))?;
     store.delete_sync_metadata(provider)?;
+    store.clear_provider_scrobbles(provider)?;
     Ok(())
 }
 

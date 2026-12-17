@@ -34,6 +34,8 @@ import type {
   LibraryStats,
   LibraryStatus,
   OAuthStartResult,
+  ScrobbleFlushResult,
+  ScrobbleSettings,
   SyncProvider,
   SyncProviderStatus,
   SyncRunResult,
@@ -605,12 +607,18 @@ export const demoApi = {
       posterPath?: string | null;
       backdropPath?: string | null;
       episodeName?: string | null;
+      imdbId?: string | null;
+      anilistId?: number | null;
+      isAnime?: boolean;
+      totalEpisodes?: number | null;
     },
   ): Promise<WatchProgress> {
+    const state = getDemoState();
     const key =
       mediaKind === "Movie"
         ? `movie:${tmdbId}`
         : `tv:${tmdbId}:s${season ?? 1}e${episode ?? 1}`;
+    const now = Math.floor(Date.now() / 1000);
     const entry: WatchProgress = {
       key,
       media_kind: mediaKind,
@@ -619,13 +627,95 @@ export const demoApi = {
       episode: mediaKind === "Tv" ? (episode ?? 1) : null,
       position_secs: positionSecs,
       duration_secs: durationSecs,
-      updated_at: Math.floor(Date.now() / 1000),
+      updated_at: now,
       title: meta?.title ?? "",
       poster_path: meta?.posterPath ?? null,
       backdrop_path: meta?.backdropPath ?? null,
       episode_name: meta?.episodeName ?? null,
     };
-    getDemoState().watchProgress[key] = entry;
+    state.watchProgress[key] = entry;
+
+    const threshold = state.scrobbleSettings.completion_threshold_pct;
+    const completed =
+      tmdbId > 0 &&
+      durationSecs > 0 &&
+      (positionSecs / durationSecs) * 100 >= threshold;
+    if (completed && !state.completedScrobbleKeys.has(key)) {
+      state.completedScrobbleKeys.add(key);
+      if (state.scrobbleSettings.auto_update_library) {
+        const canonicalId =
+          mediaKind === "Movie" ? `tmdb:movie:${tmdbId}` : `tmdb:tv:${tmdbId}`;
+        const existingIdx = state.libraryEntries.findIndex(
+          (e) => e.id === canonicalId || (e.media_kind === mediaKind && e.tmdb_id === tmdbId),
+        );
+        const existing = existingIdx >= 0 ? state.libraryEntries[existingIdx] : null;
+        if (existing || (meta?.title && meta.title.trim().length > 0)) {
+          const nextEpisodes =
+            mediaKind === "Movie"
+              ? 1
+              : Math.max(existing?.episodes_watched ?? 0, episode ?? 1);
+          const totalEps =
+            mediaKind === "Movie"
+              ? existing?.total_episodes ?? 1
+              : meta?.totalEpisodes ?? existing?.total_episodes ?? null;
+          const nextStatus: LibraryStatus =
+            mediaKind === "Movie" || (totalEps !== null && totalEps > 0 && nextEpisodes >= totalEps)
+              ? "completed"
+              : existing?.status === "plan_to_watch" ||
+                  existing?.status === "on_hold" ||
+                  existing?.status === "dropped" ||
+                  !existing
+                ? "watching"
+                : existing.status;
+
+          const updated: LibraryEntry = {
+            id: existing?.id ?? canonicalId,
+            media_kind: mediaKind,
+            tmdb_id: tmdbId,
+            external_id:
+              existing?.external_id ??
+              meta?.imdbId ??
+              (meta?.anilistId ? `anilist:${meta.anilistId}` : null),
+            title: existing?.title ?? meta?.title ?? "",
+            poster_path: existing?.poster_path ?? meta?.posterPath ?? null,
+            backdrop_path: existing?.backdrop_path ?? meta?.backdropPath ?? null,
+            status: nextStatus,
+            rating: existing?.rating ?? null,
+            episodes_watched: totalEps && totalEps > 0 ? Math.min(nextEpisodes, totalEps) : nextEpisodes,
+            total_episodes: totalEps,
+            runtime_mins: existing?.runtime_mins ?? (durationSecs >= 60 ? Math.round(durationSecs / 60) : null),
+            genres: existing?.genres ?? [],
+            next_air_date: existing?.next_air_date ?? null,
+            notes: existing?.notes ?? null,
+            source: existing?.source ?? "playback",
+            created_at: existing?.created_at ?? now,
+            updated_at: now,
+          };
+          if (existingIdx >= 0) {
+            state.libraryEntries[existingIdx] = updated;
+          } else {
+            state.libraryEntries.unshift(updated);
+          }
+        }
+      }
+      if (state.scrobbleSettings.auto_scrobble_anilist && meta?.isAnime) {
+        const st = state.syncStatuses.find((s) => s.provider === "anilist");
+        if (st?.connected) {
+          st.last_scrobble_at = now;
+        } else {
+          state.pendingScrobbles.anilist += 1;
+        }
+      }
+      if (state.scrobbleSettings.auto_scrobble_trakt) {
+        const st = state.syncStatuses.find((s) => s.provider === "trakt");
+        if (st?.connected) {
+          st.last_scrobble_at = now;
+        } else {
+          state.pendingScrobbles.trakt += 1;
+        }
+      }
+    }
+
     return entry;
   },
 
@@ -1113,7 +1203,15 @@ export const demoApi = {
   },
 
   async getSyncStatuses(): Promise<SyncProviderStatus[]> {
-    return getDemoState().syncStatuses.map((s) => ({ ...s }));
+    const state = getDemoState();
+    return state.syncStatuses.map((s) => ({
+      ...s,
+      auto_scrobble:
+        s.provider === "anilist"
+          ? state.scrobbleSettings.auto_scrobble_anilist
+          : state.scrobbleSettings.auto_scrobble_trakt,
+      pending_scrobbles: state.pendingScrobbles[s.provider] ?? 0,
+    }));
   },
 
   async startOAuthPkce(provider: SyncProvider, clientId: string): Promise<OAuthStartResult> {
@@ -1138,29 +1236,86 @@ export const demoApi = {
   },
 
   async syncCloudProvider(provider: SyncProvider, clientId: string): Promise<SyncRunResult> {
-    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    const state = getDemoState();
+    const found = state.syncStatuses.find((s) => s.provider === provider);
     const effectiveClientId = clientId.trim() || found?.client_id?.trim() || "";
     if (!effectiveClientId) {
       throw new Error("OAuth client ID is required; reconnect or provide a client ID");
     }
     const now = Math.floor(Date.now() / 1000);
+    const pushed = state.pendingScrobbles[provider] ?? 0;
+    state.pendingScrobbles[provider] = 0;
     if (found) {
       found.connected = true;
       found.client_id = effectiveClientId;
       found.last_synced_at = now;
-      found.last_summary = "1 imported, 0 updated";
+      found.last_summary =
+        pushed > 0 ? `1 imported, 0 updated, ${pushed} pushed` : "1 imported, 0 updated";
+      if (pushed > 0) {
+        found.last_scrobble_at = now;
+      }
     }
-    return { provider, imported: 1, updated: 0, synced_at: now };
+    return { provider, imported: 1, updated: 0, synced_at: now, pushed, push_failed: 0 };
   },
 
   async disconnectCloudProvider(provider: SyncProvider): Promise<void> {
-    const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
+    const state = getDemoState();
+    const found = state.syncStatuses.find((s) => s.provider === provider);
     if (found) {
       found.connected = false;
       found.last_synced_at = null;
       found.last_summary = null;
       found.client_id = null;
+      found.auto_scrobble = false;
+      found.pending_scrobbles = 0;
+      found.last_scrobble_at = null;
+      found.last_scrobble_error = null;
     }
+    state.pendingScrobbles[provider] = 0;
+    if (provider === "anilist") {
+      state.scrobbleSettings.auto_scrobble_anilist = false;
+    } else {
+      state.scrobbleSettings.auto_scrobble_trakt = false;
+    }
+  },
+
+  async getScrobbleSettings(): Promise<ScrobbleSettings> {
+    return { ...getDemoState().scrobbleSettings };
+  },
+
+  async updateScrobbleSettings(settings: ScrobbleSettings): Promise<ScrobbleSettings> {
+    const threshold = Math.min(99, Math.max(50, Math.round(settings.completion_threshold_pct)));
+    const next: ScrobbleSettings = {
+      completion_threshold_pct: Number.isFinite(threshold) ? threshold : 85,
+      auto_update_library: Boolean(settings.auto_update_library),
+      auto_scrobble_anilist: Boolean(settings.auto_scrobble_anilist),
+      auto_scrobble_trakt: Boolean(settings.auto_scrobble_trakt),
+    };
+    const state = getDemoState();
+    state.scrobbleSettings = next;
+    for (const st of state.syncStatuses) {
+      st.auto_scrobble =
+        st.provider === "anilist" ? next.auto_scrobble_anilist : next.auto_scrobble_trakt;
+    }
+    return { ...next };
+  },
+
+  async flushScrobbleQueue(provider: SyncProvider | null = null): Promise<ScrobbleFlushResult> {
+    const state = getDemoState();
+    const targets: SyncProvider[] = provider ? [provider] : ["anilist", "trakt"];
+    const now = Math.floor(Date.now() / 1000);
+    let pushed = 0;
+    for (const p of targets) {
+      const st = state.syncStatuses.find((s) => s.provider === p);
+      if (st?.connected && state.pendingScrobbles[p] > 0) {
+        pushed += state.pendingScrobbles[p];
+        state.pendingScrobbles[p] = 0;
+        st.last_scrobble_at = now;
+        st.last_scrobble_error = null;
+      }
+    }
+    const remaining = targets.reduce((acc, p) => acc + (state.pendingScrobbles[p] ?? 0), 0);
+    return { pushed, failed: 0, remaining };
   },
 
   async getPrivacyStats(): Promise<PrivacyBlockStats> {

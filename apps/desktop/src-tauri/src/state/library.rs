@@ -1,7 +1,7 @@
 use streambert_library::{
     build_airing_calendar, compute_library_stats, import_into_store, AiringCalendarItem,
     CustomCollection, ImportFormat, ImportSummary, LibraryEntry, LibraryError, LibraryStats,
-    LibraryStatus, UpsertLibraryEntryRequest,
+    LibraryStatus, ScrobbleSettings, UpsertLibraryEntryRequest,
 };
 
 use super::AppState;
@@ -23,14 +23,45 @@ impl AppState {
         self.library.get_entry(id)
     }
 
-    /// Creates or updates a Library 2.0 entry.
+    /// Creates or updates a Library 2.0 entry and queues outbound scrobbles when enabled.
     pub fn upsert_library_entry(
         &self,
         req: UpsertLibraryEntryRequest,
     ) -> std::result::Result<LibraryEntry, LibraryError> {
+        let canonical_id = req.canonical_id();
+        let prev = self.library.get_entry(&canonical_id).ok().flatten();
         let entry = self.library.upsert_entry(req)?;
         self.invalidate_new_episodes_cache();
+        match self
+            .library
+            .enqueue_library_entry_scrobbles(prev.as_ref(), &entry)
+        {
+            Ok(providers) if !providers.is_empty() => {
+                self.flush_scrobble_queue_background(providers);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    entry_id = %entry.id,
+                    error = %err,
+                    "Failed queueing outbound scrobble after library entry update"
+                );
+            }
+        }
         Ok(entry)
+    }
+
+    /// Reads persisted watch completion threshold and auto-scrobble settings.
+    pub fn get_scrobble_settings(&self) -> std::result::Result<ScrobbleSettings, LibraryError> {
+        self.library.get_scrobble_settings()
+    }
+
+    /// Persists updated watch completion threshold and auto-scrobble settings.
+    pub fn update_scrobble_settings(
+        &self,
+        settings: ScrobbleSettings,
+    ) -> std::result::Result<ScrobbleSettings, LibraryError> {
+        self.library.set_scrobble_settings(settings)
     }
 
     /// Deletes a Library 2.0 entry and cascades out of custom collections.

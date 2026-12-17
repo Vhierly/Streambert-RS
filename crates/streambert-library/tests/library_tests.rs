@@ -13,15 +13,17 @@ use streambert_library::error::LibraryError;
 use streambert_library::importers::import_into_store;
 use streambert_library::oauth::{
     disconnect_provider, exchange_authorization_code_with_arc,
-    exchange_authorization_code_with_policy, generate_pkce_pair, get_sync_statuses,
-    start_loopback_oauth, start_loopback_oauth_with_policy, sync_provider_from_endpoints,
-    sync_provider_from_endpoints_with_arc, sync_provider_from_endpoints_with_policy,
-    OAuthEndpoints,
+    exchange_authorization_code_with_policy, flush_scrobble_queue_for_provider_with_arc,
+    flush_scrobble_queue_for_provider_with_policy, flush_scrobble_queue_from_endpoints,
+    generate_pkce_pair, get_sync_statuses, start_loopback_oauth, start_loopback_oauth_with_policy,
+    sync_provider_from_endpoints, sync_provider_from_endpoints_with_arc,
+    sync_provider_from_endpoints_with_policy, OAuthEndpoints,
 };
 use streambert_library::stats::{build_airing_calendar, compute_library_stats};
 use streambert_library::store::LibraryStore;
 use streambert_library::types::{
-    ImportFormat, LibraryBackupSnapshot, LibraryStatus, SyncProvider, UpsertLibraryEntryRequest,
+    EnqueueScrobbleRequest, ImportFormat, LibraryBackupSnapshot, LibraryStatus, ScrobbleSettings,
+    ScrobbleSyncKind, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
 };
 use tempfile::tempdir;
 use wiremock::matchers::{body_string_contains, header, method, path};
@@ -543,7 +545,7 @@ fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
 
     let store = LibraryStore::open(&db_path).expect("upgrade legacy db");
     assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     assert!(store.integrity_check().unwrap());
     store.checkpoint_wal().unwrap();
 
@@ -1387,6 +1389,7 @@ fn test_snapshot_export_restore_merge_replace_and_validation_rollback() {
         entries: Vec::new(),
         collections: Vec::new(),
         sync_states: Vec::new(),
+        scrobble_settings: None,
     };
     let empty_stats = store.restore_snapshot(&empty, true).unwrap();
     assert_eq!(empty_stats.entries_restored, 0);
@@ -1866,4 +1869,547 @@ async fn test_sync_errors_when_client_id_missing_everywhere() {
     )
     .await;
     assert!(matches!(arc_err, Err(LibraryError::InvalidInput(_))));
+}
+
+#[test]
+fn test_scrobble_settings_and_record_watch_completion_lifecycle() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+
+    // Default settings + threshold normalization.
+    let defaults = store.get_scrobble_settings().unwrap();
+    assert_eq!(defaults.completion_threshold_pct, 85);
+    assert!(defaults.auto_update_library);
+    assert!(!defaults.auto_scrobble_anilist);
+    assert!(!defaults.auto_scrobble_trakt);
+
+    let updated = store
+        .set_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 120,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+    assert_eq!(updated.completion_threshold_pct, 99);
+
+    // 1. Movie watch completion creates Completed Library 2.0 entry and queues Trakt only (not anime).
+    let movie_out = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Movie,
+            tmdb_id: 693134,
+            season: None,
+            episode: None,
+            title: Some("Dune: Part Two".to_owned()),
+            poster_path: Some("/dune.jpg".to_owned()),
+            backdrop_path: None,
+            imdb_id: Some("tt15239678".to_owned()),
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: Some(1),
+            runtime_mins: Some(166),
+            watched_at: 1_700_000_100,
+        })
+        .unwrap();
+    assert!(!movie_out.already_completed);
+    let movie_entry = movie_out.library_entry.expect("movie entry created");
+    assert_eq!(movie_entry.status, LibraryStatus::Completed);
+    assert_eq!(movie_entry.episodes_watched, 1);
+    assert_eq!(movie_out.queued_providers, vec![SyncProvider::Trakt]);
+
+    // Duplicate completion for same movie is idempotent.
+    let movie_dup = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Movie,
+            tmdb_id: 693134,
+            season: None,
+            episode: None,
+            title: Some("Dune: Part Two".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some("tt15239678".to_owned()),
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: Some(1),
+            runtime_mins: None,
+            watched_at: 1_700_000_200,
+        })
+        .unwrap();
+    assert!(movie_dup.already_completed);
+    assert!(movie_dup.queued_providers.is_empty());
+
+    // 2. Existing PlanToWatch anime series transitions to Watching then Completed at final episode.
+    store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(209867),
+            external_id: Some("anilist:154587".to_owned()),
+            title: "Frieren".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::PlanToWatch,
+            rating: Some(10),
+            episodes_watched: 0,
+            total_episodes: Some(2),
+            runtime_mins: Some(24),
+            genres: vec!["Animation".to_owned()],
+            next_air_date: None,
+            notes: Some("Keep notes".to_owned()),
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    let ep1 = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Tv,
+            tmdb_id: 209867,
+            season: Some(1),
+            episode: Some(1),
+            title: Some("Frieren".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some("tt22248376".to_owned()),
+            anilist_id: Some(154587),
+            is_anime: true,
+            total_episodes: Some(2),
+            runtime_mins: Some(24),
+            watched_at: 1_700_000_300,
+        })
+        .unwrap();
+    let ep1_entry = ep1.library_entry.unwrap();
+    assert_eq!(ep1_entry.status, LibraryStatus::Watching);
+    assert_eq!(ep1_entry.episodes_watched, 1);
+    assert_eq!(ep1_entry.notes.as_deref(), Some("Keep notes"));
+    assert_eq!(
+        ep1.queued_providers,
+        vec![SyncProvider::AniList, SyncProvider::Trakt]
+    );
+
+    let ep2 = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Tv,
+            tmdb_id: 209867,
+            season: Some(1),
+            episode: Some(2),
+            title: Some("Frieren".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some("tt22248376".to_owned()),
+            anilist_id: Some(154587),
+            is_anime: true,
+            total_episodes: Some(2),
+            runtime_mins: Some(24),
+            watched_at: 1_700_000_400,
+        })
+        .unwrap();
+    let ep2_entry = ep2.library_entry.unwrap();
+    assert_eq!(ep2_entry.status, LibraryStatus::Completed);
+    assert_eq!(ep2_entry.episodes_watched, 2);
+
+    // 3. Unknown title with empty title never creates a corrupt blank-title entry.
+    let blank_out = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Movie,
+            tmdb_id: 999_999,
+            season: None,
+            episode: None,
+            title: Some("   ".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: None,
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: None,
+            runtime_mins: None,
+            watched_at: 1_700_000_500,
+        })
+        .unwrap();
+    assert!(blank_out.library_entry.is_none());
+
+    // 4. Backup snapshot exports & restores scrobble_settings cleanly.
+    let snap = store.export_snapshot().unwrap();
+    assert_eq!(snap.scrobble_settings, Some(updated));
+    let restored_store = LibraryStore::open_in_memory().unwrap();
+    restored_store.restore_snapshot(&snap, true).unwrap();
+    assert_eq!(restored_store.get_scrobble_settings().unwrap(), updated);
+}
+
+#[tokio::test]
+async fn test_outbound_scrobble_anilist_and_trakt_wiremock_and_two_way_sync() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(ANILIST_TOKEN_KEY, "ani-access").unwrap();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-access").unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // AniList: search title fallback + SaveMediaListEntry mutation (first hits 429, retries and succeeds).
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access"))
+        .and(body_string_contains("Media(search: $search, type: ANIME)"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Media": { "id": 154587 } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access"))
+        .and(body_string_contains("SaveMediaListEntry"))
+        .and(body_string_contains("\"mediaId\":154587"))
+        .and(body_string_contains("\"progress\":3"))
+        .and(body_string_contains("\"status\":\"CURRENT\""))
+        .and(body_string_contains("\"score\":9.0"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "0")
+                .set_body_string("rate limited"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access"))
+        .and(body_string_contains("SaveMediaListEntry"))
+        .and(body_string_contains("\"mediaId\":154587"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "SaveMediaListEntry": { "id": 1, "status": "CURRENT", "progress": 3, "score": 9.0 }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Trakt: /sync/history and /sync/ratings assertions.
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access"))
+        .and(header("trakt-api-version", "2"))
+        .and(header("trakt-api-key", "trakt-cid"))
+        .and(body_string_contains("\"tmdb\":693134"))
+        .and(body_string_contains("\"imdb\":\"tt15239678\""))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "movies": 1, "episodes": 0 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/sync/ratings"))
+        .and(header("authorization", "Bearer trakt-access"))
+        .and(header("trakt-api-key", "trakt-cid"))
+        .and(body_string_contains("\"rating\":9"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "movies": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Trakt pull endpoints for two-way sync.
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watchlist/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watchlist/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/ratings/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/ratings/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::AniList,
+            dedup_key: "anime:tmdb:209867:s1".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(209867),
+            imdb_id: None,
+            anilist_id: None,
+            title: "Frieren".to_owned(),
+            season: Some(1),
+            episode: Some(3),
+            episodes_watched: 3,
+            status: LibraryStatus::Watching,
+            rating: Some(9),
+            watched_at: 1_700_000_000,
+        })
+        .unwrap();
+
+    // Enqueue watch then rating for same Trakt movie -> coalesces into single LibraryUpdate item.
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "movie:tmdb:693134".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(693134),
+            imdb_id: Some("tt15239678".to_owned()),
+            anilist_id: None,
+            title: "Dune: Part Two".to_owned(),
+            season: None,
+            episode: None,
+            episodes_watched: 1,
+            status: LibraryStatus::Completed,
+            rating: None,
+            watched_at: 1_700_000_100,
+        })
+        .unwrap();
+    let coalesced = store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "movie:tmdb:693134".to_owned(),
+            sync_kind: ScrobbleSyncKind::Rating,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(693134),
+            imdb_id: Some("tt15239678".to_owned()),
+            anilist_id: None,
+            title: "Dune: Part Two".to_owned(),
+            season: None,
+            episode: None,
+            episodes_watched: 1,
+            status: LibraryStatus::Completed,
+            rating: Some(9),
+            watched_at: 1_700_000_200,
+        })
+        .unwrap();
+    assert_eq!(coalesced.sync_kind, ScrobbleSyncKind::LibraryUpdate);
+    assert_eq!(
+        store.count_pending_scrobbles(SyncProvider::Trakt).unwrap(),
+        1
+    );
+
+    let http = make_client();
+    let ani_flush = flush_scrobble_queue_from_endpoints(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        secrets.as_ref(),
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ani_flush.pushed, 1);
+    assert_eq!(ani_flush.remaining, 0);
+
+    // Trakt sync flushes pending outbound scrobble and pulls remote lists in one pass.
+    let trakt_sync = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &http,
+    )
+    .await
+    .unwrap();
+    assert_eq!(trakt_sync.pushed, 1);
+    assert_eq!(trakt_sync.push_failed, 0);
+    assert_eq!(
+        store.count_pending_scrobbles(SyncProvider::Trakt).unwrap(),
+        0
+    );
+
+    // PublicOnly rejects loopback scrobble endpoint.
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "movie:tmdb:1".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(1),
+            imdb_id: None,
+            anilist_id: None,
+            title: "Test".to_owned(),
+            season: None,
+            episode: None,
+            episodes_watched: 1,
+            status: LibraryStatus::Completed,
+            rating: None,
+            watched_at: 1_700_000_300,
+        })
+        .unwrap();
+    let policy_err = flush_scrobble_queue_for_provider_with_policy(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &http,
+        UrlPolicy::PublicOnly,
+    )
+    .await;
+    assert!(matches!(policy_err, Err(LibraryError::Core(_))));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_offline_scrobble_retry_and_401_token_refresh() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(TRAKT_TOKEN_KEY, "expired-trakt-token").unwrap();
+    secrets
+        .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "trakt-refresh-ok")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // First flush hits unreachable closed port -> keeps item queued with attempts == 1.
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "tv:tmdb:101:s1e2".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(101),
+            imdb_id: None,
+            anilist_id: None,
+            title: "Severance".to_owned(),
+            season: Some(1),
+            episode: Some(2),
+            episodes_watched: 2,
+            status: LibraryStatus::Watching,
+            rating: None,
+            watched_at: 1_700_001_000,
+        })
+        .unwrap();
+
+    let http = make_client();
+    let offline_res = flush_scrobble_queue_for_provider_with_arc(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        "http://127.0.0.1:1",
+        &store,
+        Arc::clone(&secrets),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline_res.pushed, 0);
+    assert_eq!(offline_res.failed, 1);
+    assert_eq!(offline_res.remaining, 1);
+
+    let queued = store
+        .list_pending_scrobbles(Some(SyncProvider::Trakt))
+        .unwrap();
+    assert_eq!(queued[0].attempts, 1);
+    assert!(queued[0].last_error.is_some());
+
+    // Next flush hits 401 -> refreshes token -> retries with fresh token and clears queue.
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer expired-trakt-token"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "fresh-trakt-token",
+            "refresh_token": "trakt-refresh-2",
+            "expires_in": 7200
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer fresh-trakt-token"))
+        .and(body_string_contains("\"number\":2"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "episodes": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let online_res = flush_scrobble_queue_for_provider_with_arc(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .unwrap();
+    assert_eq!(online_res.pushed, 1);
+    assert_eq!(online_res.failed, 0);
+    assert_eq!(online_res.remaining, 0);
+
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let trakt_status = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert_eq!(trakt_status.pending_scrobbles, 0);
+    assert!(trakt_status.last_scrobble_at.is_some());
+    assert_eq!(trakt_status.last_scrobble_error, None);
+
+    server.verify().await;
 }
