@@ -309,6 +309,11 @@ impl DownloadManager {
         self.store.get_settings(&self.data_dir)
     }
 
+    /// Returns the count of active (`queued` or `downloading`) download jobs.
+    pub fn active_download_count(&self) -> Result<usize> {
+        self.store.count_active_jobs()
+    }
+
     /// Returns the complete queue snapshot, disk usage metrics, and detected external tools.
     pub fn snapshot(&self) -> Result<DownloadQueueSnapshot> {
         let settings = self.store.get_settings(&self.data_dir)?;

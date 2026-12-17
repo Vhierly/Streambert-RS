@@ -7,6 +7,32 @@ pub mod commands;
 pub mod logging;
 pub mod state;
 
+/// Coordinates main-window close confirmation when downloads are active.
+#[derive(Default)]
+pub struct CloseGuardState {
+    allow_immediate_close: AtomicBool,
+}
+
+impl CloseGuardState {
+    /// Marks the next exit transition as explicitly confirmed by the user.
+    pub fn allow_close(&self) {
+        self.allow_immediate_close.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns whether window close has already been approved.
+    pub fn is_close_allowed(&self) -> bool {
+        self.allow_immediate_close.load(Ordering::SeqCst)
+    }
+}
+
+/// Returns `true` when closing the main window should prompt instead of exiting immediately.
+pub fn should_intercept_window_close(
+    allow_immediate_close: bool,
+    active_download_count: usize,
+) -> bool {
+    !allow_immediate_close && active_download_count > 0
+}
+
 /// Builds and runs the Streambert-RS Tauri v2 desktop application.
 pub fn run() {
     let mut updater_builder = tauri_plugin_updater::Builder::new();
@@ -19,7 +45,9 @@ pub fn run() {
 
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(updater_builder.build())
+        .manage(CloseGuardState::default())
         .setup(|app| {
             let base_app_data_dir = app.path().app_data_dir()?;
             let app_data_dir = if cfg!(debug_assertions) {
@@ -36,6 +64,30 @@ pub fn run() {
             }));
             app.manage(state);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let allow_close = window
+                    .try_state::<CloseGuardState>()
+                    .map(|guard| guard.is_close_allowed())
+                    .unwrap_or(false);
+                let active_count = window
+                    .try_state::<state::AppState>()
+                    .and_then(|state| state.active_download_count().ok())
+                    .unwrap_or(0);
+                if should_intercept_window_close(allow_close, active_count) {
+                    api.prevent_close();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    let _ = window.emit(
+                        "app://close-confirm-requested",
+                        serde_json::json!({ "active_count": active_count }),
+                    );
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
@@ -91,6 +143,7 @@ pub fn run() {
             commands::move_download_to_top,
             commands::open_download_folder,
             commands::update_download_settings,
+            commands::confirm_app_exit,
             commands::list_library_entries,
             commands::get_library_entry,
             commands::upsert_library_entry,
@@ -144,4 +197,23 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_intercept_window_close, CloseGuardState};
+
+    #[test]
+    fn close_guard_intercepts_only_when_active_and_unconfirmed() {
+        assert!(!should_intercept_window_close(false, 0));
+        assert!(should_intercept_window_close(false, 1));
+        assert!(should_intercept_window_close(false, 3));
+        assert!(!should_intercept_window_close(true, 1));
+        assert!(!should_intercept_window_close(true, 0));
+
+        let guard = CloseGuardState::default();
+        assert!(!guard.is_close_allowed());
+        guard.allow_close();
+        assert!(guard.is_close_allowed());
+    }
 }

@@ -382,6 +382,20 @@ impl DownloadStore {
             .map_err(DownloadError::from)
     }
 
+    /// Returns the count of active (`queued` or `downloading`) download jobs.
+    pub fn count_active_jobs(&self) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM download_jobs WHERE status IN (?1, ?2)",
+            params![
+                DownloadStatus::Queued.as_str(),
+                DownloadStatus::Downloading.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     /// Lists all download jobs ordered by queue activity, priority-ordered queued items, and recency.
     pub fn list_jobs(&self) -> Result<Vec<DownloadJob>> {
         let conn = self.lock_conn()?;

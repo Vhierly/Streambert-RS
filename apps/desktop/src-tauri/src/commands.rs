@@ -876,6 +876,22 @@ pub async fn update_download_settings(
     run_blocking_result(&state, move |s| s.update_download_settings(settings)).await
 }
 
+/// Confirms exiting the application when active downloads prompted a close guard.
+#[tauri::command]
+pub async fn confirm_app_exit(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    close_guard: State<'_, crate::CloseGuardState>,
+    pause_downloads: bool,
+) -> Result<(), String> {
+    if pause_downloads {
+        run_blocking_result(&state, |s| s.pause_all_downloads()).await?;
+    }
+    close_guard.allow_close();
+    app.exit(0);
+    Ok(())
+}
+
 /// Lists Library 2.0 entries optionally filtered by status.
 #[tauri::command]
 pub async fn list_library_entries(
