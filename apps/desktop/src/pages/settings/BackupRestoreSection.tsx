@@ -1,11 +1,19 @@
-import { useState, type Dispatch, type RefObject, type SetStateAction } from "react";
-import { Download, RotateCcw } from "lucide-react";
+import {
+  useEffect,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
+import { Download, Eye, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/ipc";
 import type {
   AppBackupExport,
   AppBackupPreview,
   AppBackupRestoreResult,
+  AutoBackupSettings,
   LocalBackupEntry,
 } from "@/types/backup";
 
@@ -14,6 +22,38 @@ interface BackupRestoreSectionProps {
   localBackups: LocalBackupEntry[];
   setLocalBackups: Dispatch<SetStateAction<LocalBackupEntry[]>>;
   refreshAfterBackupChange: () => Promise<void>;
+}
+
+const DEFAULT_AUTO_BACKUP: AutoBackupSettings = {
+  enabled: false,
+  interval_hours: 24,
+  max_retained: 5,
+};
+
+function BackupPreviewSummary({ preview }: { preview: AppBackupPreview }) {
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-medium text-ink">
+          Backup v{preview.version} • {preview.exported_at}
+        </span>
+        <span
+          className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
+            preview.sha256_verified
+              ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
+              : "border-amber-400/35 bg-amber-500/10 text-amber-200"
+          }`}
+        >
+          {preview.sha256_verified ? "Checksum verified" : "Checksum unverified"}
+        </span>
+      </div>
+      <div className="text-ink-muted tabular-nums">
+        {preview.settings_count} settings • {preview.library_entries_count} library entries •{" "}
+        {preview.collections_count} collections • {preview.watch_progress_count} watch progress
+        {preview.has_download_settings ? " • includes download settings" : ""}
+      </div>
+    </>
+  );
 }
 
 export function BackupRestoreSection({
@@ -29,8 +69,29 @@ export function BackupRestoreSection({
   const [backupPreview, setBackupPreview] = useState<AppBackupPreview | null>(null);
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [confirmUploadRestore, setConfirmUploadRestore] = useState(false);
+  const [selectedLocalFile, setSelectedLocalFile] = useState<string | null>(null);
+  const [localPreview, setLocalPreview] = useState<AppBackupPreview | null>(null);
   const [confirmLocalFile, setConfirmLocalFile] = useState<string | null>(null);
+  const [confirmDeleteFile, setConfirmDeleteFile] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<AppBackupRestoreResult | null>(null);
+  const [autoBackup, setAutoBackup] = useState<AutoBackupSettings>(DEFAULT_AUTO_BACKUP);
+  const [autoBackupBusy, setAutoBackupBusy] = useState(false);
+  const [autoBackupStatus, setAutoBackupStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getAutoBackupSettings()
+      .then((loaded) => {
+        if (active && loaded) {
+          setAutoBackup(loaded);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleExportBackup() {
     setBackupBusy(true);
@@ -101,6 +162,24 @@ export function BackupRestoreSection({
     }
   }
 
+  async function handleInspectLocalBackup(fileName: string) {
+    setBackupBusy(true);
+    setBackupError(null);
+    setConfirmLocalFile(null);
+    setConfirmDeleteFile(null);
+    try {
+      const preview = await api.previewLocalBackup(fileName);
+      setSelectedLocalFile(fileName);
+      setLocalPreview(preview);
+    } catch (err) {
+      setSelectedLocalFile(null);
+      setLocalPreview(null);
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
   async function handleConfirmLocalRestore(fileName: string) {
     setBackupBusy(true);
     setBackupError(null);
@@ -108,11 +187,54 @@ export function BackupRestoreSection({
       const res = await api.restoreLocalBackup(fileName, replaceExisting);
       setRestoreResult(res);
       setConfirmLocalFile(null);
+      setSelectedLocalFile(null);
+      setLocalPreview(null);
       await refreshAfterBackupChange();
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : String(err));
     } finally {
       setBackupBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteLocal(fileName: string) {
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      await api.deleteLocalBackup(fileName);
+      setConfirmDeleteFile(null);
+      if (selectedLocalFile === fileName) {
+        setSelectedLocalFile(null);
+        setLocalPreview(null);
+        setConfirmLocalFile(null);
+      }
+      const backups = await api.listLocalBackups().catch(() => []);
+      setLocalBackups(backups);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function handleSaveAutoBackup() {
+    setAutoBackupBusy(true);
+    setBackupError(null);
+    setAutoBackupStatus(null);
+    try {
+      const saved = await api.setAutoBackupSettings(autoBackup);
+      setAutoBackup(saved);
+      setAutoBackupStatus(
+        saved.enabled
+          ? `Automatic backups enabled every ${
+              saved.interval_hours === 168 ? "week" : `${saved.interval_hours} hours`
+            }, keeping the newest ${saved.max_retained}.`
+          : "Automatic local backups disabled.",
+      );
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAutoBackupBusy(false);
     }
   }
 
@@ -222,6 +344,80 @@ export function BackupRestoreSection({
           </p>
         ) : null}
 
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-3">
+          <div>
+            <div className="text-[13px] font-medium text-ink">Automatic local backups</div>
+            <div className="text-[12px] text-ink-muted">
+              Periodically save a verified snapshot to the local backups folder while the app is
+              running.
+            </div>
+          </div>
+          <Switch
+            aria-label="Enable automatic local backups"
+            checked={autoBackup.enabled}
+            disabled={autoBackupBusy}
+            onCheckedChange={(checked) => {
+              setAutoBackup((prev) => ({ ...prev, enabled: checked }));
+              setAutoBackupStatus(null);
+            }}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3 border-t border-white/[0.06] pt-3">
+          <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
+            <span>Schedule</span>
+            <select
+              aria-label="Auto-backup interval"
+              disabled={autoBackupBusy}
+              value={autoBackup.interval_hours}
+              onChange={(e) => {
+                setAutoBackup((prev) => ({
+                  ...prev,
+                  interval_hours: Number(e.target.value),
+                }));
+                setAutoBackupStatus(null);
+              }}
+              className="h-9 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink focus:border-brass focus:outline-none"
+            >
+              <option value={24}>Daily (24 hours)</option>
+              <option value={168}>Weekly (7 days)</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
+            <span>Keep newest</span>
+            <input
+              type="number"
+              aria-label="Auto-backup retention count"
+              min={1}
+              max={50}
+              disabled={autoBackupBusy}
+              value={autoBackup.max_retained}
+              onChange={(e) => {
+                setAutoBackup((prev) => ({
+                  ...prev,
+                  max_retained: Number(e.target.value),
+                }));
+                setAutoBackupStatus(null);
+              }}
+              className="h-9 w-24 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink tabular-nums focus:border-brass focus:outline-none"
+            />
+          </label>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={autoBackupBusy || backupBusy}
+            onClick={() => void handleSaveAutoBackup()}
+          >
+            {autoBackupBusy ? "Saving..." : "Save Schedule"}
+          </Button>
+          {autoBackupStatus ? (
+            <span className="text-[12px] text-ink-muted" role="status">
+              {autoBackupStatus}
+            </span>
+          ) : null}
+        </div>
+
         <div className="space-y-3 border-t border-white/[0.06] pt-3">
           <label className="flex flex-col gap-2">
             <span className="text-[13px] font-medium text-ink">
@@ -239,28 +435,7 @@ export function BackupRestoreSection({
 
           {backupPreview ? (
             <div className="rounded-[4px] border border-white/10 bg-void/70 p-3 space-y-2 text-[12.5px]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-ink">
-                  Backup v{backupPreview.version} • {backupPreview.exported_at}
-                </span>
-                <span
-                  className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
-                    backupPreview.sha256_verified
-                      ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
-                      : "border-amber-400/35 bg-amber-500/10 text-amber-200"
-                  }`}
-                >
-                  {backupPreview.sha256_verified
-                    ? "Checksum verified"
-                    : "Checksum unverified"}
-                </span>
-              </div>
-              <div className="text-ink-muted tabular-nums">
-                {backupPreview.settings_count} settings •{" "}
-                {backupPreview.library_entries_count} library entries •{" "}
-                {backupPreview.collections_count} collections
-                {backupPreview.has_download_settings ? " • includes download settings" : ""}
-              </div>
+              <BackupPreviewSummary preview={backupPreview} />
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 {!confirmUploadRestore ? (
                   <Button
@@ -307,50 +482,119 @@ export function BackupRestoreSection({
           ) : (
             <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
               {localBackups.map((item) => (
-                <div
-                  key={item.file_name}
-                  className="flex flex-wrap items-center justify-between gap-3 py-2 text-[12.5px]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-ink">{item.file_name}</div>
-                    <div className="text-[11.5px] text-ink-muted tabular-nums">
-                      {item.size_bytes} B • {item.modified_at}
+                <div key={item.file_name} className="py-2 text-[12.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-ink">{item.file_name}</div>
+                      <div className="text-[11.5px] text-ink-muted tabular-nums">
+                        {item.size_bytes} B • {item.modified_at}
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {confirmLocalFile === item.file_name ? (
-                      <>
-                        <Button
-                          type="button"
-                          variant="danger"
-                          size="sm"
-                          disabled={backupBusy}
-                          onClick={() => void handleConfirmLocalRestore(item.file_name)}
-                        >
-                          Confirm Restore
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          disabled={backupBusy}
-                          onClick={() => setConfirmLocalFile(null)}
-                        >
-                          Cancel
-                        </Button>
-                      </>
-                    ) : (
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         variant="secondary"
                         size="sm"
                         disabled={backupBusy}
-                        onClick={() => setConfirmLocalFile(item.file_name)}
+                        onClick={() => void handleInspectLocalBackup(item.file_name)}
                       >
-                        Restore
+                        <Eye size={13} aria-hidden="true" />
+                        <span>Inspect / Restore</span>
                       </Button>
-                    )}
+                      {confirmDeleteFile === item.file_name ? (
+                        <>
+                          <Button
+                            type="button"
+                            variant="danger"
+                            size="sm"
+                            disabled={backupBusy}
+                            onClick={() => void handleConfirmDeleteLocal(item.file_name)}
+                          >
+                            Confirm Delete
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={backupBusy}
+                            onClick={() => setConfirmDeleteFile(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Delete ${item.file_name}`}
+                          disabled={backupBusy}
+                          onClick={() => {
+                            setConfirmDeleteFile(item.file_name);
+                            setConfirmLocalFile(null);
+                          }}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                          <span>Delete</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
+
+                  {selectedLocalFile === item.file_name && localPreview ? (
+                    <div className="mt-2 rounded-[4px] border border-white/10 bg-void/70 p-3 space-y-2">
+                      <BackupPreviewSummary preview={localPreview} />
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {confirmLocalFile === item.file_name ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="danger"
+                              size="sm"
+                              disabled={backupBusy}
+                              onClick={() => void handleConfirmLocalRestore(item.file_name)}
+                            >
+                              Confirm Restore (
+                              {replaceExisting ? "Full Replace" : "Merge"})
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={backupBusy}
+                              onClick={() => setConfirmLocalFile(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={backupBusy}
+                            onClick={() => setConfirmLocalFile(item.file_name)}
+                          >
+                            <RotateCcw size={13} aria-hidden="true" />
+                            <span>Restore This Backup</span>
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={backupBusy}
+                          onClick={() => {
+                            setSelectedLocalFile(null);
+                            setLocalPreview(null);
+                            setConfirmLocalFile(null);
+                          }}
+                        >
+                          Close
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

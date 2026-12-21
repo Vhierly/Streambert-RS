@@ -15,6 +15,7 @@ export interface AppBackupPreview {
   settings_count: number;
   library_entries_count: number;
   collections_count: number;
+  watch_progress_count: number;
   has_download_settings: boolean;
 }
 
@@ -29,4 +30,10 @@ export interface LocalBackupEntry {
   file_name: string;
   size_bytes: number;
   modified_at: string;
+}
+
+export interface AutoBackupSettings {
+  enabled: boolean;
+  interval_hours: number;
+  max_retained: number;
 }

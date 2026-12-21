@@ -2,6 +2,7 @@ import type {
   AppBackupExport,
   AppBackupPreview,
   AppBackupRestoreResult,
+  AutoBackupSettings,
   LocalBackupEntry,
 } from "../../types/backup";
 import type {
@@ -1438,6 +1439,11 @@ export const demoApi = {
       settings_count: settingsCount,
       library_entries_count: parsed.library_entries.length,
       collections_count: parsed.collections.length,
+      watch_progress_count: Array.isArray(
+        (parsed.settings as Record<string, unknown> | undefined)?.watch_progress_v1,
+      )
+        ? ((parsed.settings as Record<string, unknown>).watch_progress_v1 as unknown[]).length
+        : 0,
       has_download_settings: Boolean(parsed.download_settings),
     };
   },
@@ -1537,6 +1543,37 @@ export const demoApi = {
       throw new Error(`Backup file not found: ${fileName}`);
     }
     return demoApi.restoreAppBackup(found.backup_json, replaceExisting);
+  },
+
+  async previewLocalBackup(fileName: string): Promise<AppBackupPreview> {
+    const found = getDemoState().localBackups.find((b) => b.file_name === fileName);
+    if (!found) {
+      throw new Error(`Backup file not found: ${fileName}`);
+    }
+    return demoApi.previewAppBackup(found.backup_json);
+  },
+
+  async deleteLocalBackup(fileName: string): Promise<void> {
+    const demoState = getDemoState();
+    const next = demoState.localBackups.filter((b) => b.file_name !== fileName);
+    if (next.length === demoState.localBackups.length) {
+      throw new Error(`Backup file not found: ${fileName}`);
+    }
+    demoState.localBackups = next;
+  },
+
+  async getAutoBackupSettings(): Promise<AutoBackupSettings> {
+    return { ...getDemoState().autoBackupSettings };
+  },
+
+  async setAutoBackupSettings(settings: AutoBackupSettings): Promise<AutoBackupSettings> {
+    const demoState = getDemoState();
+    demoState.autoBackupSettings = {
+      enabled: Boolean(settings.enabled),
+      interval_hours: Math.min(720, Math.max(1, Math.round(settings.interval_hours))),
+      max_retained: Math.min(50, Math.max(1, Math.round(settings.max_retained))),
+    };
+    return demoApi.getAutoBackupSettings();
   },
 
   async exportDiagnosticLogs(): Promise<DiagnosticLogExport> {
