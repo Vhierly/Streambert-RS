@@ -24,9 +24,9 @@ use tauri::State;
 
 use crate::logging::DiagnosticLogExport;
 use crate::state::{
-    AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, BootstrapStatus,
-    DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse, LocalBackupEntry,
-    NewEpisodeAlert, SmartSearchResponse, WatchProgressSyncMeta,
+    AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, AutoBackupSettings,
+    BootstrapStatus, DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse,
+    LocalBackupEntry, NewEpisodeAlert, SmartSearchResponse, WatchProgressSyncMeta,
 };
 
 const MAX_ID_LEN: usize = 256;
@@ -1282,6 +1282,55 @@ pub async fn restore_local_backup(
     validate_backup_filename(&file_name)?;
     state
         .restore_local_backup(&file_name, replace_existing)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Validates and summarizes a local backup file from the application backups directory.
+#[tauri::command]
+pub async fn preview_local_backup(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<AppBackupPreview, String> {
+    validate_backup_filename(&file_name)?;
+    state
+        .preview_local_backup(&file_name)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Deletes a local backup file from the application backups directory.
+#[tauri::command]
+pub async fn delete_local_backup(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<(), String> {
+    validate_backup_filename(&file_name)?;
+    state
+        .delete_local_backup(&file_name)
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Returns persisted automatic local backup schedule settings.
+#[tauri::command]
+pub async fn get_auto_backup_settings(
+    state: State<'_, AppState>,
+) -> Result<AutoBackupSettings, String> {
+    state
+        .get_auto_backup_settings()
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
+/// Validates and persists automatic local backup schedule settings.
+#[tauri::command]
+pub async fn set_auto_backup_settings(
+    state: State<'_, AppState>,
+    settings: AutoBackupSettings,
+) -> Result<AutoBackupSettings, String> {
+    state
+        .set_auto_backup_settings(settings)
         .await
         .map_err(sanitize_ipc_error)
 }

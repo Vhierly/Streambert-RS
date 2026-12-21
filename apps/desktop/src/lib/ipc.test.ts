@@ -423,6 +423,25 @@ describe("IPC layer and Demo Mode bridge", () => {
       replaceExisting: false,
     });
 
+    await tauriIpc.api.previewLocalBackup("backup.json");
+    expect(invokeMock).toHaveBeenCalledWith("preview_local_backup", {
+      fileName: "backup.json",
+    });
+
+    await tauriIpc.api.deleteLocalBackup("backup.json");
+    expect(invokeMock).toHaveBeenCalledWith("delete_local_backup", {
+      fileName: "backup.json",
+    });
+
+    await tauriIpc.api.getAutoBackupSettings();
+    expect(invokeMock).toHaveBeenCalledWith("get_auto_backup_settings", {});
+
+    const autoSettings = { enabled: true, interval_hours: 24, max_retained: 5 };
+    await tauriIpc.api.setAutoBackupSettings(autoSettings);
+    expect(invokeMock).toHaveBeenCalledWith("set_auto_backup_settings", {
+      settings: autoSettings,
+    });
+
     vi.doUnmock("@tauri-apps/api/core");
   });
 

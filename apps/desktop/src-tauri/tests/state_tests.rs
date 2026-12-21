@@ -7,7 +7,7 @@ use streambert_core::error::CoreError;
 use streambert_core::privacy::PrivacyFilterSettings;
 use streambert_core::secrets::{MemorySecretStore, SecretStorageBackend};
 use streambert_core::storage::Storage;
-use streambert_desktop_lib::state::AppState;
+use streambert_desktop_lib::state::{AppState, AutoBackupSettings};
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3429,4 +3429,131 @@ async fn test_watch_completion_auto_updates_library_and_flushes_scrobbles() {
     server.verify().await;
     state.shutdown().await;
     state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_auto_backup_schedule_gating_pruning_local_preview_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+
+    let defaults = state.get_auto_backup_settings().await.unwrap();
+    assert!(!defaults.enabled);
+    assert_eq!(defaults.interval_hours, 24);
+    assert_eq!(defaults.max_retained, 5);
+
+    assert!(state
+        .set_auto_backup_settings(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 0,
+            max_retained: 2,
+        })
+        .await
+        .is_err());
+    assert!(state
+        .set_auto_backup_settings(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 24,
+            max_retained: 0,
+        })
+        .await
+        .is_err());
+
+    // Disabled by default: scheduled check must not create any snapshot.
+    assert!(state.run_due_auto_backup().await.unwrap().is_none());
+
+    // Seed old auto backups to verify pruning keeps only the newest `max_retained`.
+    let backups_dir = dir.path().join("backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    for stale in [
+        "streambert-auto-backup-2020-01-01T00-00-00_000.json",
+        "streambert-auto-backup-2020-01-02T00-00-00_000.json",
+        "streambert-auto-backup-2020-01-03T00-00-00_000.json",
+    ] {
+        std::fs::write(backups_dir.join(stale), "{}").unwrap();
+    }
+    let saved = state
+        .set_auto_backup_settings(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 24,
+            max_retained: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.max_retained, 2);
+
+    let created = state
+        .run_due_auto_backup()
+        .await
+        .unwrap()
+        .expect("first scheduled backup should be due");
+    assert!(created.file_name.starts_with("streambert-auto-backup-"));
+    assert!(std::path::Path::new(&created.saved_path).exists());
+    let auto_files: Vec<String> = state
+        .list_local_backups()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.file_name)
+        .filter(|n| n.starts_with("streambert-auto-backup-"))
+        .collect();
+    assert_eq!(
+        auto_files.len(),
+        2,
+        "retention cap should prune old auto backups"
+    );
+    assert!(auto_files.contains(&created.file_name));
+    assert!(!auto_files.contains(&"streambert-auto-backup-2020-01-01T00-00-00_000.json".to_owned()));
+
+    // Same interval has not elapsed yet: second check is a no-op.
+    assert!(state.run_due_auto_backup().await.unwrap().is_none());
+
+    // Local preview validates the same v2 SHA-256 envelope before restore.
+    let preview = state
+        .preview_local_backup(&created.file_name)
+        .await
+        .unwrap();
+    assert_eq!(preview.version, 2);
+    assert!(preview.sha256_verified);
+    assert_eq!(preview.library_entries_count, created.library_entries_count);
+    assert_eq!(preview.collections_count, created.collections_count);
+    assert_eq!(preview.settings_count, created.settings_count);
+    assert_eq!(preview.watch_progress_count, 0);
+
+    // Traversal/suspicious filenames are rejected for both preview and delete.
+    for bad_name in [
+        "../outside.json",
+        "..\\outside.json",
+        "sub/file.json",
+        ".hidden.json",
+        "not_json.txt",
+        "missing.json",
+    ] {
+        assert!(
+            state.preview_local_backup(bad_name).await.is_err(),
+            "expected preview rejection for {bad_name:?}"
+        );
+        assert!(
+            state.delete_local_backup(bad_name).await.is_err(),
+            "expected delete rejection for {bad_name:?}"
+        );
+    }
+
+    // Preview rejects tampered local payloads (checksum verification).
+    let tampered_name = "streambert-full-backup-tampered.json";
+    let mut tampered: serde_json::Value = serde_json::from_str(&created.backup_json).unwrap();
+    tampered["data"]["settings"]["tmdb_language"] = json!("fr-FR");
+    std::fs::write(
+        backups_dir.join(tampered_name),
+        serde_json::to_string(&tampered).unwrap(),
+    )
+    .unwrap();
+    assert!(state.preview_local_backup(tampered_name).await.is_err());
+    state.delete_local_backup(tampered_name).await.unwrap();
+
+    // Delete removes the selected backup and rejects repeat deletion.
+    state.delete_local_backup(&created.file_name).await.unwrap();
+    assert!(!std::path::Path::new(&created.saved_path).exists());
+    assert!(state.delete_local_backup(&created.file_name).await.is_err());
+
+    state.shutdown().await;
 }

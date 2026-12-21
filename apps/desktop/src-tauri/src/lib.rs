@@ -7,6 +7,8 @@ pub mod commands;
 pub mod logging;
 pub mod state;
 
+const AUTO_BACKUP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Coordinates main-window close confirmation when downloads are active.
 #[derive(Default)]
 pub struct CloseGuardState {
@@ -68,6 +70,17 @@ pub fn run() {
                     let _ = flush_state.flush_scrobble_queue(None).await;
                 });
             }
+            let auto_backup_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(AUTO_BACKUP_CHECK_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if let Err(err) = auto_backup_state.run_due_auto_backup().await {
+                        tracing::warn!(error = %err, "automatic local backup check failed");
+                    }
+                }
+            });
             app.manage(state);
             Ok(())
         })
@@ -183,6 +196,10 @@ pub fn run() {
             commands::restore_app_backup,
             commands::list_local_backups,
             commands::restore_local_backup,
+            commands::preview_local_backup,
+            commands::delete_local_backup,
+            commands::get_auto_backup_settings,
+            commands::set_auto_backup_settings,
             commands::export_diagnostic_logs,
         ])
         .build(tauri::generate_context!())

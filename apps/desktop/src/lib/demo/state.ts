@@ -1,3 +1,4 @@
+import type { AutoBackupSettings } from "../../types/backup";
 import type { BootstrapStatus, DohSettings } from "../../types/catalog";
 import type { DownloadJob, DownloadSettings } from "../../types/downloads";
 import type {
@@ -35,6 +36,7 @@ export interface DemoRuntimeState {
   privacyStats: PrivacyBlockStats;
   discordStatus: DiscordRpcStatus;
   localBackups: DemoBackupRecord[];
+  autoBackupSettings: AutoBackupSettings;
 }
 
 export function createInitialDemoState(): DemoRuntimeState {
@@ -248,6 +250,11 @@ export function createInitialDemoState(): DemoRuntimeState {
       last_error: null,
     },
     localBackups: [],
+    autoBackupSettings: {
+      enabled: false,
+      interval_hours: 24,
+      max_retained: 5,
+    },
   };
 }
 

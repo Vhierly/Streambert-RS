@@ -770,6 +770,72 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     }
   });
 
+  it("inspects, deletes local backups and saves auto-backup schedule settings (#141)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.0",
+    };
+    const exported = await api.exportAppBackup();
+    const previewLocalSpy = vi.spyOn(api, "previewLocalBackup");
+    const deleteLocalSpy = vi.spyOn(api, "deleteLocalBackup");
+    const setAutoSpy = vi.spyOn(api, "setAutoBackupSettings");
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(exported.file_name)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Inspect \/ Restore/i }));
+    await waitFor(() => {
+      expect(previewLocalSpy).toHaveBeenCalledWith(exported.file_name);
+    });
+    expect(await screen.findByText("Checksum verified")).toBeInTheDocument();
+    expect(screen.getByText(/watch progress/i)).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: `Delete ${exported.file_name}` }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete" }));
+    await waitFor(() => {
+      expect(deleteLocalSpy).toHaveBeenCalledWith(exported.file_name);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(exported.file_name)).not.toBeInTheDocument();
+    });
+
+    const autoToggle = screen.getByLabelText(/Enable automatic local backups/i);
+    expect(autoToggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(autoToggle);
+    expect(autoToggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.change(screen.getByLabelText(/Auto-backup interval/i), {
+      target: { value: "168" },
+    });
+    fireEvent.change(screen.getByLabelText(/Auto-backup retention count/i), {
+      target: { value: "3" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Schedule/i }));
+    await waitFor(() => {
+      expect(setAutoSpy).toHaveBeenCalledWith({
+        enabled: true,
+        interval_hours: 168,
+        max_retained: 3,
+      });
+    });
+    expect(
+      await screen.findByText(/Automatic backups enabled every week/i),
+    ).toBeInTheDocument();
+  });
+
   it("navigates cleanly between Person and Movie/TV in DetailPage without Rules-of-Hooks crash (#3)", async () => {
     const onBack = vi.fn();
     const onSelectMedia = vi.fn();

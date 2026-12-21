@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use streambert_core::discord_rpc::DiscordRpcSettings;
@@ -23,9 +23,17 @@ use super::{AppState, HTTP_TIMEOUT, TMDB_LANGUAGE_KEY};
 
 const FULL_BACKUP_PREFIX: &str = "streambert-full-backup-";
 const SAFETY_BACKUP_PREFIX: &str = "streambert-pre-restore-";
+const AUTO_BACKUP_PREFIX: &str = "streambert-auto-backup-";
 const BACKUP_EXT: &str = ".json";
+const AUTO_BACKUP_SETTINGS_KEY: &str = "auto_backup_settings";
 const MAX_FULL_BACKUPS: usize = 10;
 const MAX_APP_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_AUTO_BACKUP_INTERVAL_HOURS: u32 = 24;
+const MIN_AUTO_BACKUP_INTERVAL_HOURS: u32 = 1;
+const MAX_AUTO_BACKUP_INTERVAL_HOURS: u32 = 24 * 30;
+const DEFAULT_AUTO_BACKUP_MAX_RETAINED: usize = 5;
+const MIN_AUTO_BACKUP_MAX_RETAINED: usize = 1;
+const MAX_AUTO_BACKUP_MAX_RETAINED: usize = 50;
 static BACKUP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Exported full application backup envelope and summary metadata (no tokens or secrets).
@@ -49,6 +57,7 @@ pub struct AppBackupPreview {
     pub settings_count: usize,
     pub library_entries_count: usize,
     pub collections_count: usize,
+    pub watch_progress_count: usize,
     pub has_download_settings: bool,
 }
 
@@ -67,6 +76,45 @@ pub struct LocalBackupEntry {
     pub file_name: String,
     pub size_bytes: u64,
     pub modified_at: String,
+}
+
+/// Persisted configuration for scheduled automatic local backups.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoBackupSettings {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub max_retained: usize,
+}
+
+impl Default for AutoBackupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: DEFAULT_AUTO_BACKUP_INTERVAL_HOURS,
+            max_retained: DEFAULT_AUTO_BACKUP_MAX_RETAINED,
+        }
+    }
+}
+
+impl AutoBackupSettings {
+    /// Validates that the interval and retention cap stay inside safe bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_AUTO_BACKUP_INTERVAL_HOURS..=MAX_AUTO_BACKUP_INTERVAL_HOURS)
+            .contains(&self.interval_hours)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "auto-backup interval_hours must be between {MIN_AUTO_BACKUP_INTERVAL_HOURS} and {MAX_AUTO_BACKUP_INTERVAL_HOURS}"
+            )));
+        }
+        if !(MIN_AUTO_BACKUP_MAX_RETAINED..=MAX_AUTO_BACKUP_MAX_RETAINED)
+            .contains(&self.max_retained)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "auto-backup max_retained must be between {MIN_AUTO_BACKUP_MAX_RETAINED} and {MAX_AUTO_BACKUP_MAX_RETAINED}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 struct ParsedAppBackup {
@@ -137,8 +185,130 @@ impl AppState {
         .map_err(|err| CoreError::Storage(format!("local backup restore task failed: {err}")))?
     }
 
+    /// Validates a local backup filename, reads its checksummed payload, and returns a preview.
+    pub async fn preview_local_backup(&self, file_name: &str) -> Result<AppBackupPreview> {
+        let state = self.clone();
+        let name = file_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let content = state.read_local_backup_file(&name)?;
+            let parsed = parse_and_validate_app_backup(&content)?;
+            Ok(parsed.preview)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("local backup preview task failed: {err}")))?
+    }
+
+    /// Deletes a validated local backup file stored under `data_dir/backups`.
+    pub async fn delete_local_backup(&self, file_name: &str) -> Result<()> {
+        let state = self.clone();
+        let name = file_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = state
+                .backup_restore_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let path = state.resolve_local_backup_path(&name)?;
+            std::fs::remove_file(&path)?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| CoreError::Storage(format!("local backup delete task failed: {err}")))?
+    }
+
+    /// Returns persisted automatic local backup schedule settings.
+    pub async fn get_auto_backup_settings(&self) -> Result<AutoBackupSettings> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.auto_backup_settings())
+            .await
+            .map_err(|err| {
+                CoreError::Storage(format!("auto-backup settings read task failed: {err}"))
+            })
+    }
+
+    /// Validates and persists automatic local backup schedule settings.
+    pub async fn set_auto_backup_settings(
+        &self,
+        settings: AutoBackupSettings,
+    ) -> Result<AutoBackupSettings> {
+        settings.validate()?;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            state
+                .storage
+                .set_setting(AUTO_BACKUP_SETTINGS_KEY, &settings)?;
+            Ok(settings)
+        })
+        .await
+        .map_err(|err| {
+            CoreError::Storage(format!("auto-backup settings update task failed: {err}"))
+        })?
+    }
+
+    /// Creates an automatic local backup when enabled and the configured interval has elapsed.
+    pub async fn run_due_auto_backup(&self) -> Result<Option<AppBackupExport>> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.run_auto_backup_if_due_blocking(Utc::now()))
+            .await
+            .map_err(|err| CoreError::Storage(format!("auto-backup task failed: {err}")))?
+    }
+
     fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
+    }
+
+    fn auto_backup_settings(&self) -> AutoBackupSettings {
+        match self
+            .storage
+            .get_setting::<AutoBackupSettings>(AUTO_BACKUP_SETTINGS_KEY)
+        {
+            Ok(Some(settings)) if settings.validate().is_ok() => settings,
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    "invalid persisted auto_backup_settings on startup, falling back to default"
+                );
+                AutoBackupSettings::default()
+            }
+            Ok(None) => AutoBackupSettings::default(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed reading persisted auto_backup_settings, falling back to default"
+                );
+                AutoBackupSettings::default()
+            }
+        }
+    }
+
+    fn latest_auto_backup_time(&self) -> Option<DateTime<Utc>> {
+        let entries = std::fs::read_dir(self.backups_dir()).ok()?;
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                parse_auto_backup_timestamp(&name)
+            })
+            .max()
+    }
+
+    fn run_auto_backup_if_due_blocking(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AppBackupExport>> {
+        let settings = self.auto_backup_settings();
+        if !settings.enabled {
+            return Ok(None);
+        }
+        let _auto_guard = self
+            .backup_restore_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let last = self.latest_auto_backup_time();
+        if !is_auto_backup_due(last, now, settings.interval_hours) {
+            return Ok(None);
+        }
+        self.build_and_write_backup_locked(AUTO_BACKUP_PREFIX, settings.max_retained, now)
+            .map(Some)
     }
 
     fn build_full_backup_payload(
@@ -197,13 +367,20 @@ impl AppState {
             .backup_restore_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = Utc::now();
+        self.build_and_write_backup_locked(FULL_BACKUP_PREFIX, MAX_FULL_BACKUPS, Utc::now())
+    }
+
+    fn build_and_write_backup_locked(
+        &self,
+        prefix: &str,
+        keep_count: usize,
+        now: DateTime<Utc>,
+    ) -> Result<AppBackupExport> {
         let (backup_json, sha256, settings_count, library_entries_count, collections_count) =
             self.build_full_backup_payload(now)?;
         let backups_dir = self.backups_dir();
-        let saved_path =
-            write_backup_file_atomic(&backups_dir, FULL_BACKUP_PREFIX, &backup_json, now)?;
-        prune_prefixed_backups(&backups_dir, FULL_BACKUP_PREFIX, MAX_FULL_BACKUPS);
+        let saved_path = write_backup_file_atomic(&backups_dir, prefix, &backup_json, now)?;
+        prune_prefixed_backups(&backups_dir, prefix, keep_count);
 
         let file_name = saved_path
             .file_name()
@@ -404,7 +581,7 @@ impl AppState {
         Ok(entries.into_iter().map(|(_, entry)| entry).collect())
     }
 
-    fn read_local_backup_file(&self, file_name: &str) -> Result<String> {
+    fn resolve_local_backup_path(&self, file_name: &str) -> Result<PathBuf> {
         let trimmed = file_name.trim();
         if trimmed.is_empty()
             || file_name.contains('\0')
@@ -438,6 +615,11 @@ impl AppState {
                 "invalid local backup file path".to_owned(),
             ));
         }
+        Ok(canonical)
+    }
+
+    fn read_local_backup_file(&self, file_name: &str) -> Result<String> {
+        let canonical = self.resolve_local_backup_path(file_name)?;
         let meta = std::fs::metadata(&canonical)?;
         if meta.len() > MAX_APP_BACKUP_BYTES as u64 {
             return Err(CoreError::Parse(format!(
@@ -447,6 +629,30 @@ impl AppState {
         let bytes = std::fs::read(&canonical)?;
         String::from_utf8(bytes)
             .map_err(|err| CoreError::Parse(format!("backup file is not valid UTF-8: {err}")))
+    }
+}
+
+fn parse_auto_backup_timestamp(file_name: &str) -> Option<DateTime<Utc>> {
+    let stem = file_name
+        .strip_prefix(AUTO_BACKUP_PREFIX)?
+        .strip_suffix(BACKUP_EXT)?;
+    let stamp = stem.split_once('_').map_or(stem, |(prefix, _)| prefix);
+    NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S")
+        .ok()
+        .map(|dt| dt.and_utc())
+}
+
+fn is_auto_backup_due(
+    last_backup_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    interval_hours: u32,
+) -> bool {
+    match last_backup_at {
+        None => true,
+        Some(last) => {
+            let interval = ChronoDuration::hours(i64::from(interval_hours.max(1)));
+            now.signed_duration_since(last) >= interval
+        }
     }
 }
 
@@ -629,6 +835,10 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         _ => None,
     };
 
+    let watch_progress_count = settings_obj
+        .get(WATCH_PROGRESS_KEY)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let preview = AppBackupPreview {
         version,
         exported_at,
@@ -636,6 +846,7 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         settings_count: settings_obj.len(),
         library_entries_count: library.as_ref().map_or(0, |l| l.entries.len()),
         collections_count: library.as_ref().map_or(0, |l| l.collections.len()),
+        watch_progress_count,
         has_download_settings: download_settings.is_some(),
     };
 
@@ -753,5 +964,86 @@ fn prune_prefixed_backups(dir: &Path, prefix: &str, keep_count: usize) {
     files.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, old_path) in files.into_iter().skip(keep_count.max(1)) {
         let _ = std::fs::remove_file(old_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_auto_backup_timestamp_accepts_generated_names_and_rejects_others() {
+        let stamp =
+            parse_auto_backup_timestamp("streambert-auto-backup-2026-12-21T08-30-15_042.json")
+                .unwrap();
+        assert_eq!(stamp.to_rfc3339(), "2026-12-21T08:30:15+00:00");
+        assert!(
+            parse_auto_backup_timestamp("streambert-full-backup-2026-12-21T08-30-15_042.json")
+                .is_none()
+        );
+        assert!(parse_auto_backup_timestamp("streambert-auto-backup-bad.json").is_none());
+    }
+
+    #[test]
+    fn auto_backup_interval_gating_respects_elapsed_duration() {
+        let now = DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(is_auto_backup_due(None, now, 24));
+        assert!(is_auto_backup_due(
+            Some(now - ChronoDuration::hours(24)),
+            now,
+            24
+        ));
+        assert!(!is_auto_backup_due(
+            Some(now - ChronoDuration::hours(23)),
+            now,
+            24
+        ));
+        assert!(is_auto_backup_due(
+            Some(now - ChronoDuration::hours(168)),
+            now,
+            168
+        ));
+    }
+
+    #[test]
+    fn auto_backup_settings_validate_bounds() {
+        assert!(AutoBackupSettings::default().validate().is_ok());
+        assert!(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 0,
+            max_retained: 5,
+        }
+        .validate()
+        .is_err());
+        assert!(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 24,
+            max_retained: 0,
+        }
+        .validate()
+        .is_err());
+        assert!(AutoBackupSettings {
+            enabled: true,
+            interval_hours: MAX_AUTO_BACKUP_INTERVAL_HOURS + 1,
+            max_retained: 5,
+        }
+        .validate()
+        .is_err());
+        assert!(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 24,
+            max_retained: MAX_AUTO_BACKUP_MAX_RETAINED + 1,
+        }
+        .validate()
+        .is_err());
+        assert!(AutoBackupSettings {
+            enabled: true,
+            interval_hours: 168,
+            max_retained: 3,
+        }
+        .validate()
+        .is_ok());
     }
 }

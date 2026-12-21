@@ -61,6 +61,7 @@ import type {
   AppBackupExport,
   AppBackupPreview,
   AppBackupRestoreResult,
+  AutoBackupSettings,
   LocalBackupEntry,
 } from "../types/backup";
 import { hasDemoQueryFlag, isLiveProxyMode, isTauriRuntime } from "./runtimeEnv";
@@ -908,6 +909,34 @@ export const api = {
       });
     }
     return callDemo((d) => d.restoreLocalBackup(fileName, replaceExisting));
+  },
+
+  async previewLocalBackup(fileName: string): Promise<AppBackupPreview> {
+    if (!isDemoMode()) {
+      return invoke<AppBackupPreview>("preview_local_backup", { fileName });
+    }
+    return callDemo((d) => d.previewLocalBackup(fileName));
+  },
+
+  async deleteLocalBackup(fileName: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("delete_local_backup", { fileName });
+    }
+    return callDemo((d) => d.deleteLocalBackup(fileName));
+  },
+
+  async getAutoBackupSettings(): Promise<AutoBackupSettings> {
+    if (!isDemoMode()) {
+      return invoke<AutoBackupSettings>("get_auto_backup_settings", {});
+    }
+    return callDemo((d) => d.getAutoBackupSettings());
+  },
+
+  async setAutoBackupSettings(settings: AutoBackupSettings): Promise<AutoBackupSettings> {
+    if (!isDemoMode()) {
+      return invoke<AutoBackupSettings>("set_auto_backup_settings", { settings });
+    }
+    return callDemo((d) => d.setAutoBackupSettings(settings));
   },
 
   async exportDiagnosticLogs(): Promise<DiagnosticLogExport> {
