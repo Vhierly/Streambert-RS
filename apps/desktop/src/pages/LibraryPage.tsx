@@ -8,12 +8,19 @@ import {
   Library,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { api, isTauriRuntime } from "@/lib/ipc";
+import {
+  filterAndSortLibraryEntries,
+  type LibraryMediaFilter,
+  type LibrarySortOption,
+} from "@/lib/listFilters";
 import type { MediaItem, NewEpisodeAlert } from "@/types/catalog";
 import type {
   AiringCalendarItem,
@@ -59,6 +66,9 @@ export function LibraryPage({
 }: LibraryPageProps = {}) {
   const [tab, setTab] = useState<LibraryTab>("shelf");
   const [statusFilter, setStatusFilter] = useState<LibraryStatus | "all">("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<LibraryMediaFilter>("all");
+  const [sortBy, setSortBy] = useState<LibrarySortOption>("updated");
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
   const [collections, setCollections] = useState<CustomCollection[]>([]);
   const [calendar, setCalendar] = useState<AiringCalendarItem[]>([]);
@@ -254,12 +264,25 @@ export function LibraryPage({
     void loadAll();
   }, [loadAll]);
 
-  const filteredEntries = useMemo(() => {
-    if (statusFilter === "all") {
-      return entries;
-    }
-    return entries.filter((e) => e.status === statusFilter);
-  }, [entries, statusFilter]);
+  const filteredEntries = useMemo(
+    () =>
+      filterAndSortLibraryEntries(entries, {
+        status: statusFilter,
+        query: searchQuery,
+        mediaType: mediaTypeFilter,
+        sort: sortBy,
+      }),
+    [entries, statusFilter, searchQuery, mediaTypeFilter, sortBy],
+  );
+
+  const hasShelfSearchFilters =
+    searchQuery.trim().length > 0 || mediaTypeFilter !== "all" || statusFilter !== "all";
+
+  function clearShelfFilters() {
+    setSearchQuery("");
+    setMediaTypeFilter("all");
+    setStatusFilter("all");
+  }
 
   async function handleUpdateEntry(
     entry: LibraryEntry,
@@ -598,15 +621,114 @@ export function LibraryPage({
             })}
           </div>
 
-          {filteredEntries.length === 0 ? (
-            <div className="rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center">
-              <p className="font-display text-[16px] font-semibold text-ink">
-                No titles in this status yet
-              </p>
-              <p className="mt-1 text-[13px] text-ink-muted">
-                Add movies or series from any Detail page or import an export file.
-              </p>
+          <div
+            role="group"
+            aria-label="Library search, media type, and sort"
+            className="flex flex-wrap items-center gap-2"
+          >
+            <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+              <Search
+                size={14}
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
+              />
+              <input
+                type="text"
+                aria-label="Search library"
+                placeholder="Search title or genre..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="h-8 w-full rounded-[4px] border border-white/15 bg-void pr-8 pl-8 text-[12px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  aria-label="Clear library search"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
+
+            <div
+              role="group"
+              aria-label="Media type filter"
+              className="inline-flex rounded-[4px] border border-white/15 bg-surface p-0.5"
+            >
+              {(
+                [
+                  { value: "all", label: "All" },
+                  { value: "Movie", label: "Movies" },
+                  { value: "Tv", label: "Series" },
+                ] as const
+              ).map((opt) => {
+                const selected = mediaTypeFilter === opt.value;
+                return (
+                  <button
+                  key={opt.value}
+                  type="button"
+                  aria-label={opt.value === "all" ? "Media type All" : undefined}
+                  aria-pressed={selected}
+                  onClick={() => setMediaTypeFilter(opt.value)}
+                    className={`rounded-[3px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      selected
+                        ? "bg-brass text-void"
+                        : "text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <select
+              aria-label="Sort library"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as LibrarySortOption)}
+              className="h-8 rounded-[4px] border border-white/15 bg-surface px-2.5 text-[12px] text-ink focus:border-brass focus:outline-none"
+            >
+              <option value="updated">Recently Updated</option>
+              <option value="title">Title A–Z</option>
+              <option value="rating">Highest Rated</option>
+              <option value="progress">Episodes Watched</option>
+            </select>
+          </div>
+
+          {filteredEntries.length === 0 ? (
+            entries.length > 0 && hasShelfSearchFilters ? (
+              <div
+                role="status"
+                className="rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center"
+              >
+                <p className="font-display text-[16px] font-semibold text-ink">
+                  No matching items
+                </p>
+                <p className="mt-1 text-[13px] text-ink-muted">
+                  Try a different title or genre search, media type, or status filter.
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="mt-3"
+                  onClick={clearShelfFilters}
+                >
+                  Clear filters
+                </Button>
+              </div>
+            ) : (
+              <div className="rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center">
+                <p className="font-display text-[16px] font-semibold text-ink">
+                  No titles in this status yet
+                </p>
+                <p className="mt-1 text-[13px] text-ink-muted">
+                  Add movies or series from any Detail page or import an export file.
+                </p>
+              </div>
+            )
           ) : (
             <div className="divide-y divide-white/[0.08] border-y border-white/[0.08]">
               {filteredEntries.map((entry) => {

@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { Clock, Info, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Clock, Info, Play, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { MediaCard } from "@/components/MediaCard";
 import { Button } from "@/components/ui/button";
+import { filterWatchHistory, type HistoryMediaFilter } from "@/lib/listFilters";
 import { getReleaseCountdown } from "@/lib/releaseCountdown";
 import {
   resolveMediaImageUrl,
@@ -83,9 +84,24 @@ export function HomePage({
   onOpenExplore,
 }: HomePageProps) {
   const [showAllContinue, setShowAllContinue] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyMediaType, setHistoryMediaType] = useState<HistoryMediaFilter>("all");
   const [showAllMovies, setShowAllMovies] = useState(false);
   const [showAllSeries, setShowAllSeries] = useState(false);
   const [showAllAnime, setShowAllAnime] = useState(false);
+
+  const filteredContinueWatching = useMemo(
+    () =>
+      filterWatchHistory(continueWatching, {
+        query: historyQuery,
+        mediaType: historyMediaType,
+      }),
+    [continueWatching, historyQuery, historyMediaType],
+  );
+  function clearHistoryFilters() {
+    setHistoryQuery("");
+    setHistoryMediaType("all");
+  }
 
   if (loading) {
     return (
@@ -294,19 +310,109 @@ export function HomePage({
           <HomeGridSection
             title="Continue watching"
             action={
-              continueWatching.length > 4 ? (
+              filteredContinueWatching.length > 4 ? (
                 <button
                   type="button"
                   onClick={() => setShowAllContinue((prev) => !prev)}
                   className="text-[13px] font-medium text-ink-muted transition-colors hover:text-brass"
                 >
-                  {showAllContinue ? "Show less" : `Show all (${continueWatching.length})`}
+                  {showAllContinue
+                    ? "Show less"
+                    : `Show all (${filteredContinueWatching.length})`}
                 </button>
               ) : null
             }
           >
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {(showAllContinue ? continueWatching : continueWatching.slice(0, 4)).map((entry) => {
+            <div
+              role="group"
+              aria-label="Watch history search and media type filter"
+              className="flex flex-wrap items-center gap-2"
+            >
+              <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+                <Search
+                  size={14}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
+                />
+                <input
+                  type="text"
+                  aria-label="Search watch history"
+                  placeholder="Search watch history by title..."
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  className="h-8 w-full rounded-[4px] border border-white/15 bg-void pr-8 pl-8 text-[12px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+                />
+                {historyQuery ? (
+                  <button
+                    type="button"
+                    aria-label="Clear watch history search"
+                    onClick={() => setHistoryQuery("")}
+                    className="absolute top-1/2 right-2 -translate-y-1/2 text-ink-muted hover:text-ink"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+
+              <div
+                role="group"
+                aria-label="Watch history media type"
+                className="inline-flex rounded-[4px] border border-white/15 bg-surface p-0.5"
+              >
+                {(
+                  [
+                    { value: "all", label: "All" },
+                    { value: "Movie", label: "Movies" },
+                    { value: "Tv", label: "Series" },
+                  ] as const
+                ).map((opt) => {
+                  const selected = historyMediaType === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setHistoryMediaType(opt.value)}
+                      className={`rounded-[3px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        selected
+                          ? "bg-brass text-void"
+                          : "text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {filteredContinueWatching.length === 0 ? (
+              <div
+                role="status"
+                className="rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center"
+              >
+                <p className="font-display text-[16px] font-semibold text-ink">
+                  No matching items
+                </p>
+                <p className="mt-1 text-[13px] text-ink-muted">
+                  Try a different title search or media type.
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  className="mt-3"
+                  onClick={clearHistoryFilters}
+                >
+                  Clear filters
+                </Button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                {(showAllContinue
+                  ? filteredContinueWatching
+                  : filteredContinueWatching.slice(0, 4)
+                ).map((entry) => {
                 const cardTitle = entry.title || `Title #${entry.tmdb_id}`;
                 const artUrl = resolveMediaImageUrl(
                   entry.backdrop_path ?? entry.poster_path,
@@ -368,7 +474,7 @@ export function HomePage({
                           type="button"
                           aria-label={`Remove ${cardTitle} from Continue watching`}
                           onClick={() => onRemoveContinueWatching(entry.key)}
-                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-100 transition-opacity duration-150 hover:text-ink sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-visible:opacity-100"
                         >
                           <X size={14} aria-hidden="true" />
                         </button>
@@ -389,8 +495,9 @@ export function HomePage({
                     </div>
                   </article>
                 );
-              })}
-            </div>
+                })}
+              </div>
+            )}
           </HomeGridSection>
         ) : null}
 

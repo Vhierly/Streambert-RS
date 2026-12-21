@@ -7,6 +7,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Search,
   Settings2,
   Trash2,
   X,
@@ -21,6 +22,12 @@ import {
   type SmoothedSpeedEntry,
   updateSmoothedSpeeds,
 } from "@/lib/downloadMetrics";
+import {
+  filterAndSortDownloadJobs,
+  formatEpisodeTag,
+  type DownloadSortOption,
+  type DownloadTransportFilter,
+} from "@/lib/listFilters";
 import { countActiveDownloads } from "@/lib/notifications";
 import { useDownloadsMonitor } from "@/lib/useDownloadsMonitor";
 
@@ -99,6 +106,9 @@ export function DownloadsPage({
 
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<QueueFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [transportFilter, setTransportFilter] = useState<DownloadTransportFilter>("all");
+  const [sortBy, setSortBy] = useState<DownloadSortOption>("newest");
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [dirInput, setDirInput] = useState("");
@@ -316,20 +326,25 @@ export function DownloadsPage({
     }
     return map;
   }, [jobs]);
-  const visibleJobs = useMemo(() => {
-    switch (filter) {
-      case "active":
-        return jobs.filter(
-          (j) => j.status === "queued" || j.status === "downloading" || j.status === "paused",
-        );
-      case "completed":
-        return jobs.filter((j) => j.status === "completed");
-      case "failed":
-        return jobs.filter((j) => j.status === "failed" || j.status === "cancelled");
-      default:
-        return jobs;
-    }
-  }, [filter, jobs]);
+  const visibleJobs = useMemo(
+    () =>
+      filterAndSortDownloadJobs(jobs, {
+        status: filter,
+        query: searchQuery,
+        transport: transportFilter,
+        sort: sortBy,
+      }),
+    [filter, jobs, searchQuery, transportFilter, sortBy],
+  );
+
+  const hasQueueSearchFilters =
+    searchQuery.trim().length > 0 || transportFilter !== "all" || filter !== "all";
+
+  function clearQueueFilters() {
+    setSearchQuery("");
+    setTransportFilter("all");
+    setFilter("all");
+  }
 
   const activeTotal = jobs.filter(
     (j) => j.status === "queued" || j.status === "downloading",
@@ -634,15 +649,110 @@ export function DownloadsPage({
         ))}
       </div>
 
+      <div
+        role="group"
+        aria-label="Downloads search, transport, and sort"
+        className="mt-3 flex flex-wrap items-center gap-2"
+      >
+        <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+          <Search
+            size={14}
+            aria-hidden="true"
+            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
+          />
+          <input
+            type="text"
+            aria-label="Search downloads"
+            placeholder="Search title or S01E05..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="h-8 w-full rounded-[4px] border border-white/15 bg-void pr-8 pl-8 text-[12px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              aria-label="Clear downloads search"
+              onClick={() => setSearchQuery("")}
+              className="absolute top-1/2 right-2 -translate-y-1/2 text-ink-muted hover:text-ink"
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+
+        <div
+          role="group"
+          aria-label="Transport filter"
+          className="inline-flex rounded-[4px] border border-white/15 bg-surface p-0.5"
+        >
+          {(
+            [
+              { value: "all", label: "All" },
+              { value: "http", label: "HTTP" },
+              { value: "hls", label: "HLS" },
+              { value: "magnet", label: "Magnet" },
+            ] as const
+          ).map((opt) => {
+            const selected = transportFilter === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                aria-label={opt.value === "all" ? "Transport All" : undefined}
+                aria-pressed={selected}
+                onClick={() => setTransportFilter(opt.value)}
+                className={`rounded-[3px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                  selected ? "bg-brass text-void" : "text-ink-muted hover:text-ink"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <select
+          aria-label="Sort downloads"
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as DownloadSortOption)}
+          className="h-8 rounded-[4px] border border-white/15 bg-surface px-2.5 text-[12px] text-ink focus:border-brass focus:outline-none"
+        >
+          <option value="newest">Newest</option>
+          <option value="title">Title A–Z</option>
+          <option value="largest">Largest First</option>
+        </select>
+      </div>
+
       {loading ? (
         <p className="mt-8 text-[14px] text-ink-muted">Loading download queue...</p>
       ) : visibleJobs.length === 0 ? (
-        <div className="mt-8 rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center">
-          <p className="font-display text-[16px] font-semibold text-ink">No downloads here yet</p>
-          <p className="mt-1 text-[13px] text-ink-muted">
-            Paste a direct HTTP/HLS URL above, or pick Download from any title or season episode list.
-          </p>
-        </div>
+        jobs.length > 0 && hasQueueSearchFilters ? (
+          <div
+            role="status"
+            className="mt-8 rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center"
+          >
+            <p className="font-display text-[16px] font-semibold text-ink">No matching items</p>
+            <p className="mt-1 text-[13px] text-ink-muted">
+              Try a different title or episode search, transport kind, or status tab.
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="mt-3"
+              onClick={clearQueueFilters}
+            >
+              Clear filters
+            </Button>
+          </div>
+        ) : (
+          <div className="mt-8 rounded-[4px] border border-white/[0.08] bg-surface/40 px-6 py-12 text-center">
+            <p className="font-display text-[16px] font-semibold text-ink">No downloads here yet</p>
+            <p className="mt-1 text-[13px] text-ink-muted">
+              Paste a direct HTTP/HLS URL above, or pick Download from any title or season episode list.
+            </p>
+          </div>
+        )
       ) : (
         <div className="mt-4 divide-y divide-white/[0.08] border-y border-white/[0.08]">
           {visibleJobs.map((job) => {
@@ -651,10 +761,7 @@ export function DownloadsPage({
               job.status === "downloading" ? smoothedSpeeds.get(job.id) ?? (job.speed_bps ?? 0) : 0;
             const etaLabel = formatEta(estimateEtaSeconds(job, displaySpeed));
             const queuedIndex = queuedOrderMap.get(job.id);
-            const episodeTag =
-              job.season && job.episode
-                ? `S${String(job.season).padStart(2, "0")}E${String(job.episode).padStart(2, "0")}`
-                : null;
+            const episodeTag = formatEpisodeTag(job.season, job.episode);
             return (
               <div
                 key={job.id}
