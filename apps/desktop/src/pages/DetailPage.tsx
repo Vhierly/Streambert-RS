@@ -1500,6 +1500,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
               session={playbackSession}
               externalPlayers={externalPlayers}
               hasNextEpisode={Boolean(nextEpisodeAfterActive)}
+              nextEpisodeLabel={nextEpisodeAfterActive?.name}
               onNextEpisode={
                 nextEpisodeAfterActive
                   ? () => {

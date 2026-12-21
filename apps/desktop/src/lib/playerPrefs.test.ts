@@ -70,6 +70,8 @@ describe("playerPrefs", () => {
       subColor: "yellow",
       subBgOpacity: 0.9,
       subBottomOffsetPx: 32,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     const raw = window.localStorage.getItem(PLAYER_PREFS_STORAGE_KEY);
@@ -84,6 +86,8 @@ describe("playerPrefs", () => {
       subColor: "yellow",
       subBgOpacity: 0.9,
       subBottomOffsetPx: 32,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
   });
 
@@ -109,6 +113,8 @@ describe("playerPrefs", () => {
       subColor: "white",
       subBgOpacity: 0.75,
       subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
   });
 
@@ -135,6 +141,8 @@ describe("playerPrefs", () => {
       subColor: "white",
       subBgOpacity: 0.75,
       subBottomOffsetPx: 160,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     expect(
@@ -159,6 +167,8 @@ describe("playerPrefs", () => {
       subColor: "cream",
       subBgOpacity: 0,
       subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
   });
 
@@ -185,6 +195,8 @@ describe("playerPrefs", () => {
       subColor: "cream",
       subBgOpacity: 0.5,
       subBottomOffsetPx: 16,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     expect(loadPlayerPreferences()).toEqual({
@@ -197,6 +209,8 @@ describe("playerPrefs", () => {
       subColor: "cream",
       subBgOpacity: 0.5,
       subBottomOffsetPx: 16,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
   });
 });

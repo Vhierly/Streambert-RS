@@ -2,8 +2,14 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { buildPlaybackDiscordActivity } from "@/lib/discord";
 import { api, isTauriRuntime } from "@/lib/ipc";
+import { clampSeekTarget } from "@/lib/skipSafety";
 import type { ExternalPlayerInfo, LoadedSubtitleTrack, PlaybackSession } from "@/types/player";
-import { isRangeInputElement, isTextInputElement, SUB_OFFSET_STEP_KEYBOARD } from "./types";
+import {
+  isRangeInputElement,
+  isTextInputElement,
+  PLAYBACK_SPEEDS,
+  SUB_OFFSET_STEP_KEYBOARD,
+} from "./types";
 
 interface UsePlayerControlsOptions {
   session: PlaybackSession;
@@ -12,6 +18,9 @@ interface UsePlayerControlsOptions {
   muted: boolean;
   setMuted: React.Dispatch<React.SetStateAction<boolean>>;
   setPlaybackRate: React.Dispatch<React.SetStateAction<number>>;
+  playbackRate: number;
+  hasNextEpisode: boolean;
+  onNextEpisode?: () => void;
   openMenu: "cc" | "settings" | null;
   setOpenMenu: React.Dispatch<React.SetStateAction<"cc" | "settings" | null>>;
   videoRef: MutableRefObject<HTMLVideoElement | null>;
@@ -44,6 +53,9 @@ export function usePlayerControls({
   muted,
   setMuted,
   setPlaybackRate,
+  playbackRate,
+  hasNextEpisode,
+  onNextEpisode,
   openMenu,
   setOpenMenu,
   videoRef,
@@ -77,6 +89,8 @@ export function usePlayerControls({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
+  const [osd, setOsd] = useState<string | null>(null);
+  const osdTimerRef = useRef<number | null>(null);
 
   const scheduleHideHud = useCallback(() => {
     if (hudTimerRef.current !== null) {
@@ -90,6 +104,17 @@ export function usePlayerControls({
       }
     }, 2800);
   }, [openMenu, videoRef]);
+
+  const showOsd = useCallback((message: string) => {
+    if (osdTimerRef.current !== null) {
+      window.clearTimeout(osdTimerRef.current);
+    }
+    setOsd(message);
+    osdTimerRef.current = window.setTimeout(() => {
+      osdTimerRef.current = null;
+      setOsd(null);
+    }, 1200);
+  }, []);
 
   useEffect(() => {
     for (const el of [topHudRef.current, bottomHudRef.current]) {
@@ -138,6 +163,9 @@ export function usePlayerControls({
       mountedRef.current = false;
       document.documentElement.style.overflow = prevHtmlOverflow;
       document.body.style.overflow = prevBodyOverflow;
+      if (osdTimerRef.current !== null) {
+        window.clearTimeout(osdTimerRef.current);
+      }
       abortEmbeddedSub();
       if (document.pictureInPictureElement) {
         void document.exitPictureInPicture?.()?.catch?.(() => {});
@@ -354,6 +382,11 @@ export function usePlayerControls({
     onClose();
   }, [useRemux, remuxOffsetSecs, persistProgress, effectiveDuration, cleanupOverlays, onClose, videoRef]);
 
+  const requestNextEpisode = useCallback(() => {
+    cleanupOverlays();
+    onNextEpisode?.();
+  }, [cleanupOverlays, onNextEpisode]);
+
   const handleRateChange = useCallback(
     (rate: number) => {
       setPlaybackRate(rate);
@@ -429,6 +462,15 @@ export function usePlayerControls({
     togglePlay,
     seekBy,
     volume,
+    handleVolumeChange,
+    handleRateChange,
+    playbackRate,
+    effectiveDuration,
+    hasNextEpisode,
+    onNextEpisode,
+    requestNextEpisode,
+    scheduleHideHud,
+    showOsd,
     toggleMute,
     toggleFullscreen,
     togglePip,
@@ -446,6 +488,15 @@ export function usePlayerControls({
     togglePlay,
     seekBy,
     volume,
+    handleVolumeChange,
+    handleRateChange,
+    playbackRate,
+    effectiveDuration,
+    hasNextEpisode,
+    onNextEpisode,
+    requestNextEpisode,
+    scheduleHideHud,
+    showOsd,
     toggleMute,
     toggleFullscreen,
     togglePip,
@@ -518,35 +569,71 @@ export function usePlayerControls({
       if (event.key === " " || event.key.toLowerCase() === "k") {
         event.preventDefault();
         st.togglePlay();
+        st.scheduleHideHud();
         return;
       }
       if (event.key === "ArrowLeft") {
         event.preventDefault();
-        st.seekBy(-10);
+        const delta = event.shiftKey ? -30 : -10;
+        st.seekBy(delta);
+        st.scheduleHideHud();
+        st.showOsd(`${delta > 0 ? "+" : ""}${delta}s`);
         return;
       }
       if (event.key === "ArrowRight") {
         event.preventDefault();
-        st.seekBy(10);
+        const delta = event.shiftKey ? 30 : 10;
+        st.seekBy(delta);
+        st.scheduleHideHud();
+        st.showOsd(`+${delta}s`);
         return;
       }
-      if (event.key === "ArrowUp") {
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
         event.preventDefault();
-        const nextVol = Math.min(1, Number((st.volume + 0.1).toFixed(2)));
-        setVolume(nextVol);
-        if (videoRef.current) {
-          videoRef.current.volume = nextVol;
-          videoRef.current.muted = false;
+        const delta = event.key === "ArrowUp" ? 0.1 : -0.1;
+        const nextVol = Math.min(1, Math.max(0, Number((st.volume + delta).toFixed(2))));
+        st.handleVolumeChange(nextVol);
+        st.scheduleHideHud();
+        st.showOsd(nextVol === 0 ? "Muted" : `Volume ${Math.round(nextVol * 100)}%`);
+        return;
+      }
+      if (/^[0-9]$/.test(event.key)) {
+        event.preventDefault();
+        const pct = Number(event.key) * 10;
+        if (st.effectiveDuration > 0) {
+          st.seekBy(clampSeekTarget((st.effectiveDuration * pct) / 100, st.effectiveDuration));
+          st.scheduleHideHud();
+          st.showOsd(`${pct}%`);
         }
-        setMuted(false);
         return;
       }
-      if (event.key === "ArrowDown") {
+      if (event.key === "j" || event.key === "J") {
         event.preventDefault();
-        const nextVol = Math.max(0, Number((st.volume - 0.1).toFixed(2)));
-        setVolume(nextVol);
-        if (videoRef.current) {
-          videoRef.current.volume = nextVol;
+        const delta = event.shiftKey ? -30 : -15;
+        st.seekBy(delta);
+        st.scheduleHideHud();
+        st.showOsd(`${delta > 0 ? "+" : ""}${delta}s`);
+        return;
+      }
+      if (event.key === "l" || event.key === "L") {
+        event.preventDefault();
+        const delta = event.shiftKey ? 30 : 15;
+        st.seekBy(delta);
+        st.scheduleHideHud();
+        st.showOsd(`+${delta}s`);
+        return;
+      }
+      if (event.key === "<" || event.key === ">") {
+        event.preventDefault();
+        const speeds = PLAYBACK_SPEEDS;
+        const idx = speeds.indexOf(st.playbackRate);
+        const next =
+          event.key === ">"
+            ? speeds[Math.min(speeds.length - 1, idx + 1)]
+            : speeds[Math.max(0, idx - 1)];
+        if (next !== undefined && next !== st.playbackRate) {
+          st.handleRateChange(next);
+          st.showOsd(`${next}x`);
         }
         return;
       }
@@ -568,6 +655,13 @@ export function usePlayerControls({
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
         st.toggleCaptionsShortcut(st.selectedSubId, st.subTracks, st.currentTime);
+        return;
+      }
+      if (event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        if (st.hasNextEpisode && st.onNextEpisode) {
+          st.requestNextEpisode();
+        }
         return;
       }
       if (!event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -601,6 +695,9 @@ export function usePlayerControls({
     hudVisible,
     setHudVisible,
     scheduleHideHud,
+    osd,
+    showOsd,
+    requestNextEpisode,
     togglePlay,
     toggleMute,
     toggleFullscreen,

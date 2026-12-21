@@ -15,10 +15,13 @@ import { useSkipSegments } from "./player/useSkipSegments";
 import { useStreamLifecycle } from "./player/useStreamLifecycle";
 import { useSubtitles } from "./player/useSubtitles";
 
+const UP_NEXT_SECONDS = 10;
+
 export function VideoPlayerModal({
   session,
   externalPlayers,
   hasNextEpisode = false,
+  nextEpisodeLabel,
   onNextEpisode,
   onClose,
 }: VideoPlayerModalProps) {
@@ -30,6 +33,8 @@ export function VideoPlayerModal({
   const [volume, setVolume] = useState(initialPrefs.volume);
   const [muted, setMuted] = useState(initialPrefs.muted);
   const [playbackRate, setPlaybackRate] = useState(initialPrefs.playbackRate);
+  const [autoPlayNext, setAutoPlayNext] = useState(initialPrefs.autoPlayNext);
+  const [autoSkipIntro, setAutoSkipIntro] = useState(initialPrefs.autoSkipIntro);
   const [openMenu, setOpenMenu] = useState<"cc" | "settings" | null>(null);
   const [subFeedback, setSubFeedback] = useState<string | null>(null);
   const subFeedbackTimerRef = useRef<number | null>(null);
@@ -52,6 +57,50 @@ export function VideoPlayerModal({
       }
     };
   }, []);
+
+  const [upNextRemaining, setUpNextRemaining] = useState<number | null>(null);
+  const upNextDeadlineRef = useRef<number | null>(null);
+  const upNextTimerRef = useRef<number | null>(null);
+  const advanceUpNextRef = useRef<() => void>(() => {});
+
+  const stopUpNextTimer = useCallback(() => {
+    if (upNextTimerRef.current !== null) {
+      window.clearInterval(upNextTimerRef.current);
+      upNextTimerRef.current = null;
+    }
+  }, []);
+
+  const clearUpNext = useCallback(() => {
+    stopUpNextTimer();
+    upNextDeadlineRef.current = null;
+    setUpNextRemaining(null);
+  }, [stopUpNextTimer]);
+
+  const startUpNext = useCallback(() => {
+    stopUpNextTimer();
+    upNextDeadlineRef.current = Date.now() + UP_NEXT_SECONDS * 1000;
+    setUpNextRemaining(UP_NEXT_SECONDS);
+    upNextTimerRef.current = window.setInterval(() => {
+      const deadline = upNextDeadlineRef.current;
+      if (deadline === null) {
+        return;
+      }
+      const remaining = Math.max(0, deadline - Date.now());
+      setUpNextRemaining(Math.ceil(remaining / 1000));
+      if (remaining <= 0) {
+        stopUpNextTimer();
+        advanceUpNextRef.current();
+      }
+    }, 250);
+  }, [stopUpNextTimer]);
+
+  useEffect(
+    () => () => {
+      stopUpNextTimer();
+      upNextDeadlineRef.current = null;
+    },
+    [stopUpNextTimer],
+  );
 
   const stream = useStreamLifecycle({
     session,
@@ -86,6 +135,7 @@ export function VideoPlayerModal({
     hasNextEpisode,
     onNextEpisode,
     seekTo: stream.seekTo,
+    autoSkipIntro,
   });
 
   const controls = usePlayerControls({
@@ -120,7 +170,17 @@ export function VideoPlayerModal({
     abortEmbeddedSub: subtitles.abortEmbeddedSub,
     setError: stream.setError,
     onClose,
+    playbackRate,
+    hasNextEpisode,
+    onNextEpisode,
   });
+
+  advanceUpNextRef.current = controls.requestNextEpisode;
+
+  const playUpNextNow = useCallback(() => {
+    clearUpNext();
+    advanceUpNextRef.current();
+  }, [clearUpNext]);
 
   onHudActivityRef.current = controls.scheduleHideHud;
 
@@ -129,6 +189,8 @@ export function VideoPlayerModal({
       volume,
       muted,
       playbackRate,
+      autoPlayNext,
+      autoSkipIntro,
       subLangFilter: subtitles.subLangFilter,
       subSizePx: subtitles.subSizePx,
       autoSelectSubtitles: subtitles.autoSelectSubtitles,
@@ -146,6 +208,8 @@ export function VideoPlayerModal({
     subtitles.subColor,
     subtitles.subBgOpacity,
     subtitles.subBottomOffsetPx,
+    autoPlayNext,
+    autoSkipIntro,
   ]);
 
   const playedPct =
@@ -246,9 +310,11 @@ export function VideoPlayerModal({
           if (finalDur > 0) {
             stream.persistProgress(finalDur, finalDur);
           }
-          if (hasNextEpisode && onNextEpisode) {
+          if (hasNextEpisode && onNextEpisode && autoPlayNext) {
             controls.cleanupOverlays();
-            onNextEpisode();
+            startUpNext();
+          } else {
+            controls.cleanupOverlays();
           }
         }}
         onError={() => {
@@ -356,6 +422,30 @@ export function VideoPlayerModal({
         </div>
       ) : null}
 
+      {controls.osd ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none absolute bottom-24 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-black/85 px-4 py-1.5 text-[13px] font-medium text-ink shadow-lg tabular-nums"
+        >
+          {controls.osd}
+        </div>
+      ) : null}
+
+      {/* Auto-skipped intro undo */}
+      {skip.pendingIntroSkip ? (
+        <div className="pointer-events-auto absolute left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-3 rounded-full border border-white/15 bg-black/85 px-4 py-2 text-[13px] text-ink shadow-lg">
+          <span>Skipped intro</span>
+          <button
+            type="button"
+            onClick={skip.undoIntroSkip}
+            className="font-semibold text-brass hover:underline"
+          >
+            Undo
+          </button>
+        </div>
+      ) : null}
+
       {/* Custom Subtitle Overlay */}
       {subtitles.activeCueText ? (
         <div
@@ -395,6 +485,49 @@ export function VideoPlayerModal({
           >
             <X size={13} aria-hidden="true" />
           </button>
+        </div>
+      ) : null}
+
+      {upNextRemaining !== null ? (
+        <div
+          role="region"
+          aria-label="Up next"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 px-6"
+        >
+          <div className="w-full max-w-sm rounded-[4px] border border-white/10 bg-elevated p-5 shadow-2xl">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-brass">
+              Up next
+            </div>
+            <h3 className="mt-1 line-clamp-2 font-display text-[18px] font-semibold text-ink">
+              {nextEpisodeLabel ?? "Next episode"}
+            </h3>
+            <div
+              role="progressbar"
+              aria-label="Up next countdown"
+              aria-valuenow={upNextRemaining}
+              aria-valuemin={0}
+              aria-valuemax={UP_NEXT_SECONDS}
+              className="mt-4 h-1 overflow-hidden rounded-full bg-white/15"
+            >
+              <div
+                className="h-full bg-brass transition-[width] duration-200 ease-linear"
+                style={{
+                  width: `${Math.max(0, Math.min(100, (upNextRemaining / UP_NEXT_SECONDS) * 100))}%`,
+                }}
+              />
+            </div>
+            <div className="mt-2 text-right text-[12px] text-ink-muted tabular-nums">
+              {upNextRemaining}s
+            </div>
+            <div className="mt-4 flex gap-2">
+              <Button variant="primary" size="sm" onClick={playUpNextNow}>
+                Play Now
+              </Button>
+              <Button variant="secondary" size="sm" onClick={clearUpNext}>
+                Cancel
+              </Button>
+            </div>
+          </div>
         </div>
       ) : null}
 
@@ -494,6 +627,10 @@ export function VideoPlayerModal({
             currentHlsAudio={stream.currentHlsAudio}
             nativeAudioTracks={stream.nativeAudioTracks}
             currentNativeAudio={stream.currentNativeAudio}
+            autoPlayNext={autoPlayNext}
+            autoSkipIntro={autoSkipIntro}
+            onToggleAutoPlayNext={() => setAutoPlayNext((prev) => !prev)}
+            onToggleAutoSkipIntro={() => setAutoSkipIntro((prev) => !prev)}
             onRateChange={controls.handleRateChange}
             onSwitchRemuxMode={stream.switchRemuxMode}
             onToggleVideoTranscode={stream.toggleVideoTranscode}
