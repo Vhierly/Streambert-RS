@@ -444,4 +444,62 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
       );
     });
   });
+
+  it("combines shelf search, media type, status, and sort with empty-filter reset", async () => {
+    render(<LibraryPage />);
+    await screen.findByText("Frieren: Beyond Journey's End");
+
+    const rowOrder = () =>
+      Array.from(document.querySelectorAll<HTMLElement>("[data-library-row]")).map((row) =>
+        row.textContent?.includes("Frieren") ? "Frieren" : "Dune",
+      );
+
+    // Default order is Recently Updated (Frieren updated later than Dune).
+    expect(rowOrder()).toEqual(["Frieren", "Dune"]);
+
+    const sortSelect = screen.getByLabelText("Sort library");
+    fireEvent.change(sortSelect, { target: { value: "rating" } });
+    expect(rowOrder()).toEqual(["Frieren", "Dune"]); // 10 vs 9
+
+    fireEvent.change(sortSelect, { target: { value: "progress" } });
+    expect(rowOrder()).toEqual(["Frieren", "Dune"]); // 12 vs 1 episodes
+
+    fireEvent.change(sortSelect, { target: { value: "title" } });
+    expect(rowOrder()).toEqual(["Dune", "Frieren"]); // A–Z
+
+    const searchInput = screen.getByLabelText("Search library");
+
+    // Search matches genres too (both share Adventure).
+    fireEvent.change(searchInput, { target: { value: "adventure" } });
+    expect(rowOrder()).toEqual(["Dune", "Frieren"]);
+    expect(screen.getByText("Dune: Part Two")).toBeInTheDocument();
+    expect(screen.getByText("Frieren: Beyond Journey's End")).toBeInTheDocument();
+
+    // Combine with media type and status filters.
+    fireEvent.click(screen.getByRole("button", { name: "Series" }));
+    expect(rowOrder()).toEqual(["Frieren"]);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Watching/ }));
+    expect(rowOrder()).toEqual(["Frieren"]);
+
+    fireEvent.change(searchInput, { target: { value: "science" } });
+    expect(screen.getByText("No matching items")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      expect(rowOrder()).toEqual(["Dune", "Frieren"]);
+    });
+    expect(screen.getByLabelText("Search library")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Media type All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Explicit search clear X restores the shelf while keeping sort.
+    fireEvent.change(searchInput, { target: { value: "dune" } });
+    expect(rowOrder()).toEqual(["Dune"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear library search" }));
+    expect(screen.getByLabelText("Search library")).toHaveValue("");
+    expect(rowOrder()).toEqual(["Dune", "Frieren"]);
+  });
 });

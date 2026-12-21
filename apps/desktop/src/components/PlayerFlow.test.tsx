@@ -348,6 +348,95 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(onRemove).toHaveBeenCalledWith("tv:209867:s1e2");
   });
 
+  it("searches and filters Continue watching by title and media type with empty-filter reset", async () => {
+    const data = await api.fetchHomeTrending();
+    const onOpenDetail = vi.fn();
+    const onRemove = vi.fn();
+
+    render(
+      <HomePage
+        data={data}
+        loading={false}
+        continueWatching={[
+          {
+            key: "movie:693134",
+            media_kind: "Movie",
+            tmdb_id: 693134,
+            season: null,
+            episode: null,
+            position_secs: 4180,
+            duration_secs: 9960,
+            updated_at: 1_700_000_200,
+            title: "Dune: Part Two",
+            backdrop_path: "/demo-art/backdrop-dune.jpg",
+            episode_name: null,
+          },
+          {
+            key: "tv:209867:s1e2",
+            media_kind: "Tv",
+            tmdb_id: 209867,
+            season: 1,
+            episode: 2,
+            position_secs: 600,
+            duration_secs: 1440,
+            updated_at: 1_700_000_500,
+            title: "Frieren: Beyond Journey's End",
+            backdrop_path: "/demo-art/backdrop-frieren.jpg",
+            episode_name: "It Didn't Have to Be Magic",
+          },
+        ]}
+        onRemoveContinueWatching={onRemove}
+        onOpenDetail={onOpenDetail}
+        onOpenExplore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Continue watching")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Continue Dune: Part Two/i })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Continue Frieren: Beyond Journey's End/i }),
+    ).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText("Search watch history");
+
+    // Search by title narrows the rail in real time.
+    fireEvent.change(searchInput, { target: { value: "frieren" } });
+    expect(
+      screen.getByRole("button", { name: /Continue Frieren: Beyond Journey's End/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Continue Dune: Part Two/i })).toBeNull();
+
+    // Combine with media type so no item matches.
+    fireEvent.click(screen.getByRole("button", { name: "Movies" }));
+    expect(screen.getByText("No matching items")).toBeInTheDocument();
+    expect(screen.getByText("Continue watching")).toBeInTheDocument();
+
+    // Clear filters restores the full rail.
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByLabelText("Search watch history")).toHaveValue("");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: /Continue Dune: Part Two/i })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Continue Frieren: Beyond Journey's End/i }),
+    ).toBeInTheDocument();
+
+    // Media type filter alone shows only movies.
+    fireEvent.click(screen.getByRole("button", { name: "Movies" }));
+    expect(screen.getByRole("button", { name: /Continue Dune: Part Two/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Continue Frieren: Beyond Journey's End/i }),
+    ).toBeNull();
+
+    // Removal remains available on filtered cards.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Remove Dune: Part Two from Continue watching/i }),
+    );
+    expect(onRemove).toHaveBeenCalledWith("movie:693134");
+  });
+
   it("forces single-track AAC remux on multi-audio sources and switches audio track", async () => {
     render(
       <VideoPlayerModal

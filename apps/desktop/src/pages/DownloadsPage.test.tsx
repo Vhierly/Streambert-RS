@@ -795,4 +795,65 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
       expect(retryFailedSpy).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("combines queue search, transport, status, and sort with empty-filter reset", async () => {
+    render(<DownloadsPage />);
+    await screen.findByText("Dune: Part Two");
+
+    const rowOrder = () =>
+      Array.from(document.querySelectorAll<HTMLElement>("[data-download-row]")).map((row) =>
+        row.textContent?.includes("Frieren") ? "Frieren" : "Dune",
+      );
+
+    // Default sort is Newest (Frieren queued later than Dune).
+    expect(rowOrder()).toEqual(["Frieren", "Dune"]);
+
+    const sortSelect = screen.getByLabelText("Sort downloads");
+    fireEvent.change(sortSelect, { target: { value: "title" } });
+    expect(rowOrder()).toEqual(["Dune", "Frieren"]);
+
+    fireEvent.change(sortSelect, { target: { value: "largest" } });
+    expect(rowOrder()).toEqual(["Dune", "Frieren"]); // 1.42 GB vs 380 MB
+
+    fireEvent.change(sortSelect, { target: { value: "newest" } });
+    expect(rowOrder()).toEqual(["Frieren", "Dune"]);
+
+    // Search by episode tag (case-insensitive).
+    const searchInput = screen.getByLabelText("Search downloads");
+    fireEvent.change(searchInput, { target: { value: "s01e01" } });
+    expect(rowOrder()).toEqual(["Frieren"]);
+
+    // Combine with transport and status filters.
+    fireEvent.click(screen.getByRole("button", { name: "Magnet" }));
+    expect(screen.getByText("No matching items")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      expect(rowOrder()).toEqual(["Frieren", "Dune"]);
+    });
+    expect(screen.getByLabelText("Search downloads")).toHaveValue("");
+    const transportGroup = screen.getByRole("group", { name: "Transport filter" });
+    expect(within(transportGroup).getByRole("button", { name: "Transport All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "HLS" }));
+    expect(rowOrder()).toEqual(["Frieren"]);
+
+    // No seeded jobs are active, so Active + HLS yields the empty-filter state.
+    fireEvent.click(screen.getByRole("button", { name: /^Active$/ }));
+    expect(screen.getByText("No matching items")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeInTheDocument();
+
+    // Explicit search clear X restores matching rows while transport stays set.
+    fireEvent.change(searchInput, { target: { value: "dune" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    fireEvent.click(screen.getByRole("button", { name: "HLS" }));
+    fireEvent.change(searchInput, { target: { value: "dune" } });
+    expect(screen.getByText("No matching items")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear downloads search" }));
+    expect(screen.getByLabelText("Search downloads")).toHaveValue("");
+    expect(rowOrder()).toEqual(["Frieren"]);
+  });
 });
