@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
-![Version](https://img.shields.io/badge/Version-0.6.0-c8a96e)
+![Version](https://img.shields.io/badge/Version-0.6.2-c8a96e)
 ![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
