@@ -959,8 +959,14 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     const playerDialog = await screen.findByRole("dialog", { name: /Playing Multi-Season Saga/i });
     const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
 
-    // Finishing S2 E3 must advance to S2 E4 (NOT S1 E4).
+    // Finishing S2 E3 shows a cancellable Up Next card for S2 E4 (NOT S1 E4).
     fireEvent.ended(videoEl);
+
+    const upNext = await screen.findByRole("region", { name: "Up next" });
+    expect(within(upNext).getByText(/S2 Episode 4/i)).toBeInTheDocument();
+    expect(within(upNext).queryByText(/S1 E4/i)).not.toBeInTheDocument();
+
+    fireEvent.click(within(upNext).getByRole("button", { name: "Play Now" }));
 
     const nextSourceDialog = await screen.findByRole("dialog");
     expect(within(nextSourceDialog).getByText(/S2 E4 — S2 Episode 4/i)).toBeInTheDocument();

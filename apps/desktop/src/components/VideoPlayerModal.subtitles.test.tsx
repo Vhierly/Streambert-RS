@@ -51,6 +51,8 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
       subColor: "white",
       subBgOpacity: 0.75,
       subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
@@ -150,6 +152,8 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
       subColor: "white",
       subBgOpacity: 0.75,
       subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     const ep1Online: OnlineSubtitleItem[] = [
@@ -234,6 +238,8 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
       subColor: "white",
       subBgOpacity: 0.75,
       subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
     });
 
     let resolveSearch!: (subs: OnlineSubtitleItem[]) => void;

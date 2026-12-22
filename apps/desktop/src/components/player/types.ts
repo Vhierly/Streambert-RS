@@ -5,6 +5,7 @@ export interface VideoPlayerModalProps {
   session: PlaybackSession;
   externalPlayers: ExternalPlayerInfo[];
   hasNextEpisode?: boolean;
+  nextEpisodeLabel?: string;
   onNextEpisode?: () => void;
   onClose: () => void;
 }

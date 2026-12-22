@@ -22,6 +22,10 @@ interface PlayerSettingsMenuProps {
   onLevelSelect: (levelIdx: number) => void;
   onHlsAudioSelect: (trackIdx: number) => void;
   onNativeAudioSelect: (trackIdx: number) => void;
+  autoPlayNext: boolean;
+  autoSkipIntro: boolean;
+  onToggleAutoPlayNext: () => void;
+  onToggleAutoSkipIntro: () => void;
 }
 
 export function PlayerSettingsMenu({
@@ -38,6 +42,10 @@ export function PlayerSettingsMenu({
   currentHlsAudio,
   nativeAudioTracks,
   currentNativeAudio,
+  autoPlayNext,
+  autoSkipIntro,
+  onToggleAutoPlayNext,
+  onToggleAutoSkipIntro,
   onRateChange,
   onSwitchRemuxMode,
   onToggleVideoTranscode,
@@ -52,6 +60,24 @@ export function PlayerSettingsMenu({
       aria-label="Playback settings panel"
       className="cinema-rail absolute right-0 bottom-12 z-40 [transform:translateZ(0)] max-h-[70vh] w-72 space-y-3 overflow-y-auto rounded-[4px] border border-white/10 bg-elevated p-4 text-[13px] shadow-2xl"
     >
+      <div>
+        <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">Playback</div>
+        <button
+          type="button"
+          onClick={onToggleAutoPlayNext}
+          className={`rounded-[4px] px-2.5 py-1.5 text-left ${autoPlayNext ? "bg-brass text-void font-medium" : "bg-surface text-ink-muted hover:text-ink"}`}
+        >
+          Auto-play next episode: {autoPlayNext ? "On" : "Off"}
+        </button>
+        <button
+          type="button"
+          onClick={onToggleAutoSkipIntro}
+          className={`mt-1 rounded-[4px] px-2.5 py-1.5 text-left ${autoSkipIntro ? "bg-brass text-void font-medium" : "bg-surface text-ink-muted hover:text-ink"}`}
+        >
+          Auto-skip intro: {autoSkipIntro ? "On" : "Off"}
+        </button>
+      </div>
+
       <div>
         <div className="mb-1.5 font-display text-[13px] font-semibold text-ink">
           Playback speed

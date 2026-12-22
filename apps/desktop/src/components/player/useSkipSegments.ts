@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/ipc";
 import { computeSafeSkipAction, sanitizeSkipSegments } from "@/lib/skipSafety";
 import type { PlaybackSession, SkipSegment } from "@/types/player";
@@ -11,7 +11,10 @@ interface UseSkipSegmentsOptions {
   hasNextEpisode: boolean;
   onNextEpisode?: () => void;
   seekTo: (targetSecs: number) => void;
+  autoSkipIntro: boolean;
 }
+
+const AUTO_SKIP_UNDO_MS = 4000;
 
 export function useSkipSegments({
   session,
@@ -20,9 +23,12 @@ export function useSkipSegments({
   hasNextEpisode,
   onNextEpisode,
   seekTo,
+  autoSkipIntro,
 }: UseSkipSegmentsOptions) {
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
   const [dismissedSkipKey, setDismissedSkipKey] = useState<string | null>(null);
+  const [pendingIntroSkip, setPendingIntroSkip] = useState<SkipSegment | null>(null);
+  const lastAutoSkipKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -80,6 +86,43 @@ export function useSkipSegments({
     });
   }, [safeSkipSegments, currentTime, dismissedSkipKey]);
 
+  useEffect(() => {
+    if (!autoSkipIntro) {
+      lastAutoSkipKeyRef.current = null;
+      return;
+    }
+    const segment = activeSkipSegment;
+    if (!segment || segment.kind !== "intro") {
+      return;
+    }
+    const key = `${segment.start_secs}:${segment.end_secs}`;
+    if (lastAutoSkipKeyRef.current === key) {
+      return;
+    }
+    lastAutoSkipKeyRef.current = key;
+    seekTo(segment.end_secs);
+    setPendingIntroSkip(segment);
+  }, [autoSkipIntro, activeSkipSegment, seekTo]);
+
+  useEffect(() => {
+    if (!pendingIntroSkip) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPendingIntroSkip(null);
+    }, AUTO_SKIP_UNDO_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingIntroSkip]);
+
+  const undoIntroSkip = useCallback(() => {
+    if (!pendingIntroSkip) {
+      return;
+    }
+    lastAutoSkipKeyRef.current = `${pendingIntroSkip.start_secs}:${pendingIntroSkip.end_secs}`;
+    seekTo(pendingIntroSkip.start_secs);
+    setPendingIntroSkip(null);
+  }, [pendingIntroSkip, seekTo]);
+
   const handleSkipActiveSegment = useCallback(() => {
     if (!activeSkipSegment) {
       return;
@@ -127,5 +170,7 @@ export function useSkipSegments({
     activeSkipSegment,
     handleSkipActiveSegment,
     dismissActiveSkip,
+    pendingIntroSkip,
+    undoIntroSkip,
   };
 }

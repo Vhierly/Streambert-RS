@@ -18,6 +18,8 @@ export interface PlayerPreferences {
   subColor: SubtitleColor;
   subBgOpacity: SubtitleBgOpacity;
   subBottomOffsetPx: number;
+  autoPlayNext: boolean;
+  autoSkipIntro: boolean;
 }
 
 export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
@@ -30,6 +32,8 @@ export const DEFAULT_PLAYER_PREFERENCES: PlayerPreferences = {
   subColor: "white",
   subBgOpacity: 0.75,
   subBottomOffsetPx: 0,
+  autoPlayNext: true,
+  autoSkipIntro: false,
 };
 
 let memoryPlayerPreferences: PlayerPreferences = { ...DEFAULT_PLAYER_PREFERENCES };
@@ -79,6 +83,14 @@ export function sanitizePlayerPreferences(raw: unknown): PlayerPreferences {
       DEFAULT_PLAYER_PREFERENCES.subBottomOffsetPx,
     ),
   );
+  const autoPlayNext =
+    typeof obj.autoPlayNext === "boolean"
+      ? obj.autoPlayNext
+      : DEFAULT_PLAYER_PREFERENCES.autoPlayNext;
+  const autoSkipIntro =
+    typeof obj.autoSkipIntro === "boolean"
+      ? obj.autoSkipIntro
+      : DEFAULT_PLAYER_PREFERENCES.autoSkipIntro;
 
   return {
     volume,
@@ -90,6 +102,8 @@ export function sanitizePlayerPreferences(raw: unknown): PlayerPreferences {
     subColor,
     subBgOpacity,
     subBottomOffsetPx,
+    autoPlayNext,
+    autoSkipIntro,
   };
 }
 
