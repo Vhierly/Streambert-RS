@@ -822,7 +822,12 @@ export function DownloadsPage({
                   </div>
 
                   {job.error_message ? (
-                    <p className="text-[12px] text-red-300">{job.error_message}</p>
+                    <p
+                      title={job.error_message}
+                      className="line-clamp-2 break-words text-[12px] leading-relaxed text-red-300"
+                    >
+                      {job.error_message}
+                    </p>
                   ) : null}
                 </div>
 

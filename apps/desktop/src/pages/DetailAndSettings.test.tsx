@@ -978,7 +978,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.1",
     };
 
     const listAddonsSpy = vi
@@ -1038,12 +1038,12 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.1",
     };
 
     const fakeHandle = {
       version: "0.7.0",
-      currentVersion: "0.6.0",
+      currentVersion: "0.6.1",
       close: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -1052,7 +1052,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       update: fakeHandle as never,
       info: {
         version: "0.7.0",
-        currentVersion: "0.6.0",
+        currentVersion: "0.6.1",
         date: "2026-12-08",
         body: "- In-app GitHub Releases updater\n- Faster playback startup",
       },
@@ -1076,7 +1076,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       />,
     );
 
-    expect(screen.getByText(/Current version v0\.6\.0/i)).toBeInTheDocument();
+    expect(screen.getByText(/Current version v0\.6\.1/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
 
     expect(await screen.findByText("Update available: v0.7.0")).toBeInTheDocument();
@@ -1099,7 +1099,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.1",
     });
     vi.spyOn(api, "fetchHomeTrending").mockResolvedValue({
       hero: null,
@@ -1130,7 +1130,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     const fakeHandle = {
       version: "0.7.0",
-      currentVersion: "0.6.0",
+      currentVersion: "0.6.1",
       close: vi.fn().mockResolvedValue(undefined),
     };
     const checkSpy = vi.spyOn(updaterModule, "checkForAppUpdate").mockResolvedValue({
@@ -1138,7 +1138,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       update: fakeHandle as never,
       info: {
         version: "0.7.0",
-        currentVersion: "0.6.0",
+        currentVersion: "0.6.1",
         date: "2026-12-08",
         body: "Release notes",
       },
@@ -1165,7 +1165,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.1",
     };
 
     const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
@@ -1195,7 +1195,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.1",
       secret_storage_backend: "encrypted_file_fallback",
     };
 
@@ -1266,6 +1266,142 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
         expect.objectContaining({ completion_threshold_pct: 92 }),
       );
     });
+  });
+
+  it("formats long single-block actor biographies into collapsible paragraphs inside the filmography modal", async () => {
+    const longBio =
+      "Robert John Downey Jr. (born April 4, 1965) is an American actor. " +
+      "His films as a leading actor have grossed over $14.3 billion worldwide, making him one of the highest-grossing actors of all time. " +
+      "Downey was the highest-paid actor in the world annually from 2013 to 2015. " +
+      "Known for his versatility across roles, he is the recipient of various accolades, including an Academy Award and three Golden Globe Awards. " +
+      "At the age of five, Downey made his acting debut in his father, Robert Downey Sr.'s, film Pound (1970). " +
+      "He rose to prominence by working with the Brat Pack for Weird Science (1985) and Less than Zero (1987). " +
+      "His portrayal of Charlie Chaplin in Chaplin (1992) earned him the BAFTA Award for Best Actor. " +
+      "He gained global recognition for starring as Iron Man in ten Marvel Cinematic Universe films.";
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValue({
+      id: 872585,
+      media_type: "movie",
+      title: "Oppenheimer",
+      overview: "Short summary.",
+      credits: {
+        cast: [{ id: 3223, name: "Robert Downey Jr.", character: "Lewis Strauss" }],
+      },
+    });
+    vi.spyOn(api, "fetchPersonCredits").mockResolvedValue({
+      id: 3223,
+      name: "Robert Downey Jr.",
+      known_for_department: "Acting",
+      birthday: "1965-04-04",
+      place_of_birth: "New York City, New York, USA",
+      biography: longBio,
+      combined_credits: {
+        cast: [
+          {
+            id: 1726,
+            media_type: "movie",
+            title: "Iron Man",
+            release_date: "2008-04-30",
+            character: "Tony Stark / Iron Man",
+            vote_average: 7.6,
+            popularity: 120,
+          },
+        ],
+        crew: [],
+      },
+    });
+
+    const onSelectMedia = vi.fn();
+    render(
+      <DetailPage
+        item={{ id: 872585, media_type: "movie", title: "Oppenheimer" }}
+        onBack={vi.fn()}
+        onSelectMedia={onSelectMedia}
+      />,
+    );
+
+    const castBtn = await screen.findByRole("button", { name: /Robert Downey Jr\./i });
+    fireEvent.click(castBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "Robert Downey Jr." });
+    expect(await within(dialog).findByText("Biography")).toBeInTheDocument();
+    expect(within(dialog).getByText("Filmography")).toBeInTheDocument();
+    expect(within(dialog).getByText("Born Apr 4, 1965")).toBeInTheDocument();
+
+    const expandBtn = within(dialog).getByRole("button", { name: /Read full biography/i });
+    expect(expandBtn).toHaveAttribute("aria-expanded", "false");
+
+    const creditBtn = within(dialog).getByRole("button", { name: /Iron Man/i });
+    expect(creditBtn).toBeInTheDocument();
+
+    fireEvent.click(expandBtn);
+    const collapseBtn = within(dialog).getByRole("button", { name: /Show less/i });
+    expect(collapseBtn).toHaveAttribute("aria-expanded", "true");
+    const bioSection = within(dialog).getByRole("region", { name: "Biography" });
+    expect(bioSection.querySelectorAll("p").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("collapses long biographies on the full Person detail page and long hero overviews", async () => {
+    const longText =
+      "First sentence introduces the subject with rich detail and background context. " +
+      "Second sentence expands on early acclaim and major artistic breakthroughs over two decades. " +
+      "Third sentence highlights international recognition, festival honors, and industry influence. " +
+      "Fourth sentence covers recent collaborations and landmark productions across global cinema. " +
+      "Fifth sentence concludes with ongoing projects and legacy across contemporary filmmaking.";
+
+    vi.spyOn(api, "fetchPersonCredits").mockResolvedValue({
+      id: 9901,
+      media_type: "person",
+      name: "Person Long Bio",
+      known_for_department: "Directing",
+      birthday: "1967-10-03",
+      biography: longText,
+      combined_credits: { cast: [], crew: [] },
+    });
+
+    const { unmount } = render(
+      <DetailPage
+        item={{ id: 9901, media_type: "person", name: "Person Long Bio" }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    const bioToggle = await screen.findByRole("button", { name: /Read full biography/i });
+    fireEvent.click(bioToggle);
+    expect(screen.getByRole("button", { name: /Show less/i })).toBeInTheDocument();
+    unmount();
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValueOnce({
+      id: 9902,
+      media_type: "movie",
+      title: "Long Overview Film",
+      overview: longText,
+    });
+    const { rerender } = render(
+      <DetailPage
+        item={{ id: 9902, media_type: "movie", title: "Long Overview Film" }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: /Read more/i })).toBeInTheDocument();
+
+    vi.spyOn(api, "fetchMediaDetail").mockResolvedValueOnce({
+      id: 9903,
+      media_type: "movie",
+      title: "Short Overview Film",
+      overview: "Brief summary under threshold.",
+    });
+    rerender(
+      <DetailPage
+        item={{ id: 9903, media_type: "movie", title: "Short Overview Film" }}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+    await screen.findByText("Brief summary under threshold.");
+    expect(screen.queryByRole("button", { name: /Read more/i })).not.toBeInTheDocument();
   });
 });
 

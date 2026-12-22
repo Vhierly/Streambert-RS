@@ -493,7 +493,7 @@ export function StreamSourceModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-label="Choose stream source" className="max-w-2xl">
+      <DialogContent aria-label="Choose stream source" className="cinema-scroll max-h-[88vh] max-w-2xl overflow-y-auto">
         <div className="flex items-start justify-between gap-4">
           <div>
             <DialogTitle>{title}</DialogTitle>
@@ -580,7 +580,7 @@ export function StreamSourceModal({
                 No streams returned for {imdbId}. Try another addon or paste a Direct URL.
               </p>
             ) : (
-              <div className="flex max-h-72 flex-col divide-y divide-white/[0.06] overflow-y-auto border-y border-white/[0.06]">
+              <div className="cinema-scroll flex max-h-72 flex-col divide-y divide-white/[0.06] overflow-y-auto border-y border-white/[0.06]">
                 {streams.map((stream) => (
                   <div
                     key={stream.id}
@@ -591,7 +591,7 @@ export function StreamSourceModal({
                         <span className="rounded-[4px] border border-brass/40 bg-brass/15 px-1.5 py-0.5 text-[11px] font-semibold text-brass">
                           {stream.quality}
                         </span>
-                        <span className="truncate text-[14px] font-medium text-ink">
+                        <span title={stream.title} className="truncate text-[14px] font-medium text-ink">
                           {stream.title}
                         </span>
                       </div>

@@ -206,7 +206,7 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
           </Tabs>
         </div>
 
-        <div className="max-h-[420px] overflow-y-auto px-3 py-3">
+        <div className="cinema-scroll max-h-[min(420px,55vh)] overflow-y-auto px-3 py-3">
           {error ? (
             <div
               role="alert"

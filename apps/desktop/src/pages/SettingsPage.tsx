@@ -40,7 +40,7 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const fallbackUpdater = useAppUpdater({ autoCheck: false });
   const activeUpdater = updater ?? fallbackUpdater;
-  const currentAppVersion = bootstrap?.app_version ?? "0.6.0";
+  const currentAppVersion = bootstrap?.app_version ?? "0.6.1";
 
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
   const [addons, setAddons] = useState<StremioAddon[]>([]);

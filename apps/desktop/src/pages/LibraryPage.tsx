@@ -915,12 +915,17 @@ export function LibraryPage({
                 >
                   <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h2 className="font-display text-[17px] font-semibold text-ink">
+                      <div className="min-w-0 flex-1">
+                        <h2 className="break-words font-display text-[17px] font-semibold text-ink">
                           {col.name}
                         </h2>
                         {col.description ? (
-                          <p className="text-[12px] text-ink-muted">{col.description}</p>
+                          <p
+                            title={col.description}
+                            className="mt-1 line-clamp-3 break-words text-[12.5px] leading-relaxed text-ink-muted"
+                          >
+                            {col.description}
+                          </p>
                         ) : null}
                       </div>
                       <Button
