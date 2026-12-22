@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Download, RotateCcw, Search, X } from "lucide-react";
+import { Download, Keyboard, RotateCcw, Search, X } from "lucide-react";
 import { ActiveDownloadsCloseDialog } from "@/components/ActiveDownloadsCloseDialog";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { NotificationToasts, type DownloadToastItem } from "@/components/NotificationToasts";
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
+import { ShortcutsModal } from "@/components/ShortcutsModal";
 import { api, isDemoMode, isTauriRuntime, setDemoPreview } from "@/lib/ipc";
 import {
   formatDownloadNotification,
@@ -15,6 +16,7 @@ import {
   type DownloadTransition,
 } from "@/lib/notifications";
 import { useDownloadsMonitor } from "@/lib/useDownloadsMonitor";
+import { useGlobalShortcuts, type AppPage } from "@/lib/useGlobalShortcuts";
 import { useAppUpdater } from "@/lib/useAppUpdater";
 import {
   GAMEPAD_EVENT_NAME,
@@ -48,7 +50,7 @@ const SettingsPage = lazy(() =>
   import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
 );
 
-type BasePage = "home" | "explore" | "library" | "downloads" | "settings";
+type BasePage = AppPage;
 
 type AppRoute =
   | { page: BasePage }
@@ -65,6 +67,7 @@ export function App() {
   const [appError, setAppError] = useState<string | null>(null);
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [toasts, setToasts] = useState<DownloadToastItem[]>([]);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -259,36 +262,6 @@ export function App() {
     };
   }, [runCheckNewEpisodes]);
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      const playerOpen = Boolean(document.querySelector('[data-streambert-player="true"]'));
-      if (playerOpen) {
-        return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
-        event.preventDefault();
-        setSearchOpen(true);
-        return;
-      }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "e") {
-        event.preventDefault();
-        setSearchOpen(false);
-        setRoute({ page: "explore" });
-        return;
-      }
-      if (event.key === "Escape") {
-        if (searchOpen) {
-          setSearchOpen(false);
-        } else if (showTokenModal) {
-          setShowTokenModal(false);
-        }
-      }
-    }
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [searchOpen, showTokenModal]);
-
   async function handleSaveToken(token: string) {
     setDemoPreview(false);
     const updated = await api.setTmdbToken(token);
@@ -393,6 +366,35 @@ export function App() {
     },
     [refreshContinueWatching],
   );
+
+  const openSearch = useCallback(() => setSearchOpen(true), []);
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
+  const openShortcuts = useCallback(() => setShortcutsOpen(true), []);
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const closeTokenModal = useCallback(() => setShowTokenModal(false), []);
+
+  const handleBack = useCallback(() => {
+    if (searchOpen) {
+      closeSearch();
+      return;
+    }
+    if (showTokenModal) {
+      closeTokenModal();
+      return;
+    }
+    setRoute((prev) => (prev.page === "detail" ? { page: prev.returnPage } : prev));
+  }, [searchOpen, showTokenModal, closeSearch, closeTokenModal]);
+
+  useGlobalShortcuts({
+    onNavigate: navigateTo,
+    onOpenSearch: openSearch,
+    onOpenShortcuts: openShortcuts,
+    onBack: handleBack,
+    onCloseSearch: closeSearch,
+    onCloseTokenModal: closeTokenModal,
+    searchOpen,
+    tokenModalOpen: showTokenModal,
+  });
 
   function handleRemoveContinueWatching(key: string) {
     void api
@@ -596,6 +598,17 @@ export function App() {
 
           <button
             type="button"
+            onClick={openShortcuts}
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts"
+            className="inline-flex items-center gap-1.5 text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px] px-2 py-1"
+          >
+            <Keyboard size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">Shortcuts</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSearchOpen(true)}
             aria-label="Search"
             className="inline-flex items-center gap-2 text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px] px-2 py-1"
@@ -795,6 +808,7 @@ export function App() {
                   }
                 }}
                 updater={updater}
+                onOpenShortcuts={openShortcuts}
               />
             ) : null}
           </Suspense>
@@ -813,6 +827,8 @@ export function App() {
         onClose={() => setSearchOpen(false)}
         onSelectItem={handleOpenDetail}
       />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={closeShortcuts} />
 
       <NotificationToasts
         toasts={toasts}

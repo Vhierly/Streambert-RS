@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Keyboard } from "lucide-react";
 import { api } from "@/lib/ipc";
 import { useAppUpdater, type UseAppUpdaterResult } from "@/lib/useAppUpdater";
 import type { LocalBackupEntry } from "@/types/backup";
@@ -23,6 +24,7 @@ interface SettingsPageProps {
   onWatchHistoryCleared?: () => void;
   onBackupRestored?: () => void;
   updater?: UseAppUpdaterResult;
+  onOpenShortcuts?: () => void;
 }
 
 export function SettingsPage({
@@ -34,6 +36,7 @@ export function SettingsPage({
   onWatchHistoryCleared,
   onBackupRestored,
   updater,
+  onOpenShortcuts,
 }: SettingsPageProps) {
   const fallbackUpdater = useAppUpdater({ autoCheck: false });
   const activeUpdater = updater ?? fallbackUpdater;
@@ -198,6 +201,14 @@ export function SettingsPage({
             className="text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
           >
             About & Credits
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenShortcuts?.()}
+            className="inline-flex items-center gap-2 text-left text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
+          >
+            <Keyboard size={15} aria-hidden="true" />
+            Keyboard shortcuts
           </button>
         </nav>
       </aside>
