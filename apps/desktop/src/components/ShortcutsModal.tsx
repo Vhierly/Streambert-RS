@@ -41,13 +41,13 @@ const PLAYER_SHORTCUTS: Shortcut[] = [
 
 function ShortcutRow({ shortcut }: { shortcut: Shortcut }) {
   return (
-    <div className="flex items-center justify-between gap-4 py-1.5">
+    <div className="flex items-center justify-between gap-4 py-2">
       <span className="text-[13px] text-ink-muted">{shortcut.description}</span>
       <span className="flex shrink-0 items-center gap-1">
         {shortcut.keys.map((key) => (
           <kbd
             key={key}
-            className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink"
+            className="rounded-[4px] border border-white/10 bg-elevated px-1.5 py-0.5 text-[11px] font-medium text-ink"
           >
             {key}
           </kbd>
@@ -60,10 +60,10 @@ function ShortcutRow({ shortcut }: { shortcut: Shortcut }) {
 function ShortcutGroup({ title, shortcuts }: { title: string; shortcuts: Shortcut[] }) {
   return (
     <section className="mt-5">
-      <h3 className="text-[12px] font-semibold uppercase tracking-[0.12em] text-ink-muted">
+      <h3 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
         {title}
       </h3>
-      <div className="mt-1 divide-y divide-white/[0.06]">
+      <div className="mt-1 divide-y divide-white/[0.08]">
         {shortcuts.map((shortcut) => (
           <ShortcutRow key={shortcut.description} shortcut={shortcut} />
         ))}

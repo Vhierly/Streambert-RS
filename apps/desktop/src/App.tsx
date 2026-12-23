@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Download, Keyboard, RotateCcw, Search, X } from "lucide-react";
+import { Download, RotateCcw, Search, X } from "lucide-react";
 import { ActiveDownloadsCloseDialog } from "@/components/ActiveDownloadsCloseDialog";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { NotificationToasts, type DownloadToastItem } from "@/components/NotificationToasts";
@@ -595,17 +595,6 @@ export function App() {
               </button>
             </nav>
           </div>
-
-          <button
-            type="button"
-            onClick={openShortcuts}
-            aria-label="Keyboard shortcuts"
-            title="Keyboard shortcuts"
-            className="inline-flex items-center gap-1.5 text-[13px] font-medium text-ink-muted transition-colors duration-150 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass rounded-[4px] px-2 py-1"
-          >
-            <Keyboard size={16} aria-hidden="true" />
-            <span className="hidden sm:inline">Shortcuts</span>
-          </button>
 
           <button
             type="button"

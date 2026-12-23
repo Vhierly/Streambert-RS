@@ -124,7 +124,7 @@ describe("App global keyboard shortcuts (#146)", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
   });
 
-  it("opens the shortcuts sheet from the header and with ?, and closes it with Escape", async () => {
+  it("opens the shortcuts sheet from Settings and with ?, and closes it with Escape", async () => {
     mockAppStartup({
       has_tmdb_token: true,
       tmdb_language: "en-US",
@@ -133,6 +133,15 @@ describe("App global keyboard shortcuts (#146)", () => {
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
+
+    // The header no longer carries a Shortcuts trigger; Search stays in place.
+    const header = screen.getByRole("banner");
+    expect(within(header).queryByRole("button", { name: "Shortcuts" })).not.toBeInTheDocument();
+    expect(within(header).getByRole("button", { name: "Search" })).toBeInTheDocument();
+
+    pressShortcut({ key: ",", ctrlKey: true });
+    await waitFor(() => expect(navButton("Settings")).toHaveAttribute("aria-current", "page"));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
 
     fireEvent.click(screen.getByRole("button", { name: "Keyboard shortcuts" }));
     const dialog = await screen.findByRole("dialog", { name: /keyboard shortcuts/i });
