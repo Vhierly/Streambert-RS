@@ -101,7 +101,7 @@ describe("App global keyboard shortcuts (#146)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
@@ -129,7 +129,7 @@ describe("App global keyboard shortcuts (#146)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
@@ -168,7 +168,7 @@ describe("App global keyboard shortcuts (#146)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
@@ -192,7 +192,7 @@ describe("App global keyboard shortcuts (#146)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });
@@ -210,7 +210,7 @@ describe("App global keyboard shortcuts (#146)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     render(<App />);
     await screen.findByRole("button", { name: "Home" });

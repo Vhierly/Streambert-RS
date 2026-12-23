@@ -76,7 +76,7 @@ describe("App newEpisodes state invalidation (#76)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
     const checkSpy = vi
       .spyOn(api, "checkNewEpisodes")
@@ -87,7 +87,7 @@ describe("App newEpisodes state invalidation (#76)", () => {
       has_tmdb_token: false,
       tmdb_language: "ja-JP",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     });
 
     render(<App />);
@@ -127,7 +127,7 @@ describe("App newEpisodes state invalidation (#76)", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.0",
+      app_version: "0.6.3",
     };
     mockAppStartup(boot);
     const checkSpy = vi
