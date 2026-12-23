@@ -1,6 +1,25 @@
 # CLAUDE.md
 
-Project guidelines and invariants for `Streambert-RS` (Rust workspace + Tauri v2 + React/TypeScript).
+Project guidelines and mandatory invariants for `Streambert-RS` (Rust workspace + Tauri v2 + React/TypeScript).
+
+# MANDATORY: READ FIRST — STRICT PROJECT RULES
+
+**These instructions are mandatory and must be read completely before performing any task. They are not optional suggestions.**
+
+1. **Read this entire `CLAUDE.md` file before doing anything else.** Do not skip sections, skim through it, or rely on summaries from previous sessions.
+2. Treat every rule, invariant, architecture boundary, and restriction in this document as binding.
+3. Before modifying any file, inspect the relevant existing implementation and understand how it currently works. Do not make assumptions about the architecture, behavior, UI, or intended implementation.
+4. Read every applicable document listed under `Context Pointers` before changing the corresponding area. These documents are mandatory reading when their conditions apply.
+5. Check the existing project skills, instructions, and conventions relevant to the task before implementing changes. Follow them rather than introducing an unrelated approach.
+6. Preserve existing functionality, architecture, security boundaries, and established behavior unless the task explicitly requires changing them.
+7. **Never make unrelated changes.** Do not use a requested task as an excuse to refactor, redesign, reorganize, or rewrite unrelated parts of the project.
+8. If a requested change conflicts with an existing invariant, investigate the conflict and choose the smallest safe solution. Do not silently remove or weaken an invariant.
+9. Verify changes using the applicable checks listed in this document. Do not claim that something passed unless the corresponding check was actually executed successfully.
+10. Before finishing, review the changes against this document and confirm that no existing features, invariants, or unrelated files were unintentionally affected.
+
+**Execution rule:** Reading these instructions and the applicable context documents must happen before implementation. Do not start editing files first and read the guidelines afterward.
+
+If a requirement is unclear, inspect the existing implementation and follow its established patterns. Do not invent a new architecture or design without a concrete reason.
 
 ## Context Pointers
 
@@ -45,9 +64,46 @@ Project guidelines and invariants for `Streambert-RS` (Rust workspace + Tauri v2
 
 ## UI & Design System Invariants
 
+### Existing Design System Must Be Preserved
+
+**The current UI/UX is the source of truth. Any UI/UX change must follow the project's existing visual language and established design patterns. Do not redesign or overhaul the interface unless the task explicitly requests a redesign.**
+
 - Preserve the obsidian and warm brass theme tokens in `apps/desktop/src/styles/theme.css` (`--bg-void: #060709`, `--bg-surface: #101216`, `--bg-elevated: #181b21`, `--accent: #e1b866`, `"Bricolage Grotesque"` headings, `"Plus Jakarta Sans"` body).
 - Keep `apps/desktop/src/pages/HomePage.tsx` sections as responsive poster grids with Continue Watching rather than horizontal scroll carousels.
 - Keep season and episode browsing in `apps/desktop/src/pages/DetailPage.tsx` in its compact Netflix-inspired layout.
+
+### Strict UI/UX Change Rules
+
+1. **Inspect Before Designing:** Before changing any UI, inspect the existing page, related components, shared styles, theme tokens, and nearby UI implementations. Understand the current design before writing code.
+2. **Follow Existing Patterns:** New or modified UI must visually and behaviorally match the existing application. Reuse established components, layouts, spacing, typography, colors, borders, radii, shadows, icons, and interaction patterns.
+3. **No Unrequested Redesign:** Do not overhaul, modernize, restyle, restructure, or reinterpret existing pages just because a different design looks better to you.
+4. **Minimal, Targeted Changes:** Only change the UI elements directly required by the task. Keep surrounding layouts, sections, component hierarchy, and existing visual behavior intact.
+5. **Preserve Design Tokens:** Use the existing CSS variables and design tokens. Do not introduce arbitrary colors, fonts, spacing systems, gradients, shadows, or visual effects when equivalent project tokens or established styles already exist.
+6. **Reuse Before Creating:** Prefer existing shared components and utilities. Do not create duplicate buttons, dialogs, cards, inputs, navigation elements, or other UI primitives when suitable components already exist.
+7. **Preserve Page Consistency:** A new feature must look like a natural extension of its existing page, not a visually separate product or a new design system.
+8. **Preserve Responsive Behavior:** Maintain existing responsive breakpoints, grid behavior, spacing, and mobile/desktop layouts. Do not introduce overflow, broken alignment, or unnecessary layout changes.
+9. **Preserve Interactions:** Do not unintentionally change existing navigation, keyboard behavior, hover states, focus states, loading states, empty states, disabled states, animations, or other interaction patterns.
+10. **Preserve Accessibility:** Maintain the project's existing accessibility conventions, including semantic elements, keyboard navigation, focus visibility, and appropriate ARIA attributes.
+11. **Avoid Scope Creep:** Do not modify unrelated pages, shared components, global styles, or theme tokens to complete a localized UI task unless technically necessary.
+12. **No Arbitrary Dependencies:** Do not add a new UI library, icon pack, styling framework, or animation dependency when the existing stack already provides the required functionality.
+13. **Match Existing Visual Quality:** Avoid generic AI-generated UI patterns, unnecessary decoration, excessive gradients, oversized cards, random icons, inconsistent spacing, or visual elements that do not belong to the existing design language.
+14. **Respect Existing Inconsistencies:** When multiple implementations exist, follow the closest relevant established pattern. Do not use a small UI task as an opportunity to normalize or redesign the entire application.
+15. **Verify Visually:** For UI changes, inspect the resulting implementation and, where practical, run the application or use the existing screenshot workflow to verify that the changed UI matches the surrounding application.
+
+### UI/UX Decision Rule
+
+Before implementing a UI change, determine:
+
+- What exact UI element or behavior needs to change?
+- Which existing component or page provides the closest design reference?
+- Which existing theme tokens and shared components should be reused?
+- How can the requested change be implemented without disturbing unrelated UI?
+
+**Default decision: Preserve the current design and make the smallest necessary change.**
+
+Only perform a broader visual redesign when the user explicitly asks for one. A request to add a feature, fix a bug, improve functionality, or adjust a component does not automatically authorize redesigning the surrounding interface.
+
+If the requested feature cannot reasonably fit the existing design, adapt the feature to the current design system first. Do not replace the design system to accommodate the feature.
 
 ## Security, Testing & Git Hygiene
 
