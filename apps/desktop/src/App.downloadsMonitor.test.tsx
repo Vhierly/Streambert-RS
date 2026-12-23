@@ -104,7 +104,7 @@ function mockTauriAppStartup(initialSnapshot: DownloadQueueSnapshot) {
     has_tmdb_token: true,
     tmdb_language: "en-US",
     doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-    app_version: "0.6.0",
+    app_version: "0.6.3",
   };
   vi.spyOn(api, "bootstrap").mockResolvedValue(boot);
   vi.spyOn(api, "fetchHomeTrending").mockResolvedValue({
