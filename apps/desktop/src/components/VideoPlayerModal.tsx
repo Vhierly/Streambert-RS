@@ -240,7 +240,9 @@ export function VideoPlayerModal({
       aria-label={`Playing ${session.title}`}
       onMouseMove={controls.scheduleHideHud}
       onPointerMove={controls.scheduleHideHud}
-      className="fixed inset-0 z-[9999] h-screen w-screen overflow-hidden bg-black text-ink select-none focus:outline-none"
+      className={`fixed inset-0 z-[9999] h-screen w-screen overflow-hidden bg-black text-ink select-none focus:outline-none ${
+        controls.cursorHidden ? "cursor-none" : ""
+      }`}
     >
       <video
         ref={stream.videoRef}
@@ -336,7 +338,9 @@ export function VideoPlayerModal({
         onDoubleClick={() => void controls.toggleFullscreen()}
         onMouseMove={controls.scheduleHideHud}
         onPointerMove={controls.scheduleHideHud}
-        className="absolute inset-0 z-10 cursor-pointer"
+        className={`absolute inset-0 z-10 ${
+          controls.cursorHidden ? "cursor-none" : "cursor-pointer"
+        }`}
       />
 
       <PlayerTopHud
@@ -449,7 +453,7 @@ export function VideoPlayerModal({
       {/* Custom Subtitle Overlay */}
       {subtitles.activeCueText ? (
         <div
-          className="pointer-events-none absolute inset-x-0 z-30 [transform:translateZ(0)] flex justify-center px-6 transition-[bottom] duration-200"
+          className="pointer-events-none absolute inset-x-0 top-0 z-30 [transform:translateZ(0)] flex items-end justify-center px-6 transition-[bottom] duration-200"
           style={{ bottom: `${subBaseBottomPx + subtitles.subBottomOffsetPx}px` }}
         >
           <div
