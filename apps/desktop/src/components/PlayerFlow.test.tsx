@@ -575,6 +575,140 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     }
   });
 
+  it.each([
+    {
+      label: "fullscreen button",
+      trigger: (playerDialog: HTMLElement) => {
+        fireEvent.click(within(playerDialog).getByRole("button", { name: /^Fullscreen$/i }));
+      },
+    },
+    {
+      label: "F shortcut",
+      trigger: () => {
+        fireEvent.keyDown(window, { key: "f" });
+      },
+    },
+  ])(
+    "keeps subtitles visible and hides the cursor when the HUD auto-hides in fullscreen via $label",
+    async ({ trigger }) => {
+      vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+      vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+      vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+        {
+          id: "sub-en",
+          lang: "en",
+          lang_label: "English",
+          url: "https://subs.example.invalid/en.srt",
+          source: "OpenSubtitles v3",
+        },
+      ]);
+      vi.spyOn(api, "fetchSubtitleVtt").mockResolvedValue(
+        "WEBVTT\n\n00:00:01.000 --> 00:00:10.000\nFullscreen subtitle line\n",
+      );
+
+      let fsElement: Element | null = null;
+      const prevFullscreenDescriptor = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
+      Object.defineProperty(document, "fullscreenElement", {
+        configurable: true,
+        get: () => fsElement,
+      });
+      const origRequest = HTMLElement.prototype.requestFullscreen;
+      const origExit = document.exitFullscreen;
+      HTMLElement.prototype.requestFullscreen = vi.fn(function (this: HTMLElement) {
+        fsElement = this;
+        document.dispatchEvent(new Event("fullscreenchange"));
+        return Promise.resolve();
+      });
+      document.exitFullscreen = vi.fn(() => {
+        fsElement = null;
+        document.dispatchEvent(new Event("fullscreenchange"));
+        return Promise.resolve();
+      });
+
+      try {
+        render(
+          <VideoPlayerModal
+            session={{
+              title: "Fullscreen Subtitles Test",
+              streamUrl: "https://cdn.example.invalid/fullscreen.mp4",
+              isHls: false,
+              mediaKind: "Movie",
+              tmdbId: 88,
+              imdbId: "tt0000088",
+            }}
+            externalPlayers={[]}
+            onClose={vi.fn()}
+          />,
+        );
+
+        const playerDialog = screen.getByRole("dialog", {
+          name: /Playing Fullscreen Subtitles Test/i,
+        });
+        const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+        Object.defineProperty(videoEl, "currentTime", {
+          configurable: true,
+          writable: true,
+          value: 2,
+        });
+        Object.defineProperty(videoEl, "paused", { value: false, configurable: true });
+        fireEvent.timeUpdate(videoEl);
+
+        fireEvent.click(within(playerDialog).getByRole("button", { name: /Subtitles/i }));
+        fireEvent.click(await within(playerDialog).findByRole("button", { name: /English/i }));
+        expect(await within(playerDialog).findByText("Fullscreen subtitle line")).toBeInTheDocument();
+        fireEvent.keyDown(window, { key: "Escape" });
+
+        trigger(playerDialog);
+        await waitFor(() => {
+          expect(
+            within(playerDialog).getByRole("button", { name: /Exit fullscreen/i }),
+          ).toBeInTheDocument();
+        });
+
+        const surface = playerDialog.querySelector(".cursor-pointer") as HTMLElement;
+        expect(surface).not.toBeNull();
+
+        vi.useFakeTimers();
+        try {
+          act(() => {
+            fireEvent.pointerMove(surface);
+          });
+          expect(playerDialog).not.toHaveClass("cursor-none");
+          expect(surface).toHaveClass("cursor-pointer");
+
+          act(() => {
+            vi.advanceTimersByTime(2900);
+          });
+
+          const subtitleText = within(playerDialog).getByText("Fullscreen subtitle line");
+          expect(subtitleText).toBeInTheDocument();
+          expect(subtitleText.parentElement).toHaveStyle({ bottom: "40px" });
+          expect(subtitleText.parentElement).toHaveClass("top-0", "items-end", "z-30");
+          expect(playerDialog).toHaveClass("cursor-none");
+          expect(surface).toHaveClass("cursor-none");
+          expect(surface).not.toHaveClass("cursor-pointer");
+
+          act(() => {
+            fireEvent.pointerMove(surface);
+          });
+          expect(playerDialog).not.toHaveClass("cursor-none");
+          expect(surface).toHaveClass("cursor-pointer");
+          expect(within(playerDialog).getByText("Fullscreen subtitle line")).toBeInTheDocument();
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        HTMLElement.prototype.requestFullscreen = origRequest;
+        document.exitFullscreen = origExit;
+        if (prevFullscreenDescriptor) {
+          Object.defineProperty(document, "fullscreenElement", prevFullscreenDescriptor);
+        } else {
+          delete (document as unknown as { fullscreenElement?: Element | null }).fullscreenElement;
+        }
+      }
+    },
+  );
+
   it("renders HomePage sections as fixed grids without horizontal scroll rails", async () => {
     const data = await api.fetchHomeTrending();
     const { container } = render(

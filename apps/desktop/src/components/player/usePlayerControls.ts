@@ -91,6 +91,7 @@ export function usePlayerControls({
   const [hudVisible, setHudVisible] = useState(true);
   const [osd, setOsd] = useState<string | null>(null);
   const osdTimerRef = useRef<number | null>(null);
+  const cursorHidden = isFullscreen && !hudVisible;
 
   const scheduleHideHud = useCallback(() => {
     if (hudTimerRef.current !== null) {
@@ -317,6 +318,7 @@ export function usePlayerControls({
       } else {
         await document.exitFullscreen?.();
       }
+      scheduleHideHud();
     } catch {
       // Ignore fullscreen denial in non-interactive WebView environments.
     }
@@ -694,6 +696,7 @@ export function usePlayerControls({
     isPip,
     hudVisible,
     setHudVisible,
+    cursorHidden,
     scheduleHideHud,
     osd,
     showOsd,
