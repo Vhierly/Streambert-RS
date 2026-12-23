@@ -1911,6 +1911,40 @@ Encoders:
         }
     }
 
+    /// On Unix, a concurrent `fork` in the parallel test process can inherit the
+    /// write descriptor for a freshly written script and hold it open until the
+    /// child execs, causing an immediate exec of that script to fail with
+    /// `ETXTBSY`. Warm up once with bounded retries so the probe itself sees a
+    /// stable executable.
+    #[cfg(unix)]
+    async fn wait_until_fake_ffmpeg_executes(path: &Path) {
+        const MAX_ATTEMPTS: usize = 100;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let result = Command::new(path)
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            match result {
+                Ok(_) => return,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt < MAX_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => {
+                    panic!(
+                        "fake FFmpeg script {} could not be executed: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_probe_hw_h264_encoder_falls_back_to_next_working_candidate_and_caches() {
         let dir = tempfile::tempdir().unwrap();
@@ -1948,6 +1982,12 @@ Encoders:
             }
             p
         };
+
+        #[cfg(unix)]
+        {
+            wait_until_fake_ffmpeg_executes(&fake_ffmpeg).await;
+            let _ = std::fs::remove_file(&probe_count);
+        }
 
         let candidates = [HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf];
         assert_eq!(
