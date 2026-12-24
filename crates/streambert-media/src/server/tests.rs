@@ -773,7 +773,7 @@ async fn test_remux_chunked_stream_survives_paused_consumer_backpressure_past_30
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().unwrap();
+    let child = crate::ffmpeg::spawn_ffmpeg_command(&mut cmd).unwrap();
 
     let server_handle = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -898,7 +898,7 @@ async fn test_remux_chunked_stream_shutdown_during_backpressure_kills_child_prom
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().unwrap();
+    let child = crate::ffmpeg::spawn_ffmpeg_command(&mut cmd).unwrap();
 
     let server_handle = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
