@@ -42,6 +42,36 @@ static FFMPEG_DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 static HW_H264_ENCODER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<HwH264Encoder>>>> =
     OnceLock::new();
 
+/// Spawns an FFmpeg command, retrying briefly when the executable is busy on Unix.
+///
+/// A freshly written executable (such as a downloaded binary or a test script)
+/// can fail `exec` with `ETXTBSY` when a concurrently spawned child briefly
+/// inherits its open write descriptor. Retrying lets that child exec and drop
+/// the descriptor before we give up.
+pub(crate) fn spawn_ffmpeg_command(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    {
+        const MAX_ATTEMPTS: usize = 50;
+        let mut attempt = 1;
+        loop {
+            match cmd.spawn() {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt < MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn()
+    }
+}
+
 /// Supported platform hardware H.264 encoders for FFmpeg video transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwH264Encoder {
@@ -445,7 +475,7 @@ pub async fn probe_media_with_hint(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_ffmpeg_command(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             tracing::warn!(
@@ -730,7 +760,7 @@ async fn extract_embedded_subtitle_vtt_with_limits(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_ffmpeg_command(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             tracing::warn!(sub_idx = sub_idx, error = %err, "Failed to spawn FFmpeg subtitle extractor");
@@ -914,8 +944,7 @@ pub fn spawn_subtitle_extract_process_with_hint(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    cmd.spawn()
-        .map_err(|err| MediaError::Process(err.to_string()))
+    spawn_ffmpeg_command(&mut cmd).map_err(|err| MediaError::Process(err.to_string()))
 }
 
 /// Returns true when the audio track is already MP4-compatible AAC and needs no re-encoding.
@@ -1134,7 +1163,7 @@ async fn verify_hw_h264_encoder_runtime(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_ffmpeg_command(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             tracing::debug!(
@@ -1221,7 +1250,7 @@ async fn probe_hw_h264_encoder_with(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_ffmpeg_command(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             tracing::warn!(
@@ -1488,7 +1517,7 @@ pub fn spawn_remux_process_with_options(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    cmd.spawn().map_err(|err| {
+    spawn_ffmpeg_command(&mut cmd).map_err(|err| {
         tracing::warn!(
             audio_idx = audio_idx,
             vtranscode = vtranscode,
@@ -1911,40 +1940,6 @@ Encoders:
         }
     }
 
-    /// On Unix, a concurrent `fork` in the parallel test process can inherit the
-    /// write descriptor for a freshly written script and hold it open until the
-    /// child execs, causing an immediate exec of that script to fail with
-    /// `ETXTBSY`. Warm up once with bounded retries so the probe itself sees a
-    /// stable executable.
-    #[cfg(unix)]
-    async fn wait_until_fake_ffmpeg_executes(path: &Path) {
-        const MAX_ATTEMPTS: usize = 100;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let result = Command::new(path)
-                .args(["-hide_banner", "-encoders"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            match result {
-                Ok(_) => return,
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && attempt < MAX_ATTEMPTS =>
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(err) => {
-                    panic!(
-                        "fake FFmpeg script {} could not be executed: {err}",
-                        path.display()
-                    );
-                }
-            }
-        }
-    }
-
     #[tokio::test]
     async fn test_probe_hw_h264_encoder_falls_back_to_next_working_candidate_and_caches() {
         let dir = tempfile::tempdir().unwrap();
@@ -1982,12 +1977,6 @@ Encoders:
             }
             p
         };
-
-        #[cfg(unix)]
-        {
-            wait_until_fake_ffmpeg_executes(&fake_ffmpeg).await;
-            let _ = std::fs::remove_file(&probe_count);
-        }
 
         let candidates = [HwH264Encoder::Nvenc, HwH264Encoder::Qsv, HwH264Encoder::Amf];
         assert_eq!(
