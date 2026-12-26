@@ -907,11 +907,15 @@ pub(super) fn parse_byte_ranges(header: &str, total_size: u64) -> Option<Vec<(u6
         return None;
     }
     let trimmed = header.trim();
-    let spec = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
-        &trimmed[6..]
-    } else {
+    // Check bytes without slicing first: a non-ASCII header can split a UTF-8
+    // character at byte 6 and panic on `trimmed[..6]`.
+    if !trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+    {
         return None;
-    };
+    }
+    let spec = &trimmed[6..];
 
     let mut ranges = Vec::new();
     for raw_part in spec.split(',') {
