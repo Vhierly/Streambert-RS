@@ -45,7 +45,11 @@ fn test_validate_http_url_policies_and_ip_ranges() {
         "https://[fc00::1]/",
         "https://[::ffff:127.0.0.1]/",
         "https://[::ffff:169.254.169.254]/",
-        "https://2130706433/", // decimal 127.0.0.1
+        "https://2130706433/",                             // decimal 127.0.0.1
+        "https://[64:ff9b::a9fe:a9fe]/",                   // NAT64 translation to 169.254.169.254
+        "https://[2002:7f00:1::]/",                        // 6to4 embedding 127.0.0.1
+        "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/", // Teredo
+        "https://192.88.99.1/",                            // deprecated 6to4 relay anycast
     ] {
         let res = validate_http_url(bad, true, UrlPolicy::PublicOnly);
         assert!(
@@ -87,6 +91,26 @@ fn test_validate_http_url_policies_and_ip_ranges() {
     assert!(is_forbidden_ip(
         IpAddr::V6(Ipv6Addr::from_str("::ffff:10.1.2.3").unwrap()),
         true
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V6(Ipv6Addr::from_str("64:ff9b::7f00:1").unwrap()),
+        false
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V6(Ipv6Addr::from_str("2002:7f00:1::").unwrap()),
+        false
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V6(Ipv6Addr::from_str("2001:0:4136:e378:8000:63bf:3fff:fdd2").unwrap()),
+        false
+    ));
+    assert!(is_forbidden_ip(
+        IpAddr::V4(Ipv4Addr::new(192, 88, 99, 1)),
+        false
+    ));
+    assert!(!is_forbidden_ip(
+        IpAddr::V6(Ipv6Addr::from_str("2606:4700:4700::1111").unwrap()),
+        false
     ));
     assert!(validate_resolved_ips(
         &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],

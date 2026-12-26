@@ -230,6 +230,10 @@ fn is_forbidden_ipv4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
         return true;
     }
+    // 192.88.99.0/24 (deprecated 6to4 relay anycast)
+    if octets[0] == 192 && octets[1] == 88 && octets[2] == 99 {
+        return true;
+    }
     // 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24 (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3)
     if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
         || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
@@ -280,6 +284,18 @@ fn is_forbidden_ipv6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
     }
     // Discard-only 100::/64
     if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
+    // 64:ff9b::/32 (NAT64 well-known and local-use IPv4 translation prefixes)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        return true;
+    }
+    // 2002::/16 (6to4, embeds an IPv4 address)
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    // 2001::/32 (Teredo IPv6/IPv4 tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
         return true;
     }
     false

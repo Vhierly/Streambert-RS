@@ -1,8 +1,9 @@
 use super::registry::BoundedLruMap;
 use super::remux::stream_ffmpeg_chunked_response;
 use super::transport::{
-    handle_connection_with_limits, match_allowed_origin_with_dev, parse_connection_keep_alive,
-    serve_seekable_response, stream_file_range_with_idle_timeout, verify_mpeg_ts_magic,
+    handle_connection_with_limits, match_allowed_origin_with_dev, parse_byte_ranges,
+    parse_connection_keep_alive, serve_seekable_response, stream_file_range_with_idle_timeout,
+    verify_mpeg_ts_magic,
 };
 use super::*;
 use std::io::SeekFrom;
@@ -1033,4 +1034,33 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
         .expect_err("disconnected range stream should return Io error");
     assert!(matches!(err, MediaError::Io(_)));
     assert_eq!(permits.available_permits(), 1);
+}
+
+#[test]
+fn test_parse_byte_ranges_rejects_non_ascii_and_malformed_headers_without_panicking() {
+    assert_eq!(parse_byte_ranges("bytes=0-3", 100), Some(vec![(0, 3)]));
+    assert_eq!(parse_byte_ranges("bytes=90-", 100), Some(vec![(90, 99)]));
+    assert_eq!(parse_byte_ranges("bytes=-10", 100), Some(vec![(90, 99)]));
+    assert_eq!(
+        parse_byte_ranges("BYTES=0-1, 5-6", 100),
+        Some(vec![(0, 1), (5, 6)])
+    );
+
+    for malformed in [
+        "",
+        "bytes=",
+        "bytes=0-1,",
+        "bytes=5-2",
+        "bytes=100-",
+        "bytes=-0",
+        "items=0-1",
+        "😀😀",
+        "bytes=é",
+    ] {
+        assert_eq!(
+            parse_byte_ranges(malformed, 100),
+            None,
+            "expected malformed Range header to be rejected: {malformed:?}"
+        );
+    }
 }
