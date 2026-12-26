@@ -433,6 +433,48 @@ impl TmdbClient {
         Ok(value)
     }
 
+    /// Validates the configured TMDB token against `/authentication` without caching or persisting it.
+    pub async fn validate_token(&self) -> Result<()> {
+        let raw = self.token.expose().trim();
+        if raw.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "TMDB token cannot be empty".to_owned(),
+            ));
+        }
+        if is_tmdb_v3_api_key(raw) {
+            return Err(CoreError::InvalidConfig(
+                "TMDB v3 API keys are not supported; paste a v4 Read Access Token (JWT)".to_owned(),
+            ));
+        }
+        if !is_tmdb_v4_jwt_like(raw) {
+            return Err(CoreError::InvalidConfig(
+                "TMDB token is malformed; paste a v4 Read Access Token (JWT)".to_owned(),
+            ));
+        }
+
+        let url = format!("{}/authentication", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(raw)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| CoreError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(CoreError::Unauthorized(status));
+        }
+        if !resp.status().is_success() {
+            let raw_body = read_bounded_bytes(resp, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw_body).into_owned();
+            return Err(CoreError::HttpStatus { status, body });
+        }
+        Ok(())
+    }
+
     /// Queries TMDB `/discover/{movie|tv}` using [`build_discover_path`].
     pub async fn discover(
         &self,
@@ -488,6 +530,31 @@ impl TmdbClient {
         .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
         Ok(value)
     }
+}
+
+fn is_tmdb_v3_api_key(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_tmdb_v4_jwt_like(raw: &str) -> bool {
+    if !raw.starts_with("eyJ") {
+        return false;
+    }
+    let mut segments = raw.split('.');
+    let (Some(header), Some(payload), Some(signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    [header, payload, signature].iter().all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 #[cfg(test)]

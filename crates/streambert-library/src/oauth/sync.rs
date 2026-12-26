@@ -11,11 +11,15 @@ use url::Url;
 use super::scrobble::{
     flush_scrobble_queue_for_provider_with_arc, flush_scrobble_queue_for_provider_with_policy,
 };
-use super::token::{persist_token_response, refresh_access_token_with_policy, refresh_token_http};
+use super::token::{
+    is_auth_failure, mark_needs_reauth, persist_token_response, refresh_access_token_with_policy,
+    refresh_token_http,
+};
 use super::{
-    read_token_metadata, refresh_key_for_provider, resolve_client_id, sanitize_error_body,
-    sanitize_single_line, secret_key_for_provider, OAuthEndpoints, MAX_ANILIST_CHUNKS,
-    MAX_RATE_LIMIT_RETRIES, MAX_SYNC_API_BODY_BYTES, TOKEN_EXPIRY_SKEW_SECS,
+    clean_non_empty, read_token_metadata, refresh_key_for_provider, resolve_client_id,
+    sanitize_error_body, sanitize_single_line, save_token_metadata, secret_key_for_provider,
+    OAuthEndpoints, MAX_ANILIST_CHUNKS, MAX_RATE_LIMIT_RETRIES, MAX_SYNC_API_BODY_BYTES,
+    TOKEN_EXPIRY_SKEW_SECS,
 };
 use crate::error::{LibraryError, Result};
 use crate::store::{ImportMergePolicy, LibraryStore};
@@ -146,17 +150,27 @@ pub async fn sync_provider_from_endpoints_with_arc(
             .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS));
 
     let access_token: SecretString = if needs_refresh {
-        let refresh = stored_refresh
-            .as_ref()
-            .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
-        let (validated_token_url, parsed) = refresh_token_http(
+        let Some(refresh) = stored_refresh.as_ref() else {
+            mark_needs_reauth_arc(&secrets, provider).await;
+            return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
+        };
+        let (validated_token_url, parsed) = match refresh_token_http(
             &effective_client_id,
             refresh.expose(),
             &token_url,
             http,
             policy,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if is_auth_failure(&err) {
+                    mark_needs_reauth_arc(&secrets, provider).await;
+                }
+                return Err(err);
+            }
+        };
         let new_token = SecretString::from(parsed.access_token.as_str());
         let secrets_write = Arc::clone(&secrets);
         let client_id_owned = effective_client_id.clone();
@@ -180,34 +194,58 @@ pub async fn sync_provider_from_endpoints_with_arc(
         SyncProvider::AniList => {
             fetch_anilist_entries(validated_api_url.as_str(), access_token.expose(), http).await
         }
-        SyncProvider::Trakt => {
-            fetch_trakt_entries(
-                validated_api_url.as_str(),
-                &effective_client_id,
-                access_token.expose(),
-                http,
-            )
-            .await
-        }
+        SyncProvider::Trakt => fetch_trakt_entries(
+            validated_api_url.as_str(),
+            &effective_client_id,
+            access_token.expose(),
+            http,
+        )
+        .await
+        .map(|items| (items, None)),
     };
 
-    let items = match fetch_res {
-        Ok(items) => items,
+    let (items, account_name) = match fetch_res {
+        Ok((items, account_name)) => {
+            let account_name = if provider == SyncProvider::Trakt && account_name.is_none() {
+                fetch_account_name_or_none(
+                    provider,
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    access_token.expose(),
+                    http,
+                )
+                .await
+            } else {
+                account_name
+            };
+            (items, account_name)
+        }
         Err(LibraryError::HttpStatus { status: 401, .. }) => {
             tracing::warn!(
                 provider = provider.as_str(),
                 "Library sync received HTTP 401; attempting OAuth token refresh"
             );
-            let refresh = stored_refresh
-                .ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
-            let (validated_token_url, parsed) = refresh_token_http(
+            let Some(refresh) = stored_refresh else {
+                mark_needs_reauth_arc(&secrets, provider).await;
+                return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
+            };
+            let (validated_token_url, parsed) = match refresh_token_http(
                 &effective_client_id,
                 refresh.expose(),
                 &token_url,
                 http,
                 policy,
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    if is_auth_failure(&err) {
+                        mark_needs_reauth_arc(&secrets, provider).await;
+                    }
+                    return Err(err);
+                }
+            };
             let refreshed = SecretString::from(parsed.access_token.as_str());
             let secrets_write = Arc::clone(&secrets);
             let client_id_owned = effective_client_id.clone();
@@ -222,23 +260,47 @@ pub async fn sync_provider_from_endpoints_with_arc(
             })
             .await
             .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))??;
-            match provider {
+            let retry_res = match provider {
                 SyncProvider::AniList => {
                     fetch_anilist_entries(validated_api_url.as_str(), refreshed.expose(), http)
-                        .await?
+                        .await
                 }
-                SyncProvider::Trakt => {
-                    fetch_trakt_entries(
-                        validated_api_url.as_str(),
-                        &effective_client_id,
-                        refreshed.expose(),
-                        http,
-                    )
-                    .await?
+                SyncProvider::Trakt => fetch_trakt_entries(
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    refreshed.expose(),
+                    http,
+                )
+                .await
+                .map(|items| (items, None)),
+            };
+            let (items, _) = match retry_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if is_auth_failure(&err) {
+                        mark_needs_reauth_arc(&secrets, provider).await;
+                    }
+                    return Err(err);
                 }
-            }
+            };
+            let account_name = if provider == SyncProvider::Trakt {
+                fetch_account_name_or_none(
+                    provider,
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    refreshed.expose(),
+                    http,
+                )
+                .await
+            } else {
+                None
+            };
+            (items, account_name)
         }
         Err(err) => {
+            if is_auth_failure(&err) {
+                mark_needs_reauth_arc(&secrets, provider).await;
+            }
             tracing::warn!(
                 provider = provider.as_str(),
                 error = %err,
@@ -248,7 +310,9 @@ pub async fn sync_provider_from_endpoints_with_arc(
         }
     };
 
-    persist_synced_entries_async(store, provider, items, flush_result).await
+    let result = persist_synced_entries_async(store, provider, items, flush_result).await?;
+    record_sync_success_metadata_arc(&secrets, provider, account_name).await?;
+    Ok(result)
 }
 
 async fn persist_synced_entries_async(
@@ -358,19 +422,32 @@ pub async fn sync_provider_from_endpoints_with_policy(
         SyncProvider::AniList => {
             fetch_anilist_entries(validated_api_url.as_str(), &access_token, http).await
         }
-        SyncProvider::Trakt => {
-            fetch_trakt_entries(
-                validated_api_url.as_str(),
-                &effective_client_id,
-                &access_token,
-                http,
-            )
-            .await
-        }
+        SyncProvider::Trakt => fetch_trakt_entries(
+            validated_api_url.as_str(),
+            &effective_client_id,
+            &access_token,
+            http,
+        )
+        .await
+        .map(|items| (items, None)),
     };
 
-    let items = match fetch_res {
-        Ok(items) => items,
+    let (items, account_name) = match fetch_res {
+        Ok((items, account_name)) => {
+            let account_name = if provider == SyncProvider::Trakt && account_name.is_none() {
+                fetch_account_name_or_none(
+                    provider,
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    &access_token,
+                    http,
+                )
+                .await
+            } else {
+                account_name
+            };
+            (items, account_name)
+        }
         Err(LibraryError::HttpStatus { status: 401, .. }) => {
             tracing::warn!(
                 provider = provider.as_str(),
@@ -380,9 +457,10 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 .get(&refresh_key_for_provider(provider))?
                 .is_some_and(|s| !s.expose().trim().is_empty());
             if !has_refresh {
+                let _ = mark_needs_reauth(secrets, provider);
                 return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
             }
-            let refreshed = refresh_access_token_with_policy(
+            let refreshed = match refresh_access_token_with_policy(
                 provider,
                 &effective_client_id,
                 &token_url,
@@ -390,23 +468,56 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 secrets,
                 policy,
             )
-            .await?;
-            match provider {
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    if is_auth_failure(&err) {
+                        let _ = mark_needs_reauth(secrets, provider);
+                    }
+                    return Err(err);
+                }
+            };
+            let retry_res = match provider {
                 SyncProvider::AniList => {
-                    fetch_anilist_entries(validated_api_url.as_str(), &refreshed, http).await?
+                    fetch_anilist_entries(validated_api_url.as_str(), &refreshed, http).await
                 }
-                SyncProvider::Trakt => {
-                    fetch_trakt_entries(
-                        validated_api_url.as_str(),
-                        &effective_client_id,
-                        &refreshed,
-                        http,
-                    )
-                    .await?
+                SyncProvider::Trakt => fetch_trakt_entries(
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    &refreshed,
+                    http,
+                )
+                .await
+                .map(|items| (items, None)),
+            };
+            let (items, _) = match retry_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if is_auth_failure(&err) {
+                        let _ = mark_needs_reauth(secrets, provider);
+                    }
+                    return Err(err);
                 }
-            }
+            };
+            let account_name = if provider == SyncProvider::Trakt {
+                fetch_account_name_or_none(
+                    provider,
+                    validated_api_url.as_str(),
+                    &effective_client_id,
+                    &refreshed,
+                    http,
+                )
+                .await
+            } else {
+                None
+            };
+            (items, account_name)
         }
         Err(err) => {
+            if is_auth_failure(&err) {
+                let _ = mark_needs_reauth(secrets, provider);
+            }
             tracing::warn!(
                 provider = provider.as_str(),
                 error = %err,
@@ -416,7 +527,9 @@ pub async fn sync_provider_from_endpoints_with_policy(
         }
     };
 
-    persist_synced_entries_async(store, provider, items, flush_result).await
+    let result = persist_synced_entries_async(store, provider, items, flush_result).await?;
+    record_sync_success_metadata(secrets, provider, account_name)?;
+    Ok(result)
 }
 
 pub(super) async fn send_json_post_with_retry(
@@ -515,9 +628,9 @@ async fn fetch_anilist_entries(
     api_url: &str,
     access_token: &str,
     http: &reqwest::Client,
-) -> Result<Vec<UpsertLibraryEntryRequest>> {
+) -> Result<(Vec<UpsertLibraryEntryRequest>, Option<String>)> {
     let viewer_payload = serde_json::json!({
-        "query": "query { Viewer { id } }",
+        "query": "query { Viewer { id name } }",
     });
     let (viewer_status, viewer_text) = send_json_post_with_retry(
         http,
@@ -550,6 +663,10 @@ async fn fetch_anilist_entries(
         .ok_or_else(|| {
             LibraryError::OAuth("AniList Viewer query did not return a user id".to_owned())
         })?;
+    let account_name = viewer_val
+        .pointer("/data/Viewer/name")
+        .and_then(|v| v.as_str())
+        .and_then(clean_non_empty);
 
     let query = r#"
         query ($userId: Int!, $chunk: Int) {
@@ -717,7 +834,157 @@ async fn fetch_anilist_entries(
         chunk += 1;
     }
 
-    Ok(out)
+    Ok((out, account_name))
+}
+
+async fn fetch_account_name(
+    provider: SyncProvider,
+    api_url: &str,
+    client_id: &str,
+    access_token: &str,
+    http: &reqwest::Client,
+) -> Result<Option<String>> {
+    match provider {
+        SyncProvider::AniList => {
+            let payload = serde_json::json!({
+                "query": "query { Viewer { id name } }",
+            });
+            let (status, text) = send_json_post_with_retry(
+                http,
+                api_url,
+                Some(access_token),
+                &payload,
+                MAX_SYNC_API_BODY_BYTES,
+            )
+            .await?;
+            if !status.is_success() {
+                return Err(LibraryError::HttpStatus {
+                    status: status.as_u16(),
+                    body: sanitize_error_body(&text),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            if let Some(errors) = val.get("errors").and_then(|v| v.as_array()) {
+                if !errors.is_empty() {
+                    let first_msg = errors
+                        .first()
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("AniList GraphQL error");
+                    return Err(LibraryError::OAuth(sanitize_single_line(first_msg, 240)));
+                }
+            }
+            Ok(val
+                .pointer("/data/Viewer/name")
+                .and_then(|v| v.as_str())
+                .and_then(clean_non_empty))
+        }
+        SyncProvider::Trakt => {
+            let base = api_url.trim_end_matches('/');
+            let (status, text) = send_trakt_get_with_retry(
+                http,
+                &format!("{base}/users/settings"),
+                client_id,
+                access_token,
+            )
+            .await?;
+            if !status.is_success() {
+                return Ok(None);
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            Ok(val
+                .pointer("/user/username")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.pointer("/user/name").and_then(|v| v.as_str()))
+                .and_then(clean_non_empty))
+        }
+    }
+}
+
+async fn fetch_account_name_or_none(
+    provider: SyncProvider,
+    api_url: &str,
+    client_id: &str,
+    access_token: &str,
+    http: &reqwest::Client,
+) -> Option<String> {
+    match fetch_account_name(provider, api_url, client_id, access_token, http).await {
+        Ok(name) => name,
+        Err(err) => {
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = %err,
+                "Account name lookup failed during sync"
+            );
+            None
+        }
+    }
+}
+
+/// Fetches the authenticated account handle for `provider` and stores it as non-secret metadata.
+pub async fn enrich_account_name(
+    provider: SyncProvider,
+    api_url: &str,
+    client_id: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    policy: UrlPolicy,
+) -> Result<()> {
+    let validated_api_url = validate_http_url(api_url, !policy.allows_loopback(), policy)?;
+    let Some(access) = secrets
+        .get(secret_key_for_provider(provider))?
+        .filter(|s| !s.expose().trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(name) = fetch_account_name(
+        provider,
+        validated_api_url.as_str(),
+        client_id,
+        access.expose(),
+        http,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let mut meta = read_token_metadata(secrets, provider);
+    meta.account_name = Some(name);
+    meta.needs_reauth = false;
+    save_token_metadata(secrets, provider, &meta)
+}
+
+fn record_sync_success_metadata(
+    secrets: &dyn SecretStore,
+    provider: SyncProvider,
+    account_name: Option<String>,
+) -> Result<()> {
+    let mut meta = read_token_metadata(secrets, provider);
+    if let Some(name) = account_name.and_then(|n| clean_non_empty(&n)) {
+        meta.account_name = Some(name);
+    }
+    meta.needs_reauth = false;
+    save_token_metadata(secrets, provider, &meta)
+}
+
+async fn mark_needs_reauth_arc(secrets: &Arc<dyn SecretStore>, provider: SyncProvider) {
+    let secrets_owned = Arc::clone(secrets);
+    let _ =
+        tokio::task::spawn_blocking(move || mark_needs_reauth(secrets_owned.as_ref(), provider))
+            .await;
+}
+
+async fn record_sync_success_metadata_arc(
+    secrets: &Arc<dyn SecretStore>,
+    provider: SyncProvider,
+    account_name: Option<String>,
+) -> Result<()> {
+    let secrets_owned = Arc::clone(secrets);
+    tokio::task::spawn_blocking(move || {
+        record_sync_success_metadata(secrets_owned.as_ref(), provider, account_name)
+    })
+    .await
+    .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))?
 }
 
 async fn fetch_trakt_entries(

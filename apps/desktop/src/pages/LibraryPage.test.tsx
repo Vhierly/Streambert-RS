@@ -445,6 +445,98 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
   });
 
+  it("shows OAuth account names and health badges for active and auto-refresh sessions (#145)", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    vi.spyOn(api, "getSyncStatuses").mockResolvedValue([
+      {
+        provider: "anilist",
+        connected: true,
+        last_synced_at: nowSecs - 120,
+        last_summary: "2 imported, 0 updated",
+        client_id: "ani-client",
+        account_name: "ani_killy",
+        expires_at: nowSecs + 30 * 24 * 60 * 60,
+        has_refresh_token: false,
+        needs_reauth: false,
+      },
+      {
+        provider: "trakt",
+        connected: true,
+        last_synced_at: nowSecs - 60,
+        last_summary: "1 imported, 0 updated",
+        client_id: "trakt-client",
+        account_name: "trakt_killy",
+        expires_at: nowSecs + 3 * 60 * 60,
+        has_refresh_token: true,
+        needs_reauth: false,
+      },
+    ]);
+
+    render(<LibraryPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+
+    const anilistCard = screen.getByTestId("sync-card-anilist");
+    expect(within(anilistCard).getByText("Active")).toBeInTheDocument();
+    expect(within(anilistCard).getByText("Account: ani_killy")).toBeInTheDocument();
+    expect(within(anilistCard).getByText(/Expires in 30 days/i)).toBeInTheDocument();
+    expect(within(anilistCard).getByText(/Last synced:/i)).toBeInTheDocument();
+
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    expect(within(traktCard).getByText("Auto-refresh ready")).toBeInTheDocument();
+    expect(within(traktCard).getByText("Account: trakt_killy")).toBeInTheDocument();
+    expect(within(traktCard).getByText(/Expires in 3 hours/i)).toBeInTheDocument();
+    expect(within(traktCard).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("prompts Reconnect for expired OAuth sessions without a refresh token and reuses stored client id (#145)", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    vi.spyOn(api, "getSyncStatuses").mockResolvedValue([
+      {
+        provider: "anilist",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+      },
+      {
+        provider: "trakt",
+        connected: false,
+        last_synced_at: nowSecs - 86400,
+        last_summary: "1 imported, 0 updated",
+        client_id: "stored-trakt-client",
+        account_name: "trakt_killy",
+        expires_at: nowSecs - 60,
+        has_refresh_token: false,
+        needs_reauth: false,
+      },
+    ]);
+    const oauthSpy = vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
+      provider: "trakt",
+      authorize_url: "https://oauth.example.invalid/trakt",
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "st",
+    });
+    vi.spyOn(window, "open").mockImplementation(() => null);
+
+    render(<LibraryPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    expect(within(traktCard).getByText("Expired — Reconnect")).toBeInTheDocument();
+    expect(within(traktCard).getByText("Account: trakt_killy")).toBeInTheDocument();
+    expect(within(traktCard).getByText(/Token expired/i)).toBeInTheDocument();
+    expect(within(traktCard).getByText(/Last synced:/i)).toBeInTheDocument();
+    expect(within(traktCard).getByRole("alert")).toHaveTextContent(
+      /Session expired — Reconnect your Trakt\.tv account/i,
+    );
+    expect(within(traktCard).queryByRole("button", { name: "Connect PKCE" })).not.toBeInTheDocument();
+
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => {
+      expect(oauthSpy).toHaveBeenCalledWith("trakt", "stored-trakt-client");
+    });
+  });
+
   it("combines shelf search, media type, status, and sort with empty-filter reset", async () => {
     render(<LibraryPage />);
     await screen.findByText("Frieren: Beyond Journey's End");
