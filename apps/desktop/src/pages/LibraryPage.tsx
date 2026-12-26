@@ -383,7 +383,9 @@ export function LibraryPage({
   }
 
   async function handleStartOAuth(provider: SyncProvider) {
-    const clientId = clientIds[provider].trim();
+    const storedClientId =
+      syncStatuses.find((s) => s.provider === provider)?.client_id?.trim() ?? "";
+    const clientId = clientIds[provider].trim() || storedClientId;
     if (!clientId) {
       setError(`Enter your ${provider === "anilist" ? "AniList" : "Trakt"} OAuth Client ID first.`);
       return;
@@ -508,6 +510,18 @@ export function LibraryPage({
     } finally {
       setBusyProvider(null);
     }
+  }
+
+  function formatExpiry(expiresAt: number | null | undefined): string | null {
+    if (!expiresAt) return null;
+    const diffSecs = expiresAt - Math.floor(Date.now() / 1000);
+    if (diffSecs <= 0) return "Token expired";
+    if (diffSecs >= 86400) {
+      const days = Math.ceil(diffSecs / 86400);
+      return `Expires in ${days} ${days === 1 ? "day" : "days"}`;
+    }
+    const hours = Math.max(1, Math.ceil(diffSecs / 3600));
+    return `Expires in ${hours} ${hours === 1 ? "hour" : "hours"}`;
   }
 
   const inputClass =
@@ -1263,6 +1277,23 @@ export function LibraryPage({
                   client_id: null,
                 };
                 const label = provider === "anilist" ? "AniList" : "Trakt.tv";
+                const expired =
+                  typeof st.expires_at === "number" &&
+                  st.expires_at <= Math.floor(Date.now() / 1000);
+                const needsReconnect =
+                  Boolean(st.needs_reauth) || (expired && !st.has_refresh_token);
+                const hasSession =
+                  st.connected ||
+                  needsReconnect ||
+                  Boolean(st.account_name) ||
+                  Boolean(st.expires_at) ||
+                  Boolean(st.has_refresh_token);
+                const healthLabel = needsReconnect
+                  ? "Expired — Reconnect"
+                  : st.has_refresh_token
+                    ? "Auto-refresh ready"
+                    : "Active";
+                const expiryText = formatExpiry(st.expires_at);
                 return (
                   <div
                     key={provider}
@@ -1275,14 +1306,51 @@ export function LibraryPage({
                       </h3>
                       <span
                         className={`rounded-[4px] border px-2 py-0.5 text-[11px] font-medium ${
-                          st.connected
-                            ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
-                            : "border-white/15 bg-elevated text-ink-muted"
+                          needsReconnect
+                            ? "border-red-400/35 bg-red-500/10 text-red-300"
+                            : hasSession
+                              ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-300"
+                              : "border-white/15 bg-elevated text-ink-muted"
                         }`}
                       >
-                        {st.connected ? "Connected" : "Disconnected"}
+                        {hasSession ? healthLabel : "Disconnected"}
                       </span>
                     </div>
+
+                    {hasSession ? (
+                      <div className="space-y-1 rounded-[4px] border border-white/[0.08] bg-void/60 p-3 text-[12px] text-ink-muted">
+                        <div className="text-[13px] text-ink">
+                          Account: {st.account_name ?? "Unknown"}
+                        </div>
+                        {expiryText ? <div>{expiryText}</div> : null}
+                        {st.last_synced_at ? (
+                          <div>
+                            Last synced:{" "}
+                            {new Date(st.last_synced_at * 1000).toLocaleString()}
+                          </div>
+                        ) : (
+                          <div>Last synced: Never</div>
+                        )}
+                      </div>
+                    ) : null}
+
+                    {needsReconnect && !st.connected ? (
+                      <div
+                        role="alert"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-red-400/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-200"
+                      >
+                        <span>Session expired — Reconnect your {label} account to resume sync.</span>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          disabled={busyProvider !== null}
+                          onClick={() => void handleStartOAuth(provider)}
+                        >
+                          Reconnect
+                        </Button>
+                      </div>
+                    ) : null}
 
                     <input
                       type="text"
@@ -1361,20 +1429,22 @@ export function LibraryPage({
                       {!st.connected ? (
                         <div className="flex w-full flex-col gap-2">
                           <div className="flex flex-wrap gap-2">
-                            <Button
-                              type="button"
-                              variant="primary"
-                              size="sm"
-                              disabled={busyProvider !== null}
-                              onClick={() => void handleStartOAuth(provider)}
-                            >
-                              <Cloud size={14} aria-hidden="true" />
-                              <span>
-                                {pendingOAuthProvider === provider
-                                  ? "Waiting for Auth..."
-                                  : "Connect PKCE"}
-                              </span>
-                            </Button>
+                            {!needsReconnect ? (
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="sm"
+                                disabled={busyProvider !== null}
+                                onClick={() => void handleStartOAuth(provider)}
+                              >
+                                <Cloud size={14} aria-hidden="true" />
+                                <span>
+                                  {pendingOAuthProvider === provider
+                                    ? "Waiting for Auth..."
+                                    : "Connect PKCE"}
+                                </span>
+                              </Button>
+                            ) : null}
                             {pendingOAuthProvider === provider ? (
                               <Button
                                 type="button"

@@ -9,8 +9,9 @@ pub use scrobble::{
     flush_scrobble_queue_from_endpoints,
 };
 pub use sync::{
-    sync_provider, sync_provider_from_endpoints, sync_provider_from_endpoints_with_arc,
-    sync_provider_from_endpoints_with_policy, sync_provider_with_arc,
+    enrich_account_name, sync_provider, sync_provider_from_endpoints,
+    sync_provider_from_endpoints_with_arc, sync_provider_from_endpoints_with_policy,
+    sync_provider_with_arc,
 };
 pub use token::{
     exchange_authorization_code, exchange_authorization_code_with_arc,
@@ -107,6 +108,7 @@ pub struct PendingOAuthSession {
     pub redirect_uri: String,
     pub state: String,
     pub token_url: String,
+    pub api_url: String,
 }
 
 impl fmt::Debug for PendingOAuthSession {
@@ -118,6 +120,7 @@ impl fmt::Debug for PendingOAuthSession {
             .field("redirect_uri", &self.redirect_uri)
             .field("state", &"[REDACTED]")
             .field("token_url", &self.token_url)
+            .field("api_url", &self.api_url)
             .finish()
     }
 }
@@ -130,6 +133,10 @@ pub(super) struct StoredTokenMetadata {
     pub(super) token_url: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub needs_reauth: bool,
 }
 
 pub(super) fn clean_non_empty(raw: &str) -> Option<String> {
@@ -225,6 +232,9 @@ pub fn get_sync_statuses(
             .is_some_and(|exp| now >= exp && !has_refresh);
         let connected = has_access && !expired_without_refresh;
         let client_id = meta_info.client_id.and_then(|c| clean_non_empty(&c));
+        let account_name = meta_info.account_name.and_then(|n| clean_non_empty(&n));
+        let expires_at = meta_info.expires_at;
+        let needs_reauth = meta_info.needs_reauth || (has_access && expired_without_refresh);
 
         let meta = store.get_sync_metadata(provider)?;
         let pending_scrobbles = store.count_pending_scrobbles(provider)?;
@@ -240,6 +250,10 @@ pub fn get_sync_statuses(
             pending_scrobbles,
             last_scrobble_at,
             last_scrobble_error,
+            account_name,
+            expires_at,
+            has_refresh_token: has_refresh,
+            needs_reauth,
         });
     }
     Ok(out)

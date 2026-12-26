@@ -279,6 +279,19 @@ pub async fn set_tmdb_token(
     run_blocking_result(&state, move |s| s.set_tmdb_token(&token)).await
 }
 
+/// Validates an explicit TMDB token, or the stored token when omitted, without saving it.
+#[tauri::command]
+pub async fn test_tmdb_token(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<(), String> {
+    validate_optional_bounded(token.as_deref(), "TMDB token", MAX_TOKEN_LEN)?;
+    state
+        .test_tmdb_token(token.as_deref())
+        .await
+        .map_err(sanitize_ipc_error)
+}
+
 /// Clears the stored TMDB token and resets the cached TMDB client.
 #[tauri::command]
 pub async fn clear_tmdb_token(state: State<'_, AppState>) -> Result<BootstrapStatus, String> {

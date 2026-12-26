@@ -2413,3 +2413,299 @@ async fn test_offline_scrobble_retry_and_401_token_refresh() {
 
     server.verify().await;
 }
+
+#[tokio::test]
+async fn test_anilist_sync_records_account_name_without_exposing_token() {
+    let server = MockServer::start().await;
+    let access_token = "ani-secret-token-145";
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 77, "name": "ani_killy" } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "MediaListCollection": {
+                    "lists": [{
+                        "entries": [{
+                            "status": "CURRENT",
+                            "score": 8,
+                            "progress": 3,
+                            "media": {
+                                "id": 4001,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "genres": ["Drama"],
+                                "title": { "english": "Health Show", "romaji": "Health Show" }
+                            }
+                        }]
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(ANILIST_TOKEN_KEY, access_token).unwrap();
+
+    let res = sync_provider_from_endpoints(
+        SyncProvider::AniList,
+        "cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("anilist sync");
+    assert_eq!(res.imported, 1);
+
+    let statuses = get_sync_statuses(&store, &secrets).unwrap();
+    let anilist = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist.account_name.as_deref(), Some("ani_killy"));
+    assert!(anilist.connected);
+    assert!(!anilist.needs_reauth);
+    assert!(!anilist.has_refresh_token);
+
+    let statuses_json = serde_json::to_string(&statuses).unwrap();
+    assert!(statuses_json.contains("ani_killy"));
+    assert!(!statuses_json.contains(access_token));
+    let snapshot_json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    assert!(!snapshot_json.contains(access_token));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_oauth_session_metadata_health_and_no_secret_in_status_or_backup() {
+    let server = MockServer::start().await;
+    let access_token = "trakt-access-secret-145";
+    let refresh_token = "trakt-refresh-secret-145";
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/settings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "user": { "username": "trakt_killy", "name": "Killy Willy" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for endpoint in [
+        "/sync/watched/movies",
+        "/sync/watched/shows",
+        "/sync/watchlist/movies",
+        "/sync/watchlist/shows",
+        "/sync/ratings/movies",
+        "/sync/ratings/shows",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+    }
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let http = make_client();
+
+    exchange_authorization_code_with_policy(
+        SyncProvider::Trakt,
+        "trakt-cid-145",
+        "auth-code",
+        "verifier",
+        "http://127.0.0.1:9999/callback",
+        &format!("{}/oauth/token", server.uri()),
+        &http,
+        secrets.as_ref(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("token exchange");
+
+    let pre_sync = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let trakt_pre = pre_sync
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert!(trakt_pre.connected);
+    assert!(trakt_pre.expires_at.is_some());
+    assert!(trakt_pre.has_refresh_token);
+    assert!(!trakt_pre.needs_reauth);
+
+    sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "trakt-cid-145",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &http,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("trakt sync");
+
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let trakt = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert_eq!(trakt.account_name.as_deref(), Some("trakt_killy"));
+    assert!(trakt.connected);
+    assert!(trakt.has_refresh_token);
+    assert!(!trakt.needs_reauth);
+    assert!(trakt.expires_at.is_some_and(|exp| exp > 0));
+
+    let statuses_json = serde_json::to_string(&statuses).unwrap();
+    assert!(statuses_json.contains("trakt_killy"));
+    assert!(!statuses_json.contains(access_token));
+    assert!(!statuses_json.contains(refresh_token));
+    let snapshot_json = serde_json::to_string(&store.export_snapshot().unwrap()).unwrap();
+    assert!(!snapshot_json.contains(access_token));
+    assert!(!snapshot_json.contains(refresh_token));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_oauth_session_health_marks_needs_reauth_and_clears_after_success() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+
+    // Expired access token with no refresh token -> needs_reauth.
+    secrets.set(TRAKT_TOKEN_KEY, "expired-trakt-token").unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "expires_at": 100,
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let expired_statuses = get_sync_statuses(&store, &secrets).unwrap();
+    let expired = expired_statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert!(!expired.connected);
+    assert!(expired.needs_reauth);
+    assert!(!expired.has_refresh_token);
+    assert_eq!(expired.expires_at, Some(100));
+
+    // Valid access token meta, but upstream returns 401 -> sync fails and marks needs_reauth.
+    secrets.set(TRAKT_TOKEN_KEY, "revoked-trakt-token").unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "expires_at": 4_000_000_000_i64,
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "account_name": "kept_name",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": "invalid_token"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let failed = sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await;
+    assert!(matches!(
+        failed,
+        Err(LibraryError::AuthRequired(_)) | Err(LibraryError::HttpStatus { status: 401, .. })
+    ));
+
+    let after_fail = get_sync_statuses(&store, &secrets).unwrap();
+    let trakt_after_fail = after_fail
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert!(trakt_after_fail.needs_reauth);
+    assert_eq!(trakt_after_fail.account_name.as_deref(), Some("kept_name"));
+
+    // Successful sync clears needs_reauth.
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    for endpoint in [
+        "/sync/watched/shows",
+        "/sync/watchlist/movies",
+        "/sync/watchlist/shows",
+        "/sync/ratings/movies",
+        "/sync/ratings/shows",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/users/settings"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    sync_provider_from_endpoints_with_policy(
+        SyncProvider::Trakt,
+        "cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("sync should succeed");
+    let after_success = get_sync_statuses(&store, &secrets).unwrap();
+    let trakt_after_success = after_success
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .unwrap();
+    assert!(!trakt_after_success.needs_reauth);
+    assert!(trakt_after_success.connected);
+}

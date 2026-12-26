@@ -453,6 +453,14 @@ pub struct SyncProviderStatus {
     pub last_scrobble_at: Option<i64>,
     #[serde(default)]
     pub last_scrobble_error: Option<String>,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub has_refresh_token: bool,
+    #[serde(default)]
+    pub needs_reauth: bool,
 }
 
 /// Authorize URL & loopback callback info returned to start OAuth 2.0 PKCE.

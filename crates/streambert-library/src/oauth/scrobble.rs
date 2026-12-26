@@ -8,7 +8,10 @@ use streambert_core::url_guard::{read_bounded_text, validate_http_url, UrlPolicy
 use url::Url;
 
 use super::sync::{parse_retry_after_delay, send_json_post_with_retry};
-use super::token::{persist_token_response, refresh_access_token_with_policy, refresh_token_http};
+use super::token::{
+    is_auth_failure, mark_needs_reauth, persist_token_response, refresh_access_token_with_policy,
+    refresh_token_http,
+};
 use super::{
     read_token_metadata, refresh_key_for_provider, resolve_client_id, sanitize_error_body,
     sanitize_single_line, secret_key_for_provider, OAuthEndpoints, MAX_RATE_LIMIT_RETRIES,
@@ -139,6 +142,7 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                 .get(&refresh_key_for_provider(provider))?
                 .is_some_and(|s| !s.expose().trim().is_empty());
             if !has_refresh {
+                let _ = mark_needs_reauth(secrets, provider);
                 let auth_err = LibraryError::AuthRequired(provider.as_str().to_owned());
                 let msg = sanitize_single_line(&auth_err.to_string(), 240);
                 let _ = store.record_scrobble_attempt_failure(&item.id, &msg);
@@ -169,6 +173,9 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                     .await;
                 }
                 Err(refresh_err) => {
+                    if is_auth_failure(&refresh_err) {
+                        let _ = mark_needs_reauth(secrets, provider);
+                    }
                     let msg = sanitize_single_line(&refresh_err.to_string(), 240);
                     let _ = store.record_scrobble_attempt_failure(&item.id, &msg);
                     let (prev_ts, _) = store.get_scrobble_provider_state(provider)?;
@@ -199,6 +206,9 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                 store.record_scrobble_attempt_failure(&item.id, &msg)?;
                 failed += 1;
                 last_err = Some(msg);
+                if is_auth_failure(&err) {
+                    let _ = mark_needs_reauth(secrets, provider);
+                }
                 if matches!(
                     err,
                     LibraryError::Network(_) | LibraryError::AuthRequired(_)
@@ -253,7 +263,16 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
 
     let validated_api_url = validate_http_url(api_url, !policy.allows_loopback(), policy)?;
     let mut resolved =
-        resolve_token_with_arc(provider, client_id, Arc::clone(&secrets), http, policy).await?;
+        match resolve_token_with_arc(provider, client_id, Arc::clone(&secrets), http, policy).await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if is_auth_failure(&err) {
+                    mark_needs_reauth_arc(&secrets, provider).await;
+                }
+                return Err(err);
+            }
+        };
 
     let mut pushed = 0usize;
     let mut failed = 0usize;
@@ -276,6 +295,7 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                 "Outbound scrobble received HTTP 401; attempting OAuth token refresh"
             );
             if !resolved.has_refresh_token {
+                mark_needs_reauth_arc(&secrets, provider).await;
                 let auth_err = LibraryError::AuthRequired(provider.as_str().to_owned());
                 let msg = sanitize_single_line(&auth_err.to_string(), 240);
                 record_item_failure_arc(store, provider, item.id.clone(), msg).await;
@@ -305,6 +325,9 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                     .await;
                 }
                 Err(refresh_err) => {
+                    if is_auth_failure(&refresh_err) {
+                        mark_needs_reauth_arc(&secrets, provider).await;
+                    }
                     let msg = sanitize_single_line(&refresh_err.to_string(), 240);
                     record_item_failure_arc(store, provider, item.id.clone(), msg).await;
                     return Err(refresh_err);
@@ -354,6 +377,9 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                 })??;
                 failed += 1;
                 last_err = Some(msg);
+                if is_auth_failure(&err) {
+                    mark_needs_reauth_arc(&secrets, provider).await;
+                }
                 if matches!(
                     err,
                     LibraryError::Network(_) | LibraryError::AuthRequired(_)
@@ -392,6 +418,13 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
         failed,
         remaining,
     })
+}
+
+async fn mark_needs_reauth_arc(secrets: &Arc<dyn SecretStore>, provider: SyncProvider) {
+    let secrets_owned = Arc::clone(secrets);
+    let _ =
+        tokio::task::spawn_blocking(move || mark_needs_reauth(secrets_owned.as_ref(), provider))
+            .await;
 }
 
 async fn record_item_failure_arc(

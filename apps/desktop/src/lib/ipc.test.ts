@@ -43,6 +43,16 @@ describe("IPC layer and Demo Mode bridge", () => {
     await expect(api.setTmdbToken("   ")).rejects.toThrow();
   });
 
+  it("validates TMDB tokens in Demo Mode with explicit or stored credentials", async () => {
+    const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl";
+    await expect(api.testTmdbToken()).rejects.toThrow(/No TMDB token is saved/i);
+    await expect(api.testTmdbToken("   ")).rejects.toThrow(/No TMDB token is saved/i);
+    await expect(api.testTmdbToken(token)).resolves.toBeUndefined();
+    await api.setTmdbToken(token);
+    await expect(api.testTmdbToken()).resolves.toBeUndefined();
+    await expect(api.testTmdbToken("   ")).resolves.toBeUndefined();
+  });
+
   it("filters discoverCatalog by AnimeTv mode and min_rating", async () => {
     const allAnime = await api.discoverCatalog(
       {
@@ -458,6 +468,7 @@ describe("IPC layer and Demo Mode bridge", () => {
 
     const cases: Array<[() => Promise<unknown>, string, Record<string, unknown>]> = [
       [() => a.bootstrap(), "bootstrap", {}],
+      [() => a.testTmdbToken("tok"), "test_tmdb_token", { token: "tok" }],
       [() => a.clearTmdbToken(), "clear_tmdb_token", {}],
       [() => a.setTmdbLanguage("ja-JP"), "set_tmdb_language", { language: "ja-JP" }],
       [() => a.getDohSettings(), "get_doh_settings", {}],

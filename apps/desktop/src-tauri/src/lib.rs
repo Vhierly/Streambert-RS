@@ -111,6 +111,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
             commands::set_tmdb_token,
+            commands::test_tmdb_token,
             commands::clear_tmdb_token,
             commands::set_tmdb_language,
             commands::get_doh_settings,

@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
+import { api } from "@/lib/ipc";
 import {
   Dialog,
   DialogContent,
@@ -48,6 +49,7 @@ export function TokenSetupModal({
     setSaving(true);
     setError(null);
     try {
+      await api.testTmdbToken(trimmed);
       await onSaveToken(trimmed);
       setToken("");
     } catch (err) {
@@ -113,7 +115,7 @@ export function TokenSetupModal({
                 Cancel
               </Button>
               <Button type="submit" variant="primary" disabled={saving}>
-                {saving ? "Saving..." : "Save token"}
+                {saving ? "Validating..." : "Save token"}
               </Button>
             </div>
           </div>

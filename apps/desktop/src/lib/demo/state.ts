@@ -210,6 +210,10 @@ export function createInitialDemoState(): DemoRuntimeState {
         pending_scrobbles: 0,
         last_scrobble_at: null,
         last_scrobble_error: null,
+        account_name: null,
+        expires_at: null,
+        has_refresh_token: false,
+        needs_reauth: false,
       },
       {
         provider: "trakt",
@@ -221,6 +225,10 @@ export function createInitialDemoState(): DemoRuntimeState {
         pending_scrobbles: 0,
         last_scrobble_at: null,
         last_scrobble_error: null,
+        account_name: null,
+        expires_at: null,
+        has_refresh_token: false,
+        needs_reauth: false,
       },
     ],
     scrobbleSettings: {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use streambert_library::{
-    disconnect_provider, exchange_authorization_code_with_arc,
+    disconnect_provider, enrich_account_name, exchange_authorization_code_with_arc,
     flush_scrobble_queue_for_provider_with_arc, get_sync_statuses as read_sync_statuses,
     start_loopback_oauth_with_policy, sync_provider_from_endpoints_with_arc, LibraryError,
     OAuthEndpoints, OAuthStartResult, PendingOAuthSession, ScrobbleFlushResult, SyncProvider,
@@ -197,6 +197,22 @@ impl AppState {
             self.url_policy,
         )
         .await?;
+        if let Err(err) = enrich_account_name(
+            provider,
+            &session.api_url,
+            &session.client_id,
+            &http,
+            self.secrets.as_ref(),
+            self.url_policy,
+        )
+        .await
+        {
+            tracing::warn!(
+                provider = provider.as_str(),
+                error = %err,
+                "OAuth account name enrichment failed"
+            );
+        }
 
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             if guard

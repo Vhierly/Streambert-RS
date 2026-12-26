@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
 
+use super::sync::enrich_account_name;
 use super::token::exchange_authorization_code_with_arc;
 use super::{
     generate_pkce_pair, sanitize_single_line, OAuthEndpoints, PendingOAuthSession,
@@ -88,13 +89,15 @@ pub async fn start_loopback_oauth_with_policy(
         redirect_uri: redirect_uri.clone(),
         state: state.clone(),
         token_url: endpoints.token_url.clone(),
+        api_url: endpoints.api_url.clone(),
     };
 
     let client_id_owned = clean_client_id.to_owned();
     let token_url = endpoints.token_url;
+    let api_url = endpoints.api_url;
     let completion = tokio::spawn(async move {
         let code = wait_for_oauth_callback(listener, &state).await?;
-        exchange_authorization_code_with_arc(
+        let exchange_res = exchange_authorization_code_with_arc(
             provider,
             &client_id_owned,
             &code,
@@ -102,10 +105,29 @@ pub async fn start_loopback_oauth_with_policy(
             &redirect_uri,
             &token_url,
             &http,
-            secrets,
+            Arc::clone(&secrets),
             policy,
         )
-        .await
+        .await;
+        if exchange_res.is_ok() {
+            if let Err(err) = enrich_account_name(
+                provider,
+                &api_url,
+                &client_id_owned,
+                &http,
+                secrets.as_ref(),
+                policy,
+            )
+            .await
+            {
+                tracing::warn!(
+                    provider = provider.as_str(),
+                    error = %err,
+                    "OAuth account name enrichment failed"
+                );
+            }
+        }
+        exchange_res
     });
 
     Ok(StartedLoopbackOAuth {

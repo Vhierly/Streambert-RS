@@ -473,6 +473,35 @@ impl AppState {
         self.bootstrap()
     }
 
+    /// Validates an explicit TMDB token, or the stored token when omitted, without persisting it.
+    pub async fn test_tmdb_token(&self, token: Option<&str>) -> Result<()> {
+        let explicit = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let effective = match explicit {
+            Some(t) => t,
+            None => self
+                .secrets
+                .get(TMDB_TOKEN_KEY)?
+                .map(|s| s.expose().trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidConfig("TMDB token is not configured".to_owned())
+                })?,
+        };
+        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let language =
+            read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
+        let client = TmdbClient::new(
+            http,
+            self.tmdb_base_url.clone(),
+            SecretString::from(effective),
+            language,
+        );
+        client.validate_token().await
+    }
+
     /// Deletes the stored TMDB token and clears the cached [`TmdbClient`].
     pub fn clear_tmdb_token(&self) -> Result<BootstrapStatus> {
         let _rebuild_guard = self

@@ -99,6 +99,15 @@ export const demoApi = {
     return cloneBootstrapStatus();
   },
 
+  async testTmdbToken(token?: string): Promise<void> {
+    if (token?.trim()) {
+      return;
+    }
+    if (!getDemoState().hasTmdbToken) {
+      throw new Error("No TMDB token is saved. Enter a token to test.");
+    }
+  },
+
   async clearTmdbToken(): Promise<BootstrapStatus> {
     getDemoState().hasTmdbToken = false;
     return cloneBootstrapStatus();
@@ -1220,6 +1229,10 @@ export const demoApi = {
     if (found) {
       found.connected = true;
       found.client_id = clientId.trim() || null;
+      found.account_name = provider === "anilist" ? "demo_anilist_user" : "demo_trakt_user";
+      found.expires_at = Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60;
+      found.has_refresh_token = true;
+      found.needs_reauth = false;
     }
     return {
       provider,
@@ -1233,6 +1246,10 @@ export const demoApi = {
     const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
     if (found) {
       found.connected = true;
+      found.account_name = provider === "anilist" ? "demo_anilist_user" : "demo_trakt_user";
+      found.expires_at = Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60;
+      found.has_refresh_token = true;
+      found.needs_reauth = false;
     }
   },
 
@@ -1252,6 +1269,12 @@ export const demoApi = {
       found.last_synced_at = now;
       found.last_summary =
         pushed > 0 ? `1 imported, 0 updated, ${pushed} pushed` : "1 imported, 0 updated";
+      found.account_name =
+        found.account_name ??
+        (provider === "anilist" ? "demo_anilist_user" : "demo_trakt_user");
+      found.expires_at = Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60;
+      found.has_refresh_token = true;
+      found.needs_reauth = false;
       if (pushed > 0) {
         found.last_scrobble_at = now;
       }
@@ -1271,6 +1294,10 @@ export const demoApi = {
       found.pending_scrobbles = 0;
       found.last_scrobble_at = null;
       found.last_scrobble_error = null;
+      found.account_name = null;
+      found.expires_at = null;
+      found.has_refresh_token = false;
+      found.needs_reauth = false;
     }
     state.pendingScrobbles[provider] = 0;
     if (provider === "anilist") {

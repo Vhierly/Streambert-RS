@@ -126,6 +126,10 @@ export interface SyncProviderStatus {
   pending_scrobbles?: number;
   last_scrobble_at?: number | null;
   last_scrobble_error?: string | null;
+  account_name?: string | null;
+  expires_at?: number | null;
+  has_refresh_token?: boolean;
+  needs_reauth?: boolean;
 }
 
 export interface OAuthStartResult {
