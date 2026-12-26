@@ -51,18 +51,39 @@ pub(super) fn persist_token_response(
         .expires_in
         .filter(|&secs| secs > 0)
         .map(|secs| Utc::now().timestamp().saturating_add(secs));
-    let persisted_client_id = client_id.and_then(clean_non_empty).or_else(|| {
-        read_token_metadata(secrets, provider)
-            .client_id
-            .and_then(|c| clean_non_empty(&c))
-    });
+    let existing = read_token_metadata(secrets, provider);
+    let persisted_client_id = client_id
+        .and_then(clean_non_empty)
+        .or_else(|| existing.client_id.and_then(|c| clean_non_empty(&c)));
     let meta = StoredTokenMetadata {
         expires_at,
         token_url: Some(token_url.to_owned()),
         client_id: persisted_client_id,
+        account_name: existing.account_name.and_then(|n| clean_non_empty(&n)),
+        needs_reauth: false,
     };
     save_token_metadata(secrets, provider, &meta)?;
     Ok(())
+}
+
+pub(super) fn mark_needs_reauth(secrets: &dyn SecretStore, provider: SyncProvider) -> Result<()> {
+    let mut meta = read_token_metadata(secrets, provider);
+    if meta.needs_reauth {
+        return Ok(());
+    }
+    meta.needs_reauth = true;
+    save_token_metadata(secrets, provider, &meta)
+}
+
+pub(super) fn is_auth_failure(err: &LibraryError) -> bool {
+    matches!(
+        err,
+        LibraryError::AuthRequired(_)
+            | LibraryError::HttpStatus {
+                status: 401 | 403,
+                ..
+            }
+    )
 }
 
 /// Exchanges an authorization code + PKCE verifier for a token and stores it in [`SecretStore`].
@@ -220,6 +241,24 @@ pub async fn refresh_access_token(
 }
 
 pub(super) async fn refresh_access_token_with_policy(
+    provider: SyncProvider,
+    client_id: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    policy: UrlPolicy,
+) -> Result<String> {
+    let res =
+        refresh_access_token_inner(provider, client_id, token_url, http, secrets, policy).await;
+    if let Err(ref err) = res {
+        if is_auth_failure(err) {
+            let _ = mark_needs_reauth(secrets, provider);
+        }
+    }
+    res
+}
+
+async fn refresh_access_token_inner(
     provider: SyncProvider,
     client_id: &str,
     token_url: &str,

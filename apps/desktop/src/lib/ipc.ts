@@ -159,6 +159,13 @@ export const api = {
     return callDemo((d) => d.setTmdbToken(token));
   },
 
+  async testTmdbToken(token?: string): Promise<void> {
+    if (!isDemoMode()) {
+      return invoke<void>("test_tmdb_token", { token });
+    }
+    return callDemo((d) => d.testTmdbToken(token));
+  },
+
   async clearTmdbToken(): Promise<BootstrapStatus> {
     if (!isDemoMode()) {
       return invoke<BootstrapStatus>("clear_tmdb_token", {});

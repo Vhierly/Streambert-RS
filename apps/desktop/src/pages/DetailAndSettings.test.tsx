@@ -399,6 +399,69 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     );
   });
 
+  it("tests saved TMDB tokens in Settings and validates modal tokens before saving (#145)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.3",
+    };
+    const testTokenSpy = vi
+      .spyOn(api, "testTmdbToken")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("TMDB token is malformed; paste a v4 Read Access Token (JWT)"));
+
+    const { unmount } = render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Test Token" }));
+    await waitFor(() => {
+      expect(testTokenSpy).toHaveBeenCalledWith();
+    });
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /TMDB token is valid and authenticated/i,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Token" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/malformed.*v4/i);
+    unmount();
+
+    const onSaveToken = vi.fn().mockResolvedValue(undefined);
+    const v3Token = "0123456789abcdef0123456789abcdef";
+    testTokenSpy.mockRejectedValueOnce(
+      new Error("TMDB v3 API keys are not supported; paste a v4 Read Access Token (JWT)"),
+    );
+
+    render(
+      <TokenSetupModal
+        open={true}
+        onSaveToken={onSaveToken}
+        onEnableDemoPreview={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("TMDB Read Access Token"), {
+      target: { value: v3Token },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Token/i }));
+
+    await waitFor(() => {
+      expect(testTokenSpy).toHaveBeenLastCalledWith(v3Token);
+    });
+    const modalAlert = await screen.findByRole("alert");
+    expect(modalAlert).toHaveTextContent(/v3.*v4/i);
+    expect(modalAlert.textContent).not.toContain(v3Token);
+    expect(onSaveToken).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Save Token/i })).toBeEnabled();
+  });
+
   it("returns to Explore when DetailPage is opened from Explore, and updates topbar DoH badge from Settings", async () => {
     window.history.replaceState({}, "", "/?demo=1");
     resetDemoState();

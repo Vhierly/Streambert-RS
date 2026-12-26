@@ -3557,3 +3557,158 @@ async fn test_auto_backup_schedule_gating_pruning_local_preview_and_delete() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_tmdb_token_validation_accepts_v4_rejects_unauthorized_malformed_and_v3() {
+    let valid_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLWFkYWpkc2E";
+    let unauthorized_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI5OTk5In0.dW5hdXRob3JpemVkLXNpZw";
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/authentication"))
+        .and(header("authorization", format!("Bearer {valid_token}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "status_code": 25
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/authentication"))
+        .and(header(
+            "authorization",
+            format!("Bearer {unauthorized_token}"),
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "success": false,
+            "status_message": "Invalid API key: You must be granted a valid key."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    state.test_tmdb_token(Some(valid_token)).await.unwrap();
+    assert!(
+        !state.bootstrap().unwrap().has_tmdb_token,
+        "explicit token validation must not persist the token"
+    );
+
+    let unauthorized = state
+        .test_tmdb_token(Some(unauthorized_token))
+        .await
+        .unwrap_err();
+    assert!(matches!(unauthorized, CoreError::Unauthorized(401)));
+
+    let malformed = state.test_tmdb_token(Some("not-a-jwt")).await.unwrap_err();
+    assert!(
+        matches!(&malformed, CoreError::InvalidConfig(msg) if msg.contains("malformed")),
+        "unexpected malformed error: {malformed:?}"
+    );
+
+    let v3_key = "0123456789abcdef0123456789abcdef";
+    let v3 = state.test_tmdb_token(Some(v3_key)).await.unwrap_err();
+    assert!(
+        matches!(&v3, CoreError::InvalidConfig(msg) if msg.contains("v3") && msg.contains("v4")),
+        "unexpected v3 error: {v3:?}"
+    );
+
+    let empty_err = state.test_tmdb_token(Some("   ")).await.unwrap_err();
+    assert!(matches!(empty_err, CoreError::InvalidConfig(_)));
+
+    // Omitted token falls back to the stored secret.
+    state.set_tmdb_token(valid_token).unwrap();
+    state.test_tmdb_token(None).await.unwrap();
+    state.clear_tmdb_token().unwrap();
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_oauth_session_health_metadata_and_backup_redaction() {
+    use streambert_core::secrets::SecretStore;
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+
+    let access_token = "secret-oauth-access-token-145";
+    let refresh_token = "secret-oauth-refresh-token-145";
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users/settings"))
+        .and(header("trakt-api-key", "cid-health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user": { "username": "killywilly", "name": "killywilly" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", server.uri()),
+        token_url: format!("{}/oauth/token", server.uri()),
+        api_url: server.uri(),
+    };
+    state
+        .start_oauth_pkce_with_endpoints(SyncProvider::Trakt, "cid-health", endpoints)
+        .await
+        .unwrap();
+    state
+        .complete_oauth_code(SyncProvider::Trakt, "auth-code-health")
+        .await
+        .unwrap();
+
+    let statuses = state.get_sync_statuses().unwrap();
+    let trakt = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::Trakt)
+        .expect("trakt status");
+    assert!(trakt.connected);
+    assert_eq!(trakt.account_name.as_deref(), Some("killywilly"));
+    assert!(trakt.has_refresh_token);
+    assert!(!trakt.needs_reauth);
+    assert!(trakt.expires_at.is_some_and(|exp| exp > 0));
+
+    let statuses_json = serde_json::to_string(&statuses).unwrap();
+    assert!(statuses_json.contains("killywilly"));
+    assert!(!statuses_json.contains(access_token));
+    assert!(!statuses_json.contains(refresh_token));
+
+    let exported = state.export_app_backup().await.unwrap();
+    assert!(!exported.backup_json.contains(access_token));
+    assert!(!exported.backup_json.contains(refresh_token));
+    assert!(!format!("{state:?}").contains(access_token));
+    assert!(!format!("{state:?}").contains(refresh_token));
+
+    state.shutdown().await;
+    server.verify().await;
+}

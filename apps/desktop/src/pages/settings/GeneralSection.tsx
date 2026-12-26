@@ -18,12 +18,15 @@ export function GeneralSection({
   onOpenTokenModal,
 }: GeneralSectionProps) {
   const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenTestBusy, setTokenTestBusy] = useState(false);
+  const [tokenTestStatus, setTokenTestStatus] = useState<string | null>(null);
   const [languageBusy, setLanguageBusy] = useState(false);
   const [generalError, setGeneralError] = useState<string | null>(null);
 
   async function handleClearToken() {
     setTokenBusy(true);
     setGeneralError(null);
+    setTokenTestStatus(null);
     try {
       const updated = await api.clearTmdbToken();
       onBootstrapUpdated(updated);
@@ -31,6 +34,20 @@ export function GeneralSection({
       setGeneralError(err instanceof Error ? err.message : String(err));
     } finally {
       setTokenBusy(false);
+    }
+  }
+
+  async function handleTestToken() {
+    setTokenTestBusy(true);
+    setGeneralError(null);
+    setTokenTestStatus(null);
+    try {
+      await api.testTmdbToken();
+      setTokenTestStatus("TMDB token is valid and authenticated.");
+    } catch (err) {
+      setGeneralError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTokenTestBusy(false);
     }
   }
 
@@ -67,6 +84,15 @@ export function GeneralSection({
         </div>
       ) : null}
 
+      {tokenTestStatus ? (
+        <div
+          role="status"
+          className="rounded-[4px] border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-[13px] text-emerald-300"
+        >
+          {tokenTestStatus}
+        </div>
+      ) : null}
+
       {bootstrap?.secret_storage_backend === "encrypted_file_fallback" ? (
         <div
           role="status"
@@ -89,19 +115,29 @@ export function GeneralSection({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button variant="secondary" size="sm" onClick={onOpenTokenModal} disabled={tokenBusy}>
             {bootstrap?.has_tmdb_token ? "Update token" : "Set TMDB token"}
           </Button>
           {bootstrap?.has_tmdb_token ? (
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={() => void handleClearToken()}
-              disabled={tokenBusy}
-            >
-              Clear token
-            </Button>
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleTestToken()}
+                disabled={tokenBusy || tokenTestBusy}
+              >
+                {tokenTestBusy ? "Testing..." : "Test Token"}
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => void handleClearToken()}
+                disabled={tokenBusy || tokenTestBusy}
+              >
+                Clear token
+              </Button>
+            </>
           ) : null}
         </div>
       </div>
