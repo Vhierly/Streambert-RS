@@ -731,8 +731,8 @@ impl LibraryStore {
                     MediaKind::Movie => 1,
                     MediaKind::Tv => prev_watched.max(input.episode.unwrap_or(1).max(1)),
                 };
-                let fallback_status = existing.as_ref().map_or_else(
-                    || match input.media_kind {
+                let fallback_status = existing.as_ref().map_or(
+                    match input.media_kind {
                         MediaKind::Movie => LibraryStatus::Completed,
                         MediaKind::Tv => LibraryStatus::Watching,
                     },
