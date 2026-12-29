@@ -915,26 +915,26 @@ impl LibraryStore {
             let movie_newly_completed = updated.media_kind == MediaKind::Movie
                 && updated.status == LibraryStatus::Completed
                 && prev.is_none_or(|p| p.status != LibraryStatus::Completed);
-            let tv_episode_advanced = updated.media_kind == MediaKind::Tv
-                && updated.episodes_watched > prev.map_or(0, |p| p.episodes_watched);
+            let tv_status_changed = updated.media_kind == MediaKind::Tv
+                && prev.is_some_and(|p| p.status != updated.status);
             let has_rating_update = rating_changed && updated.rating.is_some();
 
-            if movie_newly_completed || tv_episode_advanced || has_rating_update {
-                let sync_kind =
-                    if (movie_newly_completed || tv_episode_advanced) && has_rating_update {
-                        ScrobbleSyncKind::LibraryUpdate
-                    } else if movie_newly_completed || tv_episode_advanced {
-                        ScrobbleSyncKind::Watch
-                    } else {
-                        ScrobbleSyncKind::Rating
-                    };
+            // LibraryEntry only stores cumulative TV progress, with no real season/episode
+            // coordinates. Never turn a manual episodes_watched change into a fabricated
+            // S1E{n} Trakt history push; keep TV rating/status updates flowing instead.
+            if movie_newly_completed || tv_status_changed || has_rating_update {
+                let sync_kind = if (movie_newly_completed || tv_status_changed) && has_rating_update
+                {
+                    ScrobbleSyncKind::LibraryUpdate
+                } else if movie_newly_completed {
+                    ScrobbleSyncKind::Watch
+                } else {
+                    ScrobbleSyncKind::Rating
+                };
                 let dedup_key = match (updated.media_kind, updated.tmdb_id, imdb_id.as_deref()) {
                     (MediaKind::Movie, Some(tmdb), _) => format!("movie:tmdb:{tmdb}"),
                     (MediaKind::Movie, None, Some(imdb)) => {
                         format!("movie:imdb:{}", imdb.to_ascii_lowercase())
-                    }
-                    (MediaKind::Tv, Some(tmdb), _) if tv_episode_advanced => {
-                        format!("tv:tmdb:{tmdb}:s1e{}", updated.episodes_watched)
                     }
                     (MediaKind::Tv, Some(tmdb), _) => format!("tv:tmdb:{tmdb}:rating"),
                     (MediaKind::Tv, None, Some(imdb)) => {
@@ -953,9 +953,8 @@ impl LibraryStore {
                         imdb_id,
                         anilist_id,
                         title: updated.title.clone(),
-                        season: (updated.media_kind == MediaKind::Tv).then_some(1),
-                        episode: (updated.media_kind == MediaKind::Tv && tv_episode_advanced)
-                            .then_some(updated.episodes_watched),
+                        season: None,
+                        episode: None,
                         episodes_watched: updated.episodes_watched,
                         status: updated.status,
                         rating: updated.rating,

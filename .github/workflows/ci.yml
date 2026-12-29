@@ -111,4 +111,7 @@ jobs:
         # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
         # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
         # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
-        run: cargo-audit audit --ignore RUSTSEC-2026-0293
+        # RUSTSEC-2026-0724 (zbus 4.4.0 via keyring 3.6 -> secret-service 4.0): keyring 3.x pins secret-service 4.x.
+        # Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply.
+        # Remove once keyring/secret-service allow zbus >= 5.19.1; zbus 5/6 in Cargo.lock are already patched.
+        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724
