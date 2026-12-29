@@ -26,7 +26,7 @@ use streambert_library::types::{
     ScrobbleSyncKind, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
 };
 use tempfile::tempdir;
-use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client() -> reqwest::Client {
@@ -2708,4 +2708,332 @@ async fn test_oauth_session_health_marks_needs_reauth_and_clears_after_success()
         .unwrap();
     assert!(!trakt_after_success.needs_reauth);
     assert!(trakt_after_success.connected);
+}
+
+fn trakt_scrobble_test_secrets(server_uri: &str) -> Arc<dyn SecretStore> {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-access").unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{server_uri}/oauth/token"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    secrets
+}
+
+fn trakt_scrobble_test_store() -> LibraryStore {
+    let store = LibraryStore::open_in_memory().unwrap();
+    store
+        .set_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: false,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+    store
+}
+
+fn trakt_tv_entry_request(episodes_watched: u32) -> UpsertLibraryEntryRequest {
+    UpsertLibraryEntryRequest {
+        id: None,
+        media_kind: MediaKind::Tv,
+        tmdb_id: Some(1399),
+        external_id: Some("tt0944947".to_owned()),
+        title: "Game of Thrones".to_owned(),
+        poster_path: None,
+        backdrop_path: None,
+        status: LibraryStatus::Watching,
+        rating: None,
+        episodes_watched,
+        total_episodes: Some(73),
+        runtime_mins: Some(57),
+        genres: vec!["Drama".to_owned()],
+        next_air_date: None,
+        notes: None,
+        source: Some("manual".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn test_trakt_tv_manual_progress_update_never_posts_or_queues_fabricated_history() {
+    let server = MockServer::start().await;
+    let store = trakt_scrobble_test_store();
+    let secrets = trakt_scrobble_test_secrets(&server.uri());
+
+    let initial = store.upsert_entry(trakt_tv_entry_request(10)).unwrap();
+    assert!(store
+        .enqueue_library_entry_scrobbles(None, &initial)
+        .unwrap()
+        .is_empty());
+
+    // Advancing cumulative progress from 10 to 11 has no real season/episode
+    // coordinates, so nothing may be queued for Trakt `/sync/history`.
+    let mut bump_req = UpsertLibraryEntryRequest::from_entry(&initial);
+    bump_req.episodes_watched = 11;
+    let bumped = store.upsert_entry(bump_req).unwrap();
+    let queued = store
+        .enqueue_library_entry_scrobbles(Some(&initial), &bumped)
+        .unwrap();
+    assert!(queued.is_empty());
+    assert_eq!(
+        store.count_pending_scrobbles(SyncProvider::Trakt).unwrap(),
+        0
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/ratings"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &make_client(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(flush.pushed, 0);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_tv_rating_only_update_posts_ratings_and_never_fabricated_history() {
+    let server = MockServer::start().await;
+    let store = trakt_scrobble_test_store();
+    let secrets = trakt_scrobble_test_secrets(&server.uri());
+
+    let initial = store.upsert_entry(trakt_tv_entry_request(11)).unwrap();
+    assert!(store
+        .enqueue_library_entry_scrobbles(None, &initial)
+        .unwrap()
+        .is_empty());
+
+    let mut rating_req = UpsertLibraryEntryRequest::from_entry(&initial);
+    rating_req.rating = Some(9);
+    let rated = store.upsert_entry(rating_req).unwrap();
+    let queued = store
+        .enqueue_library_entry_scrobbles(Some(&initial), &rated)
+        .unwrap();
+    assert_eq!(queued, vec![SyncProvider::Trakt]);
+
+    let pending = store
+        .list_pending_scrobbles(Some(SyncProvider::Trakt))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].dedup_key, "tv:tmdb:1399:rating");
+    assert_eq!(pending[0].sync_kind, ScrobbleSyncKind::Rating);
+    assert_eq!(pending[0].season, None);
+    assert_eq!(pending[0].episode, None);
+    assert_eq!(pending[0].rating, Some(9));
+
+    Mock::given(method("POST"))
+        .and(path("/sync/ratings"))
+        .and(header("authorization", "Bearer trakt-access"))
+        .and(header("trakt-api-key", "trakt-cid"))
+        .and(body_partial_json(serde_json::json!({
+            "shows": [{
+                "ids": { "tmdb": 1399 },
+                "rating": 9
+            }]
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "shows": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &make_client(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(flush.pushed, 1);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/sync/ratings");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_playback_completion_still_pushes_real_season_and_episode_history() {
+    let server = MockServer::start().await;
+    let store = trakt_scrobble_test_store();
+    let secrets = trakt_scrobble_test_secrets(&server.uri());
+
+    let completion = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Tv,
+            tmdb_id: 1399,
+            season: Some(2),
+            episode: Some(5),
+            title: Some("Game of Thrones".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some("tt0944947".to_owned()),
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: Some(73),
+            runtime_mins: Some(57),
+            watched_at: 1_700_000_000,
+        })
+        .unwrap();
+    assert_eq!(completion.queued_providers, vec![SyncProvider::Trakt]);
+
+    let pending = store
+        .list_pending_scrobbles(Some(SyncProvider::Trakt))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].dedup_key, "tv:tmdb:1399:s2e5");
+    assert_eq!(pending[0].sync_kind, ScrobbleSyncKind::Watch);
+    assert_eq!(pending[0].season, Some(2));
+    assert_eq!(pending[0].episode, Some(5));
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access"))
+        .and(header("trakt-api-key", "trakt-cid"))
+        .and(body_partial_json(serde_json::json!({
+            "shows": [{
+                "ids": { "tmdb": 1399, "imdb": "tt0944947" },
+                "seasons": [{
+                    "number": 2,
+                    "episodes": [{ "number": 5 }]
+                }]
+            }]
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "episodes": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/ratings"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &make_client(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(flush.pushed, 1);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/sync/history");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_tv_watch_without_coordinates_is_dropped_not_fabricated() {
+    let server = MockServer::start().await;
+    let store = trakt_scrobble_test_store();
+    let secrets = trakt_scrobble_test_secrets(&server.uri());
+
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "tv:tmdb:1399:s1e11".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(1399),
+            imdb_id: Some("tt0944947".to_owned()),
+            anilist_id: None,
+            title: "Game of Thrones".to_owned(),
+            season: None,
+            episode: None,
+            episodes_watched: 11,
+            status: LibraryStatus::Watching,
+            rating: None,
+            watched_at: 1_700_000_000,
+        })
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/ratings"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        secrets.as_ref(),
+        &make_client(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(flush.pushed, 0);
+    assert_eq!(flush.failed, 1);
+    assert_eq!(flush.remaining, 0);
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+    let (_, last_error) = store
+        .get_scrobble_provider_state(SyncProvider::Trakt)
+        .unwrap();
+    assert!(last_error
+        .as_deref()
+        .is_some_and(|err| err.contains("missing explicit season/episode")));
+    server.verify().await;
 }

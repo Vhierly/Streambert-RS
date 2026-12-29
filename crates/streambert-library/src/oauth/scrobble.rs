@@ -735,18 +735,37 @@ async fn push_trakt_scrobble(
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
 
+    let explicit_tv_season = item.season.filter(|&season| season > 0);
+    let explicit_tv_episode = item.episode.filter(|&episode| episode > 0);
+    let has_tv_coordinates = explicit_tv_season.is_some() && explicit_tv_episode.is_some();
+
     let push_history = match item.sync_kind {
-        ScrobbleSyncKind::Watch => true,
+        ScrobbleSyncKind::Watch => match item.media_kind {
+            MediaKind::Movie => true,
+            MediaKind::Tv => has_tv_coordinates,
+        },
         ScrobbleSyncKind::Rating => false,
         ScrobbleSyncKind::LibraryUpdate => {
             (item.media_kind == MediaKind::Movie && item.status == LibraryStatus::Completed)
-                || item.episode.is_some()
+                || (item.media_kind == MediaKind::Tv && has_tv_coordinates)
         }
     };
     let push_rating = match item.sync_kind {
         ScrobbleSyncKind::Watch => false,
         ScrobbleSyncKind::Rating | ScrobbleSyncKind::LibraryUpdate => item.rating.is_some(),
     };
+
+    // A TV watch without real season/episode coordinates cannot be represented in
+    // Trakt history. Drop it with a clear error instead of fabricating S1E{n}.
+    if item.media_kind == MediaKind::Tv
+        && item.sync_kind == ScrobbleSyncKind::Watch
+        && !has_tv_coordinates
+    {
+        return Ok(ScrobblePushOutcome::PermanentDrop(format!(
+            "missing explicit season/episode for Trakt TV history '{}'",
+            item.title
+        )));
+    }
 
     if push_history {
         let history_payload = match item.media_kind {
@@ -757,8 +776,13 @@ async fn push_trakt_scrobble(
                 }]
             }),
             MediaKind::Tv => {
-                let season_num = item.season.unwrap_or(1);
-                let ep_num = item.episode.unwrap_or_else(|| item.episodes_watched.max(1));
+                let (Some(season_num), Some(ep_num)) = (explicit_tv_season, explicit_tv_episode)
+                else {
+                    return Ok(ScrobblePushOutcome::PermanentDrop(format!(
+                        "missing explicit season/episode for Trakt TV history '{}'",
+                        item.title
+                    )));
+                };
                 serde_json::json!({
                     "shows": [{
                         "ids": ids_val.clone(),
