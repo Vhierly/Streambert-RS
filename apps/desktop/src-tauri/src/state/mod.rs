@@ -367,7 +367,17 @@ impl AppState {
             }));
     }
 
+    pub(super) fn is_shutting_down(&self) -> bool {
+        *self.background_shutdown.borrow()
+    }
+
     pub(super) fn emit_event(&self, event: &str, payload: Value) {
+        // Hold the watch read guard across the callback so `shutdown()` cannot
+        // flip the flag and start teardown while an event is being emitted.
+        let shutdown = self.background_shutdown.borrow();
+        if *shutdown {
+            return;
+        }
         let emitter = self
             .event_emitter
             .read()
@@ -403,18 +413,34 @@ impl AppState {
             .clone()
     }
 
+    /// Registers a background task so `shutdown()` cancels it via the shared
+    /// shutdown signal and joins its handle. Returns `false` once shutdown has begun.
+    pub(super) fn spawn_background_task<F>(&self, future: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_shutting_down() {
+            return false;
+        }
+        tasks.retain(|handle| !handle.inner().is_finished());
+        tasks.push(tauri::async_runtime::spawn(future));
+        true
+    }
+
     /// Spawns the periodic automatic-backup ticker as a tracked background task.
     pub fn spawn_auto_backup_ticker(&self, interval: Duration) {
         let state = self.clone();
         let mut shutdown_rx = self.background_shutdown.subscribe();
-        if *shutdown_rx.borrow() {
-            return;
-        }
-        let handle = tauri::async_runtime::spawn(async move {
+        self.spawn_background_task(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
+                    biased;
                     _ = shutdown_rx.changed() => break,
                     _ = ticker.tick() => {
                         if *shutdown_rx.borrow() {
@@ -427,26 +453,14 @@ impl AppState {
                 }
             }
         });
-        self.background_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(handle);
     }
 
     /// Gracefully shuts down tracked background tasks, Discord RPC, OAuth listeners,
     /// downloads, P2P streamer, and media server.
     pub async fn shutdown(&self) {
         let _ = self.background_shutdown.send_replace(true);
-        let background_handles: Vec<_> = self
-            .background_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for handle in background_handles {
-            let _ = handle.await;
-        }
-        let _ = self.discord_rpc.shutdown();
+        // Stop producers (OAuth loopback listeners and magnet watchers) before
+        // joining tasks that may await them, then tear down shared resources.
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for (_, tracked) in guard.drain() {
                 tracked.abort_handle.abort();
@@ -457,6 +471,16 @@ impl AppState {
                 handle.abort();
             }
         }
+        let background_handles: Vec<_> = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in background_handles {
+            let _ = handle.await;
+        }
+        let _ = self.discord_rpc.shutdown();
         self.downloads.shutdown().await;
         let server = self.media_server.get().map(|arc| arc.as_ref());
         self.magnet_streamer.stop_all(server).await;
