@@ -100,13 +100,32 @@ pub(super) fn mark_needs_reauth(secrets: &dyn SecretStore, provider: SyncProvide
 }
 
 pub(super) fn is_auth_failure(err: &LibraryError) -> bool {
+    match err {
+        LibraryError::AuthRequired(_) => true,
+        LibraryError::HttpStatus {
+            status: 401 | 403, ..
+        } => true,
+        LibraryError::HttpStatus { status: 400, body } => is_terminal_oauth_error_body(body),
+        _ => false,
+    }
+}
+
+/// OAuth token endpoints return HTTP 400 for both terminal credential failures and transient or
+/// malformed requests. Only terminal OAuth error codes mean the stored session is unusable.
+fn is_terminal_oauth_error_body(body: &str) -> bool {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
     matches!(
-        err,
-        LibraryError::AuthRequired(_)
-            | LibraryError::HttpStatus {
-                status: 401 | 403,
-                ..
-            }
+        payload.get("error").and_then(serde_json::Value::as_str),
+        Some(
+            "invalid_grant"
+                | "invalid_client"
+                | "unauthorized_client"
+                | "access_denied"
+                | "invalid_token"
+                | "expired_token"
+        )
     )
 }
 
