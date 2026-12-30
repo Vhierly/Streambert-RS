@@ -187,6 +187,7 @@ fn redact_sensitive_patterns(input: &str) -> String {
         "client_secret",
         "code_verifier",
         "tmdb_read_token",
+        "proxy-authorization",
         "authorization",
         "password",
         "secret",
@@ -266,15 +267,75 @@ fn redact_key_value_pattern(input: &str, key: &str) -> String {
                 rest = "";
             }
         } else {
-            let end = after_sep
-                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
-                .unwrap_or(after_sep.len());
+            let end = if is_authorization_header_key(key) {
+                authorization_value_end(after_sep)
+            } else {
+                after_sep
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+                    .unwrap_or(after_sep.len())
+            };
             result.push_str("[REDACTED]");
             rest = &after_sep[end..];
         }
     }
     result.push_str(rest);
     result
+}
+
+fn is_authorization_header_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("authorization") || key.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn authorization_value_end(value: &str) -> usize {
+    let scheme_end = value
+        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+        .unwrap_or(value.len());
+
+    // Digest headers are comma-separated parameter lists with embedded spaces and
+    // quoted values; consume through the value terminator so nonce/response do not leak.
+    if value[..scheme_end].eq_ignore_ascii_case("digest") {
+        return digest_value_end(value);
+    }
+
+    if scheme_end == value.len() {
+        return scheme_end;
+    }
+
+    let after_scheme = &value[scheme_end..];
+    let credentials = after_scheme.trim_start_matches(char::is_whitespace);
+    if credentials.len() == after_scheme.len() || credentials.is_empty() {
+        return scheme_end;
+    }
+
+    let credentials_start = value.len() - credentials.len();
+    let credentials_len = credentials
+        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+        .unwrap_or(credentials.len());
+    credentials_start + credentials_len
+}
+
+fn digest_value_end(value: &str) -> usize {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut consumed = 0;
+    for (idx, c) in value.char_indices() {
+        let len = c.len_utf8();
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if matches!(c, '&' | ';' | ')' | '}') {
+            return idx;
+        }
+        consumed = idx + len;
+    }
+    consumed
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
@@ -1499,6 +1560,25 @@ mod tests {
         let truncated = sanitize_ipc_error(long);
         assert_eq!(truncated.chars().count(), MAX_IPC_ERROR_CHARS);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn sanitize_ipc_error_fully_redacts_authorization_schemes_and_proxy_authorization() {
+        let basic = sanitize_ipc_error("HTTP 401\nAuthorization: Basic dXNlcjpwYXNz\nstatus=401");
+        assert_eq!(basic, "HTTP 401 Authorization: [REDACTED] status=401");
+
+        let bearer =
+            sanitize_ipc_error("HTTP 401\nAuthorization: Bearer jwt-secret-token\nstatus=401");
+        assert_eq!(bearer, "HTTP 401 Authorization: [REDACTED] status=401");
+
+        let digest = sanitize_ipc_error(
+            "Proxy-Authorization: Digest username=\"Mufasa\", \
+             response=\"digest-secret\"",
+        );
+        assert_eq!(digest, "Proxy-Authorization: [REDACTED]");
+
+        let proxy_basic = sanitize_ipc_error("Proxy-Authorization: Basic cHJveHk6c2VjcmV0");
+        assert_eq!(proxy_basic, "Proxy-Authorization: [REDACTED]");
     }
 
     #[test]
