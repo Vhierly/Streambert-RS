@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **#165 — Needs-reauth OAuth sessions report `connected: false` so Reconnect is reachable** (`crates/streambert-library/src/oauth/mod.rs`, `crates/streambert-library/tests/library_tests.rs`, `apps/desktop/src/pages/LibraryPage.test.tsx`): Included `!meta_info.needs_reauth` in `get_sync_statuses` `connected`, so a session marked for re-authentication (e.g. after a 401/403) exposes the Reconnect alert/button instead of only Sync Now and destructive Disconnect; added backend and frontend regression tests.
 - **#164 — Manual Library TV progress updates no longer fabricate Trakt history payloads** (`crates/streambert-library/src/store.rs`, `crates/streambert-library/src/oauth/scrobble.rs`, `crates/streambert-library/tests/library_tests.rs`): Stopped converting cumulative `episodes_watched` changes into `S1E{n}` Trakt history scrobbles during library-entry sync; TV library updates now enqueue only for rating/status changes using non-episode dedup keys, `push_trakt_scrobble` drops TV watch payloads that lack explicit season/episode coordinates instead of defaulting to `S1E1`, and playback completion continues to push real season/episode coordinates.
 
 ## [0.6.4] - 2026-12-27

@@ -230,7 +230,7 @@ pub fn get_sync_statuses(
         let expired_without_refresh = meta_info
             .expires_at
             .is_some_and(|exp| now >= exp && !has_refresh);
-        let connected = has_access && !expired_without_refresh;
+        let connected = has_access && !expired_without_refresh && !meta_info.needs_reauth;
         let client_id = meta_info.client_id.and_then(|c| clean_non_empty(&c));
         let account_name = meta_info.account_name.and_then(|n| clean_non_empty(&n));
         let expires_at = meta_info.expires_at;
