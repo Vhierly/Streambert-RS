@@ -79,6 +79,11 @@ const NON_TEXT_INPUT_TYPES = new Set([
   "color",
 ]);
 
+// Shift is used by player shortcuts such as Shift+Arrow and Shift+G.
+export function hasCommandModifier(event: KeyboardEvent): boolean {
+  return event.ctrlKey || event.metaKey || event.altKey;
+}
+
 export function isTextInputElement(target: HTMLElement | null): boolean {
   if (!target) {
     return false;
