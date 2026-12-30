@@ -578,14 +578,21 @@ impl LibraryStore {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let tv_season = input.season.filter(|&s| s > 0);
+        let tv_episode = input.episode.filter(|&e| e > 0);
+        let has_tv_coordinates =
+            input.media_kind == MediaKind::Tv && tv_season.is_some() && tv_episode.is_some();
+
+        // TV events without season/episode have no real SxE identity. Keep them in a separate
+        // completion namespace so they can never mark a real episode (or S1E1) completed.
         let completion_key = match input.media_kind {
             MediaKind::Movie => format!("movie:tmdb:{}", input.tmdb_id),
-            MediaKind::Tv => format!(
-                "tv:tmdb:{}:s{}e{}",
-                input.tmdb_id,
-                input.season.unwrap_or(1),
-                input.episode.unwrap_or(1)
-            ),
+            MediaKind::Tv => match (tv_season, tv_episode) {
+                (Some(season), Some(episode)) => {
+                    format!("tv:tmdb:{}:s{}e{}", input.tmdb_id, season, episode)
+                }
+                _ => format!("tv:tmdb:{}:unknown:{}", input.tmdb_id, input.watched_at),
+            },
         };
 
         let already_completed: bool = tx.query_row(
@@ -647,24 +654,39 @@ impl LibraryStore {
                         (1u32, tot, LibraryStatus::Completed)
                     }
                     MediaKind::Tv => {
-                        let ep = input.episode.unwrap_or(1).max(1);
-                        let season = input.season.unwrap_or(1);
                         let prev_watched = existing.as_ref().map_or(0, |e| e.episodes_watched);
                         let effective_total = input
                             .total_episodes
                             .filter(|&v| v > 0)
                             .or_else(|| existing.as_ref().and_then(|e| e.total_episodes));
-                        let raw_next = if existing.is_some() && season > 1 {
-                            prev_watched.saturating_add(1).max(ep)
+                        if !has_tv_coordinates {
+                            // No season/episode means no real episode was identified; preserve
+                            // existing progress rather than fabricating S1E1.
+                            let next_status = match existing.as_ref().map(|e| e.status) {
+                                None
+                                | Some(
+                                    LibraryStatus::PlanToWatch
+                                    | LibraryStatus::OnHold
+                                    | LibraryStatus::Dropped,
+                                ) => LibraryStatus::Watching,
+                                Some(prev_status) => prev_status,
+                            };
+                            (prev_watched, effective_total, next_status)
                         } else {
-                            prev_watched.max(ep)
-                        };
-                        let next_watched = match effective_total {
-                            Some(tot) if tot > 0 => raw_next.min(tot),
-                            _ => raw_next,
-                        };
-                        let next_status =
-                            if effective_total.is_some_and(|tot| tot > 0 && next_watched >= tot) {
+                            let ep = tv_episode.unwrap_or(1).max(1);
+                            let season = tv_season.unwrap_or(1);
+                            let raw_next = if existing.is_some() && season > 1 {
+                                prev_watched.saturating_add(1).max(ep)
+                            } else {
+                                prev_watched.max(ep)
+                            };
+                            let next_watched = match effective_total {
+                                Some(tot) if tot > 0 => raw_next.min(tot),
+                                _ => raw_next,
+                            };
+                            let next_status = if effective_total
+                                .is_some_and(|tot| tot > 0 && next_watched >= tot)
+                            {
                                 LibraryStatus::Completed
                             } else {
                                 match existing.as_ref().map(|e| e.status) {
@@ -677,7 +699,8 @@ impl LibraryStore {
                                     Some(prev_status) => prev_status,
                                 }
                             };
-                        (next_watched, effective_total, next_status)
+                            (next_watched, effective_total, next_status)
+                        }
                     }
                 };
 
@@ -729,7 +752,10 @@ impl LibraryStore {
                 let prev_watched = existing.as_ref().map_or(0, |e| e.episodes_watched);
                 let fallback_ep = match input.media_kind {
                     MediaKind::Movie => 1,
-                    MediaKind::Tv => prev_watched.max(input.episode.unwrap_or(1).max(1)),
+                    MediaKind::Tv if has_tv_coordinates => {
+                        prev_watched.max(tv_episode.unwrap_or(1).max(1))
+                    }
+                    MediaKind::Tv => prev_watched,
                 };
                 let fallback_status = existing.as_ref().map_or(
                     match input.media_kind {
@@ -769,11 +795,15 @@ impl LibraryStore {
             let dedup_key = if let Some(al_id) = resolved_anilist_id {
                 format!("anime:al:{al_id}")
             } else {
-                format!(
-                    "anime:tmdb:{}:s{}",
-                    input.tmdb_id,
-                    input.season.unwrap_or(1)
-                )
+                match (input.media_kind, tv_season) {
+                    (MediaKind::Movie, _) => format!("anime:tmdb:{}:s1", input.tmdb_id),
+                    (MediaKind::Tv, Some(season)) => {
+                        format!("anime:tmdb:{}:s{}", input.tmdb_id, season)
+                    }
+                    (MediaKind::Tv, None) => {
+                        format!("anime:tmdb:{}:unknown", input.tmdb_id)
+                    }
+                }
             };
             upsert_scrobble_in_tx(
                 &tx,
@@ -798,39 +828,43 @@ impl LibraryStore {
         }
 
         if settings.auto_scrobble_trakt && (input.tmdb_id > 0 || resolved_imdb_id.is_some()) {
-            let dedup_key = match input.media_kind {
-                MediaKind::Movie => format!("movie:tmdb:{}", input.tmdb_id),
-                MediaKind::Tv => format!(
-                    "tv:tmdb:{}:s{}e{}",
-                    input.tmdb_id,
-                    input.season.unwrap_or(1),
-                    input.episode.unwrap_or(1)
-                ),
-            };
-            upsert_scrobble_in_tx(
-                &tx,
-                EnqueueScrobbleRequest {
-                    provider: SyncProvider::Trakt,
-                    dedup_key,
-                    sync_kind: ScrobbleSyncKind::Watch,
-                    media_kind: input.media_kind,
-                    tmdb_id: Some(input.tmdb_id),
-                    imdb_id: resolved_imdb_id,
-                    anilist_id: resolved_anilist_id,
-                    title: if effective_title.is_empty() {
-                        format!("TMDB {}", input.tmdb_id)
-                    } else {
-                        effective_title
-                    },
-                    season: input.season,
-                    episode: input.episode,
-                    episodes_watched: effective_episodes_watched,
-                    status: effective_status,
-                    rating: effective_rating,
-                    watched_at: input.watched_at,
+            // Trakt cannot record TV watch history without real season/episode coordinates;
+            // avoid enqueueing an item that would only be permanently dropped on flush.
+            let trakt_dedup_key = match input.media_kind {
+                MediaKind::Movie => Some(format!("movie:tmdb:{}", input.tmdb_id)),
+                MediaKind::Tv => match (tv_season, tv_episode) {
+                    (Some(season), Some(episode)) => {
+                        Some(format!("tv:tmdb:{}:s{}e{}", input.tmdb_id, season, episode))
+                    }
+                    _ => None,
                 },
-            )?;
-            queued_providers.push(SyncProvider::Trakt);
+            };
+            if let Some(dedup_key) = trakt_dedup_key {
+                upsert_scrobble_in_tx(
+                    &tx,
+                    EnqueueScrobbleRequest {
+                        provider: SyncProvider::Trakt,
+                        dedup_key,
+                        sync_kind: ScrobbleSyncKind::Watch,
+                        media_kind: input.media_kind,
+                        tmdb_id: Some(input.tmdb_id),
+                        imdb_id: resolved_imdb_id,
+                        anilist_id: resolved_anilist_id,
+                        title: if effective_title.is_empty() {
+                            format!("TMDB {}", input.tmdb_id)
+                        } else {
+                            effective_title
+                        },
+                        season: input.season,
+                        episode: input.episode,
+                        episodes_watched: effective_episodes_watched,
+                        status: effective_status,
+                        rating: effective_rating,
+                        watched_at: input.watched_at,
+                    },
+                )?;
+                queued_providers.push(SyncProvider::Trakt);
+            }
         }
 
         tx.commit()?;
