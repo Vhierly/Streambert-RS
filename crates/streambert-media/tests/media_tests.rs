@@ -64,6 +64,47 @@ fn test_srt_and_ass_conversion_shift_and_cue_parsing() {
     assert_eq!(ass_cues[0].text, "First\nLine");
 }
 
+#[test]
+fn ass_dialogue_keeps_commas_and_uses_timestamps_after_text() {
+    for (format, dialogue) in [
+        (
+            "Layer, Start, End, Text, Style",
+            "0,0:00:01.00,0:00:02.50,Hello, world,Default",
+        ),
+        (
+            "Text, Style, Start, End",
+            "Hello, world,Default,0:00:01.00,0:00:02.50",
+        ),
+        (
+            "Layer, Start, Text, End, Style",
+            "0,0:00:01.00,Hello, world,0:00:02.50,",
+        ),
+        ("Start, End, Text", "0:00:01.00,0:00:02.50,Hello, world"),
+    ] {
+        let ass = format!("[Events]\nFormat: {format}\nDialogue: {dialogue}\n");
+        let cues = parse_vtt_cues(&srt_to_vtt(&ass));
+        assert_eq!(cues.len(), 1, "{format}");
+        assert_eq!(cues[0].text, "Hello, world", "{format}");
+        assert_eq!(
+            (cues[0].start_secs, cues[0].end_secs),
+            (1.0, 2.5),
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn ass_dialogue_preserves_commas_in_overrides_and_skips_incomplete_rows() {
+    let ass = r"[Events]
+Format: Start, Text, End, Style
+Dialogue: 0:00:00.00,short
+Dialogue: 0:00:01.00,{\pos(10,20)}One, two,\Nthree,0:00:02.00,Default
+";
+    let cues = parse_vtt_cues(&srt_to_vtt(ass));
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "One, two,\nthree");
+}
+
 #[tokio::test]
 async fn test_stremio_addon_manifest_streams_and_persistence() {
     let server = MockServer::start().await;

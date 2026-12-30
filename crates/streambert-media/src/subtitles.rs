@@ -593,12 +593,20 @@ fn ass_to_vtt(raw: &str) -> String {
         let end_idx = format_fields.iter().position(|f| f == "end").unwrap_or(2);
         let text_idx = format_fields.iter().position(|f| f == "text").unwrap_or(9);
 
-        let text_is_last = format_fields.is_empty() || text_idx + 1 == format_fields.len();
-        let parts: Vec<&str> = if text_is_last {
-            rest.splitn(text_idx + 1, ',').collect()
-        } else {
-            rest.split(',').collect()
-        };
+        // Only Text can contain commas. Take the fields before it from the
+        // left and those after it from the right, leaving the dialogue intact.
+        let mut parts: Vec<_> = rest.splitn(text_idx + 1, ',').collect();
+        let trailing = format_fields.len().saturating_sub(text_idx + 1);
+        if trailing > 0 {
+            let Some(tail) = parts.pop() else {
+                continue;
+            };
+            parts.extend(tail.rsplitn(trailing + 1, ','));
+            if parts.len() != format_fields.len() {
+                continue;
+            }
+            parts[text_idx..].reverse();
+        }
         if parts.len() <= start_idx.max(end_idx).max(text_idx) {
             continue;
         }

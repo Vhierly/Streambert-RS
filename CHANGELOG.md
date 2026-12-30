@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **ASS subtitles retain commas when Text precedes other fields** (#211, `crates/streambert-media/src/subtitles.rs`). WebVTT conversion keeps the full dialogue and reads any following timestamps from the correct columns.
+
 ### Security
 - **#177 — Authorization header redactor now consumes full credential payloads** (`apps/desktop/src-tauri/src/logging.rs`, `apps/desktop/src-tauri/src/commands.rs`): `Authorization` and `Proxy-Authorization` headers now redact Basic, Digest, Bearer, and other non-Bearer schemes completely in log writes, diagnostic exports, and IPC error sanitization, including quoted Digest parameters; added regression tests for both logging and IPC sanitizer paths.
 
