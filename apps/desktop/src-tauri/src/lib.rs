@@ -64,12 +64,7 @@ pub fn run() {
             state.set_event_emitter(Arc::new(move |event, payload| {
                 let _ = emit_handle.emit(event, payload);
             }));
-            if state.has_pending_scrobbles() {
-                let flush_state = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = flush_state.flush_scrobble_queue(None).await;
-                });
-            }
+            state.spawn_startup_scrobble_flush();
             state.spawn_auto_backup_ticker(AUTO_BACKUP_CHECK_INTERVAL);
             app.manage(state);
             Ok(())
