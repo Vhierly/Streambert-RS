@@ -49,6 +49,33 @@
     font-family: "Bricolage Grotesque", sans-serif;
     letter-spacing: -0.025em;
   }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgba(225, 184, 102, 0.45);
+  }
+
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
 }
 
 .tabular-nums {
@@ -61,12 +88,17 @@
 }
 
 .cinema-rail::-webkit-scrollbar {
+  width: 6px;
   height: 6px;
 }
 
 .cinema-rail::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.14);
   border-radius: 999px;
+}
+
+.cinema-scroll {
+  scrollbar-gutter: stable;
 }
 
 @media (prefers-reduced-motion: reduce) {

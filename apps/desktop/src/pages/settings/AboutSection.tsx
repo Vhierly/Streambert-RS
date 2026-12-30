@@ -99,7 +99,7 @@ export function AboutSection({
               ) : null}
             </div>
             {updateState.info.body ? (
-              <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-[4px] border border-white/[0.06] bg-void/60 p-3 text-[12px] leading-relaxed text-ink-muted">
+              <pre className="cinema-scroll max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-[4px] border border-white/[0.06] bg-void/60 p-3 font-sans text-[12px] leading-relaxed text-ink-muted">
                 {updateState.info.body}
               </pre>
             ) : null}
@@ -235,7 +235,7 @@ export function AboutSection({
             <div className="text-ink-muted break-all">
               Saved to: {diagResult.saved_path}
             </div>
-            <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-[4px] border border-white/[0.06] bg-void/60 p-3 text-[11.5px] leading-relaxed text-ink-muted">
+            <pre className="cinema-scroll max-h-40 overflow-y-auto whitespace-pre-wrap break-all rounded-[4px] border border-white/[0.06] bg-void/60 p-3 text-[11.5px] leading-relaxed text-ink-muted">
               {diagResult.logs_text}
             </pre>
           </div>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronLeft, ChevronRight, Download, Loader2, Search } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, Download, Loader2, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -234,14 +234,27 @@ export function BatchDownloadModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent aria-label="Batch Download Season" className="max-w-3xl">
-        <div className="space-y-1">
-          <DialogTitle>
-            Batch Download Season {seasonNumber} — {showTitle}
-          </DialogTitle>
-          <DialogDescription>
-            Select episodes and resolve addon streams or paste direct HTTP/HLS URLs to queue offline.
-          </DialogDescription>
+      <DialogContent
+        aria-label="Batch Download Season"
+        className="flex max-h-[86vh] max-w-3xl flex-col overflow-hidden"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <DialogTitle>
+              Batch Download Season {seasonNumber} — {showTitle}
+            </DialogTitle>
+            <DialogDescription>
+              Select episodes and resolve addon streams or paste direct HTTP/HLS URLs to queue offline.
+            </DialogDescription>
+          </div>
+          <button
+            type="button"
+            aria-label="Close batch download"
+            onClick={() => onOpenChange(false)}
+            className="shrink-0 rounded-[4px] p-1 text-ink-muted transition-colors duration-150 hover:bg-white/[0.06] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
@@ -351,7 +364,7 @@ export function BatchDownloadModal({
           </div>
         ) : null}
 
-        <div className="mt-4 max-h-80 divide-y divide-white/[0.08] overflow-y-auto border-y border-white/[0.08]">
+        <div className="cinema-scroll mt-4 min-h-0 flex-1 divide-y divide-white/[0.08] overflow-y-auto border-y border-white/[0.08]">
           {visibleEpisodes.map((ep) => {
             const checked = Boolean(selectedMap[ep.episode_number]);
             return (

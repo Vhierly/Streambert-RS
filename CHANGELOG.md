@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Security
 - **#177 — Authorization header redactor now consumes full credential payloads** (`apps/desktop/src-tauri/src/logging.rs`, `apps/desktop/src-tauri/src/commands.rs`): `Authorization` and `Proxy-Authorization` headers now redact Basic, Digest, Bearer, and other non-Bearer schemes completely in log writes, diagnostic exports, and IPC error sanitization, including quoted Digest parameters; added regression tests for both logging and IPC sanitizer paths.
 
+### Fixed
+- **#178 — Restored released v0.6.1/v0.6.2 UI typography and scrollable modal hotfix to main** (`apps/desktop/src/lib/{textFormat.ts,textFormat.test.ts}`, `apps/desktop/src/components/{ExpandableText,PersonFilmographyModal,BatchDownloadModal,SearchModal,StreamSourceModal}.tsx`, `apps/desktop/src/pages/{DetailPage,HomePage,LibraryPage,DownloadsPage,DetailAndSettings.test.tsx}`, `apps/desktop/src/pages/settings/AboutSection.tsx`, `apps/desktop/src/styles/theme.css`): Ported `normalizeProseText`/`splitReadableParagraphs`/`formatPersonDate`, collapsible `ExpandableText` for long biographies and overviews, the structured `PersonFilmographyModal`, clamped collection descriptions and download errors, viewport-bounded scrollable modals, and global custom cinema scrollbars back onto current main without reverting post-v0.6.2 features.
+
 ## [0.6.5] - 2026-12-30
 
 Post-v0.6.4 hardening sweep across P2P quarantine, Windows download reservations, Stremio/magnet/remux parsing, OAuth/library imports, backup/TMDB cache integrity, and IPC shutdown boundaries.
@@ -53,6 +56,17 @@ Fullscreen Player Subtitle & Cursor Hotfix.
 
 ### Fixed
 - **Fullscreen player subtitle visibility and cursor auto-hide** (`apps/desktop/src/components/VideoPlayerModal.tsx`, `apps/desktop/src/components/player/usePlayerControls.ts`, `apps/desktop/src/components/PlayerFlow.test.tsx`): Kept the custom subtitle overlay visible as an independent top-anchored, bottom-aligned layer when the fullscreen HUD auto-hides or toggles via the Fullscreen button or `F` shortcut, and added a derived `cursorHidden = isFullscreen && !hudVisible` state so both the player container and interactive surface switch to `cursor-none` in fullscreen while restoring pointer interaction on mouse movement; fullscreen toggles now also reset the HUD inactivity timer, with regression coverage for both fullscreen entry methods.
+
+## [0.6.2] - 2026-12-22
+
+Version bump to 0.6.2, including the v0.6.1 UI typography hotfix. No functional changes.
+
+## [0.6.1] - 2026-12-15
+
+UI Typography & Scrollable Modal Hotfix.
+
+### Fixed
+- **Long biography, overview, and scrollable modal typography polish** (`apps/desktop/src/lib/textFormat.ts`, `apps/desktop/src/components/{ExpandableText,PersonFilmographyModal,BatchDownloadModal,StreamSourceModal,SearchModal}.tsx`, `apps/desktop/src/pages/{DetailPage,HomePage,LibraryPage,DownloadsPage}.tsx`, `apps/desktop/src/pages/settings/AboutSection.tsx`, `apps/desktop/src/styles/theme.css`): Added deterministic prose normalization and paragraph splitting (`normalizeProseText`, `splitReadableParagraphs`, `formatPersonDate`) with reusable collapsible `ExpandableText`, redesigned the Actor Filmography modal (`PersonFilmographyModal`) with a pinned portrait header, collapsible multi-paragraph biography, and structured credits list, clamped/normalized long overviews, collection descriptions, and download error strings, bounded modal scroll containers to the viewport, and styled subtle obsidian/brass custom scrollbars globally.
 
 ---
 
@@ -248,7 +262,9 @@ Plans 1–3 — Initial Release.
 [Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...HEAD
 [0.6.5]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.3...v0.6.4
-[0.6.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.0...v0.6.3
+[0.6.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...v0.5.3
