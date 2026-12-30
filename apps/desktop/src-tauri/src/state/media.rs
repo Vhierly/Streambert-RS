@@ -13,8 +13,8 @@ use streambert_downloads::normalize_for_prefix_cmp;
 use streambert_library::WatchCompletionInput;
 use streambert_media::error::MediaError;
 use streambert_media::external::{
-    detect_external_players as detect_host_players, launch_external_player_with_allowed_origin,
-    ExternalPlayerInfo, ExternalPlayerKind,
+    detect_external_players as detect_host_players, is_allowed_local_media_url,
+    launch_external_player_with_allowed_origin, ExternalPlayerInfo, ExternalPlayerKind,
 };
 use streambert_media::ffmpeg::{
     container_requires_remux, ensure_ffmpeg as download_or_resolve_ffmpeg,
@@ -551,7 +551,7 @@ impl AppState {
         if lower_target.starts_with("http://") || lower_target.starts_with("https://") {
             let is_local_stream = allowed_origin
                 .as_deref()
-                .is_some_and(|origin| trimmed_target.starts_with(origin));
+                .is_some_and(|origin| is_allowed_local_media_url(trimmed_target, origin));
             if !is_local_stream {
                 self.enforce_privacy_url_media(trimmed_target)?;
             }

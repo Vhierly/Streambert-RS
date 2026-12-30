@@ -178,6 +178,15 @@ fn matches_allowed_local_origin(parsed: &Url, allowed_local_origin: &str) -> boo
         || path.starts_with("/media/")
 }
 
+/// Returns true when `raw` is an HTTP URL served by the app's loopback media
+/// server (same host, port, no userinfo, and a media-serving path prefix).
+pub fn is_allowed_local_media_url(raw: &str, allowed_local_origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches_allowed_local_origin(&parsed, allowed_local_origin)
+}
+
 fn validate_playback_target(raw: &str, allowed_local_origin: Option<&str>) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -321,7 +330,7 @@ fn platform_fallback_paths(kind: ExternalPlayerKind) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_windows_verbatim_prefix_str;
+    use super::{is_allowed_local_media_url, strip_windows_verbatim_prefix_str};
 
     #[test]
     fn strips_windows_verbatim_drive_and_unc_prefixes() {
@@ -345,5 +354,30 @@ mod tests {
             strip_windows_verbatim_prefix_str("/tmp/episode.mkv"),
             "/tmp/episode.mkv"
         );
+    }
+
+    #[test]
+    fn allowed_local_media_url_requires_matching_origin_host_and_media_path() {
+        let origin = "http://127.0.0.1:45678";
+        assert!(is_allowed_local_media_url(
+            "http://127.0.0.1:45678/stream/token",
+            origin
+        ));
+        assert!(is_allowed_local_media_url(
+            "http://127.0.0.1:45678/media/1",
+            origin
+        ));
+        assert!(!is_allowed_local_media_url(
+            "http://127.0.0.1:45678@doubleclick.net/stream/token",
+            origin
+        ));
+        assert!(!is_allowed_local_media_url(
+            "http://127.0.0.1:45679/stream/token",
+            origin
+        ));
+        assert!(!is_allowed_local_media_url(
+            "http://127.0.0.1:45678/admin",
+            origin
+        ));
     }
 }
