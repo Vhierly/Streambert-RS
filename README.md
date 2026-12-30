@@ -29,11 +29,16 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
 | **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv |
 | **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore, signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & Release packaging |
 
-### What's New in v0.6.0
+### What's New in v0.6.4
 
-- **Modular Workspace & Decomposed Monoliths:** Centralized shared Cargo dependencies under `[workspace.dependencies]`, split `server`, `hls`, and `oauth` crates into focused submodules, decomposed `AppState` into seven domain modules, extracted `VideoPlayerModal` hooks/HUD and six `SettingsPage` sections, and moved Demo Mode into a lazily loaded `lib/demo/` bundle (`#115`, `#120`).
-- **Hardened Streaming & Downloads:** Added runtime 1-frame hardware H.264 encoder probing with automatic `libx264` fallback (`#128`), removed the 30s write timeout on paused/backpressured remux and range streams (`#129`), added demuxed HLS `#EXT-X-MEDIA:TYPE=AUDIO` muxing (`#130`), added UTF-16/legacy charset subtitle decoding (`#132`), shared a TTL-cached `DirUsageTracker` across downloads (`#114`), and recovered singleflight followers on leader cancellation (`#118`).
-- **Security, Observability & UI Resilience:** Protected Windows `FileSecretStore` keys with Windows DPAPI and surfaced fallback status in Settings (`#117`), enforced `UrlPolicy::PublicOnly` and `PrivacyFilter` across Stremio tracker URLs and magnet parameters (`#131`), wired structured `tracing` across all four core crates (`#119`), and wrapped root, lazy routes, and `VideoPlayerModal` in React `ErrorBoundary` (`#116`).
+- **TMDB Token Validation & OAuth Session Health:** Added v4 token validation in Settings and `TokenSetupModal`, plus AniList/Trakt account metadata, expiry, and `Reconnect` flows on Library OAuth cards (`#145`).
+- **Two-Way Watch Progress & Scrobbling:** Playback completion now auto-updates Library 2.0 and pushes to AniList/Trakt with offline retry queues and per-provider auto-scrobble toggles (`#139`).
+- **Download Controls & Desktop Notifications:** Added bandwidth throttling, live speed/ETA, bulk queue controls, priority reordering, startup auto-resume, native completion alerts, and active-download close protection (`#138`, `#140`).
+- **Player & Subtitle Upgrades:** Added automatic preferred subtitle selection, subtitle color/background/position controls, timing shortcuts, a cancellable Up Next countdown, auto-skip intro, and expanded keyboard shortcuts (`#142`, `#143`).
+- **Backups & Library Filters:** Added scheduled automatic local backups with preview/retention management, plus search, sort, and media-type/transport filters across Library, Downloads, and Continue Watching (`#141`, `#144`).
+- **Security & Playback Fixes:** Blocked embedded IPv4 translation/tunneling IPv6 SSRF ranges, hardened malformed Range header handling, and fixed fullscreen subtitle/cursor visibility in v0.6.3.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 
 ---
 

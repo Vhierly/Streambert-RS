@@ -238,7 +238,9 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.0...v0.6.3
 [0.6.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.2...v0.5.3
