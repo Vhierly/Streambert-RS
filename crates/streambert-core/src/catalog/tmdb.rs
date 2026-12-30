@@ -302,32 +302,9 @@ impl TmdbClient {
         let route = localized_path.split('?').next().unwrap_or(localized_path);
         let persistent_key = format!("{TMDB_CACHE_KEY_PREFIX}{localized_path}");
         if let Some(ref storage) = self.storage {
-            let storage_read = storage.clone();
-            let key_read = persistent_key.clone();
-            let now_secs = Utc::now().timestamp();
-            let cached_opt =
-                tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>> {
-                    let Some(raw) = storage_read.get_cache(&key_read, now_secs)? else {
-                        return Ok(None);
-                    };
-                    match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(val) => Ok(Some(val)),
-                        Err(_) => {
-                            tracing::warn!(
-                                cache_key = %key_read,
-                                "Discarding corrupted TMDB SQLite cache entry"
-                            );
-                            let _ = storage_read.delete_cache(&key_read);
-                            Ok(None)
-                        }
-                    }
-                })
-                .await
-                .map_err(|err| {
-                    CoreError::Storage(format!("storage cache read task failed: {err}"))
-                })??;
-
-            if let Some(value) = cached_opt {
+            if let Some(value) =
+                read_persistent_cache(storage, &persistent_key, Utc::now().timestamp()).await
+            {
                 self.insert_cache(localized_path.to_owned(), value.clone());
                 return Ok(value);
             }
@@ -414,18 +391,10 @@ impl TmdbClient {
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
 
         if let Some(ref storage) = self.storage {
-            let storage_write = storage.clone();
-            let serialized = serde_json::to_string(&value)?;
             let expires_at = Utc::now()
                 .timestamp()
                 .saturating_add(TMDB_CACHE_TTL_SECS as i64);
-            tokio::task::spawn_blocking(move || {
-                storage_write.set_cache(&persistent_key, &serialized, expires_at)
-            })
-            .await
-            .map_err(|err| {
-                CoreError::Storage(format!("storage cache write task failed: {err}"))
-            })??;
+            write_persistent_cache(storage, &persistent_key, &value, expires_at).await;
         }
 
         self.insert_cache(localized_path.to_owned(), value.clone());
@@ -504,46 +473,117 @@ impl TmdbClient {
         now_unix_secs: i64,
     ) -> Result<serde_json::Value> {
         let cache_key = format!("tmdb:episode_group:{group_id}");
-        let storage_read = storage.clone();
-        let key_read = cache_key.clone();
-        let cached_opt =
-            tokio::task::spawn_blocking(move || storage_read.get_cache(&key_read, now_unix_secs))
-                .await
-                .map_err(|err| {
-                    CoreError::Storage(format!("storage cache read task failed: {err}"))
-                })??;
-        if let Some(cached) = cached_opt {
-            match serde_json::from_str::<serde_json::Value>(&cached) {
-                Ok(value) => return Ok(value),
-                Err(err) => {
-                    tracing::warn!(
-                        cache_key = %cache_key,
-                        error = %err,
-                        "Discarding corrupted TMDB episode group SQLite cache entry"
-                    );
-                    let storage_del = storage.clone();
-                    let key_del = cache_key.clone();
-                    tokio::task::spawn_blocking(move || storage_del.delete_cache(&key_del))
-                        .await
-                        .map_err(|err| {
-                            CoreError::Storage(format!("storage cache delete task failed: {err}"))
-                        })??;
-                }
-            }
+        if let Some(cached) = read_persistent_cache(storage, &cache_key, now_unix_secs).await {
+            return Ok(cached);
         }
 
         let value = self
             .fetch_value(&format!("/tv/episode_group/{group_id}"))
             .await?;
-        let serialized = serde_json::to_string(&value)?;
-        let storage_write = storage.clone();
         let expires_at = now_unix_secs.saturating_add(EPISODE_GROUP_TTL_SECS);
-        tokio::task::spawn_blocking(move || {
-            storage_write.set_cache(&cache_key, &serialized, expires_at)
-        })
-        .await
-        .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
+        write_persistent_cache(storage, &cache_key, &value, expires_at).await;
         Ok(value)
+    }
+}
+
+async fn read_persistent_cache(
+    storage: &Storage,
+    cache_key: &str,
+    now_unix_secs: i64,
+) -> Option<serde_json::Value> {
+    let storage_read = storage.clone();
+    let key_read = cache_key.to_owned();
+    let task = tokio::task::spawn_blocking(move || -> Result<Option<serde_json::Value>> {
+        let Some(raw) = storage_read.get_cache(&key_read, now_unix_secs)? else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(err) => {
+                tracing::warn!(
+                    cache_key = %key_read,
+                    error = %err,
+                    "Discarding corrupted TMDB SQLite cache entry"
+                );
+                if let Err(del_err) = storage_read.delete_cache(&key_read) {
+                    tracing::warn!(
+                        cache_key = %key_read,
+                        error = %del_err,
+                        "Failed to discard corrupted TMDB SQLite cache entry"
+                    );
+                }
+                Ok(None)
+            }
+        }
+    })
+    .await;
+
+    match task {
+        Ok(Ok(value)) => value,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                cache_op = "read",
+                cache_key = %cache_key,
+                error = %err,
+                "TMDB persistent cache read failed; fetching from upstream"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                cache_op = "read",
+                cache_key = %cache_key,
+                error = %err,
+                "TMDB persistent cache read task failed; fetching from upstream"
+            );
+            None
+        }
+    }
+}
+
+async fn write_persistent_cache(
+    storage: &Storage,
+    cache_key: &str,
+    value: &serde_json::Value,
+    expires_at_unix_secs: i64,
+) {
+    let serialized = match serde_json::to_string(value) {
+        Ok(serialized) => serialized,
+        Err(err) => {
+            tracing::warn!(
+                cache_op = "write",
+                cache_key = %cache_key,
+                error = %err,
+                "TMDB persistent cache serialization failed; returning fetched response"
+            );
+            return;
+        }
+    };
+    let storage_write = storage.clone();
+    let key_write = cache_key.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        storage_write.set_cache(&key_write, &serialized, expires_at_unix_secs)
+    })
+    .await;
+
+    match task {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                cache_op = "write",
+                cache_key = %cache_key,
+                error = %err,
+                "TMDB persistent cache write failed; returning fetched response"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                cache_op = "write",
+                cache_key = %cache_key,
+                error = %err,
+                "TMDB persistent cache write task failed; returning fetched response"
+            );
+        }
     }
 }
 
