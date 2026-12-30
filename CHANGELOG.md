@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-30
+
+Post-v0.6.4 hardening sweep across P2P quarantine, Windows download reservations, Stremio/magnet/remux parsing, OAuth/library imports, backup/TMDB cache integrity, and IPC shutdown boundaries.
+
 ### Fixed
 - **Corrupt P2P fastresume state no longer bricks a magnet download** (`crates/streambert-downloads/src/magnet_dl.rs`): When `librqbit` session initialization fails (for example a corrupted `.rqbit/session.json`), the failing `.rqbit` directory is quarantined as `.rqbit.corrupt-<timestamp>` and the session is retried once with fresh persistence instead of failing the job; added a regression test.
 - **IPC boundary hardening and coordinated app shutdown** (`apps/desktop/src-tauri/src/commands.rs`, `apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/src-tauri/src/state/mod.rs`): `test_doh_connection` now passes probe errors through `sanitize_ipc_error`, and oversized `convert_subtitle_text` payloads fail closed with an error instead of returning an empty WebVTT document; numeric IPC inputs are bounded (`media`/`person`/`TV` IDs must be positive, catalog/search pages capped at 500, season numbers at 1000); the periodic auto-backup ticker is now a tracked background task cancelled and joined by `AppState::shutdown()`; and exit teardown runs asynchronously off the main run loop with retry-safe completion instead of blocking inside the run callback; added validation tests.
@@ -238,7 +242,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.0...v0.6.3
 [0.6.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.5.4...v0.6.0

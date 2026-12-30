@@ -404,7 +404,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const testTokenSpy = vi
       .spyOn(api, "testTmdbToken")
@@ -838,7 +838,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const exported = await api.exportAppBackup();
     const previewLocalSpy = vi.spyOn(api, "previewLocalBackup");
@@ -904,7 +904,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     vi.spyOn(api, "getAutoBackupSettings")
       .mockRejectedValueOnce(new Error("auto backup store unavailable"))
@@ -944,7 +944,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const listBackupsSpy = vi
       .spyOn(api, "listLocalBackups")
@@ -978,7 +978,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const exported = await api.exportAppBackup();
     const entry = {
@@ -1041,7 +1041,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const exported = await api.exportAppBackup();
     const entry = {
@@ -1080,7 +1080,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     const exported = await api.exportAppBackup();
     const entry = {
@@ -1131,7 +1131,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: true, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
     vi.spyOn(api, "listLocalBackups").mockResolvedValue([]);
 
@@ -1290,7 +1290,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
 
     const listAddonsSpy = vi
@@ -1350,12 +1350,12 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
 
     const fakeHandle = {
       version: "0.7.0",
-      currentVersion: "0.6.4",
+      currentVersion: "0.6.5",
       close: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -1364,7 +1364,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       update: fakeHandle as never,
       info: {
         version: "0.7.0",
-        currentVersion: "0.6.4",
+        currentVersion: "0.6.5",
         date: "2026-12-08",
         body: "- In-app GitHub Releases updater\n- Faster playback startup",
       },
@@ -1388,7 +1388,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       />,
     );
 
-    expect(screen.getByText(/Current version v0\.6\.4/i)).toBeInTheDocument();
+    expect(screen.getByText(/Current version v0\.6\.5/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Check for Updates/i }));
 
     expect(await screen.findByText("Update available: v0.7.0")).toBeInTheDocument();
@@ -1411,7 +1411,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     });
     vi.spyOn(api, "fetchHomeTrending").mockResolvedValue({
       hero: null,
@@ -1442,7 +1442,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     const fakeHandle = {
       version: "0.7.0",
-      currentVersion: "0.6.4",
+      currentVersion: "0.6.5",
       close: vi.fn().mockResolvedValue(undefined),
     };
     const checkSpy = vi.spyOn(updaterModule, "checkForAppUpdate").mockResolvedValue({
@@ -1450,7 +1450,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       update: fakeHandle as never,
       info: {
         version: "0.7.0",
-        currentVersion: "0.6.4",
+        currentVersion: "0.6.5",
         date: "2026-12-08",
         body: "Release notes",
       },
@@ -1477,7 +1477,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     };
 
     const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
@@ -1507,7 +1507,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
       secret_storage_backend: "encrypted_file_fallback",
     };
 
@@ -1551,7 +1551,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
           has_tmdb_token: true,
           tmdb_language: "en-US",
           doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-          app_version: "0.6.4",
+          app_version: "0.6.5",
         }}
         onBootstrapUpdated={vi.fn()}
         onDohUpdated={vi.fn()}
