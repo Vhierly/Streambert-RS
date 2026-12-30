@@ -22,6 +22,29 @@ pub struct DownloadStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Which HLS `.part` stream a crash-recovery checkpoint belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HlsCheckpointSlot {
+    Video,
+    Audio,
+}
+
+/// Persisted boundary of one HLS `.part` stream (segment index + byte offset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HlsStreamCheckpoint {
+    pub(crate) segments_done: u32,
+    pub(crate) bytes: u64,
+}
+
+/// Persisted HLS video/audio `.part` checkpoints for one job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct HlsJobCheckpoint {
+    pub(crate) video: Option<HlsStreamCheckpoint>,
+    pub(crate) audio: Option<HlsStreamCheckpoint>,
+}
+
+type RawHlsCheckpointRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
 impl DownloadStore {
     /// Opens or creates a file-backed download queue database in WAL mode.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -78,6 +101,10 @@ impl DownloadStore {
                 etag TEXT,
                 last_modified TEXT,
                 priority INTEGER NOT NULL DEFAULT 0,
+                hls_video_segments_done INTEGER,
+                hls_video_bytes INTEGER,
+                hls_audio_segments_done INTEGER,
+                hls_audio_bytes INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -121,6 +148,22 @@ impl DownloadStore {
             (
                 "priority",
                 "ALTER TABLE download_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "hls_video_segments_done",
+                "ALTER TABLE download_jobs ADD COLUMN hls_video_segments_done INTEGER",
+            ),
+            (
+                "hls_video_bytes",
+                "ALTER TABLE download_jobs ADD COLUMN hls_video_bytes INTEGER",
+            ),
+            (
+                "hls_audio_segments_done",
+                "ALTER TABLE download_jobs ADD COLUMN hls_audio_segments_done INTEGER",
+            ),
+            (
+                "hls_audio_bytes",
+                "ALTER TABLE download_jobs ADD COLUMN hls_audio_bytes INTEGER",
             ),
         ] {
             if !existing_cols.contains(col_name) {
@@ -350,6 +393,111 @@ impl DownloadStore {
             ],
         )?;
         Ok(affected > 0)
+    }
+
+    /// Persists both segment index and `.part` byte offset for one HLS stream in one statement.
+    pub(crate) fn save_hls_checkpoint(
+        &self,
+        job_id: &str,
+        slot: HlsCheckpointSlot,
+        segments_done: u32,
+        bytes: u64,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let sql = match slot {
+            HlsCheckpointSlot::Video => {
+                "UPDATE download_jobs
+                 SET hls_video_segments_done = ?2, hls_video_bytes = ?3
+                 WHERE id = ?1"
+            }
+            HlsCheckpointSlot::Audio => {
+                "UPDATE download_jobs
+                 SET hls_audio_segments_done = ?2, hls_audio_bytes = ?3
+                 WHERE id = ?1"
+            }
+        };
+        conn.execute(
+            sql,
+            params![
+                job_id,
+                i64::from(segments_done),
+                u64_to_i64_saturating(bytes)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Offloads [`Self::save_hls_checkpoint`] to `tokio::task::spawn_blocking`.
+    pub(crate) async fn save_hls_checkpoint_async(
+        &self,
+        job_id: String,
+        slot: HlsCheckpointSlot,
+        segments_done: u32,
+        bytes: u64,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.save_hls_checkpoint(&job_id, slot, segments_done, bytes)
+        })
+        .await
+        .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Reads persisted HLS video/audio `.part` checkpoints for a job.
+    pub(crate) fn get_hls_checkpoint(&self, job_id: &str) -> Result<HlsJobCheckpoint> {
+        let conn = self.lock_conn()?;
+        let row: Option<RawHlsCheckpointRow> = conn
+            .query_row(
+                "SELECT hls_video_segments_done, hls_video_bytes,
+                        hls_audio_segments_done, hls_audio_bytes
+                 FROM download_jobs WHERE id = ?1",
+                params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((video_segments, video_bytes, audio_segments, audio_bytes)) = row else {
+            return Ok(HlsJobCheckpoint::default());
+        };
+        let parse = |segments: Option<i64>, bytes: Option<i64>| -> Option<HlsStreamCheckpoint> {
+            let segments_done = u32::try_from(segments?).ok()?;
+            let bytes = u64::try_from(bytes?).ok()?;
+            Some(HlsStreamCheckpoint {
+                segments_done,
+                bytes,
+            })
+        };
+        Ok(HlsJobCheckpoint {
+            video: parse(video_segments, video_bytes),
+            audio: parse(audio_segments, audio_bytes),
+        })
+    }
+
+    /// Offloads [`Self::get_hls_checkpoint`] to `tokio::task::spawn_blocking`.
+    pub(crate) async fn get_hls_checkpoint_async(
+        &self,
+        job_id: String,
+    ) -> Result<HlsJobCheckpoint> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.get_hls_checkpoint(&job_id))
+            .await
+            .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
+    }
+
+    /// Clears the HLS audio checkpoint so a restarted audio phase cannot reuse stale offsets.
+    pub(crate) async fn clear_hls_audio_checkpoint_async(&self, job_id: String) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = store.lock_conn()?;
+            conn.execute(
+                "UPDATE download_jobs
+                 SET hls_audio_segments_done = NULL, hls_audio_bytes = NULL
+                 WHERE id = ?1",
+                params![job_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
     }
 
     /// Updates only status, error_message, speed/peers, and timestamp without clobbering progress counters.
