@@ -33,6 +33,9 @@ export function TokenSetupModal({
   }, [open]);
 
   function handleClose() {
+    if (saving) {
+      return;
+    }
     setToken("");
     setError(null);
     onClose();
@@ -61,7 +64,15 @@ export function TokenSetupModal({
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => (!nextOpen ? handleClose() : undefined)}>
-      <DialogContent className="max-w-lg" aria-label="Configure TMDB token">
+      <DialogContent
+        className="max-w-lg"
+        aria-label="Configure TMDB token"
+        onEscapeKeyDown={(event) => {
+          if (saving) {
+            event.preventDefault();
+          }
+        }}
+      >
         <div className="flex flex-col gap-1.5">
           <DialogTitle>Connect TMDB metadata</DialogTitle>
           <DialogDescription>

@@ -1,5 +1,5 @@
 use super::registry::BoundedLruMap;
-use super::remux::stream_ffmpeg_chunked_response;
+use super::remux::{stream_ffmpeg_chunked_response, wait_for_client_disconnect};
 use super::transport::{
     handle_connection_with_limits, match_allowed_origin_with_dev, parse_byte_ranges,
     parse_connection_keep_alive, serve_seekable_response, stream_file_range_with_idle_timeout,
@@ -569,6 +569,31 @@ async fn test_handle_connection_keep_alive_idle_timeout_and_max_requests() {
     assert_eq!(all_str.matches("Connection: keep-alive").count(), 1);
     assert_eq!(all_str.matches("Connection: close").count(), 1);
     srv2.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_wait_for_client_disconnect_preserves_pipelined_keep_alive_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let (mut server_stream, _) = listener.accept().await.unwrap();
+
+    client.write_all(b"PING").await.unwrap();
+    let disconnected = tokio::select! {
+        _ = wait_for_client_disconnect(&server_stream) => true,
+        _ = tokio::time::sleep(Duration::from_millis(50)) => false,
+    };
+    assert!(
+        !disconnected,
+        "buffered pipelined bytes are not a peer disconnect"
+    );
+
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(1), server_stream.read_exact(&mut buf))
+        .await
+        .expect("pipelined bytes must remain readable on the connection")
+        .unwrap();
+    assert_eq!(&buf, b"PING");
 }
 
 const BACKPRESSURE_PATTERN_LEN: usize = 512 * 1024;

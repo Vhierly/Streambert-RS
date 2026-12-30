@@ -842,13 +842,17 @@ pub fn restore_backup(path: impl AsRef<Path>) -> Result<serde_json::Value> {
         .get("data")
         .cloned()
         .ok_or_else(|| CoreError::Parse("backup envelope missing data payload".to_owned()))?;
-    if let Some(expected) = envelope.get("sha256").and_then(|v| v.as_str()) {
-        let data_bytes = serde_json::to_vec(&data)?;
-        if !verify_sha256_hex(&data_bytes, expected) {
-            return Err(CoreError::Parse(
-                "backup envelope SHA-256 checksum mismatch".to_owned(),
-            ));
-        }
+    let expected = envelope
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            CoreError::Parse("backup envelope missing string SHA-256 checksum".to_owned())
+        })?;
+    let data_bytes = serde_json::to_vec(&data)?;
+    if !verify_sha256_hex(&data_bytes, expected) {
+        return Err(CoreError::Parse(
+            "backup envelope SHA-256 checksum mismatch".to_owned(),
+        ));
     }
     Ok(data)
 }

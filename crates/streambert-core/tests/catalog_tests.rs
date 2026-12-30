@@ -1624,3 +1624,46 @@ async fn test_tmdb_singleflight_leader_cancellation_recovers_followers() {
     assert_eq!(res2["attempt"], 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn test_tmdb_corrupted_episode_group_cache_refetches_and_trims_token() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let base_now = 1_700_000_000_i64;
+    let cache_key = "tmdb:episode_group:grp-corrupt";
+    storage
+        .set_cache(cache_key, "not-valid-json", base_now + 3_600)
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/tv/episode_group/grp-corrupt"))
+        .and(header("authorization", "Bearer tmdb-clean-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "grp-corrupt",
+            "name": "Recovered"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("  tmdb-clean-token  "),
+        "en-US",
+    );
+
+    let recovered = client
+        .fetch_episode_group("grp-corrupt", &storage, base_now)
+        .await
+        .unwrap();
+    assert_eq!(recovered["name"], "Recovered");
+
+    // The corrupted entry was replaced by the fresh response and serves the next call from SQLite.
+    let cached = client
+        .fetch_episode_group("grp-corrupt", &storage, base_now + 60)
+        .await
+        .unwrap();
+    assert_eq!(cached["name"], "Recovered");
+    server.verify().await;
+}

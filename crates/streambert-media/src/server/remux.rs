@@ -413,16 +413,12 @@ pub(super) async fn terminate_ffmpeg_child(
 }
 
 pub(super) async fn wait_for_client_disconnect(stream: &TcpStream) {
-    let mut discard = [0u8; 64];
+    let mut peek_buf = [0u8; 64];
     loop {
-        if stream.readable().await.is_err() {
-            return;
-        }
-        match stream.try_read(&mut discard) {
-            Ok(0) => return,
-            Ok(_) => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(_) => return,
+        match stream.peek(&mut peek_buf).await {
+            Ok(0) | Err(_) => return,
+            // Pipelined keep-alive bytes must stay unread for the next request parse.
+            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
 }

@@ -26,6 +26,17 @@ pub fn calculate_dir_usage(dir: &Path) -> u64 {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    continue;
+                }
+            }
             if meta.is_dir() {
                 stack.push(entry.path());
             } else if meta.is_file() {
@@ -324,7 +335,8 @@ impl DirUsageTracker {
 
     /// Returns the shared [`TrackedDir`] handle for `dir`, creating one on first access.
     pub fn track_dir(&self, dir: &Path) -> Arc<TrackedDir> {
-        let key: PathBuf = dir.components().collect();
+        let normalized: PathBuf = dir.components().collect();
+        let key = crate::manager::normalize_for_prefix_cmp(&normalized);
         if let Ok(mut dirs) = self.dirs.lock() {
             if let Some(existing) = dirs.get(&key) {
                 return Arc::clone(existing);
@@ -470,5 +482,54 @@ mod tests {
         tracker.invalidate();
         assert_eq!(tracked.usage_async().await, 512);
         assert_eq!(tracker.scan_count(), 2);
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success() && link.exists())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn test_calculate_dir_usage_does_not_follow_directory_links() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("real.bin"), vec![0u8; 1024]).expect("write");
+        let sub = temp.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::write(sub.join("nested.bin"), vec![0u8; 512]).expect("write nested");
+
+        let loop_path = temp.path().join("loop");
+        assert!(
+            create_dir_link(temp.path(), &loop_path),
+            "test environment cannot create directory links"
+        );
+
+        assert_eq!(calculate_dir_usage(temp.path()), 1536);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_track_dir_normalizes_case_and_separators_on_windows() {
+        let tracker = DirUsageTracker::new(Duration::from_secs(5));
+        let a = tracker.track_dir(Path::new(r"C:\StreambertTest\Downloads"));
+        let b = tracker.track_dir(Path::new(r"c:\streamberttest\downloads"));
+        let c = tracker.track_dir(Path::new(r"C:/StreambertTest/Downloads"));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &c));
     }
 }

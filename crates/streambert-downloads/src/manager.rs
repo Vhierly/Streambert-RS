@@ -487,7 +487,7 @@ impl DownloadManager {
         let existing_jobs = self.store.list_jobs()?;
         let mut reserved: HashSet<String> = existing_jobs
             .iter()
-            .map(|j| j.output_path.clone())
+            .map(|j| reserved_path_key(Path::new(&j.output_path)))
             .collect();
         {
             let coord = self.coordinator.lock().map_err(|_| {
@@ -1479,6 +1479,14 @@ fn snapshot_signature(jobs: &[DownloadJob]) -> Vec<JobProgressSignature> {
         .collect()
 }
 
+/// Canonical comparison key for reserved output paths: case-insensitive on Windows
+/// where `Movie.mp4` and `movie.mp4` name the same file.
+fn reserved_path_key(path: &Path) -> String {
+    normalize_for_prefix_cmp(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn collect_reserved_paths(
     coord: &CoordinatorState,
     exclude_job_id: Option<&str>,
@@ -1488,10 +1496,10 @@ fn collect_reserved_paths(
         if exclude_job_id == Some(id.as_str()) {
             continue;
         }
-        out.insert(worker.output_path.to_string_lossy().into_owned());
+        out.insert(reserved_path_key(&worker.output_path));
     }
     for path in coord.cleaning_paths.keys() {
-        out.insert(path.clone());
+        out.insert(reserved_path_key(Path::new(path)));
     }
 }
 
@@ -1783,13 +1791,14 @@ fn allocate_unique_output_path(
 ) -> String {
     let candidate = dir.join(sanitized_filename);
     let candidate_str = candidate.to_string_lossy().into_owned();
-    if !reserved.contains(&candidate_str)
+    let candidate_key = reserved_path_key(&candidate);
+    if !reserved.contains(&candidate_key)
         && !candidate.exists()
         && !part_path_for(&candidate).exists()
         && !hls_audio_part_path(&candidate).exists()
         && !hls_mux_part_path(&candidate).exists()
     {
-        reserved.insert(candidate_str.clone());
+        reserved.insert(candidate_key);
         return candidate_str;
     }
 
@@ -1804,13 +1813,14 @@ fn allocate_unique_output_path(
     loop {
         let alt = dir.join(format!("{stem}_{suffix}.{ext}"));
         let alt_str = alt.to_string_lossy().into_owned();
-        if !reserved.contains(&alt_str)
+        let alt_key = reserved_path_key(&alt);
+        if !reserved.contains(&alt_key)
             && !alt.exists()
             && !part_path_for(&alt).exists()
             && !hls_audio_part_path(&alt).exists()
             && !hls_mux_part_path(&alt).exists()
         {
-            reserved.insert(alt_str.clone());
+            reserved.insert(alt_key);
             return alt_str;
         }
         suffix = suffix.saturating_add(1);
@@ -1988,5 +1998,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(250));
         let snap3 = manager.snapshot().expect("snap3");
         assert_eq!(snap3.disk_used_bytes, 777);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_allocate_unique_output_path_avoids_case_only_collision() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut reserved = HashSet::new();
+
+        let first = allocate_unique_output_path(temp.path(), "Movie.mp4", &mut reserved);
+        let second = allocate_unique_output_path(temp.path(), "movie.mp4", &mut reserved);
+
+        assert_ne!(first.to_ascii_lowercase(), second.to_ascii_lowercase());
+        assert!(second.ends_with("movie_2.mp4"), "unexpected path {second}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_allocate_unique_output_path_checks_pre_normalized_reservations() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut reserved = HashSet::new();
+        let existing = temp.path().join("Movie.mp4");
+        reserved.insert(reserved_path_key(&existing));
+
+        let allocated = allocate_unique_output_path(temp.path(), "movie.mp4", &mut reserved);
+        assert!(
+            allocated.ends_with("movie_2.mp4"),
+            "unexpected path {allocated}"
+        );
     }
 }

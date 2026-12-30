@@ -20,6 +20,7 @@ use crate::ffmpeg::{
     EmbeddedSubtitleInfo,
 };
 use crate::server::{mime_for_media_path, LocalMediaServer};
+use crate::stremio::is_valid_info_hash;
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 const STALE_SESSION_AGE: Duration = Duration::from_secs(6 * 60 * 60);
@@ -687,11 +688,7 @@ where
         if is_indexed_param(&key_lower, "xt") {
             if let Some(rest) = strip_prefix_ignore_ascii_case(val, "urn:btih:") {
                 let hash = rest.trim();
-                if !hash.is_empty()
-                    && hash
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
+                if is_valid_info_hash(hash) {
                     has_btih = true;
                     xt_params.push(format!("urn:btih:{hash}"));
                 }

@@ -133,7 +133,7 @@ impl TmdbClient {
         Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
-            token,
+            token: SecretString::from(token.expose().trim()),
             language: RwLock::new(language.into()),
             cache: RwLock::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -513,8 +513,23 @@ impl TmdbClient {
                     CoreError::Storage(format!("storage cache read task failed: {err}"))
                 })??;
         if let Some(cached) = cached_opt {
-            let value: serde_json::Value = serde_json::from_str(&cached)?;
-            return Ok(value);
+            match serde_json::from_str::<serde_json::Value>(&cached) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    tracing::warn!(
+                        cache_key = %cache_key,
+                        error = %err,
+                        "Discarding corrupted TMDB episode group SQLite cache entry"
+                    );
+                    let storage_del = storage.clone();
+                    let key_del = cache_key.clone();
+                    tokio::task::spawn_blocking(move || storage_del.delete_cache(&key_del))
+                        .await
+                        .map_err(|err| {
+                            CoreError::Storage(format!("storage cache delete task failed: {err}"))
+                        })??;
+                }
+            }
         }
 
         let value = self

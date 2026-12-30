@@ -128,6 +128,8 @@ pub struct AppState {
     discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
     magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    background_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+    background_tasks: Arc<Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>>,
     event_emitter: Arc<RwLock<Option<AppEventEmitter>>>,
     new_episodes_cache: NewEpisodesCache,
     client_rebuild_lock: Arc<Mutex<()>>,
@@ -312,6 +314,8 @@ impl AppState {
             discord_rpc,
             oauth_sessions: Arc::new(Mutex::new(HashMap::new())),
             magnet_watchers: Arc::new(Mutex::new(HashMap::new())),
+            background_shutdown: Arc::new(tokio::sync::watch::channel(false).0),
+            background_tasks: Arc::new(Mutex::new(Vec::new())),
             event_emitter: Arc::new(RwLock::new(None)),
             new_episodes_cache: Arc::new(RwLock::new(None)),
             client_rebuild_lock: Arc::new(Mutex::new(())),
@@ -399,8 +403,49 @@ impl AppState {
             .clone()
     }
 
-    /// Gracefully shuts down Discord RPC, OAuth listeners, downloads, P2P streamer, and media server.
+    /// Spawns the periodic automatic-backup ticker as a tracked background task.
+    pub fn spawn_auto_backup_ticker(&self, interval: Duration) {
+        let state = self.clone();
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let handle = tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        if let Err(err) = state.run_due_auto_backup().await {
+                            tracing::warn!(error = %err, "automatic local backup check failed");
+                        }
+                    }
+                }
+            }
+        });
+        self.background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    }
+
+    /// Gracefully shuts down tracked background tasks, Discord RPC, OAuth listeners,
+    /// downloads, P2P streamer, and media server.
     pub async fn shutdown(&self) {
+        let _ = self.background_shutdown.send_replace(true);
+        let background_handles: Vec<_> = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in background_handles {
+            let _ = handle.await;
+        }
         let _ = self.discord_rpc.shutdown();
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for (_, tracked) in guard.drain() {

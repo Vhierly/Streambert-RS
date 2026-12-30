@@ -413,10 +413,13 @@ fn parse_mal_xml(raw: &str) -> Result<ParsedBatch> {
 
 fn map_mal_status(raw: &str) -> LibraryStatus {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "watching" | "current" => LibraryStatus::Watching,
-        "completed" => LibraryStatus::Completed,
-        "on-hold" | "on hold" | "paused" => LibraryStatus::OnHold,
-        "dropped" => LibraryStatus::Dropped,
+        // Official MyAnimeList XML exports encode my_status numerically:
+        // 1=watching, 2=completed, 3=on-hold, 4=dropped, 6=plan to watch.
+        "watching" | "current" | "1" => LibraryStatus::Watching,
+        "completed" | "2" => LibraryStatus::Completed,
+        "on-hold" | "on hold" | "paused" | "3" => LibraryStatus::OnHold,
+        "dropped" | "4" => LibraryStatus::Dropped,
+        "plan to watch" | "plantowatch" | "6" => LibraryStatus::PlanToWatch,
         _ => LibraryStatus::PlanToWatch,
     }
 }
@@ -599,12 +602,19 @@ fn extract_xml_inner_text(inner: &str) -> String {
 }
 
 fn decode_xml_entities(raw: &str) -> String {
+    // Longest valid entity is `&#x10FFFF;` (8 body bytes); bounding the scan keeps
+    // malicious titles full of bare `&` characters linear instead of O(n^2).
+    const MAX_XML_ENTITY_LEN: usize = 16;
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(amp_idx) = rest.find('&') {
         out.push_str(&rest[..amp_idx]);
         let after_amp = &rest[amp_idx + 1..];
-        if let Some(semi_idx) = after_amp.find(';') {
+        let entity_end = after_amp
+            .char_indices()
+            .take(MAX_XML_ENTITY_LEN + 1)
+            .find(|&(idx, ch)| ch == ';' && idx <= MAX_XML_ENTITY_LEN);
+        if let Some((semi_idx, _)) = entity_end {
             let entity = &after_amp[..semi_idx];
             if let Some(decoded) = decode_single_xml_entity(entity) {
                 out.push(decoded);

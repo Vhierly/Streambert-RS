@@ -643,17 +643,15 @@ fn strip_ass_overrides(text: &str) -> String {
                 }
                 depth += 1;
             }
-            '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        if current_override.contains("\\p0") {
-                            drawing_mode = false;
-                        } else if has_ass_drawing_start(&current_override) {
-                            drawing_mode = true;
-                        }
-                        current_override.clear();
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if current_override.contains("\\p0") {
+                        drawing_mode = false;
+                    } else if has_ass_drawing_start(&current_override) {
+                        drawing_mode = true;
                     }
+                    current_override.clear();
                 }
             }
             _ if depth > 0 => current_override.push(ch),
@@ -740,7 +738,7 @@ fn parse_timestamp(raw: &str) -> Option<f64> {
         [mm, ss] => {
             let m: f64 = mm.parse().ok()?;
             let s: f64 = ss.parse().ok()?;
-            if !m.is_finite() || !s.is_finite() || m < 0.0 || s < 0.0 || s >= 60.0 {
+            if !m.is_finite() || !s.is_finite() || m < 0.0 || !(0.0..60.0).contains(&s) {
                 return None;
             }
             Some(m * 60.0 + s)
@@ -754,9 +752,8 @@ fn parse_timestamp(raw: &str) -> Option<f64> {
                 || !s.is_finite()
                 || h < 0.0
                 || m < 0.0
-                || m >= 60.0
-                || s < 0.0
-                || s >= 60.0
+                || !(0.0..60.0).contains(&m)
+                || !(0.0..60.0).contains(&s)
             {
                 return None;
             }
