@@ -383,3 +383,28 @@ async fn register_local_media_registers_probed_audio_tracks_for_remux_copy() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_launch_external_player_does_not_skip_privacy_filter_for_spoofed_local_origin() {
+    let dir = TempDir::new().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    let server = state.ensure_media_server().await.unwrap();
+    let origin = server.base_url();
+    // String starts with the loopback media origin, but the parsed host is a
+    // built-in blocked tracker domain. It must still go through the privacy filter.
+    let spoofed = format!("{origin}@doubleclick.net/stream/example\t.mp4");
+    let err = state
+        .launch_external_player(
+            streambert_media::external::ExternalPlayerKind::Mpv,
+            &spoofed,
+            None,
+            None,
+            None,
+        )
+        .expect_err("spoofed local-origin URL targeting a blocked domain must be rejected");
+    assert!(
+        err.to_string().contains("privacy filter"),
+        "unexpected error: {err}"
+    );
+    state.shutdown().await;
+}
