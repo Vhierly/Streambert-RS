@@ -22,7 +22,7 @@ use streambert_media::subtitles::OnlineSubtitleItem;
 use streambert_media::torrent::{MagnetStreamInfo, MagnetStreamStatus};
 use tauri::State;
 
-use crate::logging::DiagnosticLogExport;
+use crate::logging::{sanitize_ipc_error, DiagnosticLogExport};
 use crate::state::{
     AppBackupExport, AppBackupPreview, AppBackupRestoreResult, AppState, AutoBackupSettings,
     BootstrapStatus, DiscoverResponse, DohApplyResult, DohProbeDto, HomeTrendingResponse,
@@ -39,7 +39,6 @@ const MAX_SUBTITLE_RAW_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_DOWNLOADS: usize = 500;
 const MAX_BLOCKED_DOMAINS: usize = 2000;
-const MAX_IPC_ERROR_CHARS: usize = 512;
 const MAX_TMDB_PAGE: u32 = 500;
 const MAX_TV_SEASON_NUMBER: u32 = 1000;
 
@@ -154,199 +153,6 @@ fn validate_download_request(req: &EnqueueDownloadRequest) -> Result<(), String>
     validate_optional_bounded(req.filename.as_deref(), "download filename", MAX_ID_LEN)?;
     validate_optional_bounded(req.poster_path.as_deref(), "poster path", MAX_URL_LEN)?;
     Ok(())
-}
-
-fn sanitize_ipc_error(err: impl std::fmt::Display) -> String {
-    let collapsed = err
-        .to_string()
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let redacted = redact_sensitive_patterns(&collapsed);
-    if redacted.chars().count() <= MAX_IPC_ERROR_CHARS {
-        redacted
-    } else {
-        let mut truncated: String = redacted
-            .chars()
-            .take(MAX_IPC_ERROR_CHARS.saturating_sub(3))
-            .collect();
-        truncated.push_str("...");
-        truncated
-    }
-}
-
-fn redact_sensitive_patterns(input: &str) -> String {
-    let mut out = redact_bearer_tokens(input);
-    for key in [
-        "access_token",
-        "refresh_token",
-        "client_secret",
-        "code_verifier",
-        "tmdb_read_token",
-        "proxy-authorization",
-        "authorization",
-        "password",
-        "secret",
-        "token",
-    ] {
-        out = redact_key_value_pattern(&out, key);
-    }
-    out
-}
-
-fn redact_bearer_tokens(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = find_ascii_case_insensitive(rest, "bearer ") {
-        result.push_str(&rest[..pos + "bearer ".len()]);
-        let after = &rest[pos + "bearer ".len()..];
-        let token_len = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-            .unwrap_or(after.len());
-        if token_len > 0 {
-            result.push_str("[REDACTED]");
-            rest = &after[token_len..];
-        } else {
-            rest = after;
-        }
-    }
-    result.push_str(rest);
-    result
-}
-
-fn redact_key_value_pattern(input: &str, key: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = find_ascii_case_insensitive(rest, key) {
-        let boundary_ok = pos == 0
-            || !rest[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !boundary_ok {
-            result.push_str(&rest[..pos + key.len()]);
-            rest = &rest[pos + key.len()..];
-            continue;
-        }
-
-        let after_key = &rest[pos + key.len()..];
-        let mut cursor = after_key;
-        if let Some(stripped) = cursor.strip_prefix('"') {
-            cursor = stripped;
-        } else if let Some(stripped) = cursor.strip_prefix('\'') {
-            cursor = stripped;
-        }
-        let trimmed = cursor.trim_start_matches(' ');
-        let sep = if trimmed.starts_with('=') {
-            '='
-        } else if trimmed.starts_with(':') {
-            ':'
-        } else {
-            result.push_str(&rest[..pos + key.len()]);
-            rest = after_key;
-            continue;
-        };
-
-        let after_sep = trimmed[sep.len_utf8()..].trim_start_matches(' ');
-        let prefix_len = rest.len() - after_sep.len();
-        result.push_str(&rest[..prefix_len]);
-
-        if let Some(quote) = after_sep.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            let inner = &after_sep[1..];
-            let end = inner.find(quote).unwrap_or(inner.len());
-            result.push(quote);
-            result.push_str("[REDACTED]");
-            if end < inner.len() {
-                result.push(quote);
-                rest = &inner[end + 1..];
-            } else {
-                rest = "";
-            }
-        } else {
-            let end = if is_authorization_header_key(key) {
-                authorization_value_end(after_sep)
-            } else {
-                after_sep
-                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
-                    .unwrap_or(after_sep.len())
-            };
-            result.push_str("[REDACTED]");
-            rest = &after_sep[end..];
-        }
-    }
-    result.push_str(rest);
-    result
-}
-
-fn is_authorization_header_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("authorization") || key.eq_ignore_ascii_case("proxy-authorization")
-}
-
-fn authorization_value_end(value: &str) -> usize {
-    let scheme_end = value
-        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
-        .unwrap_or(value.len());
-
-    // Digest headers are comma-separated parameter lists with embedded spaces and
-    // quoted values; consume through the value terminator so nonce/response do not leak.
-    if value[..scheme_end].eq_ignore_ascii_case("digest") {
-        return digest_value_end(value);
-    }
-
-    if scheme_end == value.len() {
-        return scheme_end;
-    }
-
-    let after_scheme = &value[scheme_end..];
-    let credentials = after_scheme.trim_start_matches(char::is_whitespace);
-    if credentials.len() == after_scheme.len() || credentials.is_empty() {
-        return scheme_end;
-    }
-
-    let credentials_start = value.len() - credentials.len();
-    let credentials_len = credentials
-        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
-        .unwrap_or(credentials.len());
-    credentials_start + credentials_len
-}
-
-fn digest_value_end(value: &str) -> usize {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut consumed = 0;
-    for (idx, c) in value.char_indices() {
-        let len = c.len_utf8();
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-        } else if c == '"' || c == '\'' {
-            quote = Some(c);
-        } else if matches!(c, '&' | ';' | ')' | '}') {
-            return idx;
-        }
-        consumed = idx + len;
-    }
-    consumed
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let h_bytes = haystack.as_bytes();
-    let n_bytes = needle_lower.as_bytes();
-    if n_bytes.is_empty() || h_bytes.len() < n_bytes.len() {
-        return None;
-    }
-    h_bytes
-        .windows(n_bytes.len())
-        .position(|w| w.eq_ignore_ascii_case(n_bytes))
 }
 
 /// Returns bootstrap status without exposing stored secrets.
@@ -1556,9 +1362,12 @@ mod tests {
         assert!(!clean.contains("raw_999"));
         assert!(clean.contains("[REDACTED]"));
 
-        let long = "x".repeat(MAX_IPC_ERROR_CHARS + 100);
+        let long = "x".repeat(crate::logging::MAX_IPC_ERROR_CHARS + 100);
         let truncated = sanitize_ipc_error(long);
-        assert_eq!(truncated.chars().count(), MAX_IPC_ERROR_CHARS);
+        assert_eq!(
+            truncated.chars().count(),
+            crate::logging::MAX_IPC_ERROR_CHARS
+        );
         assert!(truncated.ends_with("..."));
     }
 

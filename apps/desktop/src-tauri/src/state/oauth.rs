@@ -29,6 +29,14 @@ pub struct OAuthCompletedEvent {
     pub error: Option<String>,
 }
 
+fn oauth_error_event(provider: SyncProvider, err: impl std::fmt::Display) -> OAuthCompletedEvent {
+    OAuthCompletedEvent {
+        provider,
+        ok: false,
+        error: Some(crate::logging::sanitize_ipc_error(err)),
+    }
+}
+
 impl AppState {
     /// Returns cloud sync connection status without exposing tokens.
     pub fn get_sync_statuses(&self) -> std::result::Result<Vec<SyncProviderStatus>, LibraryError> {
@@ -122,11 +130,7 @@ impl AppState {
                         error = %err,
                         "OAuth loopback completion failed"
                     );
-                    Some(OAuthCompletedEvent {
-                        provider,
-                        ok: false,
-                        error: Some(err.to_string()),
-                    })
+                    Some(oauth_error_event(provider, err))
                 }
                 Err(join_err) if !join_err.is_cancelled() => {
                     tracing::error!(
@@ -134,11 +138,7 @@ impl AppState {
                         error = %join_err,
                         "OAuth loopback listener panicked"
                     );
-                    Some(OAuthCompletedEvent {
-                        provider,
-                        ok: false,
-                        error: Some(join_err.to_string()),
-                    })
+                    Some(oauth_error_event(provider, join_err))
                 }
                 Err(_) => None,
             };
@@ -418,5 +418,51 @@ fn prune_expired_oauth_sessions(sessions: &mut HashMap<SyncProvider, TrackedOAut
         if let Some(removed) = sessions.remove(&provider) {
             removed.abort_handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_error_event_redacts_control_chars_and_secrets() {
+        let err = LibraryError::HttpStatus {
+            status: 401,
+            body: "Authorization: Bearer secret-jwt-123\n{\"refresh_token\":\"ref_abc\",\"client_secret\":\"sec_xyz\"}\r\n\ttoken=raw_999".to_owned(),
+        };
+        let event = oauth_error_event(SyncProvider::Trakt, err);
+        assert!(!event.ok);
+        let error = event.error.expect("error payload");
+        assert!(!error.contains('\n'));
+        assert!(!error.contains('\r'));
+        assert!(!error.contains('\t'));
+        assert!(!error.contains("secret-jwt-123"));
+        assert!(!error.contains("ref_abc"));
+        assert!(!error.contains("sec_xyz"));
+        assert!(!error.contains("raw_999"));
+        assert!(error.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn oauth_join_error_event_is_truncated_and_redacted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let join_err = runtime.block_on(async {
+            tokio::spawn(async {
+                panic!("Authorization: Bearer panic-secret-123 {}", "x".repeat(700));
+            })
+            .await
+            .expect_err("panic JoinError")
+        });
+        let event = oauth_error_event(SyncProvider::AniList, join_err);
+        assert!(!event.ok);
+        let error = event.error.expect("error payload");
+        assert!(!error.contains("panic-secret-123"));
+        assert!(!error.contains('\n'));
+        assert_eq!(error.chars().count(), 512);
+        assert!(error.ends_with("..."));
     }
 }
