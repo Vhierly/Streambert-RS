@@ -159,6 +159,56 @@ describe("StreamSourceModal regression guards (#72)", () => {
     expect(streamBtn).not.toBeDisabled();
   });
 
+  it("resets addingAddon when modal closes while addStremioAddon is in flight", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([]);
+    let resolveAddon!: (value: Awaited<ReturnType<typeof api.addStremioAddon>>) => void;
+    vi.spyOn(api, "addStremioAddon").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveAddon = resolve;
+        }),
+    );
+    const baseProps = {
+      onOpenChange: vi.fn(),
+      title: "Addon Movie",
+      mediaKind: "Movie" as const,
+      tmdbId: 789,
+      externalPlayers: [],
+      onPlayStream: vi.fn(),
+    };
+
+    const { rerender } = render(<StreamSourceModal open={true} {...baseProps} />);
+    const dialog = await screen.findByRole("dialog");
+    const manifestInput = within(dialog).getByLabelText(/Stremio addon manifest URL/i);
+    fireEvent.change(manifestInput, {
+      target: { value: "https://addon.example.invalid/manifest.json" },
+    });
+    fireEvent.submit(manifestInput.closest("form")!);
+
+    expect(within(dialog).getByRole("button", { name: /Adding\.\.\./i })).toBeDisabled();
+
+    rerender(<StreamSourceModal open={false} {...baseProps} />);
+    resolveAddon([
+      {
+        id: "org.example.pending",
+        name: "Pending Addon",
+        version: "1.0.0",
+        description: "Resolved after close",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["movie"],
+        enabled: true,
+      },
+    ]);
+    rerender(<StreamSourceModal open={true} {...baseProps} />);
+
+    const reopenedDialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(within(reopenedDialog).getByRole("button", { name: /^Add$/i })).not.toBeDisabled();
+    });
+  });
+
   it("ignores superseded registerLocalMedia rejection without clobbering newer request", async () => {
     vi.spyOn(api, "listStremioAddons").mockResolvedValue([]);
     let rejectFirst!: (reason?: unknown) => void;

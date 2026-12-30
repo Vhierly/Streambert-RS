@@ -95,6 +95,7 @@ export function StreamSourceModal({
       setLoadingStreams(false);
       setResolvingMagnetId(null);
       setBusyLocal(false);
+      setAddingAddon(false);
       return;
     }
     let active = true;
