@@ -11,6 +11,7 @@ use tracing_core::field::{Field, Visit};
 use tracing_core::{span, Event, Level, Metadata, Subscriber};
 
 pub const LOG_FILE_NAME: &str = "streambert.log";
+pub const MAX_IPC_ERROR_CHARS: usize = 512;
 const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES: usize = 3;
 const MAX_EXPORT_BYTES: usize = 2 * 1024 * 1024;
@@ -136,6 +137,30 @@ fn target_matches_prefix(target: &str, prefix: &str) -> bool {
         return false;
     };
     rest.starts_with("::") || rest.starts_with('_') || rest.starts_with('-')
+}
+
+/// Collapses control characters and whitespace, redacts secrets, and caps length for IPC/event errors.
+pub fn sanitize_ipc_error(err: impl fmt::Display) -> String {
+    let collapsed = err
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let redacted = redact_secrets(&collapsed);
+    if redacted.chars().count() <= MAX_IPC_ERROR_CHARS {
+        redacted
+    } else {
+        let mut truncated: String = redacted
+            .chars()
+            .take(MAX_IPC_ERROR_CHARS.saturating_sub(3))
+            .collect();
+        truncated.push_str("...");
+        truncated
+    }
 }
 
 /// Collapses control characters and redacts tokens, API keys, OAuth codes, and secrets.
