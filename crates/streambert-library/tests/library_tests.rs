@@ -2415,6 +2415,619 @@ async fn test_offline_scrobble_retry_and_401_token_refresh() {
 }
 
 #[tokio::test]
+async fn test_arc_sync_uses_rotated_refresh_token_on_401_retry_trakt() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-access-1").unwrap();
+    secrets
+        .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "trakt-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "expires_at": 100,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // Initial refresh rotates refresh-1 -> refresh-2.
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"trakt-refresh-1\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "trakt-access-2",
+            "refresh_token": "trakt-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The 401 retry must use the rotated refresh-2 token, not refresh-1 again.
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"trakt-refresh-2\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "trakt-access-3",
+            "refresh_token": "trakt-refresh-3",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(header("authorization", "Bearer trakt-access-2"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(header("authorization", "Bearer trakt-access-3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "movie": { "title": "Rotated Film", "ids": { "tmdb": 5150 } }
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for endpoint in [
+        "/sync/watched/shows",
+        "/sync/watchlist/movies",
+        "/sync/watchlist/shows",
+        "/sync/ratings/movies",
+        "/sync/ratings/shows",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(header("authorization", "Bearer trakt-access-3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let res = sync_provider_from_endpoints_with_arc(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("trakt sync should retry with rotated refresh token");
+    assert_eq!(res.imported, 1);
+    assert_eq!(
+        secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
+        "trakt-access-3"
+    );
+    assert_eq!(
+        secrets
+            .get(&format!("{TRAKT_TOKEN_KEY}_refresh"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "trakt-refresh-3"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_arc_sync_uses_rotated_refresh_token_on_401_retry_anilist() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(ANILIST_TOKEN_KEY, "ani-access-1").unwrap();
+    secrets
+        .set(&format!("{ANILIST_TOKEN_KEY}_refresh"), "ani-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "expires_at": 100,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-1\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-2",
+            "refresh_token": "ani-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-2\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-3",
+            "refresh_token": "ani-refresh-3",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-3"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 42, "name": "rotation_tester" } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-3"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "MediaListCollection": {
+                    "hasNextChunk": false,
+                    "lists": [{
+                        "entries": [{
+                            "status": "CURRENT",
+                            "score": 8,
+                            "progress": 3,
+                            "media": {
+                                "id": 7001,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "genres": ["Drama"],
+                                "title": { "english": "Rotation Show", "romaji": "Rotation Show" }
+                            }
+                        }]
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let res = sync_provider_from_endpoints_with_arc(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("anilist sync should retry with rotated refresh token");
+    assert_eq!(res.imported, 1);
+    assert_eq!(
+        secrets.get(ANILIST_TOKEN_KEY).unwrap().unwrap().expose(),
+        "ani-access-3"
+    );
+    assert_eq!(
+        secrets
+            .get(&format!("{ANILIST_TOKEN_KEY}_refresh"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "ani-refresh-3"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_arc_scrobble_multi_item_uses_rotated_refresh_token_trakt() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-access-1").unwrap();
+    secrets
+        .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "trakt-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    for (tmdb_id, title, watched_at) in [
+        (501u64, "Rotation Film A", 1_700_010_501i64),
+        (502u64, "Rotation Film B", 1_700_010_502i64),
+    ] {
+        store
+            .enqueue_scrobble(EnqueueScrobbleRequest {
+                provider: SyncProvider::Trakt,
+                dedup_key: format!("movie:tmdb:{tmdb_id}"),
+                sync_kind: ScrobbleSyncKind::Watch,
+                media_kind: MediaKind::Movie,
+                tmdb_id: Some(tmdb_id),
+                imdb_id: None,
+                anilist_id: None,
+                title: title.to_owned(),
+                season: None,
+                episode: None,
+                episodes_watched: 1,
+                status: LibraryStatus::Completed,
+                rating: None,
+                watched_at,
+            })
+            .unwrap();
+    }
+    let pending = store
+        .list_pending_scrobbles(Some(SyncProvider::Trakt))
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    let first_tmdb = pending[0].tmdb_id.unwrap();
+    let second_tmdb = pending[1].tmdb_id.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-1"))
+        .and(body_string_contains(format!("\"tmdb\":{first_tmdb}")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"trakt-refresh-1\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "trakt-access-2",
+            "refresh_token": "trakt-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-2"))
+        .and(body_string_contains(format!("\"tmdb\":{first_tmdb}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "movies": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-2"))
+        .and(body_string_contains(format!("\"tmdb\":{second_tmdb}")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"trakt-refresh-2\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "trakt-access-3",
+            "refresh_token": "trakt-refresh-3",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-3"))
+        .and(body_string_contains(format!("\"tmdb\":{second_tmdb}")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "movies": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_for_provider_with_arc(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("trakt multi-item flush should follow rotated refresh tokens");
+    assert_eq!(flush.pushed, 2);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+    assert_eq!(
+        secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
+        "trakt-access-3"
+    );
+    assert_eq!(
+        secrets
+            .get(&format!("{TRAKT_TOKEN_KEY}_refresh"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "trakt-refresh-3"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_arc_scrobble_multi_item_uses_rotated_refresh_token_anilist() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(ANILIST_TOKEN_KEY, "ani-access-1").unwrap();
+    secrets
+        .set(&format!("{ANILIST_TOKEN_KEY}_refresh"), "ani-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    for (anilist_id, title, watched_at) in [
+        (601u64, "Rotation Anime A", 1_700_020_601i64),
+        (602u64, "Rotation Anime B", 1_700_020_602i64),
+    ] {
+        store
+            .enqueue_scrobble(EnqueueScrobbleRequest {
+                provider: SyncProvider::AniList,
+                dedup_key: format!("anime:anilist:{anilist_id}:s1"),
+                sync_kind: ScrobbleSyncKind::Watch,
+                media_kind: MediaKind::Tv,
+                tmdb_id: None,
+                imdb_id: None,
+                anilist_id: Some(anilist_id),
+                title: title.to_owned(),
+                season: Some(1),
+                episode: Some(2),
+                episodes_watched: 2,
+                status: LibraryStatus::Watching,
+                rating: None,
+                watched_at,
+            })
+            .unwrap();
+    }
+    let pending = store
+        .list_pending_scrobbles(Some(SyncProvider::AniList))
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    let first_anilist = pending[0].anilist_id.unwrap();
+    let second_anilist = pending[1].anilist_id.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-1"))
+        .and(body_string_contains(format!("\"mediaId\":{first_anilist}")))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-1\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-2",
+            "refresh_token": "ani-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains(format!("\"mediaId\":{first_anilist}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "SaveMediaListEntry": { "id": 1, "status": "CURRENT", "progress": 2 }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains(format!(
+            "\"mediaId\":{second_anilist}"
+        )))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-2\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-3",
+            "refresh_token": "ani-refresh-3",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-3"))
+        .and(body_string_contains(format!(
+            "\"mediaId\":{second_anilist}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "SaveMediaListEntry": { "id": 2, "status": "CURRENT", "progress": 2 }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_for_provider_with_arc(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("anilist multi-item flush should follow rotated refresh tokens");
+    assert_eq!(flush.pushed, 2);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+    assert_eq!(
+        secrets.get(ANILIST_TOKEN_KEY).unwrap().unwrap().expose(),
+        "ani-access-3"
+    );
+    assert_eq!(
+        secrets
+            .get(&format!("{ANILIST_TOKEN_KEY}_refresh"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "ani-refresh-3"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_arc_scrobble_missing_refresh_token_response_keeps_existing_token() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-access-1").unwrap();
+    secrets
+        .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "trakt-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{TRAKT_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "trakt-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+    store
+        .enqueue_scrobble(EnqueueScrobbleRequest {
+            provider: SyncProvider::Trakt,
+            dedup_key: "movie:tmdb:777".to_owned(),
+            sync_kind: ScrobbleSyncKind::Watch,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(777),
+            imdb_id: None,
+            anilist_id: None,
+            title: "No Rotation Film".to_owned(),
+            season: None,
+            episode: None,
+            episodes_watched: 1,
+            status: LibraryStatus::Completed,
+            rating: None,
+            watched_at: 1_700_030_777,
+        })
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"trakt-refresh-1\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "trakt-access-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/sync/history"))
+        .and(header("authorization", "Bearer trakt-access-2"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "added": { "movies": 1 }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let flush = flush_scrobble_queue_for_provider_with_arc(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("flush should succeed when refresh response omits refresh_token");
+    assert_eq!(flush.pushed, 1);
+    assert_eq!(flush.failed, 0);
+    assert_eq!(flush.remaining, 0);
+    assert_eq!(
+        secrets.get(TRAKT_TOKEN_KEY).unwrap().unwrap().expose(),
+        "trakt-access-2"
+    );
+    assert_eq!(
+        secrets
+            .get(&format!("{TRAKT_TOKEN_KEY}_refresh"))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "trakt-refresh-1"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn test_anilist_sync_records_account_name_without_exposing_token() {
     let server = MockServer::start().await;
     let access_token = "ani-secret-token-145";

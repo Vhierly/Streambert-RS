@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use serde::Deserialize;
-use streambert_core::secrets::SecretStore;
+use streambert_core::secrets::{SecretStore, SecretString};
 use streambert_core::url_guard::{validate_http_url, UrlPolicy};
 use url::Url;
 
@@ -31,6 +31,22 @@ pub(super) fn persist_token_response(
     parsed: &TokenResponse,
     secrets: &dyn SecretStore,
 ) -> Result<()> {
+    persist_token_response_with_effective_refresh(provider, token_url, client_id, parsed, secrets)
+        .map(|_| ())
+}
+
+/// Persists a token response and returns the refresh token that must be used next.
+///
+/// Providers may omit `refresh_token` when the existing one remains valid. In that case the
+/// previously stored token is returned so callers keep an up-to-date local copy without rotating
+/// to an empty value.
+pub(super) fn persist_token_response_with_effective_refresh(
+    provider: SyncProvider,
+    token_url: &str,
+    client_id: Option<&str>,
+    parsed: &TokenResponse,
+    secrets: &dyn SecretStore,
+) -> Result<Option<SecretString>> {
     if parsed.access_token.trim().is_empty() {
         return Err(LibraryError::OAuth(
             "OAuth token response contained an empty access_token".to_owned(),
@@ -38,14 +54,22 @@ pub(super) fn persist_token_response(
     }
     secrets.set(secret_key_for_provider(provider), &parsed.access_token)?;
 
-    if let Some(refresh) = parsed
+    let refresh_key = refresh_key_for_provider(provider);
+    let rotated_refresh = parsed
         .refresh_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        secrets.set(&refresh_key_for_provider(provider), refresh)?;
+        .map(str::to_owned);
+    if let Some(refresh) = rotated_refresh.as_deref() {
+        secrets.set(&refresh_key, refresh)?;
     }
+    let effective_refresh = match rotated_refresh {
+        Some(refresh) => Some(SecretString::from(refresh)),
+        None => secrets
+            .get(&refresh_key)?
+            .filter(|s| !s.expose().trim().is_empty()),
+    };
 
     let expires_at = parsed
         .expires_in
@@ -63,7 +87,7 @@ pub(super) fn persist_token_response(
         needs_reauth: false,
     };
     save_token_metadata(secrets, provider, &meta)?;
-    Ok(())
+    Ok(effective_refresh)
 }
 
 pub(super) fn mark_needs_reauth(secrets: &dyn SecretStore, provider: SyncProvider) -> Result<()> {
