@@ -846,11 +846,8 @@ fn align_output_extension(target: &Path, actual_rel: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        move_completed_file, open_job_p2p_session, resolve_unique_aligned_output_with_reserved,
-    };
+    use super::{move_completed_file, open_job_p2p_session};
     use crate::error::DownloadError;
-    use std::path::Path;
 
     #[tokio::test]
     async fn test_move_completed_file_refuses_to_overwrite_existing_destination() {
@@ -915,9 +912,9 @@ mod tests {
         let mut reserved = std::collections::HashSet::new();
         reserved.insert(dir.path().join("MOVIE.MKV").to_string_lossy().into_owned());
 
-        let resolved = resolve_unique_aligned_output_with_reserved(
+        let resolved = super::resolve_unique_aligned_output_with_reserved(
             &target,
-            Path::new("MOVIE.mkv"),
+            std::path::Path::new("MOVIE.mkv"),
             &store,
             "job-1",
             &reserved,
