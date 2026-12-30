@@ -4068,3 +4068,150 @@ async fn test_arc_sync_refresh_400_invalid_grant_marks_needs_reauth() {
     assert!(!ani.connected);
     server.verify().await;
 }
+
+#[test]
+fn test_tv_completion_without_coordinates_does_not_mark_s1e1_or_queue_trakt() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    store
+        .set_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+
+    for (idx, (tmdb_id, title, season, episode)) in [
+        (9101u64, "No Coordinates Show", None, None),
+        (9102u64, "Missing Episode Show", Some(1), None),
+        (9103u64, "Missing Season Show", None, Some(1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let watched_at = 1_700_200_000 + idx as i64;
+        let completion = |season, episode, watched_at| WatchCompletionInput {
+            media_kind: MediaKind::Tv,
+            tmdb_id,
+            season,
+            episode,
+            title: Some(title.to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some(format!("tt{tmdb_id}")),
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: Some(10),
+            runtime_mins: Some(30),
+            watched_at,
+        };
+
+        let coordless = store
+            .record_watch_completion(completion(season, episode, watched_at))
+            .unwrap();
+        assert!(
+            !coordless.already_completed,
+            "coordinate-less TV completion should be recorded"
+        );
+        let entry = coordless.library_entry.expect("entry created");
+        assert_eq!(entry.episodes_watched, 0);
+        assert_eq!(entry.status, LibraryStatus::Watching);
+        assert!(
+            !coordless.queued_providers.contains(&SyncProvider::Trakt),
+            "coordinate-less TV completion must not queue a permanently-droppable Trakt item"
+        );
+        assert!(store
+            .list_pending_scrobbles(Some(SyncProvider::Trakt))
+            .unwrap()
+            .is_empty());
+
+        // The synthetic placeholder must not occupy the real S1E1 completion key.
+        let real_ep = store
+            .record_watch_completion(completion(Some(1), Some(1), watched_at + 60))
+            .unwrap();
+        assert!(
+            !real_ep.already_completed,
+            "real S1E1 completion must still record after a coordinate-less event"
+        );
+        let real_entry = real_ep.library_entry.expect("real episode entry");
+        assert_eq!(real_entry.episodes_watched, 1);
+        assert_eq!(real_entry.status, LibraryStatus::Watching);
+        assert_eq!(real_ep.queued_providers, vec![SyncProvider::Trakt]);
+        let pending = store
+            .list_pending_scrobbles(Some(SyncProvider::Trakt))
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].dedup_key, format!("tv:tmdb:{tmdb_id}:s1e1"));
+        assert_eq!(pending[0].season, Some(1));
+        assert_eq!(pending[0].episode, Some(1));
+        store.delete_scrobble(&pending[0].id).unwrap();
+
+        // Repeating the real episode still deduplicates normally.
+        let real_dup = store
+            .record_watch_completion(completion(Some(1), Some(1), watched_at + 120))
+            .unwrap();
+        assert!(real_dup.already_completed);
+    }
+}
+
+#[test]
+fn test_tv_coordinate_less_completion_preserves_existing_progress() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    store
+        .set_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: false,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+
+    let initial = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(9201),
+            external_id: Some("tt9201".to_owned()),
+            title: "Progress Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(8),
+            episodes_watched: 4,
+            total_episodes: Some(12),
+            runtime_mins: Some(30),
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: None,
+        })
+        .unwrap();
+    assert_eq!(initial.episodes_watched, 4);
+
+    let coordless = store
+        .record_watch_completion(WatchCompletionInput {
+            media_kind: MediaKind::Tv,
+            tmdb_id: 9201,
+            season: None,
+            episode: None,
+            title: Some("Progress Show".to_owned()),
+            poster_path: None,
+            backdrop_path: None,
+            imdb_id: Some("tt9201".to_owned()),
+            anilist_id: None,
+            is_anime: false,
+            total_episodes: Some(12),
+            runtime_mins: Some(30),
+            watched_at: 1_700_300_000,
+        })
+        .unwrap();
+    assert!(!coordless.already_completed);
+    let entry = coordless.library_entry.expect("existing entry updated");
+    assert_eq!(entry.episodes_watched, 4);
+    assert_eq!(entry.status, LibraryStatus::Watching);
+    assert!(coordless.queued_providers.is_empty());
+    assert!(store
+        .list_pending_scrobbles(Some(SyncProvider::Trakt))
+        .unwrap()
+        .is_empty());
+}
