@@ -157,6 +157,7 @@ pub fn redact_secrets(input: &str) -> String {
         "trakt_api_key",
         "api_key",
         "apikey",
+        "proxy-authorization",
         "authorization",
         "password",
         "secret",
@@ -287,15 +288,75 @@ fn redact_key_value_pattern(input: &str, key: &str) -> String {
                 rest = "";
             }
         } else {
-            let end = after_sep
-                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
-                .unwrap_or(after_sep.len());
+            let end = if is_authorization_header_key(key) {
+                authorization_value_end(after_sep)
+            } else {
+                after_sep
+                    .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+                    .unwrap_or(after_sep.len())
+            };
             result.push_str("[REDACTED]");
             rest = &after_sep[end..];
         }
     }
     result.push_str(rest);
     result
+}
+
+fn is_authorization_header_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("authorization") || key.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn authorization_value_end(value: &str) -> usize {
+    let scheme_end = value
+        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+        .unwrap_or(value.len());
+
+    // Digest headers are comma-separated parameter lists with embedded spaces and
+    // quoted values; consume through the value terminator so nonce/response do not leak.
+    if value[..scheme_end].eq_ignore_ascii_case("digest") {
+        return digest_value_end(value);
+    }
+
+    if scheme_end == value.len() {
+        return scheme_end;
+    }
+
+    let after_scheme = &value[scheme_end..];
+    let credentials = after_scheme.trim_start_matches(char::is_whitespace);
+    if credentials.len() == after_scheme.len() || credentials.is_empty() {
+        return scheme_end;
+    }
+
+    let credentials_start = value.len() - credentials.len();
+    let credentials_len = credentials
+        .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | ';' | ')' | '}'))
+        .unwrap_or(credentials.len());
+    credentials_start + credentials_len
+}
+
+fn digest_value_end(value: &str) -> usize {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut consumed = 0;
+    for (idx, c) in value.char_indices() {
+        let len = c.len_utf8();
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if matches!(c, '&' | ';' | ')' | '}') {
+            return idx;
+        }
+        consumed = idx + len;
+    }
+    consumed
 }
 
 fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
@@ -646,6 +707,50 @@ mod tests {
         assert!(!clean.contains('\r'));
         assert!(clean.contains("exit code: 0"));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_secrets_fully_redacts_authorization_schemes_and_proxy_authorization() {
+        let basic = redact_secrets("Authorization: Basic dXNlcjpwYXNz status=401");
+        assert_eq!(basic, "Authorization: [REDACTED] status=401");
+
+        let bearer = redact_secrets("Authorization: Bearer jwt-secret-token status=401");
+        assert_eq!(bearer, "Authorization: [REDACTED] status=401");
+
+        let digest = redact_secrets(
+            "Proxy-Authorization: Digest username=\"Mufasa\", realm=\"test\", \
+             nonce=\"nonce-secret\", response=\"digest-secret\"",
+        );
+        assert_eq!(digest, "Proxy-Authorization: [REDACTED]");
+
+        let proxy_basic = redact_secrets("Proxy-Authorization: Basic cHJveHk6c2VjcmV0");
+        assert_eq!(proxy_basic, "Proxy-Authorization: [REDACTED]");
+    }
+
+    #[test]
+    fn diagnostic_export_redacts_authorization_and_proxy_authorization() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(
+            logs_dir.join(LOG_FILE_NAME),
+            "Authorization: Basic dXNlcjpwYXNz\n\
+             Proxy-Authorization: Digest username=\"u\", response=\"digest-secret\"\n\
+             Authorization: Bearer bearer-secret\n",
+        )
+        .unwrap();
+
+        let exported = export_diagnostic_logs(&logs_dir, "0.6.5").unwrap();
+        assert!(!exported.logs_text.contains("dXNlcjpwYXNz"));
+        assert!(!exported.logs_text.contains("digest-secret"));
+        assert!(!exported.logs_text.contains("bearer-secret"));
+        assert!(!exported.logs_text.contains("Basic"));
+        assert!(!exported.logs_text.contains("Digest"));
+        assert!(!exported.logs_text.contains("Bearer"));
+        assert!(exported.logs_text.contains("Authorization: [REDACTED]"));
+        assert!(exported
+            .logs_text
+            .contains("Proxy-Authorization: [REDACTED]"));
     }
 
     #[test]

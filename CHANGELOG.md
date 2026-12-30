@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **#177 — Authorization header redactor now consumes full credential payloads** (`apps/desktop/src-tauri/src/logging.rs`, `apps/desktop/src-tauri/src/commands.rs`): `Authorization` and `Proxy-Authorization` headers now redact Basic, Digest, Bearer, and other non-Bearer schemes completely in log writes, diagnostic exports, and IPC error sanitization, including quoted Digest parameters; added regression tests for both logging and IPC sanitizer paths.
+
 ## [0.6.5] - 2026-12-30
 
 Post-v0.6.4 hardening sweep across P2P quarantine, Windows download reservations, Stremio/magnet/remux parsing, OAuth/library imports, backup/TMDB cache integrity, and IPC shutdown boundaries.
