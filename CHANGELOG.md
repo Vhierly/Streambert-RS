@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **ASS subtitles retain commas when Text precedes other fields** (#211, `crates/streambert-media/src/subtitles.rs`). WebVTT conversion keeps the full dialogue and reads any following timestamps from the correct columns.
+
 ## [0.6.5] - 2026-12-30
 
 Post-v0.6.4 hardening sweep across P2P quarantine, Windows download reservations, Stremio/magnet/remux parsing, OAuth/library imports, backup/TMDB cache integrity, and IPC shutdown boundaries.
