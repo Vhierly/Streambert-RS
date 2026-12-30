@@ -50,6 +50,27 @@ pub struct WatchProgressSyncMeta {
     pub total_episodes: Option<u32>,
 }
 
+/// Sanitizes a stream's magnet URI against blocked network URLs.
+/// Returns `false` when sanitization fails so the caller drops the stream fail-closed.
+fn apply_blocked_magnet_filter(
+    stream: &mut ResolvedStream,
+    blocked_magnet_urls: &HashSet<&str>,
+) -> bool {
+    let Some(ref magnet) = stream.magnet_uri else {
+        return true;
+    };
+    if blocked_magnet_urls.is_empty() {
+        return true;
+    }
+    match sanitize_magnet_uri_with_filter(magnet, |u| !blocked_magnet_urls.contains(u)) {
+        Ok(clean) => {
+            stream.magnet_uri = Some(clean);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 impl AppState {
     /// Returns all persisted Stremio addons.
     pub fn list_stremio_addons(&self) -> std::result::Result<Vec<StremioAddon>, MediaError> {
@@ -186,16 +207,7 @@ impl AppState {
                 }
                 idx += magnet_count;
 
-                if !blocked {
-                    if let Some(ref magnet) = stream.magnet_uri {
-                        if !blocked_magnet_urls.is_empty() {
-                            if let Ok(clean) = sanitize_magnet_uri_with_filter(magnet, |u| {
-                                !blocked_magnet_urls.contains(u)
-                            }) {
-                                stream.magnet_uri = Some(clean);
-                            }
-                        }
-                    }
+                if !blocked && apply_blocked_magnet_filter(&mut stream, &blocked_magnet_urls) {
                     filtered.push(stream);
                 }
             }
@@ -867,5 +879,64 @@ fn is_forbidden_system_path(canonical: &Path) -> bool {
         UNIX_FORBIDDEN
             .iter()
             .any(|prefix| normalized == *prefix || normalized.starts_with(&format!("{prefix}/")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn sample_stream(magnet_uri: Option<&str>) -> ResolvedStream {
+        ResolvedStream {
+            id: "org.streambert.test:0".to_owned(),
+            addon_id: "org.streambert.test".to_owned(),
+            addon_name: "Test Addon".to_owned(),
+            title: "Test Stream".to_owned(),
+            description: String::new(),
+            quality: "1080p".to_owned(),
+            url: None,
+            external_url: None,
+            info_hash: None,
+            magnet_uri: magnet_uri.map(ToOwned::to_owned),
+            file_idx: None,
+            headers: HashMap::new(),
+            is_hls: false,
+            seeds: 0,
+            score: 0,
+        }
+    }
+
+    #[test]
+    fn blocked_btihless_magnet_is_dropped_fail_closed() {
+        let blocked_url = "udp://sub.blocked.tracker.invalid:1337/announce";
+        let blocked: HashSet<&str> = HashSet::from([blocked_url]);
+        let mut stream = sample_stream(Some(
+            "magnet:?dn=no-hash&tr=udp%3A%2F%2Fsub.blocked.tracker.invalid%3A1337%2Fannounce",
+        ));
+
+        assert!(
+            !apply_blocked_magnet_filter(&mut stream, &blocked),
+            "stream with unsanitizable blocked magnet must be dropped"
+        );
+    }
+
+    #[test]
+    fn blocked_magnet_is_stripped_and_clean_magnet_survives() {
+        let blocked_url = "udp://sub.blocked.tracker.invalid:1337/announce";
+        let blocked: HashSet<&str> = HashSet::from([blocked_url]);
+        let mut stream = sample_stream(Some(concat!(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "&tr=udp%3A%2F%2Fsub.blocked.tracker.invalid%3A1337%2Fannounce",
+            "&tr=udp%3A%2F%2Ftracker.clean.example%3A1337%2Fannounce"
+        )));
+
+        assert!(apply_blocked_magnet_filter(&mut stream, &blocked));
+        let magnet = stream
+            .magnet_uri
+            .as_deref()
+            .expect("sanitized magnet must remain playable");
+        assert!(!magnet.contains("blocked.tracker.invalid"));
+        assert!(magnet.contains("tracker.clean.example"));
     }
 }
