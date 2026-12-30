@@ -12,8 +12,8 @@ use super::scrobble::{
     flush_scrobble_queue_for_provider_with_arc, flush_scrobble_queue_for_provider_with_policy,
 };
 use super::token::{
-    is_auth_failure, mark_needs_reauth, persist_token_response, refresh_access_token_with_policy,
-    refresh_token_http,
+    is_auth_failure, mark_needs_reauth, persist_token_response_with_effective_refresh,
+    refresh_access_token_with_policy, refresh_token_http,
 };
 use super::{
     clean_non_empty, read_token_metadata, refresh_key_for_provider, resolve_client_id,
@@ -149,8 +149,9 @@ pub async fn sync_provider_from_endpoints_with_arc(
             .expires_at
             .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS));
 
+    let mut current_refresh = stored_refresh;
     let access_token: SecretString = if needs_refresh {
-        let Some(refresh) = stored_refresh.as_ref() else {
+        let Some(refresh) = current_refresh.as_ref() else {
             mark_needs_reauth_arc(&secrets, provider).await;
             return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
         };
@@ -174,8 +175,8 @@ pub async fn sync_provider_from_endpoints_with_arc(
         let new_token = SecretString::from(parsed.access_token.as_str());
         let secrets_write = Arc::clone(&secrets);
         let client_id_owned = effective_client_id.clone();
-        tokio::task::spawn_blocking(move || {
-            persist_token_response(
+        current_refresh = tokio::task::spawn_blocking(move || {
+            persist_token_response_with_effective_refresh(
                 provider,
                 validated_token_url.as_str(),
                 Some(&client_id_owned),
@@ -225,7 +226,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
                 provider = provider.as_str(),
                 "Library sync received HTTP 401; attempting OAuth token refresh"
             );
-            let Some(refresh) = stored_refresh else {
+            let Some(refresh) = current_refresh.as_ref() else {
                 mark_needs_reauth_arc(&secrets, provider).await;
                 return Err(LibraryError::AuthRequired(provider.as_str().to_owned()));
             };
@@ -249,8 +250,8 @@ pub async fn sync_provider_from_endpoints_with_arc(
             let refreshed = SecretString::from(parsed.access_token.as_str());
             let secrets_write = Arc::clone(&secrets);
             let client_id_owned = effective_client_id.clone();
-            tokio::task::spawn_blocking(move || {
-                persist_token_response(
+            current_refresh = tokio::task::spawn_blocking(move || {
+                persist_token_response_with_effective_refresh(
                     provider,
                     validated_token_url.as_str(),
                     Some(&client_id_owned),
@@ -260,6 +261,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
             })
             .await
             .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))??;
+            debug_assert!(current_refresh.is_some());
             let retry_res = match provider {
                 SyncProvider::AniList => {
                     fetch_anilist_entries(validated_api_url.as_str(), refreshed.expose(), http)

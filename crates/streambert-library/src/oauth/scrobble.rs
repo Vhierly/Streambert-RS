@@ -9,8 +9,8 @@ use url::Url;
 
 use super::sync::{parse_retry_after_delay, send_json_post_with_retry};
 use super::token::{
-    is_auth_failure, mark_needs_reauth, persist_token_response, refresh_access_token_with_policy,
-    refresh_token_http,
+    is_auth_failure, mark_needs_reauth, persist_token_response_with_effective_refresh,
+    refresh_access_token_with_policy, refresh_token_http,
 };
 use super::{
     read_token_metadata, refresh_key_for_provider, resolve_client_id, sanitize_error_body,
@@ -33,7 +33,6 @@ struct ResolvedOAuthToken {
     effective_client_id: String,
     token_url: String,
     access_token: SecretString,
-    has_refresh_token: bool,
     stored_refresh: Option<SecretString>,
 }
 
@@ -294,7 +293,7 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                 provider = provider.as_str(),
                 "Outbound scrobble received HTTP 401; attempting OAuth token refresh"
             );
-            if !resolved.has_refresh_token {
+            if resolved.stored_refresh.is_none() {
                 mark_needs_reauth_arc(&secrets, provider).await;
                 let auth_err = LibraryError::AuthRequired(provider.as_str().to_owned());
                 let msg = sanitize_single_line(&auth_err.to_string(), 240);
@@ -312,8 +311,9 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
             )
             .await
             {
-                Ok(refreshed) => {
-                    resolved.access_token = refreshed;
+                Ok((refreshed_access, refreshed_refresh)) => {
+                    resolved.access_token = refreshed_access;
+                    resolved.stored_refresh = refreshed_refresh;
                     push_res = push_single_scrobble(
                         provider,
                         validated_api_url.as_str(),
@@ -475,8 +475,7 @@ async fn resolve_token_with_arc(
             .expires_at
             .is_some_and(|exp| now >= exp.saturating_sub(TOKEN_EXPIRY_SKEW_SECS));
 
-    let has_refresh_token = stored_refresh.is_some();
-    let access_token = if needs_refresh {
+    let (access_token, stored_refresh) = if needs_refresh {
         refresh_token_with_arc(
             provider,
             &effective_client_id,
@@ -488,14 +487,16 @@ async fn resolve_token_with_arc(
         )
         .await?
     } else {
-        stored_access.unwrap_or_else(|| SecretString::from(""))
+        (
+            stored_access.unwrap_or_else(|| SecretString::from("")),
+            stored_refresh,
+        )
     };
 
     Ok(ResolvedOAuthToken {
         effective_client_id,
         token_url,
         access_token,
-        has_refresh_token,
         stored_refresh,
     })
 }
@@ -508,7 +509,7 @@ async fn refresh_token_with_arc(
     secrets: Arc<dyn SecretStore>,
     http: &reqwest::Client,
     policy: UrlPolicy,
-) -> Result<SecretString> {
+) -> Result<(SecretString, Option<SecretString>)> {
     let refresh =
         stored_refresh.ok_or_else(|| LibraryError::AuthRequired(provider.as_str().to_owned()))?;
     let (validated_token_url, parsed) = refresh_token_http(
@@ -521,8 +522,8 @@ async fn refresh_token_with_arc(
     .await?;
     let new_token = SecretString::from(parsed.access_token.as_str());
     let client_id_owned = effective_client_id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        persist_token_response(
+    let effective_refresh = tokio::task::spawn_blocking(move || {
+        persist_token_response_with_effective_refresh(
             provider,
             validated_token_url.as_str(),
             Some(&client_id_owned),
@@ -532,7 +533,7 @@ async fn refresh_token_with_arc(
     })
     .await
     .map_err(|e| LibraryError::OAuth(format!("secret write task failed: {e}")))??;
-    Ok(new_token)
+    Ok((new_token, effective_refresh))
 }
 
 async fn push_single_scrobble(
