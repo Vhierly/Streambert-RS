@@ -664,7 +664,7 @@ describe("IPC layer and Demo Mode bridge", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.4",
+      app_version: "0.6.5",
     });
     const demoRuntimeFactory = vi.fn(() => {
       throw new Error("Demo runtime must not be loaded in Tauri production mode");
@@ -679,7 +679,7 @@ describe("IPC layer and Demo Mode bridge", () => {
     expect(freshIpc.isDemoMode()).toBe(false);
 
     const boot = await freshIpc.api.bootstrap();
-    expect(boot.app_version).toBe("0.6.4");
+    expect(boot.app_version).toBe("0.6.5");
     expect(invokeMock).toHaveBeenCalledWith("bootstrap", {});
     expect(demoRuntimeFactory).not.toHaveBeenCalled();
 

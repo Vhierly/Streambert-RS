@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
-![Version](https://img.shields.io/badge/Version-0.6.4-c8a96e)
+![Version](https://img.shields.io/badge/Version-0.6.5-c8a96e)
 ![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
@@ -29,14 +29,14 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
 | **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv |
 | **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore, signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & Release packaging |
 
-### What's New in v0.6.4
+### What's New in v0.6.5
 
-- **TMDB Token Validation & OAuth Session Health:** Added v4 token validation in Settings and `TokenSetupModal`, plus AniList/Trakt account metadata, expiry, and `Reconnect` flows on Library OAuth cards (`#145`).
-- **Two-Way Watch Progress & Scrobbling:** Playback completion now auto-updates Library 2.0 and pushes to AniList/Trakt with offline retry queues and per-provider auto-scrobble toggles (`#139`).
-- **Download Controls & Desktop Notifications:** Added bandwidth throttling, live speed/ETA, bulk queue controls, priority reordering, startup auto-resume, native completion alerts, and active-download close protection (`#138`, `#140`).
-- **Player & Subtitle Upgrades:** Added automatic preferred subtitle selection, subtitle color/background/position controls, timing shortcuts, a cancellable Up Next countdown, auto-skip intro, and expanded keyboard shortcuts (`#142`, `#143`).
-- **Backups & Library Filters:** Added scheduled automatic local backups with preview/retention management, plus search, sort, and media-type/transport filters across Library, Downloads, and Continue Watching (`#141`, `#144`).
-- **Security & Playback Fixes:** Blocked embedded IPv4 translation/tunneling IPv6 SSRF ranges, hardened malformed Range header handling, and fixed fullscreen subtitle/cursor visibility in v0.6.3.
+- **Core Backup & TMDB Cache Integrity:** Backup restore now fails closed when the envelope is missing a valid SHA-256 checksum, corrupted TMDB episode-group cache entries are evicted and refetched, and TMDB tokens are trimmed consistently before use.
+- **Stremio, Magnet & Remux Hardening:** Malformed `infoHash` values are rejected, Stremio base addon URLs preserve query strings and match schemes case-insensitively, magnet `btih` hashes are validated, remux disconnect detection peeks at the socket to avoid swallowing pipelined bytes, and external player launches enforce parsed-URL local-origin checks before skipping privacy filtering.
+- **Downloads Windows & Quota Safety:** Output-path reservations key on case-insensitive normalized paths, quota scans skip symlinks and Windows reparse points with bounded traversal, directory usage keys are normalized, and corrupted `.rqbit` fastresume state is quarantined and retried once instead of bricking magnet downloads.
+- **Library Importer & OAuth Policy:** MyAnimeList XML numeric status codes map correctly, XML entity decoding is bounded to linear time, loopback OAuth validates `api_url` against the URL policy, needs-reauth sessions report disconnected so Reconnect is reachable, and manual TV progress no longer fabricates Trakt history payloads.
+- **IPC Bounds & Coordinated Shutdown:** `test_doh_connection` errors are sanitized, oversized subtitle conversion payloads fail closed, numeric media/person/TV IDs and catalog/search pages are bounded, auto-backup ticking and async exit teardown are coordinated with `AppState::shutdown()`, and the workspace clippy parity guard keeps cross-platform lints clean.
+- **Frontend Interaction Fixes:** Search clears stale results before the debounce window, Token Setup blocks close during in-flight saves, Home episode-dismiss is keyboard/touch accessible, Stream Source resets stuck addon submission state, and backup load failures surface error/retry states instead of fabricated defaults.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 
