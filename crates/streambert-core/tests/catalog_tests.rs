@@ -213,15 +213,26 @@ async fn test_tmdb_discover_and_episode_group_sqlite_cache() {
     let search_res = client.search_multi("cowboy bebop", 0).await.unwrap();
     assert_eq!(search_res["results"][0]["id"], 303);
 
-    // Episode group SQLite persistent cache.
+    // Episode group SQLite persistent cache is isolated per active language.
     let storage = Storage::open_in_memory().unwrap();
     Mock::given(method("GET"))
         .and(path("/tv/episode_group/grp-99"))
+        .and(query_param("language", "ja-JP"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "grp-99",
-            "name": "Story Arcs"
+            "name": "Japanese Arcs"
         })))
         .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/episode_group/grp-99"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "grp-99",
+            "name": "English Arcs"
+        })))
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -230,9 +241,9 @@ async fn test_tmdb_discover_and_episode_group_sqlite_cache() {
         .fetch_episode_group("grp-99", &storage, base_now)
         .await
         .unwrap();
-    assert_eq!(eg1["name"], "Story Arcs");
+    assert_eq!(eg1["name"], "Japanese Arcs");
 
-    // A fresh client with empty in-memory cache still gets the SQLite cached result before TTL.
+    // A fresh client with the same language and empty in-memory cache hits the SQLite entry.
     let fresh_client = TmdbClient::new(
         reqwest::Client::new(),
         server.uri(),
@@ -245,12 +256,39 @@ async fn test_tmdb_discover_and_episode_group_sqlite_cache() {
         .unwrap();
     assert_eq!(eg2, eg1);
 
-    // After EPISODE_GROUP_TTL_SECS, cache expires and refetches.
+    // A different language must not reuse the ja-JP cache entry.
+    let en_client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-read-token"),
+        "en-US",
+    );
+    let en_eg = en_client
+        .fetch_episode_group("grp-99", &storage, base_now + 60)
+        .await
+        .unwrap();
+    assert_eq!(en_eg["name"], "English Arcs");
+
+    // A fresh same-language client hits the isolated en-US SQLite entry before TTL.
+    let en_fresh_client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-read-token"),
+        "en-US",
+    );
+    let en_cached = en_fresh_client
+        .fetch_episode_group("grp-99", &storage, base_now + 120)
+        .await
+        .unwrap();
+    assert_eq!(en_cached, en_eg);
+
+    // After EPISODE_GROUP_TTL_SECS, the same-language entry expires and refetches.
     let eg3 = fresh_client
         .fetch_episode_group("grp-99", &storage, base_now + EPISODE_GROUP_TTL_SECS)
         .await
         .unwrap();
     assert_eq!(eg3["id"], "grp-99");
+    assert_eq!(eg3["name"], "Japanese Arcs");
 }
 
 #[tokio::test]
@@ -1630,7 +1668,7 @@ async fn test_tmdb_corrupted_episode_group_cache_refetches_and_trims_token() {
     let server = MockServer::start().await;
     let storage = Storage::open_in_memory().unwrap();
     let base_now = 1_700_000_000_i64;
-    let cache_key = "tmdb:episode_group:grp-corrupt";
+    let cache_key = "tmdb:episode_group:/tv/episode_group/grp-corrupt?language=en-US";
     storage
         .set_cache(cache_key, "not-valid-json", base_now + 3_600)
         .unwrap();

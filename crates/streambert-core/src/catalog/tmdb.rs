@@ -472,7 +472,10 @@ impl TmdbClient {
         storage: &Storage,
         now_unix_secs: i64,
     ) -> Result<serde_json::Value> {
-        let cache_key = format!("tmdb:episode_group:{group_id}");
+        let cache_key = format!(
+            "tmdb:episode_group:{}",
+            self.localized_path(&format!("/tv/episode_group/{group_id}"))
+        );
         if let Some(cached) = read_persistent_cache(storage, &cache_key, now_unix_secs).await {
             return Ok(cached);
         }
