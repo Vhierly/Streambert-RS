@@ -189,6 +189,23 @@ async fn test_storage_clone_spawn_blocking_stress_and_restore_modes() {
         Err(CoreError::Parse(_))
     ));
 
+    // Missing or non-string SHA-256 must fail closed rather than bypass integrity checks.
+    let mut unsigned: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&res.path).unwrap()).unwrap();
+    unsigned.as_object_mut().unwrap().remove("sha256");
+    let unsigned_path = dir.path().join("unsigned-backup.json");
+    std::fs::write(&unsigned_path, serde_json::to_vec(&unsigned).unwrap()).unwrap();
+    assert!(matches!(
+        restore_backup(&unsigned_path),
+        Err(CoreError::Parse(_))
+    ));
+    unsigned["sha256"] = json!(123);
+    std::fs::write(&unsigned_path, serde_json::to_vec(&unsigned).unwrap()).unwrap();
+    assert!(matches!(
+        restore_backup(&unsigned_path),
+        Err(CoreError::Parse(_))
+    ));
+
     // 2. restore_settings_snapshot_with_mode: merge vs replace + atomic invalid-key rollback
     let storage = Storage::open(dir.path().join("stress.db")).unwrap();
     storage.set_setting("existing_keep", &"keep_me").unwrap();

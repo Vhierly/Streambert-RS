@@ -71,7 +71,7 @@ fn magnet_download_limit(bps: Option<u64>) -> Option<NonZeroU32> {
     }
 }
 
-async fn open_job_p2p_session(work_dir: &Path, limit_bps: Option<u64>) -> Result<Arc<Session>> {
+async fn build_job_p2p_session(work_dir: &Path, limit_bps: Option<u64>) -> Result<Arc<Session>> {
     let rqbit_dir = work_dir.join(".rqbit");
     fs::create_dir_all(&rqbit_dir).await?;
     let mut opts = default_p2p_session_options();
@@ -86,6 +86,34 @@ async fn open_job_p2p_session(work_dir: &Path, limit_bps: Option<u64>) -> Result
     Session::new_with_opts(work_dir.to_path_buf(), opts)
         .await
         .map_err(|e| DownloadError::Http(format!("P2P session init failed: {e}")))
+}
+
+async fn open_job_p2p_session(work_dir: &Path, limit_bps: Option<u64>) -> Result<Arc<Session>> {
+    match build_job_p2p_session(work_dir, limit_bps).await {
+        Ok(session) => Ok(session),
+        Err(first_err) => {
+            let rqbit_dir = work_dir.join(".rqbit");
+            if !rqbit_dir.exists() {
+                return Err(first_err);
+            }
+            let quarantine =
+                work_dir.join(format!(".rqbit.corrupt-{}", Utc::now().timestamp_millis()));
+            match fs::rename(&rqbit_dir, &quarantine).await {
+                Ok(()) => {
+                    tracing::warn!(
+                        work_dir = %work_dir.display(),
+                        quarantine = %quarantine.display(),
+                        error = %first_err,
+                        "Quarantined corrupt P2P session state and retrying with fresh state"
+                    );
+                    build_job_p2p_session(work_dir, limit_bps).await
+                }
+                Err(rename_err) => Err(DownloadError::Http(format!(
+                    "{first_err}; failed to quarantine corrupt P2P session state: {rename_err}"
+                ))),
+            }
+        }
+    }
 }
 
 /// Downloads or resumes the main video file from a BitTorrent magnet URI permanently.
@@ -746,6 +774,13 @@ pub fn resolve_unique_aligned_output(
     resolve_unique_aligned_output_with_reserved(target, actual_rel, store, job_id, &HashSet::new())
 }
 
+/// Canonical comparison key for output path reservations (case-insensitive on Windows).
+fn path_reservation_key(path: &Path) -> String {
+    crate::manager::normalize_for_prefix_cmp(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub(crate) fn resolve_unique_aligned_output_with_reserved(
     target: &Path,
     actual_rel: &Path,
@@ -758,12 +793,16 @@ pub(crate) fn resolve_unique_aligned_output_with_reserved(
         .list_jobs()?
         .into_iter()
         .filter(|j| j.id != job_id)
-        .map(|j| j.output_path)
+        .map(|j| path_reservation_key(Path::new(&j.output_path)))
         .collect();
-    existing_paths.extend(extra_reserved.iter().cloned());
+    existing_paths.extend(
+        extra_reserved
+            .iter()
+            .map(|p| path_reservation_key(Path::new(p))),
+    );
 
-    let aligned_str = aligned.to_string_lossy().into_owned();
-    if !existing_paths.contains(&aligned_str)
+    let aligned_key = path_reservation_key(&aligned);
+    if !existing_paths.contains(&aligned_key)
         && !aligned.exists()
         && !part_path_for(&aligned).exists()
     {
@@ -783,8 +822,8 @@ pub(crate) fn resolve_unique_aligned_output_with_reserved(
     let mut suffix: u32 = 2;
     loop {
         let candidate = parent.join(format!("{stem}_{suffix}.{ext}"));
-        let cand_str = candidate.to_string_lossy().into_owned();
-        if !existing_paths.contains(&cand_str)
+        let cand_key = path_reservation_key(&candidate);
+        if !existing_paths.contains(&cand_key)
             && !candidate.exists()
             && !part_path_for(&candidate).exists()
         {
@@ -807,7 +846,7 @@ fn align_output_extension(target: &Path, actual_rel: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::move_completed_file;
+    use super::{move_completed_file, open_job_p2p_session};
     use crate::error::DownloadError;
 
     #[tokio::test]
@@ -834,5 +873,56 @@ mod tests {
             .expect("move to free path");
         assert_eq!(std::fs::read(&fresh_dst).unwrap(), b"NEW-VIDEO");
         assert!(!src.exists());
+    }
+
+    #[tokio::test]
+    async fn test_open_job_p2p_session_recovers_from_corrupt_session_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().join("job");
+        let rqbit_dir = work_dir.join(".rqbit");
+        std::fs::create_dir_all(&rqbit_dir).expect("create rqbit dir");
+        std::fs::write(rqbit_dir.join("session.json"), b"{not valid json")
+            .expect("write corrupt session");
+
+        let session = open_job_p2p_session(&work_dir, None)
+            .await
+            .expect("corrupt state should be quarantined and retried");
+        drop(session);
+
+        assert!(!rqbit_dir.join("session.json").exists());
+        let quarantined = std::fs::read_dir(&work_dir)
+            .expect("read work dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".rqbit.corrupt-"))
+            })
+            .expect("quarantined directory should exist");
+        assert!(quarantined.join("session.json").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_resolve_unique_aligned_output_respects_case_insensitive_reservations() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::DownloadStore::open(dir.path().join("dl.db")).expect("store");
+        let target = dir.path().join("movie.mp4");
+        let mut reserved = std::collections::HashSet::new();
+        reserved.insert(dir.path().join("MOVIE.MKV").to_string_lossy().into_owned());
+
+        let resolved = super::resolve_unique_aligned_output_with_reserved(
+            &target,
+            std::path::Path::new("MOVIE.mkv"),
+            &store,
+            "job-1",
+            &reserved,
+        )
+        .expect("resolve");
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("movie_2.mkv")
+        );
     }
 }

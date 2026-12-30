@@ -40,6 +40,8 @@ const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_DOWNLOADS: usize = 500;
 const MAX_BLOCKED_DOMAINS: usize = 2000;
 const MAX_IPC_ERROR_CHARS: usize = 512;
+const MAX_TMDB_PAGE: u32 = 500;
+const MAX_TV_SEASON_NUMBER: u32 = 1000;
 
 async fn run_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
 where
@@ -98,6 +100,29 @@ fn validate_optional_bounded(
 fn validate_finite_non_negative(value: f64, field: &str) -> Result<(), String> {
     if !value.is_finite() || value < 0.0 {
         return Err(format!("{field} must be a finite non-negative number"));
+    }
+    Ok(())
+}
+
+fn validate_positive_id(value: u64, field: &str) -> Result<(), String> {
+    if value == 0 {
+        return Err(format!("{field} must be a positive integer"));
+    }
+    Ok(())
+}
+
+fn validate_tmdb_page(page: u32, field: &str) -> Result<(), String> {
+    if !(1..=MAX_TMDB_PAGE).contains(&page) {
+        return Err(format!("{field} must be between 1 and {MAX_TMDB_PAGE}"));
+    }
+    Ok(())
+}
+
+fn validate_tv_season_number(season_number: u32) -> Result<(), String> {
+    if season_number > MAX_TV_SEASON_NUMBER {
+        return Err(format!(
+            "season_number exceeds maximum of {MAX_TV_SEASON_NUMBER}"
+        ));
     }
     Ok(())
 }
@@ -331,7 +356,9 @@ pub async fn set_doh_settings(
 /// Runs a live connectivity probe using the active HTTP client and DoH settings.
 #[tauri::command]
 pub async fn test_doh_connection(state: State<'_, AppState>) -> Result<DohProbeDto, String> {
-    Ok(state.test_doh_connection().await)
+    let mut probe = state.test_doh_connection().await;
+    probe.error = probe.error.map(sanitize_ipc_error);
+    Ok(probe)
 }
 
 /// Fetches daily trending feeds and hero selection for the Home view.
@@ -356,6 +383,7 @@ pub async fn discover_catalog(
 ) -> Result<DiscoverResponse, String> {
     validate_non_empty_bounded(&watch_region, "watch region", MAX_ID_LEN)?;
     validate_optional_bounded(today_ymd.as_deref(), "today_ymd", MAX_ID_LEN)?;
+    validate_tmdb_page(page, "page")?;
     let today = today_ymd.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
     state
         .discover_catalog(&filters, page, &watch_region, &today)
@@ -372,6 +400,7 @@ pub async fn smart_search(
     tab: SearchTab,
 ) -> Result<SmartSearchResponse, String> {
     validate_optional_bounded(Some(query.as_str()), "search query", MAX_QUERY_LEN)?;
+    validate_tmdb_page(page, "page")?;
     state
         .smart_search(&query, page, tab)
         .await
@@ -385,6 +414,7 @@ pub async fn fetch_media_detail(
     media_kind: MediaKind,
     id: u64,
 ) -> Result<Value, String> {
+    validate_positive_id(id, "media ID")?;
     state
         .fetch_media_detail(media_kind, id, Utc::now().timestamp())
         .await
@@ -398,6 +428,8 @@ pub async fn fetch_tv_season(
     tv_id: u64,
     season_number: u32,
 ) -> Result<Value, String> {
+    validate_positive_id(tv_id, "TV ID")?;
+    validate_tv_season_number(season_number)?;
     state
         .fetch_tv_season(tv_id, season_number)
         .await
@@ -410,6 +442,7 @@ pub async fn fetch_person_credits(
     state: State<'_, AppState>,
     person_id: u64,
 ) -> Result<Value, String> {
+    validate_positive_id(person_id, "person ID")?;
     state
         .fetch_person_credits(person_id)
         .await
@@ -531,7 +564,9 @@ pub async fn convert_subtitle_text(
     raw: String,
 ) -> Result<String, String> {
     if subtitle_payload_exceeds_limit(&raw) {
-        return Ok("WEBVTT\n\n".to_owned());
+        return Err(format!(
+            "subtitle payload exceeds maximum of {MAX_SUBTITLE_RAW_BYTES} bytes"
+        ));
     }
     run_blocking(&state, move |s| s.convert_subtitle_text(&raw)).await
 }
@@ -1384,6 +1419,21 @@ mod tests {
         assert!(validate_finite_non_negative(-0.1, "pos").is_err());
         assert!(validate_finite_non_negative(f64::NAN, "pos").is_err());
         assert!(validate_finite_non_negative(f64::INFINITY, "pos").is_err());
+    }
+
+    #[test]
+    fn validate_numeric_ipc_bounds() {
+        assert!(validate_positive_id(1, "id").is_ok());
+        assert!(validate_positive_id(0, "id").is_err());
+
+        assert!(validate_tmdb_page(1, "page").is_ok());
+        assert!(validate_tmdb_page(MAX_TMDB_PAGE, "page").is_ok());
+        assert!(validate_tmdb_page(0, "page").is_err());
+        assert!(validate_tmdb_page(MAX_TMDB_PAGE + 1, "page").is_err());
+
+        assert!(validate_tv_season_number(0).is_ok());
+        assert!(validate_tv_season_number(MAX_TV_SEASON_NUMBER).is_ok());
+        assert!(validate_tv_season_number(MAX_TV_SEASON_NUMBER + 1).is_err());
     }
 
     #[test]

@@ -286,7 +286,7 @@ export function HomePage({
                           type="button"
                           aria-label={`Dismiss new episode alert for ${alert.title}`}
                           onClick={() => onDismissNewEpisode(alert.tmdb_id)}
-                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-0 transition-opacity duration-150 hover:text-ink group-hover:opacity-100"
+                          className="absolute top-2.5 right-2.5 grid h-7 w-7 place-items-center rounded-full bg-void/80 text-ink-muted opacity-100 transition-opacity duration-150 hover:text-ink sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-visible:opacity-100"
                         >
                           <X size={14} aria-hidden="true" />
                         </button>

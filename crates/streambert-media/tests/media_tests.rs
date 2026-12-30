@@ -107,6 +107,11 @@ async fn test_stremio_addon_manifest_streams_and_persistence() {
                     "name": "External",
                     "title": "4K Browser Watch",
                     "externalUrl": "https://watch.example.invalid/dune"
+                },
+                {
+                    "name": "Broken Hash",
+                    "title": "Dune Part Two 1080p",
+                    "infoHash": "not-a-valid-info-hash"
                 }
             ]
         })))
@@ -119,6 +124,19 @@ async fn test_stremio_addon_manifest_streams_and_persistence() {
         format!("{}/addon/manifest.json", server.uri())
     );
     assert_eq!(base_url, format!("{}/addon", server.uri()));
+    let (query_manifest, query_base) =
+        normalize_addon_url("HTTPS://Addon.Example/addon?key=abc").unwrap();
+    assert_eq!(
+        query_manifest,
+        "https://addon.example/addon/manifest.json?key=abc"
+    );
+    assert_eq!(query_base, "https://addon.example/addon?key=abc");
+    let query_stream =
+        build_stream_url(&query_base, MediaKind::Movie, "tt15239678", None, None).unwrap();
+    assert_eq!(
+        query_stream,
+        "https://addon.example/addon/stream/movie/tt15239678.json?key=abc"
+    );
     assert_eq!(detect_stream_quality("Movie 2160p WEB-DL"), "4K");
     assert!(build_stream_url(&base_url, MediaKind::Movie, "bad-id", None, None).is_err());
 
@@ -2977,6 +2995,18 @@ fn test_magnet_and_stremio_strip_ssrf_trackers_ws_xs_and_peers() {
             "https://meta.safe.example/file.torrent".to_owned(),
         ]
     );
+
+    for invalid in [
+        "magnet:?xt=urn:btih:abc",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef0123456",
+        "magnet:?xt=urn:btih:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ] {
+        assert!(
+            sanitize_magnet_uri(invalid).is_err(),
+            "invalid btih hash must be rejected: {invalid}"
+        );
+        assert!(enrich_magnet_uri(invalid).is_err());
+    }
 
     let sanitized = sanitize_magnet_uri(raw_malicious).expect("sanitize magnet");
     assert!(sanitized.starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));

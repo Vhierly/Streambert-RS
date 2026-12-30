@@ -3038,3 +3038,133 @@ async fn test_trakt_tv_watch_without_coordinates_is_dropped_not_fabricated() {
         .is_some_and(|err| err.contains("missing explicit season/episode")));
     server.verify().await;
 }
+
+#[test]
+fn test_mal_xml_numeric_status_codes_map_to_library_statuses() {
+    let store = LibraryStore::open_in_memory().expect("mem");
+    let mal_xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<myanimelist>
+  <anime>
+    <series_animedb_id>101</series_animedb_id>
+    <series_title>Watching Show</series_title>
+    <series_type>TV</series_type>
+    <series_episodes>12</series_episodes>
+    <my_watched_episodes>4</my_watched_episodes>
+    <my_score>8</my_score>
+    <my_status>1</my_status>
+  </anime>
+  <anime>
+    <series_animedb_id>102</series_animedb_id>
+    <series_title>Completed Show</series_title>
+    <series_type>TV</series_type>
+    <series_episodes>24</series_episodes>
+    <my_watched_episodes>24</my_watched_episodes>
+    <my_score>10</my_score>
+    <my_status>2</my_status>
+  </anime>
+  <anime>
+    <series_animedb_id>103</series_animedb_id>
+    <series_title>On Hold Show</series_title>
+    <series_type>TV</series_type>
+    <series_episodes>12</series_episodes>
+    <my_watched_episodes>3</my_watched_episodes>
+    <my_score>0</my_score>
+    <my_status>3</my_status>
+  </anime>
+  <anime>
+    <series_animedb_id>104</series_animedb_id>
+    <series_title>Dropped Show</series_title>
+    <series_type>TV</series_type>
+    <series_episodes>12</series_episodes>
+    <my_watched_episodes>2</my_watched_episodes>
+    <my_score>0</my_score>
+    <my_status>4</my_status>
+  </anime>
+  <anime>
+    <series_animedb_id>105</series_animedb_id>
+    <series_title>Planned Show</series_title>
+    <series_type>TV</series_type>
+    <series_episodes>12</series_episodes>
+    <my_watched_episodes>0</my_watched_episodes>
+    <my_score>0</my_score>
+    <my_status>6</my_status>
+  </anime>
+</myanimelist>"#;
+
+    let summary = import_into_store(&store, ImportFormat::MalXml, mal_xml).expect("mal import");
+    assert_eq!(summary.imported, 5);
+
+    for (id, expected) in [
+        ("ext:mal:101", LibraryStatus::Watching),
+        ("ext:mal:102", LibraryStatus::Completed),
+        ("ext:mal:103", LibraryStatus::OnHold),
+        ("ext:mal:104", LibraryStatus::Dropped),
+        ("ext:mal:105", LibraryStatus::PlanToWatch),
+    ] {
+        let entry = store
+            .get_entry(id)
+            .expect("query entry")
+            .unwrap_or_else(|| panic!("expected entry {id}"));
+        assert_eq!(entry.status, expected, "status mismatch for {id}");
+    }
+}
+
+#[test]
+fn test_mal_xml_entity_decoding_handles_entities_and_long_ampersand_runs() {
+    let store = LibraryStore::open_in_memory().expect("mem");
+    let long_title = format!("A{}B", "&".repeat(200_000));
+    let mal_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" ?>
+<myanimelist>
+  <anime>
+    <series_animedb_id>201</series_animedb_id>
+    <series_title>Tom &amp; Jerry &#65;&#x42; &bogus; &lt;3</series_title>
+    <series_type>TV</series_type>
+    <my_status>2</my_status>
+  </anime>
+  <anime>
+    <series_animedb_id>202</series_animedb_id>
+    <series_title>{long_title}</series_title>
+    <series_type>TV</series_type>
+    <my_status>6</my_status>
+  </anime>
+</myanimelist>"#
+    );
+
+    let summary = import_into_store(&store, ImportFormat::MalXml, &mal_xml).expect("mal import");
+    assert_eq!(summary.imported, 2);
+
+    let entities = store
+        .get_entry("ext:mal:201")
+        .expect("query entry")
+        .expect("entries present");
+    assert_eq!(entities.title, "Tom & Jerry AB &bogus; <3");
+
+    let long = store
+        .get_entry("ext:mal:202")
+        .expect("query entry")
+        .expect("long entry present");
+    assert_eq!(long.title, long_title);
+}
+
+#[tokio::test]
+async fn test_loopback_oauth_rejects_disallowed_api_url_under_public_policy() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let result = start_loopback_oauth_with_policy(
+        SyncProvider::AniList,
+        "cid",
+        OAuthEndpoints {
+            authorize_url: "https://anilist.co/api/v2/oauth/authorize".to_owned(),
+            token_url: "https://anilist.co/api/v2/oauth/token".to_owned(),
+            api_url: "http://169.254.169.254/latest/meta-data".to_owned(),
+        },
+        make_client(),
+        secrets,
+        UrlPolicy::PublicOnly,
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "public policy must reject a disallowed api_url before exposing a session"
+    );
+}

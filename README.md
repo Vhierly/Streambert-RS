@@ -314,7 +314,7 @@ streambert-rs/
 │           ├── src/
 │           │   ├── lib.rs             # Tauri v2 setup, push events & command registration
 │           │   ├── main.rs
-│           │   ├── commands.rs        # 78 IPC commands + input/path bounds + error redaction
+│           │   ├── commands.rs        # 93 IPC commands + input/path bounds + error redaction
 │           │   ├── logging.rs         # Rotating secret-redacting tracing logs & export
 │           │   └── state/             # Modular AppState (mod, catalog, media, downloads, library, oauth, backup, tests)
 │           └── tests/                 # Desktop backend integration tests

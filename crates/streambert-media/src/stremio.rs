@@ -78,9 +78,10 @@ pub fn normalize_addon_url(input: &str) -> Result<(String, String)> {
         ));
     }
 
-    let replaced = if let Some(rest) = trimmed.strip_prefix("stremio://") {
-        format!("https://{rest}")
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let replaced = if lower.starts_with("stremio://") {
+        format!("https://{}", &trimmed["stremio://".len()..])
+    } else if lower.starts_with("https://") || lower.starts_with("http://") {
         trimmed.to_owned()
     } else {
         format!("https://{trimmed}")
@@ -115,7 +116,6 @@ pub fn normalize_addon_url(input: &str) -> Result<(String, String)> {
         .unwrap_or(&manifest_path)
         .to_owned();
     parsed.set_path(&base_path);
-    parsed.set_query(None);
     parsed.set_fragment(None);
     let base_url = parsed.to_string().trim_end_matches('/').to_owned();
 
@@ -222,8 +222,9 @@ pub fn build_stream_url(
         )));
     }
 
-    let clean_base = base_url.trim().trim_end_matches('/');
-    if !clean_base.starts_with("https://") && !clean_base.starts_with("http://") {
+    let mut parsed =
+        Url::parse(base_url.trim()).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err(MediaError::InvalidUrl(
             "addon base URL must use http:// or https://".to_owned(),
         ));
@@ -241,9 +242,12 @@ pub fn build_stream_url(
         ),
     };
     let encoded_id: String = form_urlencoded::byte_serialize(video_id.as_bytes()).collect();
-    Ok(format!(
-        "{clean_base}/stream/{stremio_type}/{encoded_id}.json"
-    ))
+    let base_path = parsed.path().trim_end_matches('/').to_owned();
+    parsed.set_path(&format!(
+        "{base_path}/stream/{stremio_type}/{encoded_id}.json"
+    ));
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
 }
 
 /// Detects quality badge (`4K`, `1080p`, `720p`, `480p`, `CAM`, `Auto`) from stream labels.
@@ -287,6 +291,17 @@ pub fn extract_stream_seeds(seeds_field: Option<u64>, text: &str) -> u32 {
     0
 }
 
+/// Returns true when `raw` is a 40-char hex or 32-char Base32 BitTorrent v1 info hash.
+pub(crate) fn is_valid_info_hash(raw: &str) -> bool {
+    let hash = raw.trim();
+    let valid_hex = hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
+    let valid_base32 = hash.len() == 32
+        && hash
+            .chars()
+            .all(|c| matches!(c.to_ascii_uppercase(), 'A'..='Z' | '2'..='7'));
+    valid_hex || valid_base32
+}
+
 /// Formats a safe magnet URI from a hex (40) or Base32 (32) `infoHash` and optional tracker list.
 pub fn build_magnet_uri(
     info_hash: &str,
@@ -294,12 +309,7 @@ pub fn build_magnet_uri(
     sources: &[String],
 ) -> Option<String> {
     let hash = info_hash.trim();
-    let valid_hex = hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
-    let valid_base32 = hash.len() == 32
-        && hash
-            .chars()
-            .all(|c| matches!(c.to_ascii_uppercase(), 'A'..='Z' | '2'..='7'));
-    if !valid_hex && !valid_base32 {
+    if !is_valid_info_hash(hash) {
         return None;
     }
 
@@ -582,7 +592,7 @@ fn parse_stremio_stream(
         .get("infoHash")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|hash| is_valid_info_hash(hash))
         .map(ToOwned::to_owned);
 
     if url.is_none() && external_url.is_none() && info_hash.is_none() {

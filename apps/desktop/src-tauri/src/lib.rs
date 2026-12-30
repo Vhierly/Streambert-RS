@@ -70,17 +70,7 @@ pub fn run() {
                     let _ = flush_state.flush_scrobble_queue(None).await;
                 });
             }
-            let auto_backup_state = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(AUTO_BACKUP_CHECK_INTERVAL);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticker.tick().await;
-                    if let Err(err) = auto_backup_state.run_due_auto_backup().await {
-                        tracing::warn!(error = %err, "automatic local backup check failed");
-                    }
-                }
-            });
+            state.spawn_auto_backup_ticker(AUTO_BACKUP_CHECK_INTERVAL);
             app.manage(state);
             Ok(())
         })
@@ -212,17 +202,37 @@ pub fn run() {
         }
     };
 
-    let shutdown_once = Arc::new(AtomicBool::new(false));
-    app.run(move |app_handle, event| {
-        if matches!(
-            event,
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-        ) && !shutdown_once.swap(true, Ordering::SeqCst)
-        {
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let shutdown_completed = Arc::new(AtomicBool::new(false));
+    app.run(move |app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            if shutdown_completed.load(Ordering::SeqCst) {
+                return;
+            }
+            api.prevent_exit();
+            if shutdown_started.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let Some(state) = app_handle.try_state::<state::AppState>() else {
+                shutdown_completed.store(true, Ordering::SeqCst);
+                app_handle.exit(0);
+                return;
+            };
+            let state = state.inner().clone();
+            let app_handle = app_handle.clone();
+            let completed = Arc::clone(&shutdown_completed);
+            tauri::async_runtime::spawn(async move {
+                state.shutdown().await;
+                completed.store(true, Ordering::SeqCst);
+                app_handle.exit(0);
+            });
+        }
+        tauri::RunEvent::Exit if !shutdown_started.swap(true, Ordering::SeqCst) => {
             if let Some(state) = app_handle.try_state::<state::AppState>() {
                 tauri::async_runtime::block_on(state.shutdown());
             }
         }
+        _ => {}
     });
 }
 

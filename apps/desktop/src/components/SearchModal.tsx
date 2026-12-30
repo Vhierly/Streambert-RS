@@ -117,6 +117,10 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
     }
+    // Drop stale results immediately so Enter during the debounce window
+    // cannot open an item from the previous query.
+    setResults([]);
+    setActiveIndex(0);
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
       void executeSearch(trimmed, tabRef.current);

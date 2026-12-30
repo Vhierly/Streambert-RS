@@ -58,6 +58,8 @@ pub async fn start_loopback_oauth_with_policy(
     let require_https = !policy.allows_loopback();
     let mut auth_url = validate_http_url(&endpoints.authorize_url, require_https, policy)?;
     validate_http_url(&endpoints.token_url, require_https, policy)?;
+    // The session exposes api_url to callers for account enrichment, so gate it here too.
+    validate_http_url(&endpoints.api_url, require_https, policy)?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
