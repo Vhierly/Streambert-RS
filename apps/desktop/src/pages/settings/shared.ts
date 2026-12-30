@@ -36,3 +36,7 @@ export function resolveDisplayEndpoint(settings: DohSettings): string | null {
 
 export const controlClass =
   "h-10 w-full max-w-sm rounded-[4px] border border-white/10 bg-surface px-3 text-[15px] text-ink focus:border-brass focus:outline-none";
+
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

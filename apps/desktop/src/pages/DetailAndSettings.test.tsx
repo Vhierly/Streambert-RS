@@ -899,6 +899,255 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows error and retry for rejected getAutoBackupSettings instead of editable defaults (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    vi.spyOn(api, "getAutoBackupSettings")
+      .mockRejectedValueOnce(new Error("auto backup store unavailable"))
+      .mockResolvedValueOnce({ enabled: true, interval_hours: 168, max_retained: 12 });
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const autoBackupAlert = (
+      await screen.findByText(/Could not load automatic backup settings: auto backup store unavailable/i)
+    ).closest('[role="alert"]');
+    expect(autoBackupAlert).not.toBeNull();
+    expect(screen.queryByLabelText(/Enable automatic local backups/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Save Schedule/i })).not.toBeInTheDocument();
+
+    fireEvent.click(within(autoBackupAlert as HTMLElement).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Enable automatic local backups/i)).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    });
+    expect(screen.getByLabelText(/Auto-backup interval/i)).toHaveValue("168");
+    expect(screen.getByLabelText(/Auto-backup retention count/i)).toHaveValue(12);
+    expect(screen.queryByText(/Could not load automatic backup settings/i)).not.toBeInTheDocument();
+  });
+
+  it("shows error and retry for rejected listLocalBackups instead of empty state (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    const listBackupsSpy = vi
+      .spyOn(api, "listLocalBackups")
+      .mockRejectedValueOnce(new Error("backup directory unreadable"))
+      .mockResolvedValueOnce([]);
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const localBackupsAlert = (
+      await screen.findByText(/Could not load local backups: backup directory unreadable/i)
+    ).closest('[role="alert"]');
+    expect(localBackupsAlert).not.toBeNull();
+    expect(screen.queryByText("No local backups saved yet.")).not.toBeInTheDocument();
+
+    fireEvent.click(within(localBackupsAlert as HTMLElement).getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("No local backups saved yet.")).toBeInTheDocument();
+    expect(listBackupsSpy).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Could not load local backups/i)).not.toBeInTheDocument();
+  });
+
+  it("preserves the local backup list and surfaces an error when post-export refresh fails (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    const exported = await api.exportAppBackup();
+    const entry = {
+      file_name: exported.file_name,
+      size_bytes: 2048,
+      modified_at: "2026-12-29 10:00",
+    };
+    const listBackupsSpy = vi
+      .spyOn(api, "listLocalBackups")
+      .mockResolvedValueOnce([entry])
+      .mockRejectedValueOnce(new Error("refresh failed after export"));
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost/backup"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    try {
+      render(
+        <SettingsPage
+          bootstrap={bootstrap}
+          onBootstrapUpdated={vi.fn()}
+          onDohUpdated={vi.fn()}
+          onOpenTokenModal={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByText(exported.file_name)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /Export Backup JSON/i }));
+
+      expect(
+        await screen.findByText(/Could not load local backups: refresh failed after export/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText(exported.file_name)).toBeInTheDocument();
+      expect(screen.queryByText("No local backups saved yet.")).not.toBeInTheDocument();
+      expect(listBackupsSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevCreate) {
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: prevCreate });
+      } else {
+        delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      }
+      if (prevRevoke) {
+        Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: prevRevoke });
+      } else {
+        delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+      }
+    }
+  });
+
+  it("preserves the local backup list and surfaces an error when post-delete refresh fails (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    const exported = await api.exportAppBackup();
+    const entry = {
+      file_name: exported.file_name,
+      size_bytes: 2048,
+      modified_at: "2026-12-29 10:00",
+    };
+    const listBackupsSpy = vi
+      .spyOn(api, "listLocalBackups")
+      .mockResolvedValueOnce([entry])
+      .mockRejectedValueOnce(new Error("refresh failed after delete"));
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(exported.file_name)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: `Delete ${exported.file_name}` }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Delete" }));
+
+    expect(
+      await screen.findByText(/Could not load local backups: refresh failed after delete/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(exported.file_name)).toBeInTheDocument();
+    expect(screen.queryByText("No local backups saved yet.")).not.toBeInTheDocument();
+    expect(listBackupsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the local backup list and surfaces an error when post-restore refresh fails (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    const exported = await api.exportAppBackup();
+    const entry = {
+      file_name: exported.file_name,
+      size_bytes: 2048,
+      modified_at: "2026-12-29 10:00",
+    };
+    const listBackupsSpy = vi
+      .spyOn(api, "listLocalBackups")
+      .mockResolvedValueOnce([entry])
+      .mockRejectedValueOnce(new Error("refresh failed after restore"));
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(exported.file_name)).toBeInTheDocument();
+    const fileInput = screen.getByLabelText(/Choose backup JSON file/i);
+    const backupFile = new File([exported.backup_json], exported.file_name, {
+      type: "application/json",
+    });
+    if (typeof backupFile.text !== "function") {
+      Object.defineProperty(backupFile, "text", {
+        value: async () => exported.backup_json,
+      });
+    }
+    fireEvent.change(fileInput, { target: { files: [backupFile] } });
+    expect(await screen.findByText("Checksum verified")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore Backup" }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Restore \(Merge\)/i }));
+
+    expect(
+      await screen.findByText(/Could not load local backups: refresh failed after restore/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(exported.file_name)).toBeInTheDocument();
+    expect(screen.queryByText("No local backups saved yet.")).not.toBeInTheDocument();
+    expect(listBackupsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders the normal empty state when listLocalBackups resolves to no backups (#166)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.4",
+    };
+    vi.spyOn(api, "listLocalBackups").mockResolvedValue([]);
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("No local backups saved yet.")).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load local backups/i)).not.toBeInTheDocument();
+  });
+
   it("navigates cleanly between Person and Movie/TV in DetailPage without Rules-of-Hooks crash (#3)", async () => {
     const onBack = vi.fn();
     const onSelectMedia = vi.fn();

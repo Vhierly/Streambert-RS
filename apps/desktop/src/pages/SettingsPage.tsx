@@ -12,7 +12,7 @@ import { GeneralSection } from "./settings/GeneralSection";
 import { NetworkSection } from "./settings/NetworkSection";
 import { PlayerAddonsSection } from "./settings/PlayerAddonsSection";
 import { PrivacyExperienceSection } from "./settings/PrivacyExperienceSection";
-import { DEFAULT_DOH } from "./settings/shared";
+import { DEFAULT_DOH, errorMessage } from "./settings/shared";
 
 interface SettingsPageProps {
   bootstrap: BootstrapStatus | null;
@@ -67,6 +67,8 @@ export function SettingsPage({
     last_error: null,
   });
   const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>([]);
+  const [localBackupsLoading, setLocalBackupsLoading] = useState(true);
+  const [localBackupsError, setLocalBackupsError] = useState<string | null>(null);
 
   const generalRef = useRef<HTMLElement | null>(null);
   const networkRef = useRef<HTMLElement | null>(null);
@@ -83,9 +85,8 @@ export function SettingsPage({
       api.getFfmpegStatus().catch(() => ({ available: false, executable_path: null })),
       api.getPrivacyStats().catch(() => null),
       api.getDiscordRpcStatus().catch(() => null),
-      api.listLocalBackups().catch(() => []),
       api.getScrobbleSettings().catch(() => null),
-    ]).then(([loadedAddons, players, ff, pStats, dStatus, backups, loadedScrobble]) => {
+    ]).then(([loadedAddons, players, ff, pStats, dStatus, loadedScrobble]) => {
       if (!active) {
         return;
       }
@@ -98,11 +99,31 @@ export function SettingsPage({
       if (dStatus) {
         setDiscordStatus(dStatus);
       }
-      setLocalBackups(backups);
       if (loadedScrobble) {
         setScrobbleSettings(loadedScrobble);
       }
     });
+
+    api
+      .listLocalBackups()
+      .then((backups) => {
+        if (!active) {
+          return;
+        }
+        setLocalBackups(backups);
+        setLocalBackupsError(null);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setLocalBackupsError(errorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLocalBackupsLoading(false);
+        }
+      });
+
     return () => {
       active = false;
     };
@@ -118,14 +139,30 @@ export function SettingsPage({
     target?.scrollIntoView?.({ behavior: "smooth" });
   }
 
+  async function reloadLocalBackups() {
+    setLocalBackupsLoading(true);
+    try {
+      const backups = await api.listLocalBackups();
+      setLocalBackups(backups);
+      setLocalBackupsError(null);
+    } catch (err) {
+      setLocalBackupsError(errorMessage(err));
+    } finally {
+      setLocalBackupsLoading(false);
+    }
+  }
+
   async function refreshAfterBackupChange() {
-    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backups, nextAddons, nextScrobble] =
+    const [nextBoot, nextDoh, nextPrivacy, nextDiscord, backupsResult, nextAddons, nextScrobble] =
       await Promise.all([
         api.bootstrap().catch(() => null),
         api.getDohSettings().catch(() => null),
         api.getPrivacyStats().catch(() => null),
         api.getDiscordRpcStatus().catch(() => null),
-        api.listLocalBackups().catch(() => []),
+        api.listLocalBackups().then(
+          (backups) => ({ ok: true as const, backups }),
+          (err: unknown) => ({ ok: false as const, error: errorMessage(err) }),
+        ),
         api.listStremioAddons().catch(() => null),
         api.getScrobbleSettings().catch(() => null),
       ]);
@@ -148,7 +185,12 @@ export function SettingsPage({
     if (nextScrobble) {
       setScrobbleSettings(nextScrobble);
     }
-    setLocalBackups(backups);
+    if (backupsResult.ok) {
+      setLocalBackups(backupsResult.backups);
+      setLocalBackupsError(null);
+    } else {
+      setLocalBackupsError(backupsResult.error);
+    }
     onBackupRestored?.();
   }
 
@@ -251,7 +293,9 @@ export function SettingsPage({
         <BackupRestoreSection
           sectionRef={backupRef}
           localBackups={localBackups}
-          setLocalBackups={setLocalBackups}
+          localBackupsLoading={localBackupsLoading}
+          localBackupsError={localBackupsError}
+          onReloadLocalBackups={reloadLocalBackups}
           refreshAfterBackupChange={refreshAfterBackupChange}
         />
 

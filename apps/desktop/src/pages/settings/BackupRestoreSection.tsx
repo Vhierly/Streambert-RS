@@ -1,10 +1,4 @@
-import {
-  useEffect,
-  useState,
-  type Dispatch,
-  type RefObject,
-  type SetStateAction,
-} from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { Download, Eye, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -16,11 +10,14 @@ import type {
   AutoBackupSettings,
   LocalBackupEntry,
 } from "@/types/backup";
+import { errorMessage } from "./shared";
 
 interface BackupRestoreSectionProps {
   sectionRef: RefObject<HTMLElement>;
   localBackups: LocalBackupEntry[];
-  setLocalBackups: Dispatch<SetStateAction<LocalBackupEntry[]>>;
+  localBackupsLoading: boolean;
+  localBackupsError: string | null;
+  onReloadLocalBackups: () => Promise<void>;
   refreshAfterBackupChange: () => Promise<void>;
 }
 
@@ -59,7 +56,9 @@ function BackupPreviewSummary({ preview }: { preview: AppBackupPreview }) {
 export function BackupRestoreSection({
   sectionRef,
   localBackups,
-  setLocalBackups,
+  localBackupsLoading,
+  localBackupsError,
+  onReloadLocalBackups,
   refreshAfterBackupChange,
 }: BackupRestoreSectionProps) {
   const [backupBusy, setBackupBusy] = useState(false);
@@ -75,6 +74,8 @@ export function BackupRestoreSection({
   const [confirmDeleteFile, setConfirmDeleteFile] = useState<string | null>(null);
   const [restoreResult, setRestoreResult] = useState<AppBackupRestoreResult | null>(null);
   const [autoBackup, setAutoBackup] = useState<AutoBackupSettings>(DEFAULT_AUTO_BACKUP);
+  const [autoBackupLoading, setAutoBackupLoading] = useState(true);
+  const [autoBackupError, setAutoBackupError] = useState<string | null>(null);
   const [autoBackupBusy, setAutoBackupBusy] = useState(false);
   const [autoBackupStatus, setAutoBackupStatus] = useState<string | null>(null);
 
@@ -83,15 +84,39 @@ export function BackupRestoreSection({
     api
       .getAutoBackupSettings()
       .then((loaded) => {
-        if (active && loaded) {
-          setAutoBackup(loaded);
+        if (!active) {
+          return;
+        }
+        setAutoBackup(loaded);
+        setAutoBackupError(null);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setAutoBackupError(errorMessage(err));
         }
       })
-      .catch(() => undefined);
+      .finally(() => {
+        if (active) {
+          setAutoBackupLoading(false);
+        }
+      });
     return () => {
       active = false;
     };
   }, []);
+
+  async function loadAutoBackupSettings() {
+    setAutoBackupLoading(true);
+    setAutoBackupError(null);
+    try {
+      const loaded = await api.getAutoBackupSettings();
+      setAutoBackup(loaded);
+    } catch (err) {
+      setAutoBackupError(errorMessage(err));
+    } finally {
+      setAutoBackupLoading(false);
+    }
+  }
 
   async function handleExportBackup() {
     setBackupBusy(true);
@@ -111,8 +136,7 @@ export function BackupRestoreSection({
         anchor.remove();
         URL.revokeObjectURL(url);
       }
-      const backups = await api.listLocalBackups().catch(() => []);
-      setLocalBackups(backups);
+      await onReloadLocalBackups();
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -208,8 +232,7 @@ export function BackupRestoreSection({
         setLocalPreview(null);
         setConfirmLocalFile(null);
       }
-      const backups = await api.listLocalBackups().catch(() => []);
-      setLocalBackups(backups);
+      await onReloadLocalBackups();
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -344,79 +367,105 @@ export function BackupRestoreSection({
           </p>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-3">
-          <div>
-            <div className="text-[13px] font-medium text-ink">Automatic local backups</div>
-            <div className="text-[12px] text-ink-muted">
-              Periodically save a verified snapshot to the local backups folder while the app is
-              running.
-            </div>
-          </div>
-          <Switch
-            aria-label="Enable automatic local backups"
-            checked={autoBackup.enabled}
-            disabled={autoBackupBusy}
-            onCheckedChange={(checked) => {
-              setAutoBackup((prev) => ({ ...prev, enabled: checked }));
-              setAutoBackupStatus(null);
-            }}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-end gap-3 border-t border-white/[0.06] pt-3">
-          <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
-            <span>Schedule</span>
-            <select
-              aria-label="Auto-backup interval"
-              disabled={autoBackupBusy}
-              value={autoBackup.interval_hours}
-              onChange={(e) => {
-                setAutoBackup((prev) => ({
-                  ...prev,
-                  interval_hours: Number(e.target.value),
-                }));
-                setAutoBackupStatus(null);
-              }}
-              className="h-9 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink focus:border-brass focus:outline-none"
-            >
-              <option value={24}>Daily (24 hours)</option>
-              <option value={168}>Weekly (7 days)</option>
-            </select>
-          </label>
-          <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
-            <span>Keep newest</span>
-            <input
-              type="number"
-              aria-label="Auto-backup retention count"
-              min={1}
-              max={50}
-              disabled={autoBackupBusy}
-              value={autoBackup.max_retained}
-              onChange={(e) => {
-                setAutoBackup((prev) => ({
-                  ...prev,
-                  max_retained: Number(e.target.value),
-                }));
-                setAutoBackupStatus(null);
-              }}
-              className="h-9 w-24 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink tabular-nums focus:border-brass focus:outline-none"
-            />
-          </label>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={autoBackupBusy || backupBusy}
-            onClick={() => void handleSaveAutoBackup()}
+        {autoBackupLoading ? (
+          <div
+            role="status"
+            className="border-t border-white/[0.06] pt-3 text-[12px] text-ink-muted"
           >
-            {autoBackupBusy ? "Saving..." : "Save Schedule"}
-          </Button>
-          {autoBackupStatus ? (
-            <span className="text-[12px] text-ink-muted" role="status">
-              {autoBackupStatus}
-            </span>
-          ) : null}
-        </div>
+            Loading automatic backup schedule...
+          </div>
+        ) : autoBackupError ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12.5px] text-red-300"
+          >
+            <span>Could not load automatic backup settings: {autoBackupError}</span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void loadAutoBackupSettings()}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-3">
+              <div>
+                <div className="text-[13px] font-medium text-ink">Automatic local backups</div>
+                <div className="text-[12px] text-ink-muted">
+                  Periodically save a verified snapshot to the local backups folder while the app
+                  is running.
+                </div>
+              </div>
+              <Switch
+                aria-label="Enable automatic local backups"
+                checked={autoBackup.enabled}
+                disabled={autoBackupBusy}
+                onCheckedChange={(checked) => {
+                  setAutoBackup((prev) => ({ ...prev, enabled: checked }));
+                  setAutoBackupStatus(null);
+                }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-end gap-3 border-t border-white/[0.06] pt-3">
+              <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
+                <span>Schedule</span>
+                <select
+                  aria-label="Auto-backup interval"
+                  disabled={autoBackupBusy}
+                  value={autoBackup.interval_hours}
+                  onChange={(e) => {
+                    setAutoBackup((prev) => ({
+                      ...prev,
+                      interval_hours: Number(e.target.value),
+                    }));
+                    setAutoBackupStatus(null);
+                  }}
+                  className="h-9 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink focus:border-brass focus:outline-none"
+                >
+                  <option value={24}>Daily (24 hours)</option>
+                  <option value={168}>Weekly (7 days)</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1.5 text-[12px] text-ink-muted">
+                <span>Keep newest</span>
+                <input
+                  type="number"
+                  aria-label="Auto-backup retention count"
+                  min={1}
+                  max={50}
+                  disabled={autoBackupBusy}
+                  value={autoBackup.max_retained}
+                  onChange={(e) => {
+                    setAutoBackup((prev) => ({
+                      ...prev,
+                      max_retained: Number(e.target.value),
+                    }));
+                    setAutoBackupStatus(null);
+                  }}
+                  className="h-9 w-24 rounded-[4px] border border-white/15 bg-void px-2.5 text-[12.5px] text-ink tabular-nums focus:border-brass focus:outline-none"
+                />
+              </label>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={autoBackupBusy || backupBusy}
+                onClick={() => void handleSaveAutoBackup()}
+              >
+                {autoBackupBusy ? "Saving..." : "Save Schedule"}
+              </Button>
+              {autoBackupStatus ? (
+                <span className="text-[12px] text-ink-muted" role="status">
+                  {autoBackupStatus}
+                </span>
+              ) : null}
+            </div>
+          </>
+        )}
 
         <div className="space-y-3 border-t border-white/[0.06] pt-3">
           <label className="flex flex-col gap-2">
@@ -477,8 +526,31 @@ export function BackupRestoreSection({
 
         <div className="space-y-2 border-t border-white/[0.06] pt-3">
           <div className="text-[13px] font-medium text-ink">Local safety backups</div>
+          {localBackupsError ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12.5px] text-red-300"
+            >
+              <span>Could not load local backups: {localBackupsError}</span>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={localBackupsLoading}
+                onClick={() => void onReloadLocalBackups()}
+              >
+                {localBackupsLoading ? "Retrying..." : "Retry"}
+              </Button>
+            </div>
+          ) : null}
           {localBackups.length === 0 ? (
-            <p className="text-[12px] text-ink-muted">No local backups saved yet.</p>
+            localBackupsLoading ? (
+              <p className="text-[12px] text-ink-muted" role="status">
+                Loading local backups...
+              </p>
+            ) : localBackupsError ? null : (
+              <p className="text-[12px] text-ink-muted">No local backups saved yet.</p>
+            )
           ) : (
             <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
               {localBackups.map((item) => (
