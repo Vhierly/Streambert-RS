@@ -15,9 +15,10 @@ use streambert_library::oauth::{
     disconnect_provider, exchange_authorization_code_with_arc,
     exchange_authorization_code_with_policy, flush_scrobble_queue_for_provider_with_arc,
     flush_scrobble_queue_for_provider_with_policy, flush_scrobble_queue_from_endpoints,
-    generate_pkce_pair, get_sync_statuses, start_loopback_oauth, start_loopback_oauth_with_policy,
-    sync_provider_from_endpoints, sync_provider_from_endpoints_with_arc,
-    sync_provider_from_endpoints_with_policy, OAuthEndpoints,
+    generate_pkce_pair, get_sync_statuses, refresh_access_token, start_loopback_oauth,
+    start_loopback_oauth_with_policy, sync_provider_from_endpoints,
+    sync_provider_from_endpoints_with_arc, sync_provider_from_endpoints_with_policy,
+    OAuthEndpoints,
 };
 use streambert_library::stats::{build_airing_calendar, compute_library_stats};
 use streambert_library::store::LibraryStore;
@@ -3868,4 +3869,202 @@ async fn test_loopback_oauth_rejects_disallowed_api_url_under_public_policy() {
         result.is_err(),
         "public policy must reject a disallowed api_url before exposing a session"
     );
+}
+
+#[tokio::test]
+async fn test_refresh_400_invalid_grant_marks_needs_reauth_and_disconnects_status() {
+    for provider in [SyncProvider::Trakt, SyncProvider::AniList] {
+        let server = MockServer::start().await;
+        let store = LibraryStore::open_in_memory().unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+        let token_key = match provider {
+            SyncProvider::Trakt => TRAKT_TOKEN_KEY,
+            SyncProvider::AniList => ANILIST_TOKEN_KEY,
+        };
+        secrets.set(token_key, "access-token").unwrap();
+        secrets
+            .set(&format!("{token_key}_refresh"), "refresh-token")
+            .unwrap();
+        let token_url = format!("{}/oauth/token", server.uri());
+        secrets
+            .set(
+                &format!("{token_key}_meta"),
+                &serde_json::json!({
+                    "client_id": "cid",
+                    "token_url": token_url,
+                    "expires_at": 100,
+                    "account_name": "kept_account",
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({ "error": "invalid_grant" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = refresh_access_token(
+            provider,
+            "cid",
+            &token_url,
+            &make_client(),
+            secrets.as_ref(),
+        )
+        .await
+        .expect_err("invalid_grant refresh must fail");
+        assert!(
+            matches!(&err, LibraryError::HttpStatus { status: 400, .. }),
+            "unexpected error for {provider:?}: {err}"
+        );
+
+        let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+        let status = statuses
+            .iter()
+            .find(|s| s.provider == provider)
+            .expect("provider status");
+        assert!(status.needs_reauth, "invalid_grant must require reauth");
+        assert!(!status.connected, "needs_reauth must report disconnected");
+        assert_eq!(status.account_name.as_deref(), Some("kept_account"));
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn test_refresh_400_non_terminal_or_malformed_does_not_mark_needs_reauth() {
+    let cases = [
+        ("invalid_request", r#"{"error":"invalid_request"}"#),
+        (
+            "unsupported_grant_type",
+            r#"{"error":"unsupported_grant_type"}"#,
+        ),
+        (
+            "temporarily_unavailable",
+            r#"{"error":"temporarily_unavailable"}"#,
+        ),
+        ("malformed_json", "not-json"),
+        ("missing_error", r#"{"message":"bad request"}"#),
+    ];
+
+    for (name, body) in cases {
+        let server = MockServer::start().await;
+        let store = LibraryStore::open_in_memory().unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+        secrets.set(TRAKT_TOKEN_KEY, "access-token").unwrap();
+        secrets
+            .set(&format!("{TRAKT_TOKEN_KEY}_refresh"), "refresh-token")
+            .unwrap();
+        let token_url = format!("{}/oauth/token", server.uri());
+        secrets
+            .set(
+                &format!("{TRAKT_TOKEN_KEY}_meta"),
+                &serde_json::json!({
+                    "client_id": "cid",
+                    "token_url": token_url,
+                    "expires_at": 4_000_000_000_i64,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = refresh_access_token(
+            SyncProvider::Trakt,
+            "cid",
+            &token_url,
+            &make_client(),
+            secrets.as_ref(),
+        )
+        .await
+        .expect_err("400 refresh must still fail");
+        assert!(
+            matches!(&err, LibraryError::HttpStatus { status: 400, .. }),
+            "case {name}: unexpected error: {err}"
+        );
+
+        let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+        let status = statuses
+            .iter()
+            .find(|s| s.provider == SyncProvider::Trakt)
+            .unwrap();
+        assert!(
+            !status.needs_reauth,
+            "case {name}: transient/malformed 400 must not require reauth"
+        );
+        assert!(
+            status.connected,
+            "case {name}: transient/malformed 400 must keep connected status"
+        );
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn test_arc_sync_refresh_400_invalid_grant_marks_needs_reauth() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    secrets.set(ANILIST_TOKEN_KEY, "expired-access").unwrap();
+    secrets
+        .set(&format!("{ANILIST_TOKEN_KEY}_refresh"), "revoked-refresh")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "expires_at": 100,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"refresh_token\":\"revoked-refresh\"",
+        ))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({ "error": "invalid_grant" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let res = sync_provider_from_endpoints_with_arc(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        Arc::clone(&secrets),
+        &make_client(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await;
+    assert!(
+        matches!(&res, Err(LibraryError::HttpStatus { status: 400, .. })),
+        "unexpected sync result: {res:?}"
+    );
+
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let ani = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert!(ani.needs_reauth);
+    assert!(!ani.connected);
+    server.verify().await;
 }
