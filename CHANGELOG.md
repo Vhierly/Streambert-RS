@@ -6,13 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed
-- **ASS subtitles retain commas when Text precedes other fields** (#211, `crates/streambert-media/src/subtitles.rs`). WebVTT conversion keeps the full dialogue and reads any following timestamps from the correct columns.
-
 ### Security
 - **#177 — Authorization header redactor now consumes full credential payloads** (`apps/desktop/src-tauri/src/logging.rs`, `apps/desktop/src-tauri/src/commands.rs`): `Authorization` and `Proxy-Authorization` headers now redact Basic, Digest, Bearer, and other non-Bearer schemes completely in log writes, diagnostic exports, and IPC error sanitization, including quoted Digest parameters; added regression tests for both logging and IPC sanitizer paths.
 
 ### Fixed
+- **ASS subtitles retain commas when Text precedes other fields** (#211, `crates/streambert-media/src/subtitles.rs`). WebVTT conversion keeps the full dialogue and reads any following timestamps from the correct columns.
+- **#179 — HLS crash recovery no longer appends past the persisted checkpoint** (`crates/streambert-downloads/src/hls/mod.rs`, `crates/streambert-downloads/src/hls/tests.rs`, `crates/streambert-downloads/src/store.rs`): Persisted HLS video/audio segment index and `.part` byte offset atomically in the job row, aligned/truncated `.part` to the persisted offset before resuming both muxed and demuxed streams, and fell back to a clean restart when a legacy or invalid checkpoint is missing; added regression tests covering crash-after-write-before-flush for muxed video and demuxed audio.
 - **#178 — Restored released v0.6.1/v0.6.2 UI typography and scrollable modal hotfix to main** (`apps/desktop/src/lib/{textFormat.ts,textFormat.test.ts}`, `apps/desktop/src/components/{ExpandableText,PersonFilmographyModal,BatchDownloadModal,SearchModal,StreamSourceModal}.tsx`, `apps/desktop/src/pages/{DetailPage,HomePage,LibraryPage,DownloadsPage,DetailAndSettings.test.tsx}`, `apps/desktop/src/pages/settings/AboutSection.tsx`, `apps/desktop/src/styles/theme.css`): Ported `normalizeProseText`/`splitReadableParagraphs`/`formatPersonDate`, collapsible `ExpandableText` for long biographies and overviews, the structured `PersonFilmographyModal`, clamped collection descriptions and download errors, viewport-bounded scrollable modals, and global custom cinema scrollbars back onto current main without reverting post-v0.6.2 features.
 
 ## [0.6.5] - 2026-12-30

@@ -146,6 +146,196 @@ async fn test_persist_hls_error_checkpoint_flushes_progress_and_preserves_non_do
 }
 
 #[tokio::test]
+async fn test_hls_resume_truncates_unflushed_segment_write_before_append() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::download_hls_job_inner;
+    use crate::http_dl::{part_path_for, ControlSignal};
+    use crate::store::{DownloadStore, HlsCheckpointSlot};
+    use crate::types::DownloadStatus;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/playlist.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "#EXTM3U\n#EXTINF:4,\n/seg0.ts\n#EXTINF:4,\n/seg1.ts\n#EXTINF:4,\n/seg2.ts\n#EXT-X-ENDLIST\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg0.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"S0".to_vec()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"S1".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/seg2.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"S2".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let output_path = dl_dir.join("movie.ts");
+    let mut job = make_test_hls_job(
+        "hls-crash-unflushed-muxed",
+        format!("{}/playlist.m3u8", server.uri()),
+        &output_path,
+    );
+    job.segments_done = 1;
+    job.bytes_downloaded = 2;
+    store.insert_job(&job).unwrap();
+
+    // Persisted checkpoint covers S0 only; S1 was written to .part before the crash and never flushed.
+    store
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 1, 2)
+        .unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(part_path_for(&output_path), b"S0S1").unwrap();
+
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let status = download_hls_job_inner::<super::mux::FfmpegMuxer>(
+        &reqwest::Client::new(),
+        &store,
+        job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&output_path).unwrap(), b"S0S1S2");
+    let saved = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(saved.status, DownloadStatus::Completed);
+    assert_eq!(saved.bytes_downloaded, 6);
+    assert!(!part_path_for(&output_path).exists());
+}
+
+#[tokio::test]
+async fn test_hls_demuxed_resume_truncates_unflushed_audio_segment_before_append() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{download_hls_job_inner, hls_audio_part_path, hls_mux_part_path};
+    use crate::http_dl::{part_path_for, ControlSignal};
+    use crate::store::{DownloadStore, HlsCheckpointSlot};
+    use crate::types::DownloadStatus;
+
+    let server = MockServer::start().await;
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"EN\",DEFAULT=YES,URI=\"/audio.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,AUDIO=\"aud\"
+/video.m3u8
+";
+    let video_pl = "#EXTM3U\n#EXTINF:4,\n/v0.ts\n#EXTINF:4,\n/v1.ts\n#EXT-X-ENDLIST\n";
+    let audio_pl = "#EXTM3U\n#EXTINF:4,\n/a0.ts\n#EXTINF:4,\n/a1.ts\n#EXT-X-ENDLIST\n";
+    for (route, body, expect) in [
+        ("/master.m3u8", master, 1u64),
+        ("/video.m3u8", video_pl, 1),
+        ("/audio.m3u8", audio_pl, 1),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(expect)
+            .mount(&server)
+            .await;
+    }
+    for route in ["/v0.ts", "/v1.ts", "/a0.ts"] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::new()))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/a1.ts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let output_path = dl_dir.join("movie.mp4");
+    let mut job = make_test_hls_job(
+        "hls-crash-unflushed-demuxed",
+        format!("{}/master.m3u8", server.uri()),
+        &output_path,
+    );
+    job.segments_done = 3;
+    job.bytes_downloaded = 7;
+    store.insert_job(&job).unwrap();
+
+    // Video is complete; audio checkpoint covers A0 only, while A0A1 sits in .part unflushed.
+    store
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 2, 4)
+        .unwrap();
+    store
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Audio, 1, 2)
+        .unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(part_path_for(&output_path), b"V0V1").unwrap();
+    std::fs::write(hls_audio_part_path(&output_path), b"A0A1").unwrap();
+
+    let muxer = MockMuxer {
+        expected_ext: "mp4",
+        fail_with: None,
+    };
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let status = download_hls_job_inner(
+        &reqwest::Client::new(),
+        &store,
+        job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        Some(&muxer),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(status, DownloadStatus::Completed);
+    assert_eq!(
+        std::fs::read(&output_path).unwrap(),
+        b"MUXED[V:V0V1|A:A0A1]"
+    );
+    assert!(!part_path_for(&output_path).exists());
+    assert!(!hls_audio_part_path(&output_path).exists());
+    assert!(!hls_mux_part_path(&output_path).exists());
+}
+
+#[tokio::test]
 async fn test_fmp4_hls_playlist_aligns_ts_output_to_mp4_without_collision() {
     use std::path::PathBuf;
     use std::sync::Arc;
