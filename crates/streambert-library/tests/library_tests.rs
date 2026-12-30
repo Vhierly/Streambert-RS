@@ -2035,6 +2035,94 @@ fn test_scrobble_settings_and_record_watch_completion_lifecycle() {
     assert_eq!(restored_store.get_scrobble_settings().unwrap(), updated);
 }
 
+#[test]
+fn test_replace_restore_clears_stale_scrobble_state_and_allows_recompletion() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    store
+        .set_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: false,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+    let empty_snapshot = store.export_snapshot().unwrap();
+
+    let completion = |watched_at: i64| WatchCompletionInput {
+        media_kind: MediaKind::Movie,
+        tmdb_id: 693134,
+        season: None,
+        episode: None,
+        title: Some("Dune: Part Two".to_owned()),
+        poster_path: Some("/dune.jpg".to_owned()),
+        backdrop_path: None,
+        imdb_id: Some("tt15239678".to_owned()),
+        anilist_id: None,
+        is_anime: false,
+        total_episodes: Some(1),
+        runtime_mins: Some(166),
+        watched_at,
+    };
+
+    let first = store
+        .record_watch_completion(completion(1_700_000_100))
+        .unwrap();
+    assert!(!first.already_completed);
+    assert!(first.library_entry.is_some());
+    assert_eq!(first.queued_providers, vec![SyncProvider::Trakt]);
+    assert_eq!(
+        store
+            .list_pending_scrobbles(Some(SyncProvider::Trakt))
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .set_scrobble_provider_state(
+            SyncProvider::Trakt,
+            Some(1_700_000_101),
+            Some("stale provider error"),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_scrobble_provider_state(SyncProvider::Trakt)
+            .unwrap(),
+        (Some(1_700_000_101), Some("stale provider error".to_owned()))
+    );
+
+    let restore_stats = store.restore_snapshot(&empty_snapshot, true).unwrap();
+    assert_eq!(restore_stats.entries_restored, 0);
+    assert!(store.get_entry("tmdb:movie:693134").unwrap().is_none());
+    assert!(store.list_pending_scrobbles(None).unwrap().is_empty());
+    assert_eq!(
+        store
+            .get_scrobble_provider_state(SyncProvider::Trakt)
+            .unwrap(),
+        (None, None)
+    );
+    assert_eq!(
+        store
+            .get_scrobble_provider_state(SyncProvider::AniList)
+            .unwrap(),
+        (None, None)
+    );
+
+    let second = store
+        .record_watch_completion(completion(1_700_000_200))
+        .unwrap();
+    assert!(!second.already_completed);
+    assert!(second.library_entry.is_some());
+    assert_eq!(second.queued_providers, vec![SyncProvider::Trakt]);
+    assert_eq!(
+        store
+            .list_pending_scrobbles(Some(SyncProvider::Trakt))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn test_outbound_scrobble_anilist_and_trakt_wiremock_and_two_way_sync() {
     let server = MockServer::start().await;

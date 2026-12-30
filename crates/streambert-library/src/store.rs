@@ -1066,7 +1066,10 @@ impl LibraryStore {
                 "DELETE FROM collection_items;
                  DELETE FROM custom_collections;
                  DELETE FROM library_entries;
-                 DELETE FROM sync_metadata;",
+                 DELETE FROM sync_metadata;
+                 DELETE FROM scrobble_completions;
+                 DELETE FROM scrobble_queue;
+                 DELETE FROM scrobble_provider_state;",
             )?;
         }
 
