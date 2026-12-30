@@ -537,6 +537,53 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
   });
 
+  it("prompts Reconnect when needs_reauth is true even with a future expires_at (#165)", async () => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    vi.spyOn(api, "getSyncStatuses").mockResolvedValue([
+      {
+        provider: "anilist",
+        connected: false,
+        last_synced_at: null,
+        last_summary: null,
+        client_id: null,
+      },
+      {
+        provider: "trakt",
+        connected: false,
+        last_synced_at: nowSecs - 3600,
+        last_summary: null,
+        client_id: "stored-trakt-client",
+        account_name: "trakt_killy",
+        expires_at: nowSecs + 86400,
+        has_refresh_token: true,
+        needs_reauth: true,
+      },
+    ]);
+    const oauthSpy = vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
+      provider: "trakt",
+      authorize_url: "https://oauth.example.invalid/trakt",
+      redirect_uri: "http://127.0.0.1:45678/callback",
+      state: "st",
+    });
+    vi.spyOn(window, "open").mockImplementation(() => null);
+
+    render(<LibraryPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import & Sync" }));
+
+    const traktCard = screen.getByTestId("sync-card-trakt");
+    expect(within(traktCard).getByText("Expired — Reconnect")).toBeInTheDocument();
+    expect(within(traktCard).getByRole("alert")).toHaveTextContent(
+      /Session expired — Reconnect your Trakt\.tv account/i,
+    );
+    expect(within(traktCard).queryByRole("button", { name: "Connect PKCE" })).not.toBeInTheDocument();
+    expect(within(traktCard).queryByRole("button", { name: "Sync Now" })).not.toBeInTheDocument();
+
+    fireEvent.click(within(traktCard).getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => {
+      expect(oauthSpy).toHaveBeenCalledWith("trakt", "stored-trakt-client");
+    });
+  });
+
   it("combines shelf search, media type, status, and sort with empty-filter reset", async () => {
     render(<LibraryPage />);
     await screen.findByText("Frieren: Beyond Journey's End");

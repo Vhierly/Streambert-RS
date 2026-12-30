@@ -2663,6 +2663,7 @@ async fn test_oauth_session_health_marks_needs_reauth_and_clears_after_success()
         .find(|s| s.provider == SyncProvider::Trakt)
         .unwrap();
     assert!(trakt_after_fail.needs_reauth);
+    assert!(!trakt_after_fail.connected);
     assert_eq!(trakt_after_fail.account_name.as_deref(), Some("kept_name"));
 
     // Successful sync clears needs_reauth.
