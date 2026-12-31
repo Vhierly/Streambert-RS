@@ -215,13 +215,15 @@ export function PrivacyExperienceSection({
     setDiscordBusy(true);
     setPrivacyError(null);
     setDiscordTestNotice(null);
+    let tested: DiscordRpcStatus | null = null;
+    let testError: unknown = null;
     try {
       await api.setDiscordRpcSettings({
         enabled: true,
         client_id: discordClientIdInput,
         show_timestamps: discordStatus.show_timestamps,
       });
-      const tested = await api.updateDiscordActivity({
+      tested = await api.updateDiscordActivity({
         details: "Idling",
         state: "Browsing Streambert-RS",
         large_text: "Streambert-RS",
@@ -231,18 +233,49 @@ export function PrivacyExperienceSection({
         start_timestamp: Math.floor(Date.now() / 1000),
         end_timestamp: null,
       });
-      if (!wasEnabled) {
+    } catch (err) {
+      testError = err;
+    }
+
+    if (!wasEnabled) {
+      try {
         const restored = await api.setDiscordRpcSettings({
           enabled: false,
-          client_id: tested.client_id,
+          client_id: tested?.client_id ?? discordClientIdInput,
           show_timestamps: discordStatus.show_timestamps,
         });
         setDiscordStatus({
           ...restored,
-          last_error: tested.last_error,
+          last_error: tested?.last_error ?? restored.last_error,
         });
         setDiscordClientIdInput(restored.client_id);
-      } else {
+      } catch (restoreErr) {
+        const restoreMessage =
+          restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+        const testMessage =
+          testError === null
+            ? null
+            : testError instanceof Error
+              ? testError.message
+              : String(testError);
+        setPrivacyError(
+          testMessage
+            ? `${testMessage}; failed to restore disabled Discord RPC state: ${restoreMessage}`
+            : `Failed to restore disabled Discord RPC state: ${restoreMessage}`,
+        );
+        setDiscordBusy(false);
+        return;
+      }
+    }
+
+    if (testError !== null) {
+      setPrivacyError(testError instanceof Error ? testError.message : String(testError));
+      setDiscordBusy(false);
+      return;
+    }
+
+    if (tested) {
+      if (wasEnabled) {
         setDiscordStatus(tested);
         setDiscordClientIdInput(tested.client_id);
       }
@@ -251,11 +284,8 @@ export function PrivacyExperienceSection({
           ? "Connected to Discord Rich Presence IPC."
           : tested.last_error ?? "Discord desktop client not detected.",
       );
-    } catch (err) {
-      setPrivacyError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDiscordBusy(false);
     }
+    setDiscordBusy(false);
   }
 
   function handleToggleGamepad(next: boolean) {
