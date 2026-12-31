@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
-![Version](https://img.shields.io/badge/Version-0.6.5-c8a96e)
+![Version](https://img.shields.io/badge/Version-0.6.6-c8a96e)
 ![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
@@ -29,7 +29,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
 | **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv with token-rotation/reauth handling, and two-way watch progress sync with offline auto-scrobble queue |
 | **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore with download-directory availability/rollback checks, single-source signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & signed Release packaging |
 
-### What's New (Unreleased after v0.6.5)
+### What's New in v0.6.6
 
 - **Secret Store Correctness & Memory Hygiene:** `FallbackSecretStore::delete` now returns an error whenever the primary store may still hold a key (and treats fallback read errors as possibly-present), and in-memory secret maps zeroize values on rotate/delete/drop (`#193`, `#208`).
 - **DoH TTL & HLS Quota Safety:** DoH answers with `TTL=0`/absent TTL are no longer cached while short TTLs are honored (`#192`); HLS prefetch tasks reserve disk quota before fetching with RAII release and write-time rechecks so in-flight bytes cannot exceed remaining quota (`#197`).

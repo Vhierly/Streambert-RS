@@ -106,7 +106,7 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
       has_tmdb_token: true,
       tmdb_language: "en-US",
       doh: { enabled: false, provider: "cloudflare", custom_url: "" },
-      app_version: "0.6.5",
+      app_version: "0.6.6",
     });
     fireEvent.change(tokenInput, { target: { value: "valid_token_456" } });
     fireEvent.click(within(tokenModal).getByRole("button", { name: /Save Token/i }));
