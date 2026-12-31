@@ -1927,6 +1927,209 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(clearDiscordSpy).not.toHaveBeenCalled();
   });
 
+  it("stops an active magnet stream on close when external player launch fails (#201)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const launchSpy = vi
+      .spyOn(api, "launchExternalPlayer")
+      .mockRejectedValue(new Error("MPV executable missing"));
+    const stopSpy = vi.spyOn(api, "stopMagnetStream").mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const { unmount } = render(
+      <VideoPlayerModal
+        session={{
+          title: "Magnet Leak Test",
+          streamUrl: "http://127.0.0.1:4444/torrent/magnet-token-201",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 201,
+          magnetToken: "magnet-token-201",
+        }}
+        externalPlayers={[{ kind: "mpv", name: "MPV", executable_path: "mpv" }]}
+        onClose={onClose}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Magnet Leak Test/i });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Open in MPV/i }));
+
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith(
+        "mpv",
+        "http://127.0.0.1:4444/torrent/magnet-token-201",
+        0,
+        "Magnet Leak Test",
+        null,
+      );
+    });
+    expect(await screen.findByText("MPV executable missing")).toBeInTheDocument();
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith("magnet-token-201");
+    });
+  });
+
+  it("keeps an active magnet stream alive on close after a successful external player handoff (#201)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const launchSpy = vi.spyOn(api, "launchExternalPlayer").mockResolvedValue(undefined);
+    const updateDiscordSpy = vi.spyOn(api, "updateDiscordActivity");
+    const stopSpy = vi.spyOn(api, "stopMagnetStream").mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const { unmount } = render(
+      <VideoPlayerModal
+        session={{
+          title: "Magnet Handoff Test",
+          streamUrl: "http://127.0.0.1:4444/torrent/magnet-token-202",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 202,
+          magnetToken: "magnet-token-202",
+        }}
+        externalPlayers={[{ kind: "mpv", name: "MPV", executable_path: "mpv" }]}
+        onClose={onClose}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Magnet Handoff Test/i });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Open in MPV/i }));
+
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledWith(
+        "mpv",
+        "http://127.0.0.1:4444/torrent/magnet-token-202",
+        0,
+        "Magnet Handoff Test",
+        null,
+      );
+    });
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Magnet Handoff Test",
+          state: "Watching Movie • MPV",
+        }),
+      );
+    });
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a magnet stream alive when the player closes before a pending external launch succeeds (#201)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    let resolveLaunch!: () => void;
+    const launchSpy = vi.spyOn(api, "launchExternalPlayer").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLaunch = resolve;
+        }),
+    );
+    const updateDiscordSpy = vi.spyOn(api, "updateDiscordActivity");
+    const stopSpy = vi.spyOn(api, "stopMagnetStream").mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const { unmount } = render(
+      <VideoPlayerModal
+        session={{
+          title: "Pending Handoff Test",
+          streamUrl: "http://127.0.0.1:4444/torrent/magnet-token-203",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 203,
+          magnetToken: "magnet-token-203",
+        }}
+        externalPlayers={[{ kind: "mpv", name: "MPV", executable_path: "mpv" }]}
+        onClose={onClose}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Pending Handoff Test/i });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Open in MPV/i }));
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveLaunch();
+    });
+    await waitFor(() => {
+      expect(updateDiscordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: "Pending Handoff Test",
+          state: "Watching Movie • MPV",
+        }),
+      );
+    });
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
+
+  it("stops a magnet stream when the player closes before a pending external launch rejects (#201)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    let rejectLaunch!: (reason?: unknown) => void;
+    const launchSpy = vi.spyOn(api, "launchExternalPlayer").mockImplementation(
+      () =>
+        new Promise<void>((_, reject) => {
+          rejectLaunch = reject;
+        }),
+    );
+    const stopSpy = vi.spyOn(api, "stopMagnetStream").mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    const { unmount } = render(
+      <VideoPlayerModal
+        session={{
+          title: "Pending Reject Test",
+          streamUrl: "http://127.0.0.1:4444/torrent/magnet-token-204",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 204,
+          magnetToken: "magnet-token-204",
+        }}
+        externalPlayers={[{ kind: "mpv", name: "MPV", executable_path: "mpv" }]}
+        onClose={onClose}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Pending Reject Test/i });
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Open in MPV/i }));
+    await waitFor(() => {
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(within(playerDialog).getByRole("button", { name: /Exit Player/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectLaunch(new Error("MPV executable missing"));
+    });
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith("magnet-token-204");
+    });
+  });
+
   it("persists volume, mute, playback speed, subtitle language filter, and subtitle size across remounts (#85)", async () => {
     vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
       {
