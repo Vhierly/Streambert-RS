@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Child;
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -142,15 +144,40 @@ pub fn launch_external_player_with_allowed_origin(
         referer,
         allowed_local_origin,
     )?;
-    Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| MediaError::Process(err.to_string()))?;
+        .stderr(Stdio::null());
+    spawn_and_reap(command).map_err(|err| MediaError::Process(err.to_string()))?;
 
     Ok(())
+}
+
+/// Spawns the child without blocking the caller. On Unix the returned `Child`
+/// is handed to a detached reaper thread so the exited player cannot linger as
+/// a zombie; on Windows closing the process handle is sufficient.
+fn spawn_and_reap(mut command: Command) -> std::io::Result<()> {
+    let child = command.spawn()?;
+    #[cfg(unix)]
+    {
+        reap_on_exit(child);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(child);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn reap_on_exit(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("streambert-player-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 fn matches_allowed_local_origin(parsed: &Url, allowed_local_origin: &str) -> bool {
@@ -354,6 +381,30 @@ mod tests {
             strip_windows_verbatim_prefix_str("/tmp/episode.mkv"),
             "/tmp/episode.mkv"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reaps_exited_child_process() {
+        use super::reap_on_exit;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        reap_on_exit(child);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child {pid} still present in /proc after exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
