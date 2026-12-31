@@ -104,13 +104,24 @@ impl AppState {
             }
         }
 
-        let oauth_sessions = Arc::clone(&self.oauth_sessions);
-        let event_emitter = Arc::clone(&self.event_emitter);
-        tokio::spawn(async move {
-            let outcome = completion.await;
+        let cleanup_state = completed_state.clone();
+        let state = self.clone();
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        let spawned = self.spawn_background_task(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => return,
+                outcome = completion => outcome,
+            };
+            if *shutdown_rx.borrow() {
+                return;
+            }
             let event = match outcome {
                 Ok(Ok(())) => {
-                    if let Ok(mut guard) = oauth_sessions.lock() {
+                    if let Ok(mut guard) = state.oauth_sessions.lock() {
                         if guard
                             .get(&provider)
                             .is_some_and(|t| t.session.state == completed_state)
@@ -144,16 +155,25 @@ impl AppState {
             };
             if let Some(ev) = event {
                 if let Ok(payload) = serde_json::to_value(ev) {
-                    let emitter = event_emitter
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(cb) = emitter {
-                        cb("oauth://completed", payload);
-                    }
+                    state.emit_event("oauth://completed", payload);
                 }
             }
         });
+        if !spawned {
+            if let Ok(mut guard) = self.oauth_sessions.lock() {
+                if guard
+                    .get(&provider)
+                    .is_some_and(|t| t.session.state == cleanup_state)
+                {
+                    if let Some(removed) = guard.remove(&provider) {
+                        removed.abort_handle.abort();
+                    }
+                }
+            }
+            return Err(LibraryError::OAuth(
+                "application is shutting down".to_owned(),
+            ));
+        }
 
         Ok(result)
     }
@@ -386,6 +406,32 @@ impl AppState {
         Ok(res)
     }
 
+    /// Spawns the startup scrobble queue flush as a tracked background task.
+    pub fn spawn_startup_scrobble_flush(&self) {
+        if !self.has_pending_scrobbles() {
+            return;
+        }
+        let state = self.clone();
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        self.spawn_background_task(async move {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {}
+                res = state.flush_scrobble_queue(None) => {
+                    if let Err(err) = res {
+                        tracing::debug!(
+                            error = %err,
+                            "Startup scrobble flush deferred; items remain queued"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     pub(super) fn flush_scrobble_queue_background(&self, providers: Vec<SyncProvider>) {
         if providers.is_empty()
             || self.url_policy.allows_loopback()
@@ -394,9 +440,18 @@ impl AppState {
             return;
         }
         let state = self.clone();
-        tokio::spawn(async move {
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        self.spawn_background_task(async move {
             for provider in providers {
-                if let Err(err) = state.flush_scrobble_queue(Some(provider)).await {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let res = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    res = state.flush_scrobble_queue(Some(provider)) => res,
+                };
+                if let Err(err) = res {
                     tracing::debug!(
                         provider = provider.as_str(),
                         error = %err,

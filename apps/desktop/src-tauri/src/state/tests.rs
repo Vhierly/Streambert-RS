@@ -408,3 +408,185 @@ async fn test_launch_external_player_does_not_skip_privacy_filter_for_spoofed_lo
     );
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_cancels_and_joins_tracked_background_tasks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use streambert_core::secrets::MemorySecretStore;
+    use tokio::sync::Notify;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let task_state = state.clone();
+    let started_task = Arc::clone(&started);
+    let stopped_task = Arc::clone(&stopped);
+    let spawned = state.spawn_background_task(async move {
+        let mut shutdown_rx = task_state.background_shutdown.subscribe();
+        started_task.notify_one();
+        tokio::select! {
+            _ = shutdown_rx.changed() => {}
+            _ = std::future::pending::<()>() => {}
+        }
+        stopped_task.store(true, Ordering::SeqCst);
+    });
+    assert!(
+        spawned,
+        "background task should be registered before shutdown"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("background task should start");
+    assert_eq!(state.background_tasks.lock().unwrap().len(), 1);
+
+    tokio::time::timeout(Duration::from_secs(2), state.shutdown())
+        .await
+        .expect("shutdown must join tracked background tasks promptly");
+    assert!(stopped.load(Ordering::SeqCst));
+    assert!(state.background_tasks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn startup_scrobble_flush_is_tracked_by_shutdown() {
+    use crate::state::WatchProgressSyncMeta;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use streambert_core::secrets::MemorySecretStore;
+    use streambert_library::ScrobbleSettings;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state
+        .update_scrobble_settings(ScrobbleSettings {
+            completion_threshold_pct: 85,
+            auto_update_library: true,
+            auto_scrobble_anilist: true,
+            auto_scrobble_trakt: true,
+        })
+        .unwrap();
+    state
+        .save_watch_progress_with_meta(
+            MediaKind::Tv,
+            209867,
+            Some(1),
+            Some(1),
+            1260.0,
+            1400.0,
+            Some("Frieren".to_owned()),
+            None,
+            None,
+            Some("Ep 1".to_owned()),
+            WatchProgressSyncMeta::default(),
+        )
+        .unwrap();
+    assert!(state.has_pending_scrobbles());
+
+    state.spawn_startup_scrobble_flush();
+    assert_eq!(
+        state.background_tasks.lock().unwrap().len(),
+        1,
+        "startup scrobble flush must be registered as a background task"
+    );
+    tokio::time::timeout(Duration::from_secs(2), state.shutdown())
+        .await
+        .expect("shutdown must join startup scrobble flush");
+    assert!(state.background_tasks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oauth_completion_watcher_is_tracked_and_gated_by_shutdown_signal() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use streambert_core::secrets::MemorySecretStore;
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(json!({
+                    "access_token": "late-oauth-token",
+                    "expires_in": 3600
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    state.set_event_emitter(Arc::new(move |name, _| {
+        events_cb.lock().unwrap().push(name.to_owned());
+    }));
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", server.uri()),
+        token_url: format!("{}/oauth/token", server.uri()),
+        api_url: server.uri(),
+    };
+    let started = state
+        .start_oauth_pkce_with_endpoints(SyncProvider::AniList, "client-id", endpoints)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.background_tasks.lock().unwrap().len(),
+        1,
+        "OAuth completion watcher must be registered as a background task"
+    );
+
+    let callback = reqwest::Client::new()
+        .get(format!(
+            "{}?code=late-code&state={}",
+            started.redirect_uri, started.state
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(callback.status().is_success());
+
+    // Signal shutdown while the token exchange is still in flight. The watcher
+    // must observe the shutdown signal instead of emitting oauth://completed.
+    let _ = state.background_shutdown.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| name == "oauth://completed"),
+        "OAuth watcher must not emit after shutdown starts"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), state.shutdown())
+        .await
+        .expect("shutdown must join OAuth watcher promptly");
+    assert!(state.background_tasks.lock().unwrap().is_empty());
+}

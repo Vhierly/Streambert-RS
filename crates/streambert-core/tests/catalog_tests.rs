@@ -1667,3 +1667,148 @@ async fn test_tmdb_corrupted_episode_group_cache_refetches_and_trims_token() {
     assert_eq!(cached["name"], "Recovered");
     server.verify().await;
 }
+
+#[tokio::test]
+async fn test_tmdb_cache_unavailable_still_returns_fetched_value() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    // Remove the cache table out from under the open Storage so both read and write fail.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE cache_entries;").unwrap();
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/movie/cache-unavailable"))
+        .and(query_param("language", "en-US"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 1901, "title": "Fetched" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/episode_group/grp-cache-unavailable"))
+        .and(query_param("language", "en-US"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "grp-cache-unavailable" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/movie/cache-unavailable-error"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "status_message": "nope" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    )
+    .with_storage(storage.clone());
+
+    let value = client
+        .fetch_value("/movie/cache-unavailable")
+        .await
+        .expect("cache read/write failure must not fail a successful TMDB fetch");
+    assert_eq!(value["id"], 1901);
+
+    let episode_group = client
+        .fetch_episode_group("grp-cache-unavailable", &storage, 1_700_000_000)
+        .await
+        .expect("episode group cache failure must not fail a successful TMDB fetch");
+    assert_eq!(episode_group["id"], "grp-cache-unavailable");
+
+    let err = client
+        .fetch_value("/movie/cache-unavailable-error")
+        .await
+        .expect_err("genuine TMDB HTTP errors must still propagate");
+    assert!(matches!(err, CoreError::HttpStatus { status: 404, .. }));
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_cache_write_failure_returns_fetched_value() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    // Simulate a read-only cache: reads succeed, writes are rejected by SQLite.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_cache_insert BEFORE INSERT ON cache_entries
+             BEGIN SELECT RAISE(ABORT, 'cache read-only'); END;
+             CREATE TRIGGER block_cache_update BEFORE UPDATE ON cache_entries
+             BEGIN SELECT RAISE(ABORT, 'cache read-only'); END;",
+        )
+        .unwrap();
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/movie/cache-write-fail"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1902 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/multi"))
+        .and(query_param("query", "cache write fail"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{ "id": 1903 }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tv/episode_group/grp-write-fail"))
+        .and(query_param("language", "en-US"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "grp-write-fail" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-tok"),
+        "en-US",
+    )
+    .with_storage(storage.clone());
+
+    let value = client
+        .fetch_value("/movie/cache-write-fail")
+        .await
+        .expect("cache write failure must not fail a successful TMDB fetch");
+    assert_eq!(value["id"], 1902);
+
+    let search = client
+        .search_multi("cache write fail", 1)
+        .await
+        .expect("search must succeed when cache write fails");
+    assert_eq!(search["results"][0]["id"], 1903);
+
+    let episode_group = client
+        .fetch_episode_group("grp-write-fail", &storage, 1_700_000_000)
+        .await
+        .expect("episode group fetch must succeed when cache write fails");
+    assert_eq!(episode_group["id"], "grp-write-fail");
+
+    server.verify().await;
+}
