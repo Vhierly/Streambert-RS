@@ -3,7 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { MediaCard } from "../components/MediaCard";
-import { api, resetDemoState } from "../lib/ipc";
+import { api, isDemoPreviewEnabled, resetDemoState } from "../lib/ipc";
 import type { MediaItem, SmartSearchResponse } from "../types/catalog";
 import { ExplorePage } from "./ExplorePage";
 import { HomePage } from "./HomePage";
@@ -66,6 +66,55 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
     expect(document.body.textContent).not.toContain(secret);
+  });
+
+  it("keeps demo preview active when token save fails and exits preview when token save succeeds", async () => {
+    const setTokenSpy = vi.spyOn(api, "setTmdbToken");
+
+    render(<App />);
+
+    const dialog = await screen.findByRole("dialog", {}, { timeout: 5000 });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Preview Demo Catalog/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(isDemoPreviewEnabled()).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const openTokenModal = await screen.findByRole(
+      "button",
+      { name: "Set TMDB token" },
+      { timeout: 5000 },
+    );
+    fireEvent.click(openTokenModal);
+
+    const tokenModal = await screen.findByRole("dialog", {}, { timeout: 5000 });
+    const tokenInput = within(tokenModal).getByLabelText("TMDB Read Access Token");
+
+    setTokenSpy.mockRejectedValueOnce(new Error("Token validation failed"));
+    fireEvent.change(tokenInput, { target: { value: "invalid_token_123" } });
+    fireEvent.click(within(tokenModal).getByRole("button", { name: /Save Token/i }));
+
+    expect(await within(tokenModal).findByRole("alert")).toHaveTextContent(
+      "Token validation failed",
+    );
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(isDemoPreviewEnabled()).toBe(true);
+
+    setTokenSpy.mockResolvedValueOnce({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.5",
+    });
+    fireEvent.change(tokenInput, { target: { value: "valid_token_456" } });
+    fireEvent.click(within(tokenModal).getByRole("button", { name: /Save Token/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(isDemoPreviewEnabled()).toBe(false);
   });
 
   it("opens SearchModal on Ctrl+F, searches Frieren on Anime tab, and prevents stale response overwrites", async () => {

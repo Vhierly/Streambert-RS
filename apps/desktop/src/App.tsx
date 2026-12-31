@@ -7,7 +7,13 @@ import { NotificationToasts, type DownloadToastItem } from "@/components/Notific
 import { SearchModal } from "@/components/SearchModal";
 import { TokenSetupModal } from "@/components/TokenSetupModal";
 import { ShortcutsModal } from "@/components/ShortcutsModal";
-import { api, isDemoMode, isTauriRuntime, setDemoPreview } from "@/lib/ipc";
+import {
+  api,
+  isDemoMode,
+  isDemoPreviewEnabled,
+  isTauriRuntime,
+  setDemoPreview,
+} from "@/lib/ipc";
 import {
   formatDownloadNotification,
   formatNewEpisodesNotification,
@@ -263,8 +269,17 @@ export function App() {
   }, [runCheckNewEpisodes]);
 
   async function handleSaveToken(token: string) {
+    const wasDemoPreview = isDemoPreviewEnabled();
+    let updated: BootstrapStatus;
+    try {
+      updated = await api.setTmdbToken(token);
+    } catch (err) {
+      if (wasDemoPreview) {
+        setDemoPreview(true);
+      }
+      throw err;
+    }
     setDemoPreview(false);
-    const updated = await api.setTmdbToken(token);
     bootstrapRef.current = updated;
     setBootstrap(updated);
     setShowTokenModal(false);
