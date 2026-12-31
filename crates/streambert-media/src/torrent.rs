@@ -284,21 +284,30 @@ impl MagnetStreamer {
             }
         }
 
-        let files = handle
-            .with_metadata(|meta| {
-                meta.file_infos
-                    .iter()
-                    .enumerate()
-                    .map(|(id, fi)| {
-                        (
-                            id,
-                            fi.relative_filename.to_string_lossy().into_owned(),
-                            fi.len,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|err| MediaError::Parse(err.to_string()))?;
+        let files = match handle.with_metadata(|meta| {
+            meta.file_infos
+                .iter()
+                .enumerate()
+                .map(|(id, fi)| {
+                    (
+                        id,
+                        fi.relative_filename.to_string_lossy().into_owned(),
+                        fi.len,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }) {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::warn!(
+                    torrent_id = torrent_id,
+                    error = %err,
+                    "Failed to read magnet torrent metadata"
+                );
+                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+                return Err(MediaError::Parse(err.to_string()));
+            }
+        };
 
         let Some((file_id, file_name, size_bytes)) = select_video_file(&files, preferred_file_idx)
         else {
