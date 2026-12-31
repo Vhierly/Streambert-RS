@@ -41,6 +41,7 @@ const MAX_BATCH_DOWNLOADS: usize = 500;
 const MAX_BLOCKED_DOMAINS: usize = 2000;
 const MAX_TMDB_PAGE: u32 = 500;
 const MAX_TV_SEASON_NUMBER: u32 = 1000;
+const MAX_TV_EPISODE_NUMBER: u32 = 10_000;
 
 async fn run_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
 where
@@ -124,6 +125,47 @@ fn validate_tv_season_number(season_number: u32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_tv_episode_number(episode_number: u32) -> Result<(), String> {
+    if episode_number > MAX_TV_EPISODE_NUMBER {
+        return Err(format!(
+            "episode_number exceeds maximum of {MAX_TV_EPISODE_NUMBER}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_tv_season_number(season_number: Option<u32>) -> Result<(), String> {
+    match season_number {
+        Some(value) => validate_tv_season_number(value),
+        None => Ok(()),
+    }
+}
+
+fn validate_optional_tv_episode_number(episode_number: Option<u32>) -> Result<(), String> {
+    match episode_number {
+        Some(value) => validate_tv_episode_number(value),
+        None => Ok(()),
+    }
+}
+
+fn validate_watch_progress_coordinates(
+    tmdb_id: u64,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<(), String> {
+    validate_positive_id(tmdb_id, "tmdb_id")?;
+    validate_optional_tv_season_number(season)?;
+    validate_optional_tv_episode_number(episode)
+}
+
+fn validate_stremio_stream_coordinates(
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<(), String> {
+    validate_optional_tv_season_number(season)?;
+    validate_optional_tv_episode_number(episode)
 }
 
 fn validate_backup_json(backup_json: &str) -> Result<(), String> {
@@ -379,6 +421,7 @@ pub async fn fetch_stremio_streams(
     episode: Option<u32>,
 ) -> Result<Vec<ResolvedStream>, String> {
     validate_non_empty_bounded(&imdb_id, "IMDb ID", MAX_QUERY_LEN)?;
+    validate_stremio_stream_coordinates(season, episode)?;
     state
         .fetch_stremio_streams(media_kind, &imdb_id, season, episode)
         .await
@@ -487,6 +530,7 @@ pub async fn get_watch_progress(
     season: Option<u32>,
     episode: Option<u32>,
 ) -> Result<Option<WatchProgress>, String> {
+    validate_watch_progress_coordinates(tmdb_id, season, episode)?;
     run_blocking_result(&state, move |s| {
         s.get_watch_progress(media_kind, tmdb_id, season, episode)
     })
@@ -513,6 +557,7 @@ pub async fn save_watch_progress(
     is_anime: Option<bool>,
     total_episodes: Option<u32>,
 ) -> Result<WatchProgress, String> {
+    validate_watch_progress_coordinates(tmdb_id, season, episode)?;
     validate_finite_non_negative(position_secs, "position_secs")?;
     validate_finite_non_negative(duration_secs, "duration_secs")?;
     validate_optional_bounded(title.as_deref(), "title", MAX_TEXT_LEN)?;
@@ -1301,6 +1346,46 @@ mod tests {
         assert!(validate_tv_season_number(0).is_ok());
         assert!(validate_tv_season_number(MAX_TV_SEASON_NUMBER).is_ok());
         assert!(validate_tv_season_number(MAX_TV_SEASON_NUMBER + 1).is_err());
+
+        assert!(validate_tv_episode_number(0).is_ok());
+        assert!(validate_tv_episode_number(MAX_TV_EPISODE_NUMBER).is_ok());
+        assert!(validate_tv_episode_number(MAX_TV_EPISODE_NUMBER + 1).is_err());
+    }
+
+    #[test]
+    fn validate_watch_progress_and_stremio_coordinates_reject_invalid_inputs() {
+        assert!(validate_watch_progress_coordinates(1, None, None).is_ok());
+        assert!(validate_watch_progress_coordinates(
+            1,
+            Some(MAX_TV_SEASON_NUMBER),
+            Some(MAX_TV_EPISODE_NUMBER)
+        )
+        .is_ok());
+
+        assert!(validate_watch_progress_coordinates(0, None, None).is_err());
+        assert!(validate_watch_progress_coordinates(0, Some(1), Some(1)).is_err());
+        assert!(
+            validate_watch_progress_coordinates(1, Some(MAX_TV_SEASON_NUMBER + 1), None).is_err()
+        );
+        assert!(validate_watch_progress_coordinates(1, Some(u32::MAX), Some(1)).is_err());
+        assert!(
+            validate_watch_progress_coordinates(1, Some(1), Some(MAX_TV_EPISODE_NUMBER + 1))
+                .is_err()
+        );
+        assert!(validate_watch_progress_coordinates(1, None, Some(u32::MAX)).is_err());
+
+        assert!(validate_stremio_stream_coordinates(None, None).is_ok());
+        assert!(validate_stremio_stream_coordinates(
+            Some(MAX_TV_SEASON_NUMBER),
+            Some(MAX_TV_EPISODE_NUMBER)
+        )
+        .is_ok());
+        assert!(validate_stremio_stream_coordinates(Some(MAX_TV_SEASON_NUMBER + 1), None).is_err());
+        assert!(validate_stremio_stream_coordinates(Some(u32::MAX), Some(1)).is_err());
+        assert!(
+            validate_stremio_stream_coordinates(Some(1), Some(MAX_TV_EPISODE_NUMBER + 1)).is_err()
+        );
+        assert!(validate_stremio_stream_coordinates(None, Some(u32::MAX)).is_err());
     }
 
     #[test]
