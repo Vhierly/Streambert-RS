@@ -129,7 +129,7 @@ impl DownloadManager {
         data_dir: PathBuf,
         url_policy: UrlPolicy,
     ) -> Result<Arc<Self>> {
-        let settings = store.get_settings(&data_dir)?;
+        let settings = load_validated_settings(&store, &data_dir)?;
         if settings.auto_resume_on_startup {
             let _ = store.reset_in_flight_to_queued()?;
         } else {
@@ -475,7 +475,7 @@ impl DownloadManager {
             .lock()
             .map_err(|_| DownloadError::InvalidInput("enqueue mutex poisoned".to_owned()))?;
 
-        let settings = self.store.get_settings(&self.data_dir)?;
+        let settings = load_validated_settings(&self.store, &self.data_dir)?;
         let download_dir = PathBuf::from(&settings.download_dir);
         std::fs::create_dir_all(&download_dir)?;
 
@@ -990,16 +990,7 @@ impl DownloadManager {
         self: &Arc<Self>,
         settings: DownloadSettings,
     ) -> Result<DownloadSettings> {
-        let raw_trimmed = settings.download_dir.trim();
-        if raw_trimmed.contains('\0') {
-            return Err(DownloadError::InvalidInput(
-                "download directory contains invalid null byte".to_owned(),
-            ));
-        }
-        let mut normalized = settings.normalized(&self.data_dir);
-        let validated_dir =
-            validate_and_prepare_download_dir(&normalized.download_dir, &self.data_dir)?;
-        normalized.download_dir = validated_dir.to_string_lossy().into_owned();
+        let normalized = validate_download_settings(settings, &self.data_dir)?;
         self.store.save_settings(&normalized)?;
         self.rate_limiter
             .set_limit_bps(normalized.speed_limit_bps());
@@ -1024,7 +1015,7 @@ impl DownloadManager {
     }
 
     fn schedule_next(self: &Arc<Self>) -> Result<()> {
-        let settings = self.store.get_settings(&self.data_dir)?;
+        let settings = load_validated_settings(&self.store, &self.data_dir)?;
         let max_workers = usize::from(settings.max_concurrent.clamp(1, 4));
         let default_download_dir = PathBuf::from(&settings.download_dir);
         let quota_bytes = settings.quota_bytes();
@@ -1610,6 +1601,32 @@ fn cleanup_partial_files(output_path: &Path, p2p_dir: Option<&Path>) {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+fn validate_download_settings(
+    settings: DownloadSettings,
+    data_dir: &Path,
+) -> Result<DownloadSettings> {
+    let raw_trimmed = settings.download_dir.trim();
+    if raw_trimmed.contains('\0') {
+        return Err(DownloadError::InvalidInput(
+            "download directory contains invalid null byte".to_owned(),
+        ));
+    }
+    let mut normalized = settings.normalized(data_dir);
+    let validated_dir = validate_and_prepare_download_dir(&normalized.download_dir, data_dir)?;
+    normalized.download_dir = validated_dir.to_string_lossy().into_owned();
+    Ok(normalized)
+}
+
+fn load_validated_settings(store: &DownloadStore, data_dir: &Path) -> Result<DownloadSettings> {
+    let settings = store.get_settings(data_dir)?;
+    let original_dir = settings.download_dir.clone();
+    let validated = validate_download_settings(settings, data_dir)?;
+    if validated.download_dir != original_dir {
+        store.save_settings(&validated)?;
+    }
+    Ok(validated)
 }
 
 fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathBuf> {
