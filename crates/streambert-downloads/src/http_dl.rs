@@ -20,6 +20,7 @@ const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
 const MAX_HTTP_ATTEMPTS: usize = 3;
 const MAX_PROGRESS_RESETS: usize = 16;
+const MAX_FORCED_RESTARTS: usize = 3;
 
 /// Cooperative control signal sent from [`crate::manager::DownloadManager`] to a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,7 @@ pub(crate) async fn download_http_job_with_tracker(
     let mut force_restart = false;
     let mut attempt: usize = 0;
     let mut progress_resets: usize = 0;
+    let mut restart_count: usize = 0;
 
     loop {
         if let Some(early) =
@@ -120,6 +122,23 @@ pub(crate) async fn download_http_job_with_tracker(
         }
 
         if force_restart {
+            restart_count += 1;
+            if restart_count > MAX_FORCED_RESTARTS {
+                tracing::warn!(
+                    job_id = %job.id,
+                    restart_count = restart_count,
+                    "HTTP download exceeded maximum forced restarts"
+                );
+                return Err(DownloadError::Http(format!(
+                    "HTTP download exceeded maximum restart attempts ({MAX_FORCED_RESTARTS}) from {}",
+                    job.url
+                )));
+            }
+            tracing::warn!(
+                job_id = %job.id,
+                restart_count = restart_count,
+                "HTTP download restarting from byte 0 after backoff"
+            );
             let removed_len = fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
             if fs::remove_file(&part_path).await.is_ok() {
                 dir_usage.record_reclaimed(removed_len);
@@ -129,6 +148,18 @@ pub(crate) async fn download_http_job_with_tracker(
             job.etag = None;
             job.last_modified = None;
             force_restart = false;
+            if let Some(sig) = wait_backoff_or_signal(
+                restart_count,
+                &mut signal_rx,
+                store,
+                &mut job,
+                &part_path,
+                &dir_usage,
+            )
+            .await?
+            {
+                return Ok(sig);
+            }
         }
 
         let existing_len = match fs::metadata(&part_path).await {
@@ -665,14 +696,30 @@ pub(crate) async fn download_http_job_with_tracker(
 
         if let Some(expected) = total_bytes {
             if written != expected {
-                if written < expected && response_bytes_written > 0 {
-                    attempt = 0;
+                if written < expected
+                    && response_bytes_written > 0
+                    && progress_resets < MAX_PROGRESS_RESETS
+                {
+                    progress_resets += 1;
                     tracing::warn!(
                         job_id = %job.id,
+                        progress_resets = progress_resets,
                         written = written,
                         expected = expected,
-                        "HTTP download ended early after progress; resuming remaining range"
+                        "HTTP download ended early after progress; resuming remaining range after backoff"
                     );
+                    if let Some(sig) = wait_backoff_or_signal(
+                        1,
+                        &mut signal_rx,
+                        store,
+                        &mut job,
+                        &part_path,
+                        &dir_usage,
+                    )
+                    .await?
+                    {
+                        return Ok(sig);
+                    }
                     continue;
                 }
                 attempt += 1;

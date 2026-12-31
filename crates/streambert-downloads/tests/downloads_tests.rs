@@ -977,6 +977,246 @@ async fn test_http_etag_mismatch_restarts_and_416_completes() {
     assert_eq!(std::fs::read(&r2.output_path).unwrap(), b"COMPLETE");
 }
 
+async fn wait_for_terminal_status_long(
+    manager: &DownloadManager,
+    job_id: &str,
+    expected: &[DownloadStatus],
+) -> DownloadJob {
+    for _ in 0..600 {
+        let snap = manager.snapshot().expect("snapshot");
+        if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
+            if expected.contains(&job.status) {
+                return job;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for job {job_id} to reach {expected:?}");
+}
+
+#[tokio::test]
+async fn test_http_forced_restarts_are_capped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            requests_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let has_range = req.to_ascii_lowercase().contains("range: bytes=");
+                if has_range {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nHELLO-",
+                        )
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    std::fs::write(dl_dir.join("restart.mp4.part"), b"HELLO-").expect("seed part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "restart-cap-1".to_owned(),
+        title: "Restart Cap".to_owned(),
+        url: format!("http://{addr}/restart.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("restart.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 6,
+        total_bytes: Some(12),
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("restart-cap-1").expect("resume");
+
+    let settled = wait_for_terminal_status_long(
+        &manager,
+        "restart-cap-1",
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    let error_message = settled.error_message.unwrap_or_default();
+    assert!(
+        error_message.contains("restart"),
+        "expected restart cap error, got {error_message:?}"
+    );
+    assert!(
+        requests.load(Ordering::SeqCst) >= 4,
+        "expected multiple bounded restart attempts"
+    );
+    assert!(!dl_dir.join("restart.mp4").exists());
+}
+
+#[tokio::test]
+async fn test_http_short_clean_eof_progress_resets_are_capped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_srv = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            requests_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let start = req
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("range: bytes=")?
+                            .split('-')
+                            .next()?
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let end = start + 5;
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/1000\r\nContent-Length: 6\r\nConnection: close\r\n\r\n123456"
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("mkdir");
+    std::fs::write(dl_dir.join("shorteof.mp4.part"), b"HELLO-").expect("seed part");
+
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let job = DownloadJob {
+        id: "short-eof-1".to_owned(),
+        title: "Short EOF Cap".to_owned(),
+        url: format!("http://{addr}/shorteof.mp4"),
+        referer: None,
+        kind: DownloadKind::Http,
+        status: DownloadStatus::Paused,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir.join("shorteof.mp4").to_string_lossy().into_owned(),
+        bytes_downloaded: 6,
+        total_bytes: Some(1000),
+        segments_done: 0,
+        segments_total: None,
+        peers: 0,
+        speed_bps: 0,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_job(&job).expect("insert");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    manager.resume("short-eof-1").expect("resume");
+
+    let settled = wait_for_terminal_status_long(
+        &manager,
+        "short-eof-1",
+        &[DownloadStatus::Failed, DownloadStatus::Completed],
+    )
+    .await;
+    assert_eq!(settled.status, DownloadStatus::Failed);
+    let error_message = settled.error_message.unwrap_or_default();
+    assert!(
+        error_message.contains("truncated"),
+        "expected truncated error, got {error_message:?}"
+    );
+    assert!(
+        requests.load(Ordering::SeqCst) > 16,
+        "short EOF retries must be bounded, requests={}",
+        requests.load(Ordering::SeqCst)
+    );
+    assert!(dl_dir.join("shorteof.mp4.part").exists());
+}
+
 #[tokio::test]
 async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
     let server = MockServer::start().await;
