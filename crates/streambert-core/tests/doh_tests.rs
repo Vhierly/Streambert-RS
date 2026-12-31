@@ -480,6 +480,89 @@ async fn test_doh_resolver_queries_caches_and_probes() {
 }
 
 #[tokio::test]
+async fn test_doh_resolver_does_not_cache_zero_ttl_answers() {
+    let server = MockServer::start().await;
+    let endpoint = Url::parse(&format!("{}/dns-query", server.uri())).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 0,
+            rdata: vec![93, 184, 216, 34],
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let resolver = DohResolver::new(endpoint, Duration::from_secs(2)).unwrap();
+    let expected = vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))];
+
+    assert_eq!(
+        resolver.resolve_host("zero-ttl.example").await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        resolver.resolve_host("zero-ttl.example").await.unwrap(),
+        expected
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_doh_resolver_expires_short_ttl_at_advertised_value() {
+    let server = MockServer::start().await;
+    let endpoint = Url::parse(&format!("{}/dns-query", server.uri())).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(1))
+        .respond_with(DnsResponder {
+            rtype: 1,
+            ttl: 2,
+            rdata: vec![93, 184, 216, 34],
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/dns-query"))
+        .and(QtypeMatcher(28))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let resolver = DohResolver::new(endpoint, Duration::from_secs(2)).unwrap();
+    let expected = vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))];
+
+    assert_eq!(
+        resolver.resolve_host("short-ttl.example").await.unwrap(),
+        expected
+    );
+    // Served from cache while the 2s TTL is still valid.
+    assert_eq!(
+        resolver.resolve_host("short-ttl.example").await.unwrap(),
+        expected
+    );
+    // Once the advertised TTL passes, the entry must expire and re-query (not stay for 30s).
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert_eq!(
+        resolver.resolve_host("short-ttl.example").await.unwrap(),
+        expected
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn test_doh_wire_id_tc_pointer_bounds_and_public_policy() {
     use streambert_core::doh::wire::decode_response_for_id;
     use streambert_core::url_guard::UrlPolicy;
