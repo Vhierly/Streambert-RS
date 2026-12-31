@@ -72,6 +72,8 @@ export function useSubtitles({
   const autoSelectedSessionRef = useRef<string | null>(null);
 
   const sessionKey = `${session.streamUrl}|${session.remuxToken ?? ""}|${session.magnetToken ?? ""}`;
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
   const onlineSearchKey = `${session.mediaKind}|${session.imdbId ?? ""}|${session.season ?? ""}|${session.episode ?? ""}`;
 
   const [subTracks, setSubTracks] = useState<LoadedSubtitleTrack[]>([]);
@@ -500,8 +502,13 @@ export function useSubtitles({
       if (!file) {
         return;
       }
+      const importReqId = ++onlineSubReqRef.current;
+      const importSessionKey = sessionKey;
+      const isCurrentImport = () =>
+        mountedRef.current &&
+        importReqId === onlineSubReqRef.current &&
+        importSessionKey === sessionKeyRef.current;
       userOverrodeSubRef.current = true;
-      onlineSubReqRef.current += 1;
       embeddedSubAbortRef.current?.abort();
       activeEmbeddedRef.current = null;
       embeddedStreamingRef.current = false;
@@ -510,18 +517,27 @@ export function useSubtitles({
       setSubError(null);
       try {
         const raw = await file.text();
+        if (!isCurrentImport()) {
+          return;
+        }
         const vtt = await api.convertSubtitleText(raw);
+        if (!isCurrentImport()) {
+          return;
+        }
         const id = `local-${Date.now()}`;
         setSubTracks((prev) => [...prev, { id, label: file.name, vtt }]);
         setSelectedSubId(id);
         setOpenMenu("cc");
       } catch (err) {
+        if (!isCurrentImport()) {
+          return;
+        }
         setSubError(err instanceof Error ? err.message : String(err));
       } finally {
         event.target.value = "";
       }
     },
-    [setOpenMenu],
+    [mountedRef, sessionKey, setOpenMenu],
   );
 
   const selectOnlineSubInternal = useCallback(
