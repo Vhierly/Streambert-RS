@@ -5,6 +5,7 @@ import { api, isTauriRuntime } from "@/lib/ipc";
 import { clampSeekTarget } from "@/lib/skipSafety";
 import type { ExternalPlayerInfo, LoadedSubtitleTrack, PlaybackSession } from "@/types/player";
 import {
+  hasCommandModifier,
   isRangeInputElement,
   isTextInputElement,
   PLAYBACK_SPEEDS,
@@ -556,7 +557,7 @@ export function usePlayerControls({
         return;
       }
 
-      if (isTextInputElement(target)) {
+      if (hasCommandModifier(event) || isTextInputElement(target)) {
         return;
       }
       if (
@@ -666,21 +667,19 @@ export function usePlayerControls({
         }
         return;
       }
-      if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-        const lowerKey = event.key.toLowerCase();
-        if (lowerKey === "g") {
-          event.preventDefault();
-          if (event.shiftKey) {
-            st.resetSubtitleOffsetShortcut();
-          } else {
-            st.adjustSubtitleOffsetShortcut(-SUB_OFFSET_STEP_KEYBOARD);
-          }
-          return;
+      const lowerKey = event.key.toLowerCase();
+      if (lowerKey === "g") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          st.resetSubtitleOffsetShortcut();
+        } else {
+          st.adjustSubtitleOffsetShortcut(-SUB_OFFSET_STEP_KEYBOARD);
         }
-        if (lowerKey === "h" && !event.shiftKey) {
-          event.preventDefault();
-          st.adjustSubtitleOffsetShortcut(SUB_OFFSET_STEP_KEYBOARD);
-        }
+        return;
+      }
+      if (lowerKey === "h" && !event.shiftKey) {
+        event.preventDefault();
+        st.adjustSubtitleOffsetShortcut(SUB_OFFSET_STEP_KEYBOARD);
       }
     }
 

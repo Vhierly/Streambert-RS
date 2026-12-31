@@ -874,6 +874,53 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("leaves Ctrl, Meta and Alt shortcuts to the app while the player can skip an intro (#214)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const onNextEpisode = vi.fn();
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Player shortcuts",
+          streamUrl: "https://cdn.example.invalid/episode.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 214,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1400,
+        }}
+        externalPlayers={[]}
+        hasNextEpisode
+        onNextEpisode={onNextEpisode}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Player shortcuts/i });
+    const video = dialog.querySelector("video")!;
+    video.currentTime = 12;
+    fireEvent.timeUpdate(video);
+    await within(dialog).findByRole("button", { name: /Skip Intro/i });
+
+    for (const modifier of ["ctrlKey", "metaKey", "altKey"]) {
+      for (const key of ["f", "p", "m", "c", "n", "5", "k", " ", "j", "l", "ArrowRight", "ArrowUp", ">", "g", "h", "s"]) {
+        expect(fireEvent.keyDown(window, { key, [modifier]: true }), `${modifier} + ${key}`).toBe(true);
+      }
+    }
+    expect(video.currentTime).toBe(12);
+    expect(video.muted).toBe(false);
+    expect(onNextEpisode).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "ArrowRight", shiftKey: true });
+    expect(video.currentTime).toBe(42);
+    fireEvent.keyDown(window, { key: "s" });
+    expect(video.currentTime).toBe(90);
+  });
+
   it("skips intro via SkipDB/AniSkip without dropping active subtitles or breaking direct playback", async () => {
     const fetchSkipSpy = vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
       { kind: "intro", start_secs: 5, end_secs: 90 },
