@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -413,12 +413,14 @@ pub(super) async fn terminate_ffmpeg_child(
 }
 
 pub(super) async fn wait_for_client_disconnect(stream: &TcpStream) {
-    let mut peek_buf = [0u8; 64];
     loop {
-        match stream.peek(&mut peek_buf).await {
-            Ok(0) | Err(_) => return,
-            // Pipelined keep-alive bytes must stay unread for the next request parse.
-            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        match stream.ready(Interest::READABLE).await {
+            // `peek` keeps returning buffered bytes while a FIN may already sit
+            // behind them; Tokio's readiness keeps the read-closed bit separate
+            // so FIN/RST is visible without consuming pipelined keep-alive bytes.
+            Ok(ready) if ready.is_read_closed() => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(_) => return,
         }
     }
 }

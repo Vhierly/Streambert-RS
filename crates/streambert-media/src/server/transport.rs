@@ -682,11 +682,15 @@ where
 }
 
 pub(super) async fn wait_for_read_half_disconnect(read_half: &mut tokio::net::tcp::ReadHalf<'_>) {
-    let mut peek_buf = [0u8; 64];
-    match read_half.peek(&mut peek_buf).await {
-        Ok(0) | Err(_) => (),
-        // Peer still open (e.g. pipelined keep-alive bytes); suspend without consuming them.
-        Ok(_) => std::future::pending::<()>().await,
+    loop {
+        match read_half.ready(tokio::io::Interest::READABLE).await {
+            // Readiness tracks FIN/RST independently of buffered bytes, so a
+            // peer that closes behind pipelined bytes is still observed without
+            // consuming those bytes from the connection.
+            Ok(ready) if ready.is_read_closed() => return,
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(_) => return,
+        }
     }
 }
 

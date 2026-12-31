@@ -3,7 +3,7 @@ use super::remux::{stream_ffmpeg_chunked_response, wait_for_client_disconnect};
 use super::transport::{
     handle_connection_with_limits, match_allowed_origin_with_dev, parse_byte_ranges,
     parse_connection_keep_alive, serve_seekable_response, stream_file_range_with_idle_timeout,
-    verify_mpeg_ts_magic,
+    verify_mpeg_ts_magic, wait_for_read_half_disconnect,
 };
 use super::*;
 use std::io::SeekFrom;
@@ -592,6 +592,57 @@ async fn test_wait_for_client_disconnect_preserves_pipelined_keep_alive_bytes() 
     tokio::time::timeout(Duration::from_secs(1), server_stream.read_exact(&mut buf))
         .await
         .expect("pipelined bytes must remain readable on the connection")
+        .unwrap();
+    assert_eq!(&buf, b"PING");
+}
+
+#[tokio::test]
+async fn test_wait_for_client_disconnect_detects_fin_behind_buffered_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let (mut server_stream, _) = listener.accept().await.unwrap();
+
+    client.write_all(b"PING").await.unwrap();
+    client.shutdown().await.unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_client_disconnect(&server_stream),
+    )
+    .await
+    .expect("FIN behind buffered bytes must be reported as a disconnect");
+
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(1), server_stream.read_exact(&mut buf))
+        .await
+        .expect("buffered bytes must remain readable after disconnect detection")
+        .unwrap();
+    assert_eq!(&buf, b"PING");
+}
+
+#[tokio::test]
+async fn test_wait_for_read_half_disconnect_detects_fin_behind_buffered_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let (mut server_stream, _) = listener.accept().await.unwrap();
+
+    client.write_all(b"PING").await.unwrap();
+    client.shutdown().await.unwrap();
+
+    let (mut read_half, _write_half) = server_stream.split();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_read_half_disconnect(&mut read_half),
+    )
+    .await
+    .expect("FIN behind buffered bytes must be reported as a disconnect");
+
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(1), read_half.read_exact(&mut buf))
+        .await
+        .expect("buffered bytes must remain readable after disconnect detection")
         .unwrap();
     assert_eq!(&buf, b"PING");
 }
