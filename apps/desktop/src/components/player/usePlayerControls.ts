@@ -414,6 +414,9 @@ export function usePlayerControls({
 
   const launchExternalPlayer = useCallback(
     (player: ExternalPlayerInfo) => {
+      // Keep the stream alive while the launch is in flight so closing the
+      // modal mid-launch does not tear down the stream a successful launch
+      // is about to hand off.
       keepMagnetAliveRef.current = true;
       void api
         .launchExternalPlayer(
@@ -424,6 +427,7 @@ export function usePlayerControls({
           session.referer ?? null,
         )
         .then(() => {
+          keepMagnetAliveRef.current = true;
           handedOffToExternalRef.current = true;
           void api
             .updateDiscordActivity(
@@ -440,13 +444,26 @@ export function usePlayerControls({
             )
             .catch(() => {});
         })
-        .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+        .catch((err) => {
+          keepMagnetAliveRef.current = false;
+          if (!mountedRef.current) {
+            // Unmount cleanup saw keepMagnetAliveRef = true and skipped the
+            // stop; release the stream now that the launch has failed.
+            if (session.magnetToken) {
+              void api.stopMagnetStream(session.magnetToken).catch(() => {});
+            }
+            return;
+          }
+          setError(err instanceof Error ? err.message : String(err));
+        });
     },
     [
       keepMagnetAliveRef,
+      mountedRef,
       session.streamUrl,
       session.title,
       session.referer,
+      session.magnetToken,
       session.subtitleLabel,
       session.mediaKind,
       session.season,
