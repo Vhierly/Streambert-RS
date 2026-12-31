@@ -8,9 +8,10 @@ use url::Url;
 use super::fetcher::{fetch_bytes_with_retry, FetchOutcome};
 use super::playlist::{HlsByteRange, HlsInitMap, HlsSegment};
 use super::{
-    check_signal_nonblocking, MAX_HLS_INIT_MAP_CACHE_BYTES, MAX_HLS_INIT_MAP_CACHE_ENTRIES,
+    check_signal_nonblocking, QuotaPool, QuotaReservation, MAX_HLS_INIT_MAP_CACHE_BYTES,
+    MAX_HLS_INIT_MAP_CACHE_ENTRIES,
 };
-use crate::error::{DownloadError, Result};
+use crate::error::Result;
 use crate::http_dl::ControlSignal;
 use crate::throttle::BandwidthLimiter;
 
@@ -93,17 +94,17 @@ impl InitMapCache {
         http: &reqwest::Client,
         init_map: &HlsInitMap,
         referer: Option<&str>,
-        remaining_quota: Option<u64>,
+        quota: Option<&Arc<QuotaPool>>,
         signal_rx: &mut watch::Receiver<ControlSignal>,
         url_policy: UrlPolicy,
         rate_limiter: Option<&BandwidthLimiter>,
-    ) -> Result<FetchOutcome<Arc<Vec<u8>>>> {
+    ) -> Result<FetchOutcome<(Arc<Vec<u8>>, QuotaReservation)>> {
         let key = (init_map.url.clone(), init_map.byte_range);
 
         let key_lock = {
             let mut state = self.state.lock().await;
             if let Some(cached) = state.get_lru(&key) {
-                return check_cached_init_quota(cached, remaining_quota).map(FetchOutcome::Data);
+                return reserve_cached_init_quota(cached, quota).map(FetchOutcome::Data);
             }
             state
                 .in_flight
@@ -134,7 +135,7 @@ impl InitMapCache {
         {
             let mut state = self.state.lock().await;
             if let Some(cached) = state.get_lru(&key) {
-                return check_cached_init_quota(cached, remaining_quota).map(FetchOutcome::Data);
+                return reserve_cached_init_quota(cached, quota).map(FetchOutcome::Data);
             }
         }
 
@@ -143,7 +144,7 @@ impl InitMapCache {
             &init_map.url,
             referer,
             init_map.byte_range,
-            remaining_quota,
+            quota,
             signal_rx,
             url_policy,
             rate_limiter,
@@ -153,7 +154,7 @@ impl InitMapCache {
         let mut state = self.state.lock().await;
         state.in_flight.remove(&key);
         match fetch_res {
-            Ok(FetchOutcome::Data(bytes)) => {
+            Ok(FetchOutcome::Data((bytes, reservation))) => {
                 let arc_bytes = Arc::new(bytes);
                 state.insert_bounded(
                     key,
@@ -161,7 +162,7 @@ impl InitMapCache {
                     self.max_entries,
                     self.max_bytes,
                 );
-                Ok(FetchOutcome::Data(arc_bytes))
+                Ok(FetchOutcome::Data((arc_bytes, reservation)))
             }
             Ok(FetchOutcome::Signal(sig)) => Ok(FetchOutcome::Signal(sig)),
             Err(err) => Err(err),
@@ -169,20 +170,13 @@ impl InitMapCache {
     }
 }
 
-pub(super) fn check_cached_init_quota(
+fn reserve_cached_init_quota(
     bytes: Arc<Vec<u8>>,
-    remaining_quota: Option<u64>,
-) -> Result<Arc<Vec<u8>>> {
-    if let Some(avail) = remaining_quota {
-        let len = bytes.len() as u64;
-        if len > avail {
-            return Err(DownloadError::QuotaExceeded {
-                required_bytes: len,
-                available_bytes: avail,
-            });
-        }
-    }
-    Ok(bytes)
+    quota: Option<&Arc<QuotaPool>>,
+) -> Result<(Arc<Vec<u8>>, QuotaReservation)> {
+    let mut reservation = QuotaReservation::new(quota);
+    reservation.reserve(bytes.len() as u64)?;
+    Ok((bytes, reservation))
 }
 
 pub(super) fn segment_needs_init_map(segments: &[HlsSegment], idx: usize) -> bool {

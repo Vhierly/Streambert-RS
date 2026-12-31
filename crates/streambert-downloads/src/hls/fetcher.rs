@@ -10,8 +10,8 @@ use url::Url;
 use super::init_map::InitMapCache;
 use super::playlist::{HlsByteRange, HlsSegment};
 use super::{
-    check_signal_nonblocking, MAX_HLS_ATTEMPTS, MAX_HLS_FULL_FALLBACK_BYTES,
-    MAX_HLS_PLAYLIST_BYTES, MAX_HLS_SEGMENT_BYTES,
+    check_signal_nonblocking, QuotaPool, QuotaReservation, MAX_HLS_ATTEMPTS,
+    MAX_HLS_FULL_FALLBACK_BYTES, MAX_HLS_PLAYLIST_BYTES, MAX_HLS_SEGMENT_BYTES,
 };
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{parse_content_range, ControlSignal};
@@ -20,6 +20,7 @@ use crate::throttle::BandwidthLimiter;
 pub(super) struct PrefetchedSegment {
     pub(super) init_bytes: Option<Arc<Vec<u8>>>,
     pub(super) segment_bytes: Vec<u8>,
+    pub(super) reservations: Vec<QuotaReservation>,
 }
 
 pub(super) struct PrefetchTaskOutput {
@@ -33,12 +34,13 @@ pub(super) async fn fetch_segment_with_init(
     seg: &HlsSegment,
     need_init_map: bool,
     referer: Option<&str>,
-    remaining_quota: Option<u64>,
+    quota: Option<&Arc<QuotaPool>>,
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     init_cache: &InitMapCache,
     rate_limiter: Option<&BandwidthLimiter>,
 ) -> Result<FetchOutcome<PrefetchedSegment>> {
+    let mut reservations = Vec::new();
     let init_bytes = if need_init_map {
         if let Some(init_map) = &seg.init_map {
             match init_cache
@@ -46,14 +48,17 @@ pub(super) async fn fetch_segment_with_init(
                     http,
                     init_map,
                     referer,
-                    remaining_quota,
+                    quota,
                     signal_rx,
                     url_policy,
                     rate_limiter,
                 )
                 .await?
             {
-                FetchOutcome::Data(bytes) => Some(bytes),
+                FetchOutcome::Data((bytes, reservation)) => {
+                    reservations.push(reservation);
+                    Some(bytes)
+                }
                 FetchOutcome::Signal(sig) => return Ok(FetchOutcome::Signal(sig)),
             }
         } else {
@@ -63,27 +68,27 @@ pub(super) async fn fetch_segment_with_init(
         None
     };
 
-    let init_len = init_bytes.as_ref().map_or(0u64, |b| b.len() as u64);
-    let seg_remaining_quota = remaining_quota.map(|avail| avail.saturating_sub(init_len));
-    let segment_bytes = match fetch_bytes_with_retry(
+    let (segment_bytes, segment_reservation) = match fetch_bytes_with_retry(
         http,
         &seg.url,
         referer,
         seg.byte_range,
-        seg_remaining_quota,
+        quota,
         signal_rx,
         url_policy,
         rate_limiter,
     )
     .await?
     {
-        FetchOutcome::Data(bytes) => bytes,
+        FetchOutcome::Data(fetched) => fetched,
         FetchOutcome::Signal(sig) => return Ok(FetchOutcome::Signal(sig)),
     };
+    reservations.push(segment_reservation);
 
     Ok(FetchOutcome::Data(PrefetchedSegment {
         init_bytes,
         segment_bytes,
+        reservations,
     }))
 }
 
@@ -263,29 +268,28 @@ pub(super) async fn fetch_bytes_with_retry(
     url: &Url,
     referer: Option<&str>,
     byte_range: Option<HlsByteRange>,
-    remaining_quota: Option<u64>,
+    quota: Option<&Arc<QuotaPool>>,
     signal_rx: &mut watch::Receiver<ControlSignal>,
     url_policy: UrlPolicy,
     rate_limiter: Option<&BandwidthLimiter>,
-) -> Result<FetchOutcome<Vec<u8>>> {
+) -> Result<FetchOutcome<(Vec<u8>, QuotaReservation)>> {
     validate_http_url(url.as_str(), false, url_policy)?;
+    let mut range_reservation = None;
     if let Some(br) = byte_range {
         if br.length == 0 {
-            return Ok(FetchOutcome::Data(Vec::new()));
+            return Ok(FetchOutcome::Data((
+                Vec::new(),
+                QuotaReservation::new(quota),
+            )));
         }
         if br.length > MAX_HLS_SEGMENT_BYTES as u64 || br.offset.checked_add(br.length).is_none() {
             return Err(DownloadError::Http(format!(
                 "HLS byte-range {br:?} exceeds maximum segment limit for {url}"
             )));
         }
-        if let Some(avail) = remaining_quota {
-            if br.length > avail {
-                return Err(DownloadError::QuotaExceeded {
-                    required_bytes: br.length,
-                    available_bytes: avail,
-                });
-            }
-        }
+        let mut reservation = QuotaReservation::new(quota);
+        reservation.reserve(br.length)?;
+        range_reservation = Some(reservation);
     }
 
     let host = url.host_str().unwrap_or("unknown").to_owned();
@@ -479,7 +483,12 @@ pub(super) async fn fetch_bytes_with_retry(
                         buf.len()
                     )));
                 }
-                return Ok(FetchOutcome::Data(buf));
+                return Ok(FetchOutcome::Data((
+                    buf,
+                    range_reservation
+                        .take()
+                        .expect("byte-range reservation is held for successful fetch"),
+                )));
             }
             Some(br) if status == StatusCode::OK => {
                 let range_end = br.offset + br.length;
@@ -561,7 +570,12 @@ pub(super) async fn fetch_bytes_with_retry(
                         "HLS byte-range {br:?} out of bounds for {url}"
                     )));
                 }
-                return Ok(FetchOutcome::Data(buf));
+                return Ok(FetchOutcome::Data((
+                    buf,
+                    range_reservation
+                        .take()
+                        .expect("byte-range reservation is held for successful fetch"),
+                )));
             }
             Some(_) => {
                 return Err(DownloadError::Http(format!(
@@ -569,20 +583,14 @@ pub(super) async fn fetch_bytes_with_retry(
                 )));
             }
             None => {
+                let mut reservation = QuotaReservation::new(quota);
                 if let Some(cl) = resp_content_length {
                     if cl > MAX_HLS_SEGMENT_BYTES as u64 {
                         return Err(DownloadError::Http(format!(
                             "HLS segment exceeds maximum size ({cl} bytes > {MAX_HLS_SEGMENT_BYTES}) for {url}"
                         )));
                     }
-                    if let Some(avail) = remaining_quota {
-                        if cl > avail {
-                            return Err(DownloadError::QuotaExceeded {
-                                required_bytes: cl,
-                                available_bytes: avail,
-                            });
-                        }
-                    }
+                    reservation.reserve(cl)?;
                 }
 
                 let cap = resp_content_length
@@ -590,6 +598,7 @@ pub(super) async fn fetch_bytes_with_retry(
                     .unwrap_or(0)
                     .min(MAX_HLS_SEGMENT_BYTES);
                 let mut buf = Vec::with_capacity(cap);
+                let mut reserved_len = resp_content_length.unwrap_or(0);
 
                 loop {
                     let chunk_res = tokio::select! {
@@ -610,13 +619,9 @@ pub(super) async fn fetch_bytes_with_retry(
                                     "HLS segment exceeds maximum size ({MAX_HLS_SEGMENT_BYTES} bytes) for {url}"
                                 )));
                             }
-                            if let Some(avail) = remaining_quota {
-                                if (next_len as u64) > avail {
-                                    return Err(DownloadError::QuotaExceeded {
-                                        required_bytes: next_len as u64,
-                                        available_bytes: avail,
-                                    });
-                                }
+                            if (next_len as u64) > reserved_len {
+                                reservation.reserve((next_len as u64) - reserved_len)?;
+                                reserved_len = next_len as u64;
                             }
                             buf.extend_from_slice(&chunk);
                             if let Some(limiter) = rate_limiter {
@@ -670,7 +675,7 @@ pub(super) async fn fetch_bytes_with_retry(
                         )));
                     }
                 }
-                return Ok(FetchOutcome::Data(buf));
+                return Ok(FetchOutcome::Data((buf, reservation)));
             }
         }
     }

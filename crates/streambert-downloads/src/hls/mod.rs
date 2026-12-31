@@ -16,7 +16,7 @@ pub use playlist::{
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -50,6 +50,119 @@ pub(super) const MAX_HLS_FULL_FALLBACK_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const HLS_PREFETCH_WINDOW: usize = 4;
 pub(super) const MAX_HLS_INIT_MAP_CACHE_ENTRIES: usize = 16;
 pub(super) const MAX_HLS_INIT_MAP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+struct QuotaPoolState {
+    budget: u64,
+    reserved: u64,
+}
+
+impl QuotaPoolState {
+    fn available(&self) -> u64 {
+        self.budget.saturating_sub(self.reserved)
+    }
+}
+
+/// Shared quota reservations for concurrent HLS segment prefetches.
+pub(super) struct QuotaPool {
+    limit: u64,
+    state: Mutex<QuotaPoolState>,
+}
+
+impl QuotaPool {
+    fn new(limit: u64, disk_used: u64) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(QuotaPoolState {
+                budget: limit.saturating_sub(disk_used),
+                reserved: 0,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaPoolState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn reconcile(&self, disk_used: u64) {
+        let mut state = self.lock_state();
+        state.budget = self.limit.saturating_sub(disk_used);
+    }
+
+    fn reserve(&self, bytes: u64) -> Result<()> {
+        let mut state = self.lock_state();
+        let available = state.available();
+        if bytes > available {
+            return Err(DownloadError::QuotaExceeded {
+                required_bytes: bytes,
+                available_bytes: available,
+            });
+        }
+        state.reserved = state.reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut state = self.lock_state();
+        state.reserved = state.reserved.saturating_sub(bytes);
+    }
+
+    fn commit(&self, bytes: u64) {
+        let mut state = self.lock_state();
+        state.budget = state.budget.saturating_sub(bytes);
+        state.reserved = state.reserved.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> u64 {
+        self.lock_state().available()
+    }
+
+    #[cfg(test)]
+    fn reserved(&self) -> u64 {
+        self.lock_state().reserved
+    }
+}
+
+/// RAII quota reservation released on drop and kept consumed on commit.
+pub(super) struct QuotaReservation {
+    pool: Option<Arc<QuotaPool>>,
+    held: u64,
+}
+
+impl QuotaReservation {
+    pub(super) fn new(pool: Option<&Arc<QuotaPool>>) -> Self {
+        Self {
+            pool: pool.cloned(),
+            held: 0,
+        }
+    }
+
+    pub(super) fn reserve(&mut self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(pool) = &self.pool {
+            pool.reserve(bytes)?;
+        }
+        self.held = self.held.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(super) fn commit(mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.commit(self.held);
+        }
+        self.held = 0;
+    }
+}
+
+impl Drop for QuotaReservation {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.release(self.held);
+        }
+    }
+}
 
 /// Downloads and concatenates an HLS stream into the target output file with segment resume.
 pub async fn download_hls_job(
@@ -643,6 +756,16 @@ async fn download_hls_segment_stream(
     let mut speed_window_bytes = 0u64;
 
     let init_cache = Arc::new(InitMapCache::new());
+    let quota_pool = match quota_bytes {
+        Some(limit) => {
+            let mut disk_used = dir_usage.usage_async().await;
+            if disk_used >= limit {
+                disk_used = dir_usage.refresh_usage_async().await;
+            }
+            Some(Arc::new(QuotaPool::new(limit, disk_used)))
+        }
+        None => None,
+    };
     let mut join_set: JoinSet<PrefetchTaskOutput> = JoinSet::new();
     let mut completed: BTreeMap<usize, Result<PrefetchedSegment>> = BTreeMap::new();
     let mut write_cursor = resume_idx;
@@ -669,48 +792,43 @@ async fn download_hls_segment_stream(
             return Ok(SegmentStreamOutcome::Signal(status));
         }
 
-        if next_spawn < segments.len()
+        while next_spawn < segments.len()
             && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
         {
-            let remaining_quota = if let Some(limit) = quota_bytes {
-                let mut current_used = dir_usage.usage_async().await;
-                if current_used >= limit {
-                    current_used = dir_usage.refresh_usage_async().await;
+            if let (Some(limit), Some(pool)) = (quota_bytes, quota_pool.as_ref()) {
+                let mut disk_used = dir_usage.usage_async().await;
+                if disk_used >= limit {
+                    disk_used = dir_usage.refresh_usage_async().await;
                 }
-                Some(limit.saturating_sub(current_used))
-            } else {
-                None
-            };
-
-            while next_spawn < segments.len()
-                && next_spawn.saturating_sub(write_cursor) < HLS_PREFETCH_WINDOW
-            {
-                let idx = next_spawn;
-                next_spawn += 1;
-                let seg = segments[idx].clone();
-                let need_init_map = segment_needs_init_map(segments, idx);
-                let http = http.clone();
-                let referer = referer.map(ToOwned::to_owned);
-                let mut task_signal_rx = signal_rx.clone();
-                let task_cache = Arc::clone(&init_cache);
-                let task_limiter = rate_limiter.cloned();
-
-                join_set.spawn(async move {
-                    let outcome = fetch_segment_with_init(
-                        &http,
-                        &seg,
-                        need_init_map,
-                        referer.as_deref(),
-                        remaining_quota,
-                        &mut task_signal_rx,
-                        url_policy,
-                        &task_cache,
-                        task_limiter.as_deref(),
-                    )
-                    .await;
-                    PrefetchTaskOutput { idx, outcome }
-                });
+                pool.reconcile(disk_used);
             }
+
+            let idx = next_spawn;
+            next_spawn += 1;
+            let seg = segments[idx].clone();
+            let need_init_map = segment_needs_init_map(segments, idx);
+            let http = http.clone();
+            let referer = referer.map(ToOwned::to_owned);
+            let mut task_signal_rx = signal_rx.clone();
+            let task_cache = Arc::clone(&init_cache);
+            let task_quota = quota_pool.clone();
+            let task_limiter = rate_limiter.cloned();
+
+            join_set.spawn(async move {
+                let outcome = fetch_segment_with_init(
+                    &http,
+                    &seg,
+                    need_init_map,
+                    referer.as_deref(),
+                    task_quota.as_ref(),
+                    &mut task_signal_rx,
+                    url_policy,
+                    &task_cache,
+                    task_limiter.as_deref(),
+                )
+                .await;
+                PrefetchTaskOutput { idx, outcome }
+            });
         }
 
         tokio::select! {
@@ -905,6 +1023,9 @@ async fn download_hls_segment_stream(
             }
 
             dir_usage.record_written(combined_len);
+            for reservation in prefetched.reservations {
+                reservation.commit();
+            }
             written = written.saturating_add(combined_len);
             bytes_since_flush = bytes_since_flush.saturating_add(combined_len);
             speed_window_bytes = speed_window_bytes.saturating_add(combined_len);

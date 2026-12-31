@@ -1404,3 +1404,156 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         DownloadStatus::Completed
     );
 }
+
+#[tokio::test]
+async fn test_hls_prefetch_reservations_never_exceed_quota_below_window_demand() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::download_hls_job_inner;
+    use crate::error::DownloadError;
+    use crate::http_dl::ControlSignal;
+    use crate::store::DownloadStore;
+
+    const SEGMENT_BYTES: u64 = 4 * 1024;
+    const QUOTA_BYTES: u64 = 10 * 1024;
+
+    let server = MockServer::start().await;
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+    for idx in 0..super::HLS_PREFETCH_WINDOW {
+        playlist.push_str(&format!(
+            "#EXT-X-BYTERANGE:{SEGMENT_BYTES}@0\n/seg-{idx}.ts\n"
+        ));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+
+    Mock::given(method("GET"))
+        .and(path("/prefetch-quota.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+        .mount(&server)
+        .await;
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    for idx in 0..super::HLS_PREFETCH_WINDOW {
+        let requests = Arc::clone(&requests);
+        Mock::given(method("GET"))
+            .and(path(format!("/seg-{idx}.ts")))
+            .respond_with(move |_req: &wiremock::Request| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(206)
+                    .insert_header(
+                        "content-range",
+                        format!("bytes 0-{}/{}", SEGMENT_BYTES - 1, SEGMENT_BYTES),
+                    )
+                    .set_body_bytes(vec![b'R'; SEGMENT_BYTES as usize])
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let output = dl_dir.join("prefetch-quota.ts");
+    let job = make_test_hls_job(
+        "hls-prefetch-quota",
+        format!("{}/prefetch-quota.m3u8", server.uri()),
+        &output,
+    );
+    store.insert_job(&job).unwrap();
+
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let err = download_hls_job_inner::<super::mux::FfmpegMuxer>(
+        &reqwest::Client::new(),
+        &store,
+        job.clone(),
+        &dl_dir,
+        Some(QUOTA_BYTES),
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(err, DownloadError::QuotaExceeded { .. }),
+        "expected quota error, got {err:?}"
+    );
+    let served = requests.load(Ordering::SeqCst) as u64;
+    assert!(
+        served * SEGMENT_BYTES <= QUOTA_BYTES,
+        "prefetch reservations exceeded quota: {served} segments of {SEGMENT_BYTES} bytes served under {QUOTA_BYTES} bytes"
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn test_quota_reservation_releases_on_drop_and_commits_on_write() {
+    use std::sync::Arc;
+
+    use super::{QuotaPool, QuotaReservation};
+    use crate::error::DownloadError;
+
+    let pool = Arc::new(QuotaPool::new(10, 0));
+    let mut first = QuotaReservation::new(Some(&pool));
+    first.reserve(6).unwrap();
+    assert_eq!(pool.available(), 4);
+    assert_eq!(pool.reserved(), 6);
+
+    let mut second = QuotaReservation::new(Some(&pool));
+    let err = second.reserve(5).unwrap_err();
+    assert!(matches!(
+        err,
+        DownloadError::QuotaExceeded {
+            required_bytes: 5,
+            available_bytes: 4
+        }
+    ));
+    second.reserve(4).unwrap();
+    assert_eq!(pool.available(), 0);
+
+    drop(first);
+    assert_eq!(pool.available(), 6);
+    assert_eq!(pool.reserved(), 4);
+
+    second.commit();
+    assert_eq!(pool.available(), 6);
+    assert_eq!(pool.reserved(), 0);
+
+    pool.reconcile(4);
+    assert_eq!(pool.available(), 6);
+}
+
+#[tokio::test]
+async fn test_quota_reservation_released_when_task_cancelled() {
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    use super::{QuotaPool, QuotaReservation};
+
+    let pool = Arc::new(QuotaPool::new(8, 0));
+    let (tx, rx) = oneshot::channel();
+    let task_pool = Arc::clone(&pool);
+    let handle = tokio::spawn(async move {
+        let mut reservation = QuotaReservation::new(Some(&task_pool));
+        reservation.reserve(8).unwrap();
+        let _ = tx.send(());
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    });
+
+    rx.await.unwrap();
+    assert_eq!(pool.available(), 0);
+
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    assert_eq!(pool.available(), 8);
+    assert_eq!(pool.reserved(), 0);
+}
