@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-31
+
+Hardening sweep across secret-store deletion/memory hygiene, DoH TTL and HLS quota accounting, download directory validation, backup/download integrity, IPC bounds and coordinated shutdown, updater/release parity, library sync/scrobble state, external player and playback fixes, and test/CI stability.
+
 ### Security
 - **#177 — Authorization header redactor now consumes full credential payloads** (`apps/desktop/src-tauri/src/logging.rs`, `apps/desktop/src-tauri/src/commands.rs`): `Authorization` and `Proxy-Authorization` headers now redact Basic, Digest, Bearer, and other non-Bearer schemes completely in log writes, diagnostic exports, and IPC error sanitization, including quoted Digest parameters; added regression tests for both logging and IPC sanitizer paths.
 
@@ -295,7 +299,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.2...v0.6.3
