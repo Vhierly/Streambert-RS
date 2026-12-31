@@ -21,6 +21,14 @@ function makeSession(overrides: Partial<PlaybackSession> = {}): PlaybackSession 
   };
 }
 
+function makeSubtitleFile(name: string, raw: string): File {
+  const file = new File([raw], name, { type: "application/x-subrip" });
+  if (typeof file.text !== "function") {
+    Object.defineProperty(file, "text", { value: async () => raw });
+  }
+  return file;
+}
+
 describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
   beforeEach(() => {
     window.history.replaceState({}, "", "/");
@@ -433,5 +441,154 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("ignores a stale local subtitle import after the session changes (#199)", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    let resolveConvert!: (vtt: string) => void;
+    const convertSpy = vi.spyOn(api, "convertSubtitleText").mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveConvert = resolve;
+        }),
+    );
+
+    const { rerender } = render(
+      <VideoPlayerModal
+        session={makeSession({ title: "Episode One" })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: /Playing Episode One/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = makeSubtitleFile(
+      "stale-local.srt",
+      "1\n00:00:01,000 --> 00:00:02,000\nStale local line\n",
+    );
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    await waitFor(() => {
+      expect(convertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    rerender(
+      <VideoPlayerModal
+        session={makeSession({
+          title: "Episode Two",
+          streamUrl: "http://127.0.0.1:4444/local/ep2",
+          episode: 2,
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+    const nextDialog = screen.getByRole("dialog", { name: /Playing Episode Two/i });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      within(nextDialog).queryByRole("region", { name: /Subtitle controls/i }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveConvert("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nStale converted line\n");
+    });
+
+    expect(
+      within(nextDialog).queryByRole("region", { name: /Subtitle controls/i }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(nextDialog).getByRole("button", { name: /Subtitles/i }));
+    expect(
+      within(nextDialog).queryByRole("button", { name: /stale-local\.srt/i }),
+    ).not.toBeInTheDocument();
+    expect(within(nextDialog).getByRole("button", { name: /^Off$/i })).toHaveClass("bg-brass");
+  });
+
+  it("ignores a stale local subtitle import after subtitles are turned off (#199)", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    let rejectConvert!: (reason?: unknown) => void;
+    const convertSpy = vi.spyOn(api, "convertSubtitleText").mockImplementation(
+      () =>
+        new Promise<string>((_, reject) => {
+          rejectConvert = reject;
+        }),
+    );
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({ title: "Subtitle Off Race" })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Off Race/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = makeSubtitleFile(
+      "off-race.srt",
+      "1\n00:00:01,000 --> 00:00:02,000\nStale off line\n",
+    );
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    await waitFor(() => {
+      expect(convertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Off$/i }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      within(dialog).queryByRole("region", { name: /Subtitle controls/i }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectConvert(new Error("Corrupt subtitle"));
+    });
+
+    expect(
+      within(dialog).queryByRole("region", { name: /Subtitle controls/i }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    expect(
+      within(dialog).queryByRole("button", { name: /off-race\.srt/i }),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("Corrupt subtitle")).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /^Off$/i })).toHaveClass("bg-brass");
+  });
+
+  it("ignores a pending local subtitle import after the player unmounts (#199)", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    let rejectConvert!: (reason?: unknown) => void;
+    const convertSpy = vi.spyOn(api, "convertSubtitleText").mockImplementation(
+      () =>
+        new Promise<string>((_, reject) => {
+          rejectConvert = reject;
+        }),
+    );
+
+    const { unmount } = render(
+      <VideoPlayerModal
+        session={makeSession({ title: "Unmounted Import Race" })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: /Playing Unmounted Import Race/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = makeSubtitleFile(
+      "unmounted-race.srt",
+      "1\n00:00:01,000 --> 00:00:02,000\nUnmounted line\n",
+    );
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    await waitFor(() => {
+      expect(convertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    unmount();
+    await act(async () => {
+      rejectConvert(new Error("Player closed"));
+    });
+    expect(convertSpy).toHaveBeenCalledTimes(1);
   });
 });
