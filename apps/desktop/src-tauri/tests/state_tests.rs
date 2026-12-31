@@ -2090,6 +2090,107 @@ fn test_tauri_conf_and_capabilities_configure_github_updater() {
         .any(|p| p.as_str() == Some("process:allow-restart")));
 }
 
+#[test]
+fn test_updater_pubkey_has_single_authoritative_source() {
+    fn decode_base64(input: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        let mut buffer = 0u32;
+        let mut bits = 0u32;
+        for byte in input.bytes() {
+            if byte == b'=' || byte.is_ascii_whitespace() {
+                continue;
+            }
+            let value = ALPHABET
+                .iter()
+                .position(|&candidate| candidate == byte)
+                .expect("valid base64 character") as u32;
+            buffer = (buffer << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buffer >> bits) as u8);
+                buffer &= (1u32 << bits).saturating_sub(1);
+            }
+        }
+        out
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let conf_raw = std::fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+        .expect("read tauri.conf.json");
+    let conf: serde_json::Value = serde_json::from_str(&conf_raw).expect("parse tauri.conf.json");
+    let pubkey = conf["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .expect("plugins.updater.pubkey must be a string");
+
+    let decoded_text = String::from_utf8(decode_base64(pubkey)).expect("pubkey is UTF-8");
+    let lines: Vec<&str> = decoded_text.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "pubkey must contain two Minisign lines");
+    assert!(lines[0].starts_with("untrusted comment:"));
+    let raw_key = decode_base64(lines[1]);
+    assert_eq!(raw_key.len(), 42, "Minisign Ed25519 public key is 42 bytes");
+    assert_eq!(&raw_key[..2], b"Ed", "Minisign public key must use Ed25519");
+    let expected_key_id: String = raw_key[2..10]
+        .iter()
+        .rev()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    assert!(
+        lines[0].contains(&expected_key_id),
+        "Minisign comment must name the key id embedded in the key body"
+    );
+
+    let lib_rs =
+        std::fs::read_to_string(manifest_dir.join("src").join("lib.rs")).expect("read lib.rs");
+    assert!(
+        !lib_rs.contains("TAURI_UPDATER_PUBKEY"),
+        "lib.rs must not override the configured updater pubkey from an env variable"
+    );
+    assert!(
+        !lib_rs.contains(".pubkey("),
+        "lib.rs must let tauri.conf.json supply the updater pubkey"
+    );
+    assert!(
+        lib_rs.contains("tauri_plugin_updater::Builder::new().build()"),
+        "updater plugin must be registered with its default config from tauri.conf.json"
+    );
+
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|desktop| desktop.parent())
+        .and_then(|apps| apps.parent())
+        .expect("desktop crate lives under apps/desktop/src-tauri");
+    let release_yml = std::fs::read_to_string(
+        repo_root
+            .join(".github")
+            .join("workflows")
+            .join("release.yml"),
+    )
+    .expect("read release.yml");
+    assert!(
+        !release_yml.contains("TAURI_UPDATER_PUBKEY:"),
+        "release build must not pass an updater pubkey override env variable"
+    );
+    assert!(
+        release_yml.contains("node scripts/verify-updater-pubkey.mjs"),
+        "release preflight must validate updater pubkey parity"
+    );
+    assert!(
+        release_yml.contains("node scripts/verify-updater-pubkey.mjs --check-signing-key"),
+        "release build must validate the signing key matches tauri.conf.json"
+    );
+
+    let verifier =
+        std::fs::read_to_string(repo_root.join("scripts").join("verify-updater-pubkey.mjs"))
+            .expect("read verify-updater-pubkey.mjs");
+    assert!(
+        verifier.contains("REPO_UPDATER_PUBKEY") && verifier.contains("TAURI_SIGNING_PRIVATE_KEY"),
+        "verifier must compare repo variable and signing identity against the configured pubkey"
+    );
+}
+
 #[tokio::test]
 async fn test_disconnect_cloud_provider_aborts_inflight_oauth_session_and_stops_listener() {
     use std::time::Duration;

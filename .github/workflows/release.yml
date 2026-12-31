@@ -16,6 +16,14 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+
       - name: Require TAURI_SIGNING_PRIVATE_KEY for tag releases
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
@@ -31,6 +39,13 @@ jobs:
           else
             echo "Manual dispatch build: signing key not required; unsigned fallback allowed."
           fi
+
+      - name: Verify updater public key parity
+        env:
+          REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-updater-pubkey.mjs
 
   verify:
     name: Verify (${{ matrix.os }})
@@ -349,6 +364,17 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Verify updater signing key matches configured pubkey
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-updater-pubkey.mjs --check-signing-key
+
       - name: Build Tauri installers
         working-directory: apps/desktop
         shell: bash
@@ -356,7 +382,6 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
