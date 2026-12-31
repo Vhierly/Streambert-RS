@@ -1851,6 +1851,215 @@ async fn test_update_settings_validates_download_dir() {
 }
 
 #[tokio::test]
+async fn test_startup_rejects_tampered_persisted_download_dir() {
+    for case_name in ["forbidden internal", "relative", "nul byte"] {
+        let temp = tempdir().expect("tempdir");
+        let app_data_dir = temp.path().join("app_data");
+        std::fs::create_dir_all(&app_data_dir).expect("app_data");
+        let forbidden = app_data_dir.join("tampered_internal");
+        let tampered_dir = match case_name {
+            "forbidden internal" => forbidden.to_string_lossy().into_owned(),
+            "relative" => "relative_tampered_downloads".to_owned(),
+            _ => format!("{}\0bad", app_data_dir.display()),
+        };
+        let forbidden_path = (case_name == "forbidden internal").then_some(forbidden);
+
+        let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: tampered_dir,
+                max_concurrent: 2,
+                disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
+            })
+            .expect("save tampered settings");
+
+        let result = DownloadManager::new_with_policy(
+            store,
+            make_client(),
+            app_data_dir.clone(),
+            UrlPolicy::AllowLoopbackForTests,
+        );
+        assert!(
+            result.is_err(),
+            "startup must reject {case_name} download_dir"
+        );
+        if let Some(forbidden) = forbidden_path {
+            assert!(
+                !forbidden.exists(),
+                "forbidden path must not be created for {case_name}: {}",
+                forbidden.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_enqueue_batch_rejects_tampered_download_dir_without_inserting_jobs() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = app_data_dir.join("downloads");
+
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("valid settings");
+    let tamper_store = store.clone();
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let forbidden = app_data_dir.join("tampered_enqueue");
+    let cases = vec![
+        forbidden.to_string_lossy().into_owned(),
+        "relative_tampered_enqueue".to_owned(),
+        format!("{}\0bad", dl_dir.display()),
+    ];
+
+    for tampered_dir in cases {
+        tamper_store
+            .save_settings(&DownloadSettings {
+                download_dir: tampered_dir,
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
+            })
+            .expect("save tampered");
+        let err = manager
+            .enqueue_batch(vec![EnqueueDownloadRequest {
+                title: "Tampered".to_owned(),
+                url: "https://example.com/tampered.mp4".to_owned(),
+                referer: None,
+                filename: Some("tampered.mp4".to_owned()),
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            }])
+            .expect_err("tampered settings must be rejected");
+        assert!(
+            matches!(err, DownloadError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            !forbidden.exists(),
+            "forbidden enqueue path must not be created"
+        );
+        assert!(
+            tamper_store.list_jobs().expect("list jobs").is_empty(),
+            "no jobs may be inserted for invalid persisted settings"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_schedule_next_rejects_tampered_download_dir_and_persists_canonical_path() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = temp.path().join("nested_downloads");
+    let non_canonical_dir = format!("{}/", dl_dir.display());
+
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: non_canonical_dir,
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    store
+        .insert_job(&DownloadJob {
+            id: "tampered-paused-1".to_owned(),
+            title: "Paused Before Tamper".to_owned(),
+            url: "https://example.com/paused.mp4".to_owned(),
+            referer: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Paused,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: dl_dir.join("paused.mp4").to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: None,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: None,
+            etag: None,
+            last_modified: None,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .expect("insert paused");
+    let tamper_store = store.clone();
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let saved = tamper_store
+        .get_settings(&app_data_dir)
+        .expect("load settings");
+    assert!(
+        !saved.download_dir.ends_with(['/', '\\']),
+        "startup should persist canonicalized download_dir, got {}",
+        saved.download_dir
+    );
+    assert!(std::path::Path::new(&saved.download_dir).is_dir());
+
+    let forbidden = app_data_dir.join("tampered_schedule");
+    tamper_store
+        .save_settings(&DownloadSettings {
+            download_dir: forbidden.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("save tampered");
+
+    let err = manager
+        .resume("tampered-paused-1")
+        .expect_err("schedule_next must reject tampered persisted settings");
+    assert!(
+        matches!(err, DownloadError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+    assert!(
+        !forbidden.exists(),
+        "forbidden schedule path must not be created"
+    );
+}
+
+#[tokio::test]
 async fn test_store_clone_and_async_spawn_blocking_concurrency() {
     let temp = tempdir().expect("tempdir");
     let store = DownloadStore::open(temp.path().join("concurrent.db")).expect("open");
