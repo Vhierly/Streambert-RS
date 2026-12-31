@@ -743,6 +743,48 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(discordToggle).toHaveAttribute("aria-checked", "false");
   });
 
+  it("restores disabled Discord RPC state when Test Discord activity IPC rejects (#200)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.5",
+    };
+    const setDiscordSpy = vi.spyOn(api, "setDiscordRpcSettings");
+    const updateSpy = vi
+      .spyOn(api, "updateDiscordActivity")
+      .mockRejectedValueOnce(new Error("activity IPC failed"));
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const discordToggle = await screen.findByLabelText(/Enable Discord Rich Presence/i);
+    expect(discordToggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Discord/i }));
+
+    expect(await screen.findByText("activity IPC failed")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(setDiscordSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(setDiscordSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ enabled: true }),
+    );
+    expect(setDiscordSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ enabled: false }),
+    );
+    expect(discordToggle).toHaveAttribute("aria-checked", "false");
+  });
+
   it("renders DNS-over-HTTPS Scope transparency panel and supports Backup & Restore flow", async () => {
     const bootstrap: BootstrapStatus = {
       has_tmdb_token: true,
