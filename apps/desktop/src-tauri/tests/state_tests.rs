@@ -1161,9 +1161,18 @@ async fn test_backup_preview_flags_unavailable_download_dir_and_restore_rolls_ba
         "en-US",
         "settings must roll back when download settings restore fails"
     );
+    let mut expected_dl_settings = before_dl_settings;
+    expected_dl_settings.download_dir = std::fs::canonicalize(&expected_dl_settings.download_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut restored_dl_settings = state.get_downloads_snapshot().unwrap().settings;
+    restored_dl_settings.download_dir = std::fs::canonicalize(&restored_dl_settings.download_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
-        state.get_downloads_snapshot().unwrap().settings,
-        before_dl_settings,
+        restored_dl_settings, expected_dl_settings,
         "download settings must remain unchanged after rollback"
     );
 
