@@ -20,7 +20,6 @@ use crate::url_guard::{
 /// Default endpoint used to verify connectivity through the configured HTTP client and DoH resolver.
 pub const DEFAULT_PROBE_URL: &str = "https://one.one.one.one/cdn-cgi/trace";
 
-const MIN_CACHE_TTL_SECS: u64 = 30;
 const MAX_CACHE_TTL_SECS: u64 = 300;
 const MAX_DNS_CACHE_ENTRIES: usize = 512;
 const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
@@ -218,9 +217,9 @@ impl DohResolver {
 
         validate_resolved_ips(&ips, self.policy)?;
 
-        let ttl_secs = u64::from(min_ttl.unwrap_or(MIN_CACHE_TTL_SECS as u32))
-            .clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
-        self.insert_cache(key.to_owned(), ips.clone(), Duration::from_secs(ttl_secs));
+        if let Some(ttl) = cache_ttl(min_ttl) {
+            self.insert_cache(key.to_owned(), ips.clone(), ttl);
+        }
 
         Ok(ips)
     }
@@ -313,6 +312,16 @@ impl DohResolver {
                 "DoH DNS wire response decode failed"
             );
         })
+    }
+}
+
+/// Returns the cache lifetime for the minimum TTL across merged answers.
+/// TTL 0 or absent disables caching; non-zero TTLs are only capped at the maximum,
+/// never raised to a minimum, so short TTLs expire at their advertised value.
+fn cache_ttl(min_ttl: Option<u32>) -> Option<Duration> {
+    match min_ttl {
+        Some(ttl) if ttl > 0 => Some(Duration::from_secs(u64::from(ttl).min(MAX_CACHE_TTL_SECS))),
+        _ => None,
     }
 }
 
@@ -494,6 +503,27 @@ pub async fn probe_doh_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cache_ttl_disables_zero_and_absent_and_caps_only_max() {
+        assert_eq!(cache_ttl(None), None);
+        assert_eq!(cache_ttl(Some(0)), None);
+        assert_eq!(cache_ttl(Some(1)), Some(Duration::from_secs(1)));
+        assert_eq!(cache_ttl(Some(5)), Some(Duration::from_secs(5)));
+        assert_eq!(cache_ttl(Some(30)), Some(Duration::from_secs(30)));
+        assert_eq!(
+            cache_ttl(Some(MAX_CACHE_TTL_SECS as u32)),
+            Some(Duration::from_secs(MAX_CACHE_TTL_SECS))
+        );
+        assert_eq!(
+            cache_ttl(Some(3600)),
+            Some(Duration::from_secs(MAX_CACHE_TTL_SECS))
+        );
+        assert_eq!(
+            cache_ttl(Some(u32::MAX)),
+            Some(Duration::from_secs(MAX_CACHE_TTL_SECS))
+        );
+    }
 
     #[tokio::test]
     async fn test_doh_singleflight_bounded_retries_on_repeated_cancellations() {
