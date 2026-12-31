@@ -24,9 +24,9 @@ use crate::store::DownloadStore;
 use crate::throttle::BandwidthLimiter;
 use crate::tools::detect_download_tools;
 use crate::types::{
-    sanitize_filename, validate_download_source_with_policy_and_filter, DownloadJob, DownloadKind,
-    DownloadQueueSnapshot, DownloadSettings, DownloadStatus, DownloadToolsStatus,
-    EnqueueDownloadRequest,
+    default_download_dir, sanitize_filename, validate_download_source_with_policy_and_filter,
+    DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,
+    DownloadToolsStatus, EnqueueDownloadRequest,
 };
 
 const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
@@ -1012,6 +1012,17 @@ impl DownloadManager {
         Ok(normalized)
     }
 
+    /// Checks whether `raw` would be accepted as a download directory without creating it.
+    /// Mirrors `update_settings` normalization by mapping blank values to the default dir.
+    pub fn is_download_dir_available(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            let fallback = default_download_dir(&self.data_dir);
+            return is_download_dir_available(&fallback.to_string_lossy(), &self.data_dir);
+        }
+        is_download_dir_available(trimmed, &self.data_dir)
+    }
+
     fn schedule_next(self: &Arc<Self>) -> Result<()> {
         let settings = self.store.get_settings(&self.data_dir)?;
         let max_workers = usize::from(settings.max_concurrent.clamp(1, 4));
@@ -1656,15 +1667,87 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
     }
 
     // Verify the directory is writable using an exclusive temp probe file.
-    let probe_path = canonical.join(format!(".streambert_probe_{}", Uuid::new_v4()));
-    let _probe = std::fs::OpenOptions::new()
+    probe_dir_writable(&canonical)?;
+
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+fn probe_dir_writable(dir: &Path) -> Result<()> {
+    let probe_path = dir.join(format!(".streambert_probe_{}", Uuid::new_v4()));
+    let probe = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe_path)?;
-    drop(_probe);
+    drop(probe);
     let _ = std::fs::remove_file(&probe_path);
+    Ok(())
+}
 
-    Ok(strip_windows_verbatim_prefix(canonical))
+fn is_download_dir_available(raw: &str, data_dir: &Path) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || !candidate.is_absolute()
+    {
+        return false;
+    }
+    let canonical_data_dir =
+        std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if is_forbidden_system_path(candidate)
+        || is_forbidden_data_dir_path(candidate, data_dir)
+        || is_forbidden_data_dir_path(candidate, &canonical_data_dir)
+    {
+        return false;
+    }
+    if candidate.exists() {
+        if !candidate.is_dir() {
+            return false;
+        }
+        let Ok(canonical) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        if !canonical.is_dir()
+            || is_forbidden_system_path(&canonical)
+            || is_forbidden_data_dir_path(&canonical, data_dir)
+            || is_forbidden_data_dir_path(&canonical, &canonical_data_dir)
+        {
+            return false;
+        }
+        return probe_dir_writable(&canonical).is_ok();
+    }
+
+    let mut ancestor = candidate.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        if dir.exists() {
+            if !dir.is_dir() {
+                return false;
+            }
+            let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
+                return false;
+            };
+            let Ok(relative) = candidate.strip_prefix(dir) else {
+                return false;
+            };
+            let resolved = canonical_dir.join(relative);
+            if is_forbidden_system_path(&resolved)
+                || is_forbidden_data_dir_path(&resolved, data_dir)
+                || is_forbidden_data_dir_path(&resolved, &canonical_data_dir)
+            {
+                return false;
+            }
+            return probe_dir_writable(&canonical_dir).is_ok();
+        }
+        ancestor = dir.parent();
+    }
+    false
 }
 
 /// Normalizes a path for prefix comparison (stripping verbatim prefixes and lowercasing on Windows).
@@ -1832,6 +1915,41 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn test_is_download_dir_available_does_not_create_and_rejects_invalid_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("data mkdir");
+        let existing = temp.path().join("existing");
+        std::fs::create_dir_all(&existing).expect("mkdir");
+        let missing_nested = temp.path().join("new-parent").join("nested");
+        let file_path = temp.path().join("blocker.txt");
+        std::fs::write(&file_path, b"x").expect("write");
+
+        assert!(is_download_dir_available(
+            &existing.to_string_lossy(),
+            &data_dir
+        ));
+        assert!(is_download_dir_available(
+            &missing_nested.to_string_lossy(),
+            &data_dir
+        ));
+        assert!(
+            !missing_nested.exists(),
+            "availability probe must not create dirs"
+        );
+        assert!(!is_download_dir_available(
+            &file_path.to_string_lossy(),
+            &data_dir
+        ));
+        assert!(!is_download_dir_available("", &data_dir));
+        assert!(!is_download_dir_available("relative/path", &data_dir));
+        assert!(!is_download_dir_available(
+            &format!("{}/../escape", data_dir.to_string_lossy()),
+            &data_dir
+        ));
+    }
 
     #[tokio::test]
     async fn test_retry_succeeds_while_failed_worker_still_exiting() {

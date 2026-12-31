@@ -955,6 +955,7 @@ async fn test_round2_backup_restore_and_app_state_clone_concurrency() {
     assert_eq!(preview.library_entries_count, 1);
     assert_eq!(preview.collections_count, 1);
     assert!(preview.has_download_settings);
+    assert!(preview.download_dir_available);
 
     // 2. Tampered SHA-256 must fail preview and restore
     let mut tampered: serde_json::Value = serde_json::from_str(&exported.backup_json).unwrap();
@@ -1095,6 +1096,124 @@ fn test_nsis_postuninstall_hook_preserves_user_data_dir() {
             "NSIS post-uninstall hook must not reference or delete {forbidden:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_backup_preview_flags_unavailable_download_dir_and_restore_rolls_back() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-09T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+    let before_dl_settings = state.get_downloads_snapshot().unwrap().settings;
+
+    let blocker_file = dir.path().join("not-a-download-dir.txt");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let invalid_dir = blocker_file.to_string_lossy().into_owned();
+
+    let backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR"
+        },
+        "download_settings": {
+            "download_dir": invalid_dir,
+            "max_concurrent": 3,
+            "disk_quota_mb": 500,
+            "speed_limit_kbps": 100,
+            "auto_resume_on_startup": true
+        }
+    }));
+
+    let preview = state.preview_app_backup(&backup).await.unwrap();
+    assert!(preview.has_download_settings);
+    assert!(
+        !preview.download_dir_available,
+        "preview must flag an unavailable backup download_dir"
+    );
+
+    let err = state
+        .restore_app_backup(&backup, true)
+        .await
+        .expect_err("restore must fail and roll back when download_dir is unavailable");
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("download settings restore failed"),
+        "unexpected error: {err_text}"
+    );
+    assert!(
+        err_text.contains(&invalid_dir),
+        "error should identify the unavailable download_dir: {err_text}"
+    );
+    assert_eq!(
+        state.bootstrap().unwrap().tmdb_language,
+        "en-US",
+        "settings must roll back when download settings restore fails"
+    );
+    assert_eq!(
+        state.get_downloads_snapshot().unwrap().settings,
+        before_dl_settings,
+        "download settings must remain unchanged after rollback"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_backup_preview_blank_download_dir_matches_restore_normalization() {
+    use streambert_core::storage::sha256_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    let data = json!({
+        "settings": {
+            "tmdb_language": "de-DE"
+        },
+        "download_settings": {
+            "download_dir": "   ",
+            "max_concurrent": 2,
+            "disk_quota_mb": 0,
+            "speed_limit_kbps": 0,
+            "auto_resume_on_startup": false
+        }
+    });
+    let canonical = serde_json::to_vec(&data).unwrap();
+    let backup = serde_json::to_string(&json!({
+        "version": 2,
+        "exportedAt": "2026-12-09T00:00:00Z",
+        "sha256": sha256_hex(&canonical),
+        "data": data,
+    }))
+    .unwrap();
+
+    let preview = state.preview_app_backup(&backup).await.unwrap();
+    assert!(preview.has_download_settings);
+    assert!(
+        preview.download_dir_available,
+        "blank download_dir normalizes to the default dir and must preview available"
+    );
+    state.restore_app_backup(&backup, true).await.unwrap();
+    assert_eq!(state.bootstrap().unwrap().tmdb_language, "de-DE");
+    let restored_dir = state
+        .get_downloads_snapshot()
+        .unwrap()
+        .settings
+        .download_dir;
+    assert!(restored_dir.ends_with("downloads"));
+    assert!(std::path::Path::new(&restored_dir).is_dir());
+
+    state.shutdown().await;
 }
 
 #[tokio::test]

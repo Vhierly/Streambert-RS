@@ -17,6 +17,7 @@ export interface AppBackupPreview {
   collections_count: number;
   watch_progress_count: number;
   has_download_settings: boolean;
+  download_dir_available: boolean;
 }
 
 export interface AppBackupRestoreResult {

@@ -86,6 +86,17 @@ import {
 
 export { resetDemoRuntimeState, syncDemoResetEpoch };
 
+function isDemoDownloadDirAvailable(downloadDir: string | undefined): boolean {
+  if (downloadDir === undefined) {
+    return true;
+  }
+  const trimmed = downloadDir.trim();
+  if (!trimmed) {
+    return true;
+  }
+  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
 export const demoApi = {
   async bootstrap(): Promise<BootstrapStatus> {
     return cloneBootstrapStatus();
@@ -1472,6 +1483,7 @@ export const demoApi = {
         ? ((parsed.settings as Record<string, unknown>).watch_progress_v1 as unknown[]).length
         : 0,
       has_download_settings: Boolean(parsed.download_settings),
+      download_dir_available: isDemoDownloadDirAvailable(parsed.download_settings?.download_dir),
     };
   },
 
@@ -1481,6 +1493,14 @@ export const demoApi = {
   ): Promise<AppBackupRestoreResult> {
     const demoState = getDemoState();
     const parsed = parseDemoBackup(backupJson);
+    if (
+      parsed.download_settings &&
+      !isDemoDownloadDirAvailable(parsed.download_settings.download_dir)
+    ) {
+      throw new Error(
+        `download settings restore failed (state rolled back): download directory '${parsed.download_settings.download_dir}' is unavailable`,
+      );
+    }
     const safety = await buildDemoBackupRecord(demoState, "safety-backup");
     demoState.localBackups = [safety.record, ...demoState.localBackups].slice(0, 20);
 
