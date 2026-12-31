@@ -716,20 +716,46 @@ async fn move_completed_file(src: &Path, dst: &Path) -> Result<()> {
     }
 
     let mut src_file = fs::File::open(src).await?;
-    let mut dst_file = fs::OpenOptions::new()
+    let dst_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)
         .await?;
-    if let Err(err) = tokio::io::copy(&mut src_file, &mut dst_file).await {
+    copy_fallback_into(&mut src_file, dst, dst_file).await?;
+    drop(src_file);
+    let _ = fs::remove_file(src).await;
+    Ok(())
+}
+
+trait DestinationFile: tokio::io::AsyncWrite + Unpin {
+    async fn sync_all(&mut self) -> std::io::Result<()>;
+}
+
+impl DestinationFile for fs::File {
+    async fn sync_all(&mut self) -> std::io::Result<()> {
+        fs::File::sync_all(self).await
+    }
+}
+
+/// Copies into an already-created destination and removes it if any write,
+/// flush, or sync step fails so retries see the expected final filename.
+async fn copy_fallback_into<W: DestinationFile>(
+    src_file: &mut fs::File,
+    dst: &Path,
+    mut dst_file: W,
+) -> Result<()> {
+    let outcome = async {
+        tokio::io::copy(src_file, &mut dst_file).await?;
+        dst_file.flush().await?;
+        dst_file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(err) = outcome {
         drop(dst_file);
         let _ = fs::remove_file(dst).await;
         return Err(err.into());
     }
-    dst_file.flush().await?;
-    drop(src_file);
-    drop(dst_file);
-    let _ = fs::remove_file(src).await;
     Ok(())
 }
 
@@ -846,8 +872,11 @@ fn align_output_extension(target: &Path, actual_rel: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{move_completed_file, open_job_p2p_session};
+    use super::{copy_fallback_into, move_completed_file, open_job_p2p_session, DestinationFile};
     use crate::error::DownloadError;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
 
     #[tokio::test]
     async fn test_move_completed_file_refuses_to_overwrite_existing_destination() {
@@ -873,6 +902,89 @@ mod tests {
             .expect("move to free path");
         assert_eq!(std::fs::read(&fresh_dst).unwrap(), b"NEW-VIDEO");
         assert!(!src.exists());
+    }
+
+    struct FailingFinalizeWriter {
+        fail_flush: bool,
+    }
+
+    impl AsyncWrite for FailingFinalizeWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.fail_flush {
+                Poll::Ready(Err(std::io::Error::other("simulated flush failure")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl DestinationFile for FailingFinalizeWriter {
+        async fn sync_all(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("simulated sync failure"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_copy_fallback_removes_destination_when_flush_or_sync_fails() {
+        for fail_flush in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let src = dir.path().join("staged.mp4");
+            let dst = dir.path().join("Movie.mp4");
+            std::fs::write(&src, b"SOURCE-DATA").expect("write src");
+            std::fs::write(&dst, b"partial").expect("write partial dst");
+            let mut src_file = tokio::fs::File::open(&src).await.expect("open src");
+
+            let err = copy_fallback_into(&mut src_file, &dst, FailingFinalizeWriter { fail_flush })
+                .await
+                .expect_err("finalize failure must surface");
+            assert!(matches!(err, DownloadError::Io(_)));
+            assert!(
+                !dst.exists(),
+                "partial destination must be removed after finalize failure"
+            );
+            assert_eq!(
+                std::fs::read(&src).expect("read src"),
+                b"SOURCE-DATA",
+                "source must remain intact until copy succeeds"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_copy_fallback_success_leaves_destination_and_source_for_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("staged.mp4");
+        let dst = dir.path().join("Movie.mp4");
+        std::fs::write(&src, b"SOURCE-DATA").expect("write src");
+        let mut src_file = tokio::fs::File::open(&src).await.expect("open src");
+        let dst_file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+            .await
+            .expect("create dst");
+
+        copy_fallback_into(&mut src_file, &dst, dst_file)
+            .await
+            .expect("copy should succeed");
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"SOURCE-DATA");
+        assert_eq!(std::fs::read(&src).expect("read src"), b"SOURCE-DATA");
     }
 
     #[tokio::test]
