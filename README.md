@@ -22,17 +22,26 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
 
 | Plan | Scope | Status | Key Deliverables |
 | :--- | :--- | :--- | :--- |
-| **Plan 1** | Core Catalog & Privacy Engine (`crates/streambert-core`) | Implemented | SQLite WAL storage (schema `v2` indexed `watch_progress` + scheduled backups), OS Keychain `SecretStore` + Windows DPAPI-wrapped fallback, RFC 8484 DoH anti-ISP resolver with singleflight leader recovery, Explore/Discover query builder & Smart Search classifier, TMDB + AniList clients with SQLite TTL cache |
-| **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend (modular `AppState`, real-time push events, rotating diagnostic logs) + React TypeScript UI with `ErrorBoundary` fault isolation, Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, sectioned Settings with live DoH probe, and automated 7-view README screenshot CLI |
-| **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Keep-alive loopback HTTP 206 Range media server with backpressure-safe streaming, `librqbit` P2P magnet streaming, runtime-verified hardware H.264 encoder probing with `libx264` fallback + `-c:a copy` FFmpeg remuxing (`.mkv`, `.ts`, `.m2ts`, `.avi`), Stremio Addon v1 client, OpenSubtitles v3 (UTF-8/UTF-16/legacy charset decoding) & embedded MKV WebVTT subtitles, SkipDB + AniSkip + TheIntroDB intro/outro skip, New Episodes checker, external MPV/VLC launcher, and cinema `hls.js` desktop video player with persisted preferences |
-| **Plan 4** | Offline Download Manager (`crates/streambert-downloads`) | Implemented | Concurrent `1x`–`4x` Tokio download queue, SQLite job persistence, HTTP Range resume, bounded parallel HLS `.m3u8` downloader with `#EXT-X-MEDIA:TYPE=AUDIO` FFmpeg muxing, permanent `librqbit` P2P magnet downloads, TTL-cached atomic disk quota tracker, `ffmpeg`/`yt-dlp` detection, Downloads page, and batch season queue UI |
-| **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, and modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv |
-| **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore, signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & Release packaging |
+| **Plan 1** | Core Catalog & Privacy Engine (`crates/streambert-core`) | Implemented | SQLite WAL storage (schema `v2` indexed `watch_progress` + scheduled backups), OS Keychain `SecretStore` + Windows DPAPI-wrapped fallback with zeroized memory maps and verified-delete semantics, RFC 8484 DoH anti-ISP resolver (TTL=0 no-cache, short TTLs honored, singleflight leader recovery), Explore/Discover query builder & Smart Search classifier, TMDB + AniList clients with SQLite TTL cache and best-effort cache fallback |
+| **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend (modular `AppState`, 93 IPC commands with boundary validation, real-time push events, rotating diagnostic logs, tracked shutdown tasks) + React TypeScript UI with `ErrorBoundary` fault isolation, notification toasts, active-download close guard, Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, sectioned Settings with live DoH probe and scheduled backups, and automated 7-view README screenshot CLI |
+| **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Keep-alive loopback HTTP 206 Range media server with backpressure-safe streaming and peer-FIN disconnect detection, `librqbit` P2P magnet streaming, runtime-verified hardware H.264 encoder probing with `libx264` fallback + `-c:a copy` FFmpeg remuxing (`.mkv`, `.ts`, `.m2ts`, `.avi`), Stremio Addon v1 client, OpenSubtitles v3 (UTF-8/UTF-16/legacy charset decoding) & embedded MKV WebVTT subtitles with auto-selection/styling/timing shortcuts, SkipDB + AniSkip + TheIntroDB intro/outro skip, New Episodes checker, external MPV/VLC launcher (mixed-case scheme handling, Unix child reaping), and cinema `hls.js` desktop video player with persisted preferences, Up Next countdown, and playback shortcuts |
+| **Plan 4** | Offline Download Manager (`crates/streambert-downloads`) | Implemented | Concurrent `1x`–`4x` Tokio download queue with priority ordering, bulk queue controls, bandwidth throttling, startup auto-resume, SQLite job persistence, HTTP Range resume, bounded parallel HLS `.m3u8` downloader with per-task quota reservations, crash-safe checkpoints and `#EXT-X-MEDIA:TYPE=AUDIO` FFmpeg muxing, permanent `librqbit` P2P magnet downloads, TTL-cached atomic disk quota tracker, `ffmpeg`/`yt-dlp` detection, Downloads page with live speed/ETA, batch season queue UI, and native desktop notifications |
+| **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv with token-rotation/reauth handling, and two-way watch progress sync with offline auto-scrobble queue |
+| **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore with download-directory availability/rollback checks, single-source signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & signed Release packaging |
+
+### What's New (Unreleased after v0.6.5)
+
+- **Secret Store Correctness & Memory Hygiene:** `FallbackSecretStore::delete` now returns an error whenever the primary store may still hold a key (and treats fallback read errors as possibly-present), and in-memory secret maps zeroize values on rotate/delete/drop (`#193`, `#208`).
+- **DoH TTL & HLS Quota Safety:** DoH answers with `TTL=0`/absent TTL are no longer cached while short TTLs are honored (`#192`); HLS prefetch tasks reserve disk quota before fetching with RAII release and write-time rechecks so in-flight bytes cannot exceed remaining quota (`#197`).
+- **Download & Backup Integrity:** Persisted `download_dir` settings are validated at startup/enqueue/scheduling (`#196`), HTTP forced-restart/short-EOF loops are bounded with backoff (`#195`), and backup restore fails and rolls back when the saved download directory is unavailable (`#206`).
+- **IPC, Shutdown & Updater Hardening:** Watch-progress and Stremio IPC handlers validate numeric bounds (`#207`), background OAuth/scrobble tasks observe shutdown and are joined (`#188`), the updater pubkey has one authoritative source (`tauri.conf.json`) with release parity checks (`#204`), tag releases require signed updater artifacts (`#185`) and full verification from a `main`-reachable commit (`#184`).
+- **Playback, Library & External Player Fixes:** Mixed-case HTTP/HTTPS external player URLs are accepted (`#209`), Unix external player children are reaped (`#194`), disconnect watchers detect peer FIN behind buffered bytes (`#212`), magnet copy failures remove partial files (`#213`), failed magnet launches no longer leak P2P streams (`#201`), OAuth refresh rotation and `needs_reauth` propagation are hardened (`#180`, `#181`), and replace-mode restore clears stale scrobble state (`#182`).
+- **Frontend, Test & Script Stability:** Basic auth/digest headers redact fully in logs and IPC errors (`#177`), player shortcuts ignore Ctrl/Meta/Alt combinations (`#214`), full `npm audit` is blocking in CI (`#202`), and timing-sensitive tests use generous margins/condition waits (`#205`).
 
 ### What's New in v0.6.5
 
 - **Core Backup & TMDB Cache Integrity:** Backup restore now fails closed when the envelope is missing a valid SHA-256 checksum, corrupted TMDB episode-group cache entries are evicted and refetched, and TMDB tokens are trimmed consistently before use.
-- **Stremio, Magnet & Remux Hardening:** Malformed `infoHash` values are rejected, Stremio base addon URLs preserve query strings and match schemes case-insensitively, magnet `btih` hashes are validated, remux disconnect detection peeks at the socket to avoid swallowing pipelined bytes, and external player launches enforce parsed-URL local-origin checks before skipping privacy filtering.
+- **Stremio, Magnet & Remux Hardening:** Malformed `infoHash` values are rejected, Stremio base addon URLs preserve query strings and match schemes case-insensitively, magnet `btih` hashes are validated, remux disconnect detection no longer swallows pipelined bytes, and external player launches enforce parsed-URL local-origin checks before skipping privacy filtering.
 - **Downloads Windows & Quota Safety:** Output-path reservations key on case-insensitive normalized paths, quota scans skip symlinks and Windows reparse points with bounded traversal, directory usage keys are normalized, and corrupted `.rqbit` fastresume state is quarantined and retried once instead of bricking magnet downloads.
 - **Library Importer & OAuth Policy:** MyAnimeList XML numeric status codes map correctly, XML entity decoding is bounded to linear time, loopback OAuth validates `api_url` against the URL policy, needs-reauth sessions report disconnected so Reconnect is reachable, and manual TV progress no longer fabricates Trakt history payloads.
 - **IPC Bounds & Coordinated Shutdown:** `test_doh_connection` errors are sanitized, oversized subtitle conversion payloads fail closed, numeric media/person/TV IDs and catalog/search pages are bounded, auto-backup ticking and async exit teardown are coordinated with `AppState::shutdown()`, and the workspace clippy parity guard keeps cross-platform lints clean.
@@ -73,7 +82,7 @@ All screenshots below are captured automatically by `scripts/capture-screenshots
 
 ### Prerequisites
 
-- **Rust `1.89+`** (via `rustup`)
+- **Rust `1.89+`** (workspace MSRV declared in every crate manifest; CI tracks stable Rust, and the local verification commands below use `cargo +1.95.0`)
   - **Windows:** Visual Studio Build Tools with the C++ / MSVC (`vcvars64`) toolchain
 - **Node.js `20+`** and `npm`
 - **System WebView2** (built into Windows 11 and modern Windows 10; on Linux/macOS, standard Tauri v2 WebKit dependencies apply)
@@ -90,10 +99,10 @@ npm run build
 cd ../..
 
 # 2. Build the Rust workspace (core crates + Tauri v2 desktop backend)
-cargo build --workspace
+cargo +1.95.0 build --workspace
 
 # 3. Build a standalone release executable (embeds apps/desktop/dist, no Vite server required)
-cargo build --release -p streambert-desktop --features custom-protocol
+cargo +1.95.0 build --release -p streambert-desktop --features custom-protocol
 
 # 4. Build official installers (NSIS .exe Setup & WiX .msi on Windows in target/release/bundle/)
 npm --prefix apps/desktop run tauri build
@@ -104,7 +113,7 @@ To launch the desktop app in Tauri dev mode:
 ```bash
 npm --prefix apps/desktop run dev
 # In another shell (from apps/desktop/src-tauri or workspace root):
-cargo run -p streambert-desktop
+cargo +1.95.0 run -p streambert-desktop
 ```
 
 Or preview the frontend standalone in offline Demo Mode without a TMDB token:
@@ -122,18 +131,19 @@ npm --prefix apps/desktop run typecheck
 npm --prefix apps/desktop run test
 npm --prefix apps/desktop run build
 
-# Verify screenshot generator script syntax
+# Verify script syntax
 node --check scripts/capture-screenshots.mjs
+node --check scripts/verify-updater-pubkey.mjs
 
 # Rust formatting & Clippy lints
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo +1.95.0 fmt --all -- --check
+cargo +1.95.0 clippy --workspace --all-targets -- -D warnings
 
 # Verify desktop custom-protocol build
-cargo check -p streambert-desktop --features custom-protocol
+cargo +1.95.0 check -p streambert-desktop --features custom-protocol
 
 # Rust workspace unit & integration tests (requires local loopback TCP for wiremock tests)
-cargo test --workspace
+cargo +1.95.0 test --workspace
 ```
 
 > **Note:** Several integration tests bind ephemeral `127.0.0.1` `wiremock` servers and require local loopback TCP access (not blocked by a restrictive sandbox).
@@ -142,7 +152,7 @@ cargo test --workspace
 
 ## CI & Release Packaging
 
-- **Continuous Integration (`.github/workflows/ci.yml`):** Cancels superseded pull-request runs via `concurrency`, pins all external Actions by commit SHA, and runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`) with OS-isolated `Swatinem/rust-cache@v2` keys (`prefix-key: "v1-rust"`, `key: ${{ matrix.os }}`), plus a `security-audit` job running `npm --prefix apps/desktop audit --omit=dev --audit-level=high`, a blocking full `npm --prefix apps/desktop audit --audit-level=high`, and `taiki-e/install-action@cargo-audit` (`cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741`).
+- **Continuous Integration (`.github/workflows/ci.yml`):** Cancels superseded pull-request runs via `concurrency`, pins all external Actions by commit SHA, and runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`) with OS-isolated `Swatinem/rust-cache@v2` keys (`prefix-key: "v1-rust"`, `key: ${{ matrix.os }}`), plus a `security-audit` job running production `npm --prefix apps/desktop audit --omit=dev --audit-level=high`, blocking full `npm --prefix apps/desktop audit --audit-level=high`, and `taiki-e/install-action@cargo-audit` (`cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741`).
 - **Dependency Audit Status:**
   - Both production (`npm --prefix apps/desktop audit --omit=dev --audit-level=high`) and full (`npm --prefix apps/desktop audit --audit-level=high`) npm dependency trees report `0` vulnerabilities after upgrading `vitest` to `^4.1.12` and `jsdom` to `^29.1.1` (resolving patched `parse5` `8.1.1`). Both audit commands are blocking in CI.
   - Rust workspace uses `rusqlite` `0.41` (`libsqlite3-sys >= 0.39.0`, SQLite `3.54+`), resolving `RUSTSEC-2026-0459`. `RUSTSEC-2026-0543` (`chrono`) is an informational unmaintained warning.
@@ -150,7 +160,12 @@ cargo test --workspace
     - `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit 9.1.0 -> librqbit-utp 0.7.0`, latest stable): unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`), so the panic-on-drop double-free in `Consumer::skip/clear` cannot occur; remove once `librqbit-utp` updates `ringbuf >= 0.5.2`.
     - `RUSTSEC-2026-0724` (`zbus 4.4.0` via `keyring 3.6 -> secret-service 4.0`): `keyring 3.x` pins `secret-service 4.x`; Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply; remove once `keyring`/`secret-service` allow `zbus >= 5.19.1` (`zbus 5/6` in `Cargo.lock` are already patched).
     - `RUSTSEC-2026-0740` (`zbus 4.4.0`) and `RUSTSEC-2026-0741` (`zvariant 4.2.0` via `zbus 4.4.0`): same unbuilt optional `keyring 3.x -> secret-service 4` path; Linux uses `sync-secret-service` (`dbus-secret-service 4.2.0`), not `zbus 4`.
-- **Cross-Platform Release & Auto-Updates (`.github/workflows/release.yml`):** Verifies version parity across `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/src-tauri/Cargo.toml`, and `v*` git tags before building; builds Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.app.tar.gz` + `.dmg`), and Linux (`.AppImage`, `.deb`) installers; checks for non-empty outputs and filename collisions; signs updater bundles with Minisign and generates `latest.json` when `TAURI_SIGNING_PRIVATE_KEY` is configured (falling back to unsigned installers if unset); and publishes `SHA256SUMS.txt` alongside all release assets (`sha256sum -c SHA256SUMS.txt`).
+- **Cross-Platform Release & Auto-Updates (`.github/workflows/release.yml`):**
+  - `release-preflight` requires `TAURI_SIGNING_PRIVATE_KEY` on `v*` tag pushes (failing fast when signing material is missing), allows unsigned manual `workflow_dispatch` builds, and runs `scripts/verify-updater-pubkey.mjs` to verify `vars.TAURI_UPDATER_PUBKEY` parity against the single authoritative `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json`.
+  - `verify` runs a three-OS matrix mirroring CI (frontend typecheck/tests/build, screenshot syntax, cargo fmt/clippy, custom-protocol check, workspace tests, production/full npm audit, and cargo-audit with the same four documented ignores) and enforces that tagged commits are reachable from `origin/main`.
+  - Version parity checks `apps/desktop/package.json`, `package-lock.json` (root and `packages[""]`), `apps/desktop/src-tauri/tauri.conf.json`, all four workspace crate manifests, every `streambert-*` entry in `Cargo.lock`, and the `v*` tag name before building.
+  - `build-release` probes `TAURI_SIGNING_PRIVATE_KEY` identity against the configured Minisign pubkey before building Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.app.tar.gz` + `.dmg`), and Linux (`.AppImage`, `.deb`) installers; verifies expected bundles are non-empty, requires signed updater artifacts (`.exe.sig`, `.app.tar.gz.sig`, `.AppImage.sig`) for tag releases or signed builds, and rejects filename collisions.
+  - `publish-release` generates `latest.json` only when all three signed platform entries exist, then publishes `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`) alongside all release assets.
 
 ---
 
@@ -245,17 +260,18 @@ streambert-rs/
 │   │   │   ├── lib.rs
 │   │   │   ├── error.rs
 │   │   │   ├── hls/                   # Parallel HLS .m3u8 downloader & demuxed audio muxer
-│   │   │   │   ├── mod.rs
+│   │   │   │   ├── mod.rs             # Prefetch scheduler + shared quota reservation pool
 │   │   │   │   ├── playlist.rs        # Master/media playlist + #EXT-X-MEDIA:TYPE=AUDIO parser
 │   │   │   │   ├── init_map.rs        # #EXT-X-MAP init segment fetcher & cache
 │   │   │   │   ├── fetcher.rs         # Bounded streaming segment downloader
 │   │   │   │   ├── mux.rs             # Secure FFmpeg video + external audio muxing
 │   │   │   │   └── tests.rs
-│   │   │   ├── http_dl.rs             # Resumable HTTP Range downloader
+│   │   │   ├── http_dl.rs             # Resumable HTTP Range downloader with bounded restarts
 │   │   │   ├── magnet_dl.rs           # Permanent librqbit P2P magnet downloader
-│   │   │   ├── manager.rs             # 1x-4x Tokio concurrent queue coordinator
+│   │   │   ├── manager.rs             # 1x-4x Tokio queue, priorities, startup auto-resume
 │   │   │   ├── quota.rs               # TTL-cached DirUsageTracker & disk quota guard
 │   │   │   ├── store.rs               # SQLite WAL job & settings persistence
+│   │   │   ├── throttle.rs            # Signal-aware token-bucket bandwidth limiter
 │   │   │   ├── tools.rs               # ffmpeg & yt-dlp binary detector
 │   │   │   └── types.rs
 │   │   └── tests/
@@ -269,10 +285,11 @@ streambert-rs/
 │       │   ├── oauth/                 # Modular loopback OAuth 2.0 PKCE + AniList & Trakt sync
 │       │   │   ├── mod.rs
 │       │   │   ├── loopback.rs
-│       │   │   ├── token.rs
-│       │   │   └── sync.rs
+│       │   │   ├── token.rs           # Refresh rotation & needs_reauth classification
+│       │   │   ├── sync.rs
+│       │   │   └── scrobble.rs        # Offline scrobble queue + AniList/Trakt flushes
 │       │   ├── stats.rs               # Watch stats & chronological airing calendar
-│       │   ├── store.rs               # SQLite WAL entries, collections & sync state
+│       │   ├── store.rs               # SQLite WAL entries, collections & scrobble state
 │       │   └── types.rs
 │       └── tests/
 │           └── library_tests.rs
@@ -280,7 +297,7 @@ streambert-rs/
 │   └── desktop/
 │       ├── package.json
 │       ├── src/
-│       │   ├── App.tsx                # Floating header shell, Ctrl+F / Ctrl+E shortcuts, ErrorBoundary
+│       │   ├── App.tsx                # Floating header shell, shortcuts, ErrorBoundary, downloads monitor
 │       │   ├── main.tsx
 │       │   ├── components/
 │       │   │   ├── ErrorBoundary.tsx  # Scoped recovery boundaries + diagnostic export
@@ -288,6 +305,11 @@ streambert-rs/
 │       │   │   ├── player/            # Decomposed player hooks, HUD & subtitle controls
 │       │   │   ├── StreamSourceModal.tsx
 │       │   │   ├── BatchDownloadModal.tsx
+│       │   │   ├── ActiveDownloadsCloseDialog.tsx
+│       │   │   ├── NotificationToasts.tsx
+│       │   │   ├── PersonFilmographyModal.tsx
+│       │   │   ├── ExpandableText.tsx
+│       │   │   ├── ShortcutsModal.tsx
 │       │   │   ├── TrailerModal.tsx
 │       │   │   ├── MediaCard.tsx
 │       │   │   ├── SearchModal.tsx
@@ -305,9 +327,15 @@ streambert-rs/
 │       │   │   ├── ipc.ts             # Thin Tauri IPC bridge (lazy demo fallback)
 │       │   │   ├── runtimeEnv.ts
 │       │   │   ├── demo/              # Lazily loaded Demo Mode & liveProxy runtime
+│       │   │   ├── notifications.ts
+│       │   │   ├── useDownloadsMonitor.ts
+│       │   │   ├── downloadMetrics.ts
+│       │   │   ├── listFilters.ts
+│       │   │   ├── textFormat.ts
 │       │   │   ├── playerPrefs.ts
 │       │   │   ├── updater.ts
 │       │   │   ├── useAppUpdater.ts
+│       │   │   ├── useGlobalShortcuts.ts
 │       │   │   ├── gamepad.ts
 │       │   │   ├── discord.ts
 │       │   │   ├── skipSafety.ts
@@ -317,19 +345,20 @@ streambert-rs/
 │       │   └── styles/                # Tailwind CSS & cinema theme tokens
 │       └── src-tauri/
 │           ├── Cargo.toml
-│           ├── tauri.conf.json
+│           ├── tauri.conf.json        # Single authoritative updater pubkey + strict CSP
 │           ├── capabilities/          # Least-privilege Tauri v2 capability permissions
 │           ├── windows/               # NSIS post-uninstall data preservation hook
 │           ├── src/
-│           │   ├── lib.rs             # Tauri v2 setup, push events & command registration
+│           │   ├── lib.rs             # Tauri v2 setup, push events, close guard, shutdown & commands
 │           │   ├── main.rs
 │           │   ├── commands.rs        # 93 IPC commands + input/path bounds + error redaction
-│           │   ├── logging.rs         # Rotating secret-redacting tracing logs & export
+│           │   ├── logging.rs         # Rotating secret-redacting tracing logs, export & IPC sanitizer
 │           │   └── state/             # Modular AppState (mod, catalog, media, downloads, library, oauth, backup, tests)
-│           └── tests/                 # Desktop backend integration tests
+│           └── tests/                 # Desktop backend integration & IPC command parity tests
 ├── .github/workflows/                 # SHA-pinned cross-platform CI & release packaging
 ├── scripts/
-│   └── capture-screenshots.mjs        # Automated 7-view Playwright screenshot CLI
+│   ├── capture-screenshots.mjs        # Automated 7-view Playwright screenshot CLI
+│   └── verify-updater-pubkey.mjs      # Release parity check: config pubkey vs repo var/signing key
 └── docs/
     ├── screenshots/                   # Generated README PNGs
     └── superpowers/                   # Architecture specs and implementation plans
@@ -340,14 +369,14 @@ streambert-rs/
 ## Security, Privacy & Reliability Architecture
 
 - **Strict Tauri CSP & WebView2 Hardening:** Enforces a strict Content Security Policy in `apps/desktop/src-tauri/tauri.conf.json` (`object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, explicit TMDB/AniList/YouTube/GitHub image hosts without wildcard `https:`, and `127.0.0.1:*` loopback allowances without `http://localhost:*`) while keeping Microsoft SmartScreen enabled in `additionalBrowserArgs` and gating dev CORS origins (`:1420`/`:4173`) behind `cfg!(debug_assertions)`.
-- **Signed In-App Auto-Updates:** Integrates `tauri-plugin-updater` and `tauri-plugin-process` with an embedded Minisign public key, HTTPS GitHub Releases `latest.json` endpoint, passive Windows install mode, and scoped capabilities (`updater:default`, `process:allow-restart`) so users can update and relaunch in place without uninstalling.
+- **Signed In-App Auto-Updates:** Integrates `tauri-plugin-updater` and `tauri-plugin-process` with an embedded Minisign public key in `tauri.conf.json` (the single authoritative source; no compile-time env override), HTTPS GitHub Releases `latest.json` endpoint, passive Windows install mode, and scoped capabilities (`updater:default`, `process:allow-restart`) so users can update and relaunch in place without uninstalling. Release preflight and build jobs verify repo-variable and signing-key identity parity via `scripts/verify-updater-pubkey.mjs`.
 - **SSRF, Redirect & Tracker URL Protection:** Production HTTP clients (`StremioClient`, `SubtitleSearchClient`, `DownloadManager`, OAuth/sync, and `DohResolver`) enforce `streambert_core::url_guard` (`UrlPolicy::PublicOnly`), blocking loopback, private/RFC 1918, link-local (`169.254.0.0/16`), metadata, and userinfo URLs across initial requests and redirects. `validate_tracker_url` and `PrivacyFilter` also normalize WHATWG non-special `udp://` hosts and strip unsafe or blocked `tr`/`ws`/`xs`/`as` and `x.pe` magnet parameters across Stremio streams, P2P streaming, and magnet downloads.
-- **IPC & Local Media Boundaries:** `apps/desktop/src-tauri/src/commands.rs` validates string/batch/import/backup bounds, rejects null bytes and non-finite numbers, redacts sensitive tokens via `sanitize_ipc_error`, and offloads synchronous SQLite, OS keyring, Discord IPC, and external player work onto `tokio::task::spawn_blocking`. `register_local_media` canonicalizes paths and rejects relative/`..` traversal, internal `app_data_dir` files, and OS system directories.
-- **Backup & Restore Integrity:** Settings exposes Backup & Restore (`export_app_backup`, `preview_app_backup`, `restore_app_backup`, `list_local_backups`, `restore_local_backup`) using checksummed v2 JSON envelopes (SHA-256 verified, excluding secrets/tokens), Merge vs Full Replace preview, and automatic pre-restore safety JSON + SQLite `VACUUM INTO` backups under `data_dir/backups`.
+- **IPC & Local Media Boundaries:** `apps/desktop/src-tauri/src/commands.rs` validates string/batch/import/backup bounds, rejects null bytes and non-finite numbers, redacts sensitive tokens via `sanitize_ipc_error` in `logging.rs` (shared with OAuth completion events), and offloads synchronous SQLite, OS keyring, Discord IPC, and external player work onto `tokio::task::spawn_blocking`. `register_local_media` canonicalizes paths and rejects relative/`..` traversal, internal `app_data_dir` files, and OS system directories.
+- **Backup & Restore Integrity:** Settings exposes Backup & Restore (`export_app_backup`, `preview_app_backup`, `restore_app_backup`, `list_local_backups`, `restore_local_backup`, `preview_local_backup`, `delete_local_backup`) using checksummed v2 JSON envelopes (SHA-256 verified, excluding secrets/tokens), Merge vs Full Replace preview, automatic pre-restore safety JSON + SQLite `VACUUM INTO` backups under `data_dir/backups`, optional scheduled automatic local backups with retention pruning, and restore-time validation that fails and rolls back when the saved `download_dir` is unavailable.
 - **Frontend Resilience & Code Splitting:** `apps/desktop/vite.config.ts` splits vendor chunks (`react-vendor`, `radix-ui`, `lucide`, `hls`), `App.tsx` lazy-loads secondary pages via `React.lazy`, `VideoPlayerModal` dynamically imports `hls.js` only for HLS streams, Demo Mode lives in a lazily imported `lib/demo/` bundle never initialized in Tauri production runs, and `ErrorBoundary` isolates root, route, and player crashes with diagnostic log export.
-- **Hardened Loopback Media & FFmpeg:** `LocalMediaServer` validates `Host` and explicit CORS origins, removes `.m3u8` from local registration, keeps HTTP/1.1 connections alive cleanly, probes hardware H.264 encoders at runtime with automatic `libx264` startup fallback, streams paused/backpressured remux and range responses without artificial 30s write timeouts, and bounds concurrent connections/FFmpeg workers (terminating active children on `shutdown()`). `ensure_ffmpeg` verifies `Content-Length`, PE header, and pinned SHA-256 (`FFMPEG_STATIC_WIN64_SHA256`), enforces Unix `0o755` execute permissions, and restricts `-protocol_whitelist` (`file,pipe` local, loopback `http,tcp,pipe` remote) and `-format_whitelist`.
-- **Keychain, DPAPI & Memory Hygiene:** User tokens (TMDB, AniList, Trakt) live in OS credential storage via `SecretStore`. When the OS keychain is unavailable, `FileSecretStore` encrypts secrets with AES-256-GCM (`0o600` Unix permissions), wraps the `.key` file on Windows with user-scoped Windows DPAPI (`dpapi:v1:`), surfaces the active backend status in Settings, and zeroes secrets on `Drop` via `SecretString`.
-- **Structured Observability & Data Integrity:** All four core Rust crates emit structured `tracing` events into rotating, secret-redacting log files exportable from Settings. All SQLite stores use `Arc<Mutex<Connection>>` + WAL mode with `PRAGMA busy_timeout = 5000` and `PRAGMA synchronous = NORMAL`; `DownloadManager` uses a TTL-cached atomic `DirUsageTracker`, enforces HTTP EOF completeness, `ETag`/`Last-Modified`/`If-Range` resume, `#EXT-X-MAP`/`#EXT-X-BYTERANGE`, demuxed `#EXT-X-MEDIA:TYPE=AUDIO` muxing, and P2P fastresume; `AppState::shutdown()` drains downloads, torrents, media server, OAuth listeners, and Discord RPC on exit.
+- **Hardened Loopback Media & FFmpeg:** `LocalMediaServer` validates `Host` and explicit CORS origins, removes `.m3u8` from local registration, keeps HTTP/1.1 connections alive cleanly, probes hardware H.264 encoders at runtime with automatic `libx264` startup fallback, streams paused/backpressured remux and range responses without artificial 30s write timeouts, detects peer FIN behind buffered/pipelined bytes via read-close readiness, and bounds concurrent connections/FFmpeg workers (terminating active children on `shutdown()`). `ensure_ffmpeg` verifies `Content-Length`, PE header, and pinned SHA-256 (`FFMPEG_STATIC_WIN64_SHA256`), enforces Unix `0o755` execute permissions, and restricts `-protocol_whitelist` (`file,pipe` local, loopback `http,tcp,pipe` remote) and `-format_whitelist`.
+- **Keychain, DPAPI & Memory Hygiene:** User tokens (TMDB, AniList, Trakt) live in OS credential storage via `SecretStore`. When the OS keychain is unavailable, `FileSecretStore` encrypts secrets with AES-256-GCM (`0o600` Unix permissions), wraps the `.key` file on Windows with user-scoped Windows DPAPI (`dpapi:v1:`), surfaces the active backend status in Settings, and zeroizes secrets on `Drop` via `SecretString` plus zeroizing map entries on rotate/delete/drop. `FallbackSecretStore::delete` propagates primary/store deletion errors instead of reporting success while a copy may remain.
+- **Structured Observability & Data Integrity:** All four core Rust crates emit structured `tracing` events into rotating, secret-redacting log files exportable from Settings. All SQLite stores use `Arc<Mutex<Connection>>` + WAL mode with `PRAGMA busy_timeout = 5000` and `PRAGMA synchronous = NORMAL`; `DownloadManager` uses a TTL-cached atomic `DirUsageTracker` with per-task HLS quota reservations, enforces HTTP EOF completeness, `ETag`/`Last-Modified`/`If-Range` resume, bounded restart/short-EOF retry backoff, `#EXT-X-MAP`/`#EXT-X-BYTERANGE`, demuxed `#EXT-X-MEDIA:TYPE=AUDIO` muxing, and P2P fastresume; `AppState::shutdown()` drains downloads, torrents, media server, OAuth listeners, background scrobble/OAuth tasks, auto-backup ticker, and Discord RPC on exit.
 - **No Piracy Scrapers or Telemetry:** Streambert-RS collects zero analytics/telemetry and intentionally excludes piracy scrapers or unlicensed torrent indexers.
 
 ## Troubleshooting & Known Limitations
