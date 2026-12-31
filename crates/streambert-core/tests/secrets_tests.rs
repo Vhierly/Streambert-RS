@@ -100,6 +100,25 @@ impl SecretStore for FailingSecretStore {
     }
 }
 
+#[derive(Default)]
+struct DeleteFailingMemoryStore {
+    inner: MemorySecretStore,
+}
+
+impl SecretStore for DeleteFailingMemoryStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> streambert_core::error::Result<()> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, _key: &str) -> streambert_core::error::Result<()> {
+        Err(CoreError::SecretStore("primary delete failed".to_owned()))
+    }
+}
+
 #[test]
 fn test_file_secret_store_persists_across_restarts_and_redacts_debug() {
     let dir = TempDir::new().unwrap();
@@ -141,8 +160,65 @@ fn test_fallback_secret_store_survives_primary_keyring_failure() {
         Some("fallback-token")
     );
 
-    reopened.delete(TMDB_TOKEN_KEY).unwrap();
+    // Fallback removal must still happen, but delete must not report success while
+    // the primary keyring delete could not be confirmed.
+    let delete_err = reopened
+        .delete(TMDB_TOKEN_KEY)
+        .expect_err("primary delete failure must propagate even when fallback held the key");
+    assert!(
+        matches!(&delete_err, CoreError::SecretStore(message) if message == "keyring unavailable"),
+        "unexpected delete error: {delete_err}"
+    );
     assert_eq!(reopened.get(TMDB_TOKEN_KEY).unwrap(), None);
+    assert!(
+        !secrets_path.exists(),
+        "fallback secret file should be removed even when primary delete fails"
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_delete_errors_when_primary_still_holds_secret() {
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+
+    let primary = DeleteFailingMemoryStore::default();
+    primary.set(TMDB_TOKEN_KEY, "primary-still-holds").unwrap();
+    let fallback = FileSecretStore::new(&secrets_path);
+    fallback.set(TMDB_TOKEN_KEY, "fallback-copy").unwrap();
+
+    let store = FallbackSecretStore::new(primary, FileSecretStore::new(&secrets_path));
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("primary-still-holds")
+    );
+
+    let err = store
+        .delete(TMDB_TOKEN_KEY)
+        .expect_err("delete must fail when primary cannot confirm removal");
+    assert!(
+        matches!(&err, CoreError::SecretStore(message) if message == "primary delete failed"),
+        "unexpected delete error: {err}"
+    );
+
+    // The fallback copy is removed, while the primary still holds the secret.
+    assert_eq!(
+        FileSecretStore::new(&secrets_path)
+            .get(TMDB_TOKEN_KEY)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("primary-still-holds")
+    );
 }
 
 #[test]

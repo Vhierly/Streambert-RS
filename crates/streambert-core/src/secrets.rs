@@ -752,7 +752,8 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        let had_fallback = matches!(self.fallback.get(key), Ok(Some(_)));
+        // A fallback read error means presence cannot be ruled out, so treat it as present.
+        let fallback_may_hold_key = !matches!(self.fallback.get(key), Ok(None));
         let primary_res = self.primary.delete(key);
         let fallback_res = self.fallback.delete(key);
         match (primary_res, fallback_res) {
@@ -761,21 +762,12 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                 Ok(())
             }
             (Ok(()), Err(fallback_err)) => {
-                if had_fallback {
+                if fallback_may_hold_key {
                     Err(fallback_err)
                 } else {
                     self.using_fallback.store(false, Ordering::Release);
                     Ok(())
                 }
-            }
-            (Err(primary_err), Ok(())) if had_fallback => {
-                tracing::warn!(
-                    key = key,
-                    error = %primary_err,
-                    "Primary secret store delete failed while removing fallback entry"
-                );
-                self.using_fallback.store(true, Ordering::Release);
-                Ok(())
             }
             (Err(primary_err), _) => {
                 tracing::warn!(
