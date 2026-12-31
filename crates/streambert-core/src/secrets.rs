@@ -68,6 +68,48 @@ impl fmt::Debug for SecretString {
     }
 }
 
+/// Internal in-memory map value that zeroizes plaintext bytes when overwritten, removed, or dropped.
+#[derive(Clone)]
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl From<&str> for ZeroizingString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl Serialize for ZeroizingString {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.expose())
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroizingString {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+type SecretMap = HashMap<String, ZeroizingString>;
+
 /// Non-secret indicator of which storage backend is currently active for credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,7 +140,7 @@ pub trait SecretStore: Send + Sync {
 /// Thread-safe in-memory [`SecretStore`] for offline tests and ephemeral sessions.
 #[derive(Default)]
 pub struct MemorySecretStore {
-    entries: RwLock<HashMap<String, String>>,
+    entries: RwLock<SecretMap>,
 }
 
 impl MemorySecretStore {
@@ -120,7 +162,9 @@ impl SecretStore for MemorySecretStore {
             .entries
             .read()
             .map_err(|_| CoreError::SecretStore("memory secret store lock poisoned".to_owned()))?;
-        Ok(guard.get(key).cloned().map(SecretString::from))
+        Ok(guard
+            .get(key)
+            .map(|value| SecretString::from(value.expose().to_owned())))
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
@@ -131,7 +175,7 @@ impl SecretStore for MemorySecretStore {
             .entries
             .write()
             .map_err(|_| CoreError::SecretStore("memory secret store lock poisoned".to_owned()))?;
-        guard.insert(key.to_owned(), value.to_owned());
+        guard.insert(key.to_owned(), ZeroizingString::from(value));
         Ok(())
     }
 
@@ -292,7 +336,7 @@ impl FileSecretStore {
         Ok(key)
     }
 
-    fn decrypt_envelope(&self, env: &EncryptedSecretEnvelope) -> Result<HashMap<String, String>> {
+    fn decrypt_envelope(&self, env: &EncryptedSecretEnvelope) -> Result<SecretMap> {
         if env.version != SECRET_ENVELOPE_VERSION || env.alg != SECRET_ENVELOPE_ALG {
             return Err(CoreError::SecretStore(
                 "unsupported encrypted secret envelope format".to_owned(),
@@ -337,14 +381,14 @@ impl FileSecretStore {
                 ));
             }
         };
-        let parsed = serde_json::from_slice::<HashMap<String, String>>(plaintext).map_err(|err| {
+        let parsed = serde_json::from_slice::<SecretMap>(plaintext).map_err(|err| {
             CoreError::SecretStore(format!("parse decrypted secrets failed: {err}"))
         });
         buf.zeroize();
         parsed
     }
 
-    fn encrypt_map(&self, map: &HashMap<String, String>) -> Result<Vec<u8>> {
+    fn encrypt_map(&self, map: &SecretMap) -> Result<Vec<u8>> {
         let mut key_bytes = self.load_or_create_key()?;
         let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
             .map_err(|_| CoreError::SecretStore("invalid AES-256-GCM secret store key".to_owned()));
@@ -388,7 +432,7 @@ impl FileSecretStore {
         })
     }
 
-    fn read_map(&self) -> Result<(HashMap<String, String>, bool)> {
+    fn read_map(&self) -> Result<(SecretMap, bool)> {
         reject_if_symlink(&self.path)?;
         if !self.path.exists() {
             return Ok((HashMap::new(), false));
@@ -404,13 +448,13 @@ impl FileSecretStore {
             let map = self.decrypt_envelope(&env)?;
             return Ok((map, false));
         }
-        let legacy = serde_json::from_str::<HashMap<String, String>>(&raw)
+        let legacy = serde_json::from_str::<SecretMap>(&raw)
             .map_err(|err| CoreError::SecretStore(format!("parse secret file failed: {err}")));
         raw.zeroize();
         Ok((legacy?, true))
     }
 
-    fn write_map(&self, map: &HashMap<String, String>) -> Result<()> {
+    fn write_map(&self, map: &SecretMap) -> Result<()> {
         if map.is_empty() {
             for target in [self.path.clone(), self.key_path()] {
                 match fs::remove_file(&target) {
@@ -621,7 +665,9 @@ impl SecretStore for FileSecretStore {
         if is_legacy_plaintext && !map.is_empty() {
             self.write_map(&map)?;
         }
-        Ok(map.get(key).cloned().map(SecretString::from))
+        Ok(map
+            .get(key)
+            .map(|value| SecretString::from(value.expose().to_owned())))
     }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
@@ -633,7 +679,7 @@ impl SecretStore for FileSecretStore {
             .lock()
             .map_err(|_| CoreError::SecretStore("file secret store lock poisoned".to_owned()))?;
         let (mut map, _) = self.read_map()?;
-        map.insert(key.to_owned(), value.to_owned());
+        map.insert(key.to_owned(), ZeroizingString::from(value));
         self.write_map(&map)
     }
 

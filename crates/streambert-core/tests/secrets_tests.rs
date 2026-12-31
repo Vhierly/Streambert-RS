@@ -84,6 +84,35 @@ fn test_secret_empty_deletes_and_debug_redacts() {
     assert_eq!(store.get(TRAKT_TOKEN_KEY).unwrap(), None);
 }
 
+#[test]
+fn test_memory_secret_store_rotation_and_delete_paths() {
+    let store = MemorySecretStore::new();
+    store.set(TMDB_TOKEN_KEY, "initial-memory-token").unwrap();
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("initial-memory-token")
+    );
+
+    // Rotating replaces the stored map value; the overwritten value is dropped.
+    store.set(TMDB_TOKEN_KEY, "rotated-memory-token").unwrap();
+    let rotated = store
+        .get(TMDB_TOKEN_KEY)
+        .unwrap()
+        .expect("rotated secret should exist");
+    assert_eq!(rotated.expose(), "rotated-memory-token");
+    assert_ne!(rotated, SecretString::from("initial-memory-token"));
+
+    // Removing the entry drops the stored map value, and repeated deletes stay idempotent.
+    store.delete(TMDB_TOKEN_KEY).unwrap();
+    assert_eq!(store.get(TMDB_TOKEN_KEY).unwrap(), None);
+    store.delete(TMDB_TOKEN_KEY).unwrap();
+    assert_eq!(store.get(TMDB_TOKEN_KEY).unwrap(), None);
+}
+
 struct FailingSecretStore;
 
 impl SecretStore for FailingSecretStore {
@@ -139,6 +168,50 @@ fn test_file_secret_store_persists_across_restarts_and_redacts_debug() {
 
     reopened.delete(TMDB_TOKEN_KEY).unwrap();
     assert_eq!(reopened.get(TMDB_TOKEN_KEY).unwrap(), None);
+}
+
+#[test]
+fn test_file_secret_store_rotation_and_delete_paths() {
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+    let store = FileSecretStore::new(&secrets_path);
+
+    store.set(TMDB_TOKEN_KEY, "initial-file-token").unwrap();
+    let initial_on_disk = std::fs::read_to_string(&secrets_path).unwrap();
+    assert!(!initial_on_disk.contains("initial-file-token"));
+
+    // Rotating rewrites the decrypted map with the replacement value and drops old entries.
+    store.set(TMDB_TOKEN_KEY, "rotated-file-token").unwrap();
+    let rotated_on_disk = std::fs::read_to_string(&secrets_path).unwrap();
+    assert_ne!(rotated_on_disk, initial_on_disk);
+    assert!(!rotated_on_disk.contains("rotated-file-token"));
+    assert_eq!(
+        FileSecretStore::new(&secrets_path)
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("rotated-file-token")
+    );
+
+    // Deleting one key drops only that map entry and keeps other secrets readable.
+    store.set(ANILIST_TOKEN_KEY, "anilist-file-token").unwrap();
+    store.delete(TMDB_TOKEN_KEY).unwrap();
+    assert_eq!(store.get(TMDB_TOKEN_KEY).unwrap(), None);
+    assert_eq!(
+        store
+            .get(ANILIST_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("anilist-file-token")
+    );
+
+    // Deleting the last key removes the encrypted envelope and key files.
+    store.delete(ANILIST_TOKEN_KEY).unwrap();
+    assert_eq!(store.get(ANILIST_TOKEN_KEY).unwrap(), None);
+    assert!(!secrets_path.exists());
+    assert!(!dir.path().join(".secrets.json.key").exists());
 }
 
 #[test]
