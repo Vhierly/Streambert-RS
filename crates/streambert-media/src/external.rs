@@ -227,7 +227,10 @@ fn validate_playback_target(raw: &str, allowed_local_origin: Option<&str>) -> Re
         ));
     }
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let is_http_url = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if is_http_url {
         let parsed = Url::parse(trimmed).map_err(|err| MediaError::InvalidUrl(err.to_string()))?;
         if let Some(origin) = allowed_local_origin {
             if matches_allowed_local_origin(&parsed, origin) {
@@ -357,7 +360,11 @@ fn platform_fallback_paths(kind: ExternalPlayerKind) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_allowed_local_media_url, strip_windows_verbatim_prefix_str};
+    use super::{
+        build_launch_args, is_allowed_local_media_url, strip_windows_verbatim_prefix_str,
+        ExternalPlayerKind,
+    };
+    use crate::error::MediaError;
 
     #[test]
     fn strips_windows_verbatim_drive_and_unc_prefixes() {
@@ -381,6 +388,57 @@ mod tests {
             strip_windows_verbatim_prefix_str("/tmp/episode.mkv"),
             "/tmp/episode.mkv"
         );
+    }
+
+    #[test]
+    fn accepts_mixed_case_http_schemes_as_urls() {
+        for (input, expected) in [
+            (
+                "HTTPS://example.com/movie.mp4",
+                "https://example.com/movie.mp4",
+            ),
+            (
+                "Http://example.com/movie.mp4",
+                "http://example.com/movie.mp4",
+            ),
+            (
+                "hTtPs://example.com/movie.mp4",
+                "https://example.com/movie.mp4",
+            ),
+        ] {
+            let args = build_launch_args(ExternalPlayerKind::Mpv, input, None, None, None)
+                .unwrap_or_else(|err| panic!("{input} should be treated as URL: {err}"));
+            assert_eq!(args.last().map(String::as_str), Some(expected));
+        }
+    }
+
+    #[test]
+    fn keeps_local_path_handling_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("episode.mp4");
+        std::fs::write(&video, b"not-a-real-video").unwrap();
+
+        let args = build_launch_args(
+            ExternalPlayerKind::Mpv,
+            &video.to_string_lossy(),
+            None,
+            None,
+            None,
+        )
+        .expect("local file should launch");
+        let target = args.last().unwrap();
+        assert!(target.ends_with("episode.mp4"));
+        assert!(!target.contains("://"));
+
+        let missing = build_launch_args(
+            ExternalPlayerKind::Mpv,
+            "/definitely/missing/episode.mp4",
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(missing, MediaError::NotFound(_)));
     }
 
     #[cfg(target_os = "linux")]
