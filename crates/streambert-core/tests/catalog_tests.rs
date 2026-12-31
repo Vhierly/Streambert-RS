@@ -97,7 +97,7 @@ async fn test_tmdb_auth_error_and_concurrency_cap() {
 
     // Concurrency cap: TMDB_MAX_INFLIGHT (4) permits max across 8 concurrent requests.
     let arrivals = Arc::new(Mutex::new(Vec::new()));
-    let delay = Duration::from_millis(120);
+    let delay = Duration::from_secs(1);
     for idx in 0..(TMDB_MAX_INFLIGHT * 2) {
         Mock::given(method("GET"))
             .and(path(format!("/movie/{idx}")))
@@ -126,7 +126,7 @@ async fn test_tmdb_auth_error_and_concurrency_cap() {
     // The 5th request could not start until at least one of the first 4 received its response.
     let delta = recorded[TMDB_MAX_INFLIGHT].duration_since(recorded[0]);
     assert!(
-        delta >= Duration::from_millis(90),
+        delta >= Duration::from_millis(500),
         "expected semaphore gating between first and second wave, got {delta:?}"
     );
 }

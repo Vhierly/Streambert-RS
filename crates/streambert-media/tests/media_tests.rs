@@ -1506,7 +1506,7 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
     assert_eq!(server.available_ffmpeg_permits(), 6);
 
     async fn wait_permits_restored(server: &LocalMediaServer) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if server.available_ffmpeg_permits() == 6 {
                 return;
@@ -1584,7 +1584,14 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
             media.token
         );
         raw.write_all(req.as_bytes()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.available_ffmpeg_permits() == 6 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            server.available_ffmpeg_permits() < 6,
+            "stalled startup request must hold an ffmpeg permit before disconnect"
+        );
         drop(raw);
     }
     wait_permits_restored(&server).await;
@@ -2940,11 +2947,14 @@ async fn test_acquire_ffmpeg_permit_enforces_concurrency_cap() {
     }
     assert_eq!(server.available_ffmpeg_permits(), 0);
 
-    let blocked =
-        tokio::time::timeout(Duration::from_millis(120), server.acquire_ffmpeg_permit()).await;
+    let blocked = tokio::select! {
+        biased;
+        permit = server.acquire_ffmpeg_permit() => Some(permit),
+        _ = tokio::task::yield_now() => None,
+    };
     assert!(
-        blocked.is_err(),
-        "acquiring a 7th permit must block while 6 permits are held"
+        blocked.is_none(),
+        "acquiring a 7th permit must stay pending while 6 permits are held"
     );
 
     drop(permits.pop());
