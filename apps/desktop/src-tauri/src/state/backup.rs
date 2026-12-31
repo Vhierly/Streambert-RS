@@ -14,7 +14,7 @@ use streambert_core::privacy::{
     PrivacyFilterSettings, StoredPrivacyStats, PRIVACY_SETTINGS_KEY, PRIVACY_STATS_KEY,
 };
 use streambert_core::storage::{sha256_hex, verify_sha256_hex};
-use streambert_downloads::DownloadSettings;
+use streambert_downloads::{DownloadManager, DownloadSettings};
 use streambert_library::LibraryBackupSnapshot;
 use streambert_media::progress::{WatchProgress, WATCH_PROGRESS_KEY};
 use streambert_media::stremio::{StremioAddon, STREMIO_ADDONS_KEY};
@@ -59,6 +59,7 @@ pub struct AppBackupPreview {
     pub collections_count: usize,
     pub watch_progress_count: usize,
     pub has_download_settings: bool,
+    pub download_dir_available: bool,
 }
 
 /// Summary returned after atomically restoring an application backup.
@@ -124,6 +125,20 @@ struct ParsedAppBackup {
     download_settings: Option<DownloadSettings>,
 }
 
+impl ParsedAppBackup {
+    fn preview_with_download_dir_availability(
+        self,
+        downloads: &DownloadManager,
+    ) -> AppBackupPreview {
+        let mut preview = self.preview;
+        preview.download_dir_available = self
+            .download_settings
+            .as_ref()
+            .is_none_or(|settings| downloads.is_download_dir_available(&settings.download_dir));
+        preview
+    }
+}
+
 impl AppState {
     /// Exports all settings, Library 2.0 snapshot, and download settings (excluding secrets)
     /// into a checksummed v2 JSON envelope and saves a local copy under `data_dir/backups`.
@@ -136,10 +151,11 @@ impl AppState {
 
     /// Validates and summarizes a backup JSON payload without modifying any database.
     pub async fn preview_app_backup(&self, backup_json: &str) -> Result<AppBackupPreview> {
+        let state = self.clone();
         let raw = backup_json.to_owned();
         tokio::task::spawn_blocking(move || {
             let parsed = parse_and_validate_app_backup(&raw)?;
-            Ok(parsed.preview)
+            Ok(parsed.preview_with_download_dir_availability(&state.downloads))
         })
         .await
         .map_err(|err| CoreError::Storage(format!("backup preview task failed: {err}")))?
@@ -192,7 +208,7 @@ impl AppState {
         tokio::task::spawn_blocking(move || {
             let content = state.read_local_backup_file(&name)?;
             let parsed = parse_and_validate_app_backup(&content)?;
-            Ok(parsed.preview)
+            Ok(parsed.preview_with_download_dir_availability(&state.downloads))
         })
         .await
         .map_err(|err| CoreError::Storage(format!("local backup preview task failed: {err}")))?
@@ -494,20 +510,15 @@ impl AppState {
             };
 
         if let Some(dl_settings) = parsed.download_settings {
-            if self.downloads.update_settings(dl_settings.clone()).is_err() {
-                let fallback_settings = DownloadSettings {
-                    download_dir: pre_restore_dl_settings.download_dir.clone(),
-                    max_concurrent: dl_settings.max_concurrent,
-                    disk_quota_mb: dl_settings.disk_quota_mb,
-                    speed_limit_kbps: dl_settings.speed_limit_kbps,
-                    auto_resume_on_startup: dl_settings.auto_resume_on_startup,
-                };
-                if let Err(err) = self.downloads.update_settings(fallback_settings) {
-                    rollback_storage_and_library();
-                    return Err(CoreError::Storage(format!(
-                        "download settings restore failed (state rolled back): {err}"
-                    )));
-                }
+            if let Err(err) = self.downloads.update_settings(dl_settings.clone()) {
+                rollback_storage_and_library();
+                let _ = self
+                    .downloads
+                    .update_settings(pre_restore_dl_settings.clone());
+                return Err(CoreError::Storage(format!(
+                    "download settings restore failed for '{}' (state rolled back): {err}",
+                    dl_settings.download_dir
+                )));
             }
         }
 
@@ -848,6 +859,7 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         collections_count: library.as_ref().map_or(0, |l| l.collections.len()),
         watch_progress_count,
         has_download_settings: download_settings.is_some(),
+        download_dir_available: true,
     };
 
     Ok(ParsedAppBackup {

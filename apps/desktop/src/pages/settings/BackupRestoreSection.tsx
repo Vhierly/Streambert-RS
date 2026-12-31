@@ -49,6 +49,15 @@ function BackupPreviewSummary({ preview }: { preview: AppBackupPreview }) {
         {preview.collections_count} collections • {preview.watch_progress_count} watch progress
         {preview.has_download_settings ? " • includes download settings" : ""}
       </div>
+      {preview.has_download_settings && !preview.download_dir_available ? (
+        <div
+          role="alert"
+          className="rounded-[4px] border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200"
+        >
+          The download folder in this backup is unavailable on this machine. Restoring will fail
+          and leave current download settings unchanged.
+        </div>
+      ) : null}
     </>
   );
 }

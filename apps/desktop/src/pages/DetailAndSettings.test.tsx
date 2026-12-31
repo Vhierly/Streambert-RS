@@ -833,6 +833,69 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     }
   });
 
+  it("flags unavailable backup download_dir in preview and reports restore failure (#206)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.5",
+    };
+    const previewSpy = vi.spyOn(api, "previewAppBackup").mockResolvedValueOnce({
+      version: 2,
+      exported_at: "2026-12-09T00:00:00Z",
+      sha256_verified: true,
+      settings_count: 1,
+      library_entries_count: 0,
+      collections_count: 0,
+      watch_progress_count: 0,
+      has_download_settings: true,
+      download_dir_available: false,
+    });
+    const restoreSpy = vi.spyOn(api, "restoreAppBackup").mockRejectedValueOnce(
+      new Error(
+        "download settings restore failed for 'Z:\\\\missing' (state rolled back): download directory does not exist",
+      ),
+    );
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const fileInput = await screen.findByLabelText(/Choose backup JSON file/i);
+    const backupFile = new File(['{"version":2}'], "backup.json", {
+      type: "application/json",
+    });
+    if (typeof backupFile.text !== "function") {
+      Object.defineProperty(backupFile, "text", {
+        value: async () => '{"version":2}',
+      });
+    }
+    fireEvent.change(fileInput, { target: { files: [backupFile] } });
+
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledWith('{"version":2}');
+    });
+    expect(
+      await screen.findByText(
+        /download folder in this backup is unavailable on this machine/i,
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore Backup" }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Restore \(Merge\)/i }));
+    await waitFor(() => {
+      expect(restoreSpy).toHaveBeenCalledWith('{"version":2}', false);
+    });
+    expect(
+      await screen.findByText(/download settings restore failed/i),
+    ).toBeInTheDocument();
+  });
+
   it("inspects, deletes local backups and saves auto-backup schedule settings (#141)", async () => {
     const bootstrap: BootstrapStatus = {
       has_tmdb_token: true,
