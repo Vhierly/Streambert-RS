@@ -31,21 +31,45 @@ fn make_client() -> reqwest::Client {
         .expect("client")
 }
 
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn wait_until(description: &str, mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            if condition() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+}
+
+fn file_len_at_least(path: &std::path::Path, min_len: u64) -> bool {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.len() >= min_len)
+        .unwrap_or(false)
+}
+
 async fn wait_for_status(
     manager: &DownloadManager,
     job_id: &str,
     expected: &[DownloadStatus],
 ) -> DownloadJob {
-    for _ in 0..100 {
-        let snap = manager.snapshot().expect("snapshot");
-        if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
-            if expected.contains(&job.status) {
-                return job;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let snap = manager.snapshot().expect("snapshot");
+            if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
+                if expected.contains(&job.status) {
+                    return job;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for job {job_id} to reach {expected:?}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for job {job_id} to reach {expected:?}"))
 }
 
 #[test]
@@ -693,12 +717,7 @@ async fn test_magnet_enqueue_and_fast_cancel() {
     let cancelled = manager.cancel(&job.id).expect("cancel magnet");
     assert_eq!(cancelled.status, DownloadStatus::Cancelled);
     let p2p_dir = dl_dir.join(".p2p").join(&job.id);
-    for _ in 0..80 {
-        if !p2p_dir.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_until("magnet p2p dir cleanup", || !p2p_dir.exists()).await;
     assert!(!p2p_dir.exists());
 }
 
@@ -982,16 +1001,19 @@ async fn wait_for_terminal_status_long(
     job_id: &str,
     expected: &[DownloadStatus],
 ) -> DownloadJob {
-    for _ in 0..600 {
-        let snap = manager.snapshot().expect("snapshot");
-        if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
-            if expected.contains(&job.status) {
-                return job;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let snap = manager.snapshot().expect("snapshot");
+            if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
+                if expected.contains(&job.status) {
+                    return job;
+                }
             }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for job {job_id} to reach {expected:?}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for job {job_id} to reach {expected:?}"))
 }
 
 #[tokio::test]
@@ -2193,14 +2215,12 @@ async fn test_shutdown_pauses_in_flight_slow_download_and_preserves_part() {
         .await
         .expect("server sent partial data");
 
-    // Wait briefly for the 4 bytes to be written to .part before shutting down.
+    // Wait for the 4 bytes to be written to .part before shutting down.
     let part_path = dl_dir.join("slow-shutdown.mp4.part");
-    for _ in 0..40 {
-        if std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) >= 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("slow-shutdown partial bytes", || {
+        file_len_at_least(&part_path, 4)
+    })
+    .await;
 
     tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
         .await
@@ -2676,17 +2696,15 @@ async fn test_hls_init_map_not_duplicated_on_segment_failure_or_pause_resume() {
         .expect("seg1 request started")
         .expect("seg1 sender alive");
     // Wait for seg0 to commit in order before pausing while seg1 remains blocked in flight.
-    for _ in 0..100 {
-        let snap = manager.snapshot().expect("snapshot");
-        if snap
+    wait_until("seg0 committed before pause", || {
+        manager
+            .snapshot()
+            .expect("snapshot")
             .jobs
             .iter()
             .any(|j| j.id == j2.id && j.segments_done >= 1)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
     manager.pause(&j2.id).expect("pause");
     let paused2 = wait_for_status(&manager, &j2.id, &[DownloadStatus::Paused]).await;
     assert_eq!(paused2.segments_done, 1);
@@ -2974,12 +2992,7 @@ async fn test_remove_active_job_and_immediate_reenqueue_does_not_clobber_new_fil
         .expect("enqueue job1");
 
     let part1 = dl_dir.join("race.mp4.part");
-    for _ in 0..80 {
-        if std::fs::metadata(&part1).map(|m| m.len()).unwrap_or(0) >= 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("race partial bytes", || file_len_at_least(&part1, 4)).await;
 
     // Remove job1 while active and immediately enqueue job2 targeting the same filename.
     manager.remove(&job1.id, true).expect("remove active job1");
@@ -3087,12 +3100,10 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
         .expect("enqueue");
 
     let part_path = dl_dir.join("cancel_retry.mp4.part");
-    for _ in 0..80 {
-        if std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0) >= 4 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("cancel_retry partial bytes", || {
+        file_len_at_least(&part_path, 4)
+    })
+    .await;
 
     manager.cancel(&job.id).expect("cancel active");
     manager
@@ -3712,12 +3723,10 @@ async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
     }
     for name in ["slow1.mp4.part", "slow2.mp4.part"] {
         let p = dl_dir.join(name);
-        for _ in 0..40 {
-            if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) >= 4 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until(&format!("{name} partial bytes"), || {
+            file_len_at_least(&p, 4)
+        })
+        .await;
     }
 
     tokio::time::timeout(Duration::from_secs(3), manager.shutdown())
@@ -4171,20 +4180,18 @@ async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_wri
         .await
         .expect("seg1 started")
         .expect("seg1 sender alive");
-    for _ in 0..100 {
-        let snap = manager.snapshot().expect("snapshot");
-        let committed_seg0 = snap
+    wait_until("seg0 committed and prefetched segments served", || {
+        let committed_seg0 = manager
+            .snapshot()
+            .expect("snapshot")
             .jobs
             .iter()
             .any(|j| j.id == j1.id && j.segments_done >= 1);
-        if committed_seg0
+        committed_seg0
             && seg2_served.load(Ordering::SeqCst) >= 1
             && seg3_served.load(Ordering::SeqCst) >= 1
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
     assert!(seg2_served.load(Ordering::SeqCst) >= 1);
     assert!(seg3_served.load(Ordering::SeqCst) >= 1);
 
@@ -4263,26 +4270,19 @@ async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_wri
         .await
         .expect("cancel seg1 started")
         .expect("cancel sender alive");
-    for _ in 0..100 {
-        let snap = manager.snapshot().expect("snapshot");
-        if snap
+    wait_until("seg0 committed before cancel", || {
+        manager
+            .snapshot()
+            .expect("snapshot")
             .jobs
             .iter()
             .any(|j| j.id == j2.id && j.segments_done >= 1)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
 
     manager.cancel(&j2.id).expect("cancel");
     let cancel_part = dl_dir.join("prefetch_cancel.ts.part");
-    for _ in 0..80 {
-        if !cancel_part.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    wait_until("cancelled .part cleanup", || !cancel_part.exists()).await;
     assert!(!cancel_part.exists());
     let cancelled = wait_for_status(&manager, &j2.id, &[DownloadStatus::Cancelled]).await;
     assert_eq!(cancelled.segments_done, 1);

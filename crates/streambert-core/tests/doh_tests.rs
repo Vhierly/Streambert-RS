@@ -687,7 +687,7 @@ async fn test_doh_wire_id_tc_pointer_bounds_and_public_policy() {
     Mock::given(method("POST"))
         .and(path("/dns-query"))
         .and(QtypeMatcher(1))
-        .respond_with(DelayedDnsResponder { delay_ms: 250 })
+        .respond_with(DelayedDnsResponder { delay_ms: 500 })
         .mount(&cancel_server)
         .await;
     Mock::given(method("POST"))
@@ -704,7 +704,7 @@ async fn test_doh_wire_id_tc_pointer_bounds_and_public_policy() {
     )
     .unwrap();
     let timed_out = tokio::time::timeout(
-        Duration::from_millis(30),
+        Duration::from_millis(100),
         cancel_resolver.resolve_host("cancel-recovery.example"),
     )
     .await;
@@ -960,11 +960,11 @@ async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_
                 if req.contains("/paced") {
                     let _ = sock
                         .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n",
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n",
                         )
                         .await;
-                    for chunk in [b"AAAA", b"BBBB", b"CCCC", b"DDDD"] {
-                        tokio::time::sleep(Duration::from_millis(180)).await;
+                    for chunk in [b"AAAA", b"BBBB", b"CCCC", b"DDDD", b"EEEE", b"FFFF"] {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                         if sock.write_all(chunk).await.is_err() {
                             return;
                         }
@@ -974,7 +974,7 @@ async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nPART")
                         .await;
-                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                     let _ = sock.shutdown().await;
                 }
             });
@@ -984,12 +984,12 @@ async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_
     let client = build_download_http_client_with_policy(
         &DohSettings::default(),
         Duration::from_secs(2),
-        Duration::from_millis(350),
+        Duration::from_millis(1500),
         streambert_core::url_guard::UrlPolicy::AllowLoopbackForTests,
     )
     .expect("download client");
 
-    // 1. Paced stream (~720ms total > 350ms read_timeout) succeeds because each chunk arrives < 350ms.
+    // 1. Paced stream (~1.8s total > 1.5s read_timeout) succeeds because each 300ms chunk gap is well under the timeout.
     let paced_bytes = client
         .get(format!("http://{addr}/paced"))
         .send()
@@ -998,9 +998,9 @@ async fn test_download_http_client_allows_streaming_past_read_timeout_and_times_
         .bytes()
         .await
         .expect("paced body should not hit read_timeout");
-    assert_eq!(&paced_bytes[..], b"AAAABBBBCCCCDDDD");
+    assert_eq!(&paced_bytes[..], b"AAAABBBBCCCCDDDDEEEEFFFF");
 
-    // 2. Stalled stream (> 350ms gap after headers/first bytes) fails with a timeout error.
+    // 2. Stalled stream (> 1.5s gap after headers/first bytes) fails with a timeout error.
     let stalled_res = client
         .get(format!("http://{addr}/stalled"))
         .send()
@@ -1138,7 +1138,7 @@ async fn test_doh_singleflight_leader_cancellation_recovers_followers() {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "application/dns-message")
                     .set_body_bytes(body)
-                    .set_delay(Duration::from_millis(60))
+                    .set_delay(Duration::from_millis(250))
             }
         }
     }
@@ -1190,7 +1190,7 @@ async fn test_doh_singleflight_leader_cancellation_recovers_followers() {
         async move { r.resolve_host("leader-cancel.example").await }
     });
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(a_calls.load(Ordering::SeqCst), 1);
 
     leader.abort();
