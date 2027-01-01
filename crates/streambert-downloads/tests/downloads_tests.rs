@@ -5174,6 +5174,17 @@ async fn test_snapshot_caches_dir_usage_and_invalidates_on_completion_and_remova
     let completed = wait_for_status(&manager, &job.id, &[DownloadStatus::Completed]).await;
     assert_eq!(completed.bytes_downloaded, 4096);
 
+    // Completion invalidation and the listener notification run in a blocking
+    // finalize task after the status flips in SQLite; wait for the emitted transition.
+    wait_until("snapshot listener to receive Completed transition", || {
+        snapshots.lock().expect("lock").iter().any(|s| {
+            s.jobs
+                .iter()
+                .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
+        })
+    })
+    .await;
+
     // Completion invalidates dir_usage_cache immediately without waiting for TTL.
     assert_eq!(
         manager.snapshot().expect("after complete").disk_used_bytes,
@@ -5186,6 +5197,14 @@ async fn test_snapshot_caches_dir_usage_and_invalidates_on_completion_and_remova
         512
     );
 
+    wait_until("final snapshot after remove to have empty jobs", || {
+        snapshots
+            .lock()
+            .expect("lock")
+            .last()
+            .is_some_and(|s| s.jobs.is_empty())
+    })
+    .await;
     {
         let emitted = snapshots.lock().expect("lock");
         assert!(
