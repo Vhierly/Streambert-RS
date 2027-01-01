@@ -48,6 +48,8 @@ pub(super) const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 pub const MAX_REGISTERED_MEDIA_FILES: usize = 256;
 /// Maximum retained WebVTT subtitle tokens before oldest unused tokens are evicted.
 pub const MAX_REGISTERED_SUBTITLES: usize = 256;
+/// Maximum retained P2P torrent stream tokens before oldest unused tokens are evicted.
+pub const MAX_REGISTERED_TORRENT_STREAMS: usize = 256;
 /// Maximum retained video codec hint entries before oldest unused entries are evicted.
 pub const MAX_REGISTERED_VIDEO_CODECS: usize = 512;
 
@@ -445,7 +447,8 @@ impl LocalMediaServer {
         size_bytes: u64,
     ) -> RegisteredMedia {
         let token = Uuid::new_v4().simple().to_string();
-        self.registry
+        let evicted = self
+            .registry
             .torrent_streams
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -459,6 +462,18 @@ impl LocalMediaServer {
                     size_bytes,
                 },
             );
+        if let Some(old_token) = evicted {
+            self.registry
+                .video_codecs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_token);
+            self.registry
+                .audio_tracks
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_token);
+        }
 
         RegisteredMedia {
             url: format!("{}/torrent/{token}", self.base_url()),

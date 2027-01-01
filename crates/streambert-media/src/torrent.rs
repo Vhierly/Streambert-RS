@@ -166,31 +166,44 @@ impl MagnetStreamer {
         self.shutting_down.load(Ordering::SeqCst) || *self.cancel_tx.borrow() != expected_gen
     }
 
+    async fn acquire_session_lock(&self) -> Result<File> {
+        let session_dir = self.session_dir.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+            let root = std::env::temp_dir().join("streambert-rs-p2p");
+            let _ = std::fs::create_dir_all(&root);
+            cleanup_stale_p2p_dirs(&root, &session_dir);
+            std::fs::create_dir_all(&session_dir)?;
+            acquire_session_dir_lock(&session_dir)
+        })
+        .await
+        .map_err(|err| MediaError::Network(format!("P2P session setup task failed: {err}")))?
+        .map_err(MediaError::from)
+    }
+
+    async fn initialize_session_with<Fut>(&self, init: Fut) -> Result<Arc<Session>>
+    where
+        Fut: std::future::Future<Output = Result<Arc<Session>>>,
+    {
+        let session_lock = self.acquire_session_lock().await?;
+        let session = init.await?;
+        *self.session_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_lock);
+        Ok(session)
+    }
+
     async fn ensure_session(&self) -> Result<&Arc<Session>> {
         self.session
             .get_or_try_init(|| async {
                 let session_dir = self.session_dir.clone();
-                let session_lock =
-                    tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                        let root = std::env::temp_dir().join("streambert-rs-p2p");
-                        let _ = std::fs::create_dir_all(&root);
-                        cleanup_stale_p2p_dirs(&root, &session_dir);
-                        std::fs::create_dir_all(&session_dir)?;
-                        acquire_session_dir_lock(&session_dir)
-                    })
-                    .await
-                    .map_err(|err| {
-                        MediaError::Network(format!("P2P session setup task failed: {err}"))
-                    })??;
-                *self.session_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_lock);
-                let opts = default_p2p_session_options();
-                Session::new_with_opts(self.session_dir.clone(), opts)
-                    .await
-                    .map_err(|err| {
-                        release_session_lock(&self.session_lock);
-                        tracing::error!(error = %err, "Failed to initialize P2P magnet session");
-                        MediaError::Network(err.to_string())
-                    })
+                self.initialize_session_with(async move {
+                    let opts = default_p2p_session_options();
+                    Session::new_with_opts(session_dir, opts)
+                        .await
+                        .map_err(|err| {
+                            tracing::error!(error = %err, "Failed to initialize P2P magnet session");
+                            MediaError::Network(err.to_string())
+                        })
+                })
+                .await
             })
             .await
     }
@@ -963,5 +976,34 @@ mod tests {
             "unlocked stale session dir must be reclaimed"
         );
         drop(live_lock);
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_initialization_releases_session_dir_lock() {
+        let streamer = MagnetStreamer::new();
+        {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let init = streamer.initialize_session_with(async move {
+                let _ = started_tx.send(());
+                std::future::pending::<Result<Arc<Session>>>().await
+            });
+            tokio::pin!(init);
+            tokio::select! {
+                _ = &mut init => panic!("pending session initialization must not complete"),
+                started = started_rx => started.expect("lock acquisition should start initialization"),
+            }
+        }
+
+        let held = streamer
+            .session_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            held.is_none(),
+            "cancelled initialization must not retain the session directory lock"
+        );
+        drop(held);
+        acquire_session_dir_lock(&streamer.session_dir)
+            .expect("session directory lock must be acquirable after cancelled initialization");
     }
 }

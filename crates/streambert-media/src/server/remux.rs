@@ -118,8 +118,8 @@ pub(super) async fn serve_remux(
         .torrent_streams
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .map(|ts| ts.file_name.clone());
+        .peek_cloned(token)
+        .map(|ts| ts.file_name);
     let registered_file_name = torrent_file_name.clone().or_else(|| {
         registry
             .media_files
@@ -351,7 +351,7 @@ pub(super) async fn serve_extracted_subtitle(
         .torrent_streams
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
+        .peek_cloned(token)
         .is_some_and(|ts| ts.file_name.to_ascii_lowercase().ends_with(".mkv"));
     let prefer_sequential = is_torrent_mkv && !(start_secs.is_finite() && start_secs > 0.5);
 
