@@ -240,6 +240,7 @@ fn test_discord_rpc_nonblocking_status_op_close_and_shutdown() {
     struct BlockingTransport {
         entered_tx: mpsc::Sender<()>,
         release_rx: mpsc::Receiver<()>,
+        blocked_first_read: bool,
     }
 
     impl DiscordIpcTransport for BlockingTransport {
@@ -247,8 +248,13 @@ fn test_discord_rpc_nonblocking_status_op_close_and_shutdown() {
             Ok(())
         }
         fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
-            let _ = self.entered_tx.send(());
-            let _ = self.release_rx.recv_timeout(Duration::from_secs(2));
+            if !self.blocked_first_read {
+                self.blocked_first_read = true;
+                let _ = self.entered_tx.send(());
+                // Stay blocked far longer than the status() condition wait below so a
+                // regression that makes status() wait on IPC fails deterministically.
+                let _ = self.release_rx.recv_timeout(Duration::from_secs(30));
+            }
             Ok((1, json!({ "evt": "READY" })))
         }
     }
@@ -278,16 +284,23 @@ fn test_discord_rpc_nonblocking_status_op_close_and_shutdown() {
                 Ok(Box::new(BlockingTransport {
                     entered_tx,
                     release_rx,
+                    blocked_first_read: false,
                 }))
             },
         )
     });
 
     entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    // status() must return immediately even while IPC I/O is blocked.
-    let start = std::time::Instant::now();
-    let st = mgr.status();
-    assert!(start.elapsed() < Duration::from_millis(150));
+    // status() must return promptly even while IPC I/O is blocked.
+    let (status_tx, status_rx) = mpsc::channel();
+    let mgr_status = Arc::clone(&mgr);
+    let status_handle = std::thread::spawn(move || {
+        let _ = status_tx.send(mgr_status.status());
+    });
+    let st = status_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("status() must not block on in-progress IPC I/O");
+    status_handle.join().unwrap();
     assert!(st.enabled);
 
     let _ = release_tx.send(());
