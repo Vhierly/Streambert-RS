@@ -520,6 +520,7 @@ fn acquire_session_dir_lock(dir: &Path) -> std::io::Result<File> {
     let lock_path = dir.join(SESSION_LOCK_FILE);
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)?;
@@ -930,6 +931,7 @@ mod tests {
         let live_lock_path = live.join(SESSION_LOCK_FILE);
         let live_lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&live_lock_path)
@@ -942,6 +944,7 @@ mod tests {
         let stale_lock_path = stale.join(SESSION_LOCK_FILE);
         let stale_lock = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&stale_lock_path)
