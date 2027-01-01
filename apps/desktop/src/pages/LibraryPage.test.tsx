@@ -230,6 +230,60 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
   });
 
+  it("keeps the latest DetailPage library status when an older status request fails (#289)", async () => {
+    await api.upsertLibraryEntry({
+      id: `tmdb:movie:${DEMO_MOVIES[0].id}`,
+      media_kind: "Movie",
+      tmdb_id: DEMO_MOVIES[0].id,
+      title: DEMO_MOVIES[0].title!,
+      status: "watching",
+      rating: 9,
+      notes: "Rewatching in 4K",
+    });
+    let rejectFirst: ((err: Error) => void) | null = null;
+    const firstRequest = new Promise<never>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const originalUpsert = api.upsertLibraryEntry.bind(api);
+    const upsertSpy = vi
+      .spyOn(api, "upsertLibraryEntry")
+      .mockImplementationOnce(() => firstRequest)
+      .mockImplementation((req) => originalUpsert(req));
+
+    render(
+      <DetailPage
+        item={DEMO_MOVIES[0]}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    const statusSelect = await screen.findByLabelText("Library status");
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("watching");
+    });
+
+    fireEvent.change(statusSelect, { target: { value: "completed" } });
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.change(statusSelect, { target: { value: "dropped" } });
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(statusSelect).toHaveValue("dropped");
+
+    await act(async () => {
+      rejectFirst?.(new Error("older request failed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(statusSelect).toHaveValue("dropped");
+    expect(upsertSpy.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ status: "dropped", rating: 9, notes: "Rewatching in 4K" }),
+    );
+  });
+
   it("caps +1 Ep at total_episodes and supports manual OAuth code completion fallback", async () => {
     await api.upsertLibraryEntry({
       id: "tmdb:tv:999",

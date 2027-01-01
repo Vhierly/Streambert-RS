@@ -145,6 +145,7 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   const detailReqRef = useRef(0);
+  const libraryStatusReqRef = useRef(0);
   const seasonReqRef = useRef(0);
   const personReqRef = useRef(0);
   const episodesSectionRef = useRef<HTMLElement | null>(null);
@@ -227,10 +228,15 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
     if (!isPerson) {
       refreshWatchProgress();
       const canonicalId = `tmdb:${mediaKind === "Tv" ? "tv" : "movie"}:${item.id}`;
+      const statusSeq = libraryStatusReqRef.current;
       api
         .getLibraryEntry(canonicalId)
         .then((saved) => {
-          if (active && reqId === detailReqRef.current) {
+          if (
+            active &&
+            reqId === detailReqRef.current &&
+            statusSeq === libraryStatusReqRef.current
+          ) {
             setLibraryEntry(saved);
             setLibraryStatus(saved?.status ?? "");
           }
@@ -834,13 +840,21 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                   const prevEntry = libraryEntry;
                   const prevStatus = libraryStatus;
                   const next = e.target.value as LibraryStatus | "";
+                  const statusReq = ++libraryStatusReqRef.current;
                   setLibraryStatus(next);
                   const canonicalId = `tmdb:${mediaKind === "Tv" ? "tv" : "movie"}:${active.id}`;
                   if (!next) {
                     void api
                       .deleteLibraryEntry(canonicalId)
-                      .then(() => setLibraryEntry(null))
+                      .then(() => {
+                        if (statusReq === libraryStatusReqRef.current) {
+                          setLibraryEntry(null);
+                        }
+                      })
                       .catch((err) => {
+                        if (statusReq !== libraryStatusReqRef.current) {
+                          return;
+                        }
                         setLibraryEntry(prevEntry);
                         setLibraryStatus(prevStatus);
                         setError(err instanceof Error ? err.message : String(err));
@@ -881,8 +895,15 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
                       notes: prevEntry?.notes ?? null,
                       source: prevEntry?.source ?? "manual",
                     })
-                    .then((saved) => setLibraryEntry(saved))
+                    .then((saved) => {
+                      if (statusReq === libraryStatusReqRef.current) {
+                        setLibraryEntry(saved);
+                      }
+                    })
                     .catch((err) => {
+                      if (statusReq !== libraryStatusReqRef.current) {
+                        return;
+                      }
                       setLibraryEntry(prevEntry);
                       setLibraryStatus(prevStatus);
                       setError(err instanceof Error ? err.message : String(err));
