@@ -1898,6 +1898,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     const autoToggle = await screen.findByRole("switch", {
       name: /Auto-update Library 2\.0 when finishing titles/i,
     });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
     expect(autoToggle).toHaveAttribute("aria-checked", "true");
     fireEvent.click(autoToggle);
 
@@ -1950,6 +1951,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     const autoToggle = await screen.findByRole("switch", {
       name: /Auto-update Library 2\.0 when finishing titles/i,
     });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
     expect(autoToggle).toHaveAttribute("aria-checked", "true");
     fireEvent.click(autoToggle);
     await waitFor(async () => {
@@ -1957,6 +1959,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
 
     const slider = screen.getByLabelText("Completion threshold percentage");
+    await waitFor(() => expect(slider).not.toBeDisabled());
     await waitFor(() => expect(slider).toHaveValue("85"));
 
     fireEvent.change(slider, { target: { value: "80" } });
@@ -1983,6 +1986,65 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     const persisted = await api.getScrobbleSettings();
     expect(persisted.completion_threshold_pct).toBe(95);
     expect(persisted.auto_update_library).toBe(false);
+  });
+
+  it("requeues a failed scrobble patch with a newer threshold update instead of dropping it", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const originalUpdate = api.updateScrobbleSettings.bind(api);
+    let calls = 0;
+    const updateSpy = vi
+      .spyOn(api, "updateScrobbleSettings")
+      .mockImplementation(async (settings) => {
+        calls += 1;
+        if (calls === 1) {
+          await firstGate;
+          throw new Error("transient scrobble failure");
+        }
+        return originalUpdate(settings);
+      });
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const autoToggle = await screen.findByRole("switch", {
+      name: /Auto-update Library 2\.0 when finishing titles/i,
+    });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
+    fireEvent.click(autoToggle);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+
+    const slider = screen.getByLabelText("Completion threshold percentage");
+    await waitFor(() => expect(slider).not.toBeDisabled());
+    fireEvent.change(slider, { target: { value: "90" } });
+    expect(slider).toHaveValue("90");
+
+    releaseFirst();
+    await waitFor(async () => {
+      const persisted = await api.getScrobbleSettings();
+      expect(persisted.auto_update_library).toBe(false);
+      expect(persisted.completion_threshold_pct).toBe(90);
+    });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        auto_update_library: false,
+        completion_threshold_pct: 90,
+      }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("surfaces Rescan players failures and preserves the detected players list", async () => {

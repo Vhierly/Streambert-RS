@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type SetStateAction } from "react";
 import { api } from "@/lib/ipc";
 import { useAppUpdater, type UseAppUpdaterResult } from "@/lib/useAppUpdater";
 import type { LocalBackupEntry } from "@/types/backup";
@@ -52,6 +52,12 @@ export function SettingsPage({
     auto_scrobble_anilist: false,
     auto_scrobble_trakt: false,
   });
+  const [scrobbleLoaded, setScrobbleLoaded] = useState(false);
+  const scrobbleTouchedRef = useRef(false);
+  function updateScrobbleSettingsFromSection(next: SetStateAction<ScrobbleSettings>) {
+    scrobbleTouchedRef.current = true;
+    setScrobbleSettings(next);
+  }
   const [privacyStats, setPrivacyStats] = useState<PrivacyBlockStats>({
     enabled: true,
     blocked_total: 0,
@@ -100,9 +106,10 @@ export function SettingsPage({
       if (dStatus) {
         setDiscordStatus(dStatus);
       }
-      if (loadedScrobble) {
+      if (loadedScrobble && !scrobbleTouchedRef.current) {
         setScrobbleSettings(loadedScrobble);
       }
+      setScrobbleLoaded(true);
     });
 
     api
@@ -285,7 +292,8 @@ export function SettingsPage({
           ffmpegStatus={ffmpegStatus}
           setFfmpegStatus={setFfmpegStatus}
           scrobbleSettings={scrobbleSettings}
-          setScrobbleSettings={setScrobbleSettings}
+          setScrobbleSettings={updateScrobbleSettingsFromSection}
+          scrobbleLoaded={scrobbleLoaded}
         />
 
         <PrivacyExperienceSection
