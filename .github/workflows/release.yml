@@ -26,7 +26,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 24
+
+      - name: Check release script syntax
+        run: |
+          node --check scripts/capture-screenshots.mjs
+          node --check scripts/verify-updater-pubkey.mjs
+          node --check scripts/verify-version-parity.mjs
+          node --check scripts/verify-licenses.mjs
+          node --check scripts/audit-rust.mjs
 
       - name: Verify release tag and manifest version parity
         env:
@@ -53,6 +61,8 @@ jobs:
       - name: Verify updater public key parity
         env:
           REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           node scripts/verify-updater-pubkey.mjs
@@ -94,14 +104,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           components: clippy, rustfmt
+
+      - name: Verify Cargo.lock is up to date (locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --no-deps > /dev/null
+          git diff --exit-code -- Cargo.lock
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -125,20 +142,31 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
-      - name: Verify screenshot script syntax
-        run: node --check scripts/capture-screenshots.mjs
+      - name: Verify release script syntax
+        run: |
+          node --check scripts/capture-screenshots.mjs
+          node --check scripts/verify-updater-pubkey.mjs
+          node --check scripts/verify-version-parity.mjs
+          node --check scripts/verify-licenses.mjs
+          node --check scripts/audit-rust.mjs
+
+      - name: Run release script regression tests
+        run: node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs scripts/verify-licenses.test.mjs scripts/audit-rust.test.mjs
+
+      - name: Verify manifest version parity
+        run: node scripts/verify-version-parity.mjs
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check desktop custom-protocol build
-        run: cargo check -p streambert-desktop --features custom-protocol
+        run: cargo check -p streambert-desktop --features custom-protocol --locked
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Audit production npm dependencies
         if: matrix.os == 'ubuntu-22.04'
@@ -148,14 +176,27 @@ jobs:
         if: matrix.os == 'ubuntu-22.04'
         run: npm --prefix apps/desktop audit --audit-level=high
 
+      - name: Verify dependency licenses and generate notices
+        if: matrix.os == 'ubuntu-22.04'
+        run: node scripts/verify-licenses.mjs --output THIRD_PARTY_NOTICES.md
+
+      - name: Upload third-party notices
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Streambert-RS-Third-Party-Notices
+          path: THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
+
       - name: Install cargo-audit
         if: matrix.os == 'ubuntu-22.04'
         uses: taiki-e/install-action@1f6a9b5e090c0e5f9ba06352ecbed1279fd846a5 # cargo-audit
 
       - name: Audit Rust dependencies (Cargo.lock)
         if: matrix.os == 'ubuntu-22.04'
-        # Same ignores and rationale as .github/workflows/ci.yml security-audit.
-        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752
+        # Ignores and rationales live in scripts/rustsec-ignores.json; the script
+        # also asserts the ignored optional crates are absent from the Linux graph.
+        run: node scripts/audit-rust.mjs
 
   build-release:
     name: Build Installers (${{ matrix.platform }})
@@ -202,7 +243,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
@@ -212,8 +253,15 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: node scripts/verify-version-parity.mjs
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+
+      - name: Verify Cargo.lock is up to date (locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --no-deps > /dev/null
+          git diff --exit-code -- Cargo.lock
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -258,6 +306,10 @@ jobs:
             trap 'rm -f .no-updater.json' EXIT
             npm run tauri -- build --bundles "${{ matrix.bundles }}" --config .no-updater.json
           fi
+
+      - name: Verify Tauri build did not modify Cargo.lock
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
 
       - name: Verify and stage built installer and updater artifacts
         shell: bash

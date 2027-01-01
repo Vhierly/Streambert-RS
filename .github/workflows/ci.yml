@@ -35,14 +35,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           components: clippy, rustfmt
+
+      - name: Verify Cargo.lock is up to date (locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --no-deps > /dev/null
+          git diff --exit-code -- Cargo.lock
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -66,14 +73,16 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
-      - name: Verify screenshot script syntax
-        run: node --check scripts/capture-screenshots.mjs
+      - name: Verify release script syntax
+        run: |
+          node --check scripts/capture-screenshots.mjs
+          node --check scripts/verify-updater-pubkey.mjs
+          node --check scripts/verify-version-parity.mjs
+          node --check scripts/verify-licenses.mjs
+          node --check scripts/audit-rust.mjs
 
       - name: Verify manifest version parity
         run: node scripts/verify-version-parity.mjs
-
-      - name: Verify updater pubkey script syntax
-        run: node --check scripts/verify-updater-pubkey.mjs
 
       - name: Verify updater pubkey parity
         env:
@@ -81,19 +90,67 @@ jobs:
         run: node scripts/verify-updater-pubkey.mjs
 
       - name: Run release script regression tests
-        run: node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs
+        run: node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs scripts/verify-licenses.test.mjs scripts/audit-rust.test.mjs
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check desktop custom-protocol build
-        run: cargo check -p streambert-desktop --features custom-protocol
+        run: cargo check -p streambert-desktop --features custom-protocol --locked
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: MSRV (Rust 1.95.0)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+
+      - name: Verify Cargo.lock is up to date (locked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked --no-deps > /dev/null
+          git diff --exit-code -- Cargo.lock
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: "v1-msrv"
+          key: ubuntu-22.04
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Build frontend dist (required by Tauri compile)
+        working-directory: apps/desktop
+        run: npm run build
+
+      - name: Check workspace against declared MSRV
+        run: cargo check --workspace --locked
 
   security-audit:
     name: Dependency Security Audit
@@ -107,9 +164,12 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust 1.95.0
+        uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
 
       - name: Audit production npm dependencies
         run: npm --prefix apps/desktop audit --omit=dev --audit-level=high
@@ -117,17 +177,13 @@ jobs:
       - name: Audit all npm dependencies including dev
         run: npm --prefix apps/desktop audit --audit-level=high
 
+      - name: Verify dependency licenses
+        run: node scripts/verify-licenses.mjs
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@1f6a9b5e090c0e5f9ba06352ecbed1279fd846a5 # cargo-audit
 
       - name: Audit Rust dependencies (Cargo.lock)
-        # RUSTSEC-2026-0293 (ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0, latest stable):
-        # librqbit-utp only instantiates SharedRb<Heap<u8>> (stream_tx.rs:129) where needs_drop::<u8>() == false,
-        # so panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2.
-        # RUSTSEC-2026-0724 (zbus 4.4.0 via keyring 3.6 -> secret-service 4.0): keyring 3.x pins secret-service 4.x.
-        # Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply.
-        # Remove once keyring/secret-service allow zbus >= 5.19.1; zbus 5/6 in Cargo.lock are already patched.
-        # RUSTSEC-2026-0740 (zbus 4.4.0) / RUSTSEC-2026-0741 (zvariant 4.2.0 via zbus 4.4.0): same unbuilt optional
-        # keyring 3.x -> secret-service 4 path; Linux uses sync-secret-service (dbus-secret-service 4.2.0), not zbus 4.
-        # RUSTSEC-2026-0752 (zbus 4.4.0): same unbuilt optional path; no fix exists for zbus 4 (5.19.3/6.12.0 patched).
-        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752
+        # Ignores and rationales live in scripts/rustsec-ignores.json; the script
+        # also asserts the ignored optional crates are absent from the Linux graph.
+        run: node scripts/audit-rust.mjs

@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.6.6",
   "license": "GPL-3.0-only",
+  "engines": {
+    "node": ">=24"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
