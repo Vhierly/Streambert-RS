@@ -364,7 +364,7 @@ streambert-rs/
 │   └── verify-updater-pubkey.mjs      # Release parity check: config pubkey vs repo var/signing key
 └── docs/
     ├── screenshots/                   # Generated README PNGs
-    └── superpowers/                   # Architecture specs and implementation plans
+    └── superpowers/                   # Architecture spec and archived historical implementation plans
 ```
 
 ---

@@ -1,18 +1,20 @@
 # Plan 6: Privacy, Polish & Release Implementation Plan
 
+> **Archived historical plan:** Superseded by the current implementation; kept for historical context only. Checkboxes, task steps, and path references are not maintained. See [`docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`](../../specs/2026-12-06-streambert-rust-spec.md) for the current architecture.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and superpowers:test-driven-development to implement this plan task-by-task following lean-build and karpathy-guidelines.
 
 **Goal:** Deliver Plan 6 of Streambert-RS: request-level ad/tracker filter with persistent block counter, Discord Rich Presence IPC, Picture-in-Picture pop-out + always-on-top mini mode, Spatial Gamepad Navigation, cross-platform GitHub Actions CI & Release workflows, and Settings UI polish.
 
 **Architecture:** Zero new Cargo dependencies. Privacy filter (`privacy.rs`) and native Discord IPC framing over Windows named pipes / Unix sockets (`discord_rpc.rs`) live in `streambert-core` and persist settings/stats in SQLite WAL. `apps/desktop/src-tauri` exposes async Tauri v2 IPC commands and adds `core:window:allow-set-always-on-top`, while the React UI integrates PiP, Discord status sync, gamepad spatial focus navigation, and the Settings Privacy & Experience section in the Obsidian & Warm Brass theme.
 
-**Tech Stack:** Rust 1.85+ (Edition 2021), SQLite (`rusqlite`), Tauri v2, React 18, TypeScript, Tailwind CSS, Vitest, GitHub Actions.
+**Tech Stack:** Rust 1.89 MSRV (Edition 2021), SQLite (`rusqlite`), Tauri v2, React 18, TypeScript, Tailwind CSS, Vitest, GitHub Actions.
 
 **Spec:** [docs/superpowers/specs/2026-12-06-streambert-rust-spec.md](../specs/2026-12-06-streambert-rust-spec.md)
 
 ## Global Constraints
 
-- Rust edition `2021`, MSRV `1.85+`.
+- Rust edition `2021`, `rust-version = "1.89"`.
 - Zero OpenSSL dependency on Windows (`reqwest` keeps `rustls-tls` only).
 - All offline tests deterministic (`Storage::open_in_memory`, `tempfile`, mock transports, no live Discord/network).
 - Zero compiler warnings and zero clippy warnings (`cargo clippy --workspace --all-targets --offline -- -D warnings`).
@@ -44,7 +46,7 @@
 - [ ] Implement `discord_rpc.rs` with binary LE frame encode/decode, `DiscordIpcTransport`, `SystemDiscordTransport` (Windows named pipes + Unix sockets), `DiscordRpcSettings`, `DiscordActivity`, `DiscordRpcStatus`, and `DiscordRpcManager`.
 - [ ] Export `pub mod discord_rpc;` in `crates/streambert-core/src/lib.rs`.
 - [ ] Run `cargo test -p streambert-core --test discord_rpc_tests --offline` and verify GREEN pass.
-- [ ] Commit Tasks 1 and 2 to `feat/plan-6-privacy-polish-release`.
+- [ ] Commit Tasks 1 and 2 to a feature branch.
 
 ### Task 3: Tauri v2 Backend Bridge (`AppState`, `commands.rs`, `lib.rs`, `capabilities/default.json`)
 
