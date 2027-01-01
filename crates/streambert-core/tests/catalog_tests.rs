@@ -2242,6 +2242,261 @@ async fn test_anilist_sequel_frontier_over_batch_limit_is_not_lost() {
     server.verify().await;
 }
 
+fn anilist_sequel_edge_json(id: u64, title: &str) -> serde_json::Value {
+    json!({
+        "relationType": "SEQUEL",
+        "node": {
+            "id": id,
+            "idMal": null,
+            "type": "ANIME",
+            "format": "TV",
+            "status": "FINISHED",
+            "nextAiringEpisode": null,
+            "title": {
+                "romaji": title,
+                "english": title,
+                "native": null
+            },
+            "episodes": 12,
+            "startDate": { "year": 2024, "month": 1 },
+            "seasonYear": 2024
+        }
+    })
+}
+
+fn anilist_main_media_response(
+    id: u64,
+    title: &str,
+    sequel_edges: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    json!({
+        "data": {
+            "Media": {
+                "id": id,
+                "status": "FINISHED",
+                "title": {
+                    "romaji": title,
+                    "english": title,
+                    "native": null
+                },
+                "episodes": 12,
+                "startDate": { "year": 2024, "month": 1 },
+                "seasonYear": 2024,
+                "relations": { "edges": sequel_edges }
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_batch_empty_media_uses_partial_ttl() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+            9200,
+            "Empty Batch Anime",
+            vec![anilist_sequel_edge_json(9201, "Empty Batch Anime 2")],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Page": { "media": [] } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Empty Batch Anime", "ANIME", Some(91), &storage, now)
+        .await
+        .expect("empty batch must not abort lookup")
+        .expect("main media should return");
+    assert_eq!(media.id, 9200);
+    assert_eq!(media.relations.len(), 1);
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_91")
+        .unwrap()
+        .expect("media should still be cached");
+    assert_eq!(
+        expires_at,
+        now + 300,
+        "empty sequel batch must use the partial TTL"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_batch_malformed_item_uses_partial_ttl() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+            9210,
+            "Malformed Batch Anime",
+            vec![anilist_sequel_edge_json(9211, "Malformed Batch Anime 2")],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Page": { "media": [{ "id": "not-a-number" }] } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Malformed Batch Anime", "ANIME", Some(92), &storage, now)
+        .await
+        .expect("malformed batch item must not abort lookup")
+        .expect("main media should return");
+    assert_eq!(media.id, 9210);
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_92")
+        .unwrap()
+        .expect("media should still be cached");
+    assert_eq!(
+        expires_at,
+        now + 300,
+        "malformed sequel batch item must use the partial TTL"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_chain_over_hop_limit_uses_partial_ttl() {
+    struct SequelChainResponder {
+        last_id: u64,
+    }
+
+    impl Respond for SequelChainResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let ids = body["variables"]["ids"].as_array().unwrap();
+            let media: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|value| {
+                    let id = value.as_u64().unwrap();
+                    let edges = if id < self.last_id {
+                        vec![anilist_sequel_edge_json(
+                            id + 1,
+                            &format!("Hop Limit Anime {id}"),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({ "id": id, "relations": { "edges": edges } })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": media } } }))
+        }
+    }
+
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+            9300,
+            "Hop Limit Anime",
+            vec![anilist_sequel_edge_json(9301, "Hop Limit Anime 2")],
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .respond_with(SequelChainResponder { last_id: 9307 })
+        .expect(6)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Hop Limit Anime", "ANIME", Some(93), &storage, now)
+        .await
+        .unwrap()
+        .expect("main media should return");
+    assert_eq!(media.id, 9300);
+    assert_eq!(media.relations.len(), 7);
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_93")
+        .unwrap()
+        .expect("media should still be cached");
+    assert_eq!(
+        expires_at,
+        now + 300,
+        "sequel chain truncated by the hop limit must use the partial TTL"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_chain_at_total_cap_uses_partial_ttl() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    let edges: Vec<serde_json::Value> = (9401_u64..=9432)
+        .map(|id| anilist_sequel_edge_json(id, &format!("Total Cap Anime {id}")))
+        .collect();
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            anilist_main_media_response(9400, "Total Cap Anime", edges),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Total Cap Anime", "ANIME", Some(94), &storage, now)
+        .await
+        .unwrap()
+        .expect("main media should return");
+    assert_eq!(media.id, 9400);
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_94")
+        .unwrap()
+        .expect("media should still be cached");
+    assert_eq!(
+        expires_at,
+        now + 300,
+        "sequel chain truncated by the total sequel cap must use the partial TTL"
+    );
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn test_anilist_transient_transport_retry_and_bounded_failure() {
     let media_body = |id: u64, title: &str| {
