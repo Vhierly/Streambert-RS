@@ -81,8 +81,7 @@ fn vtt_parse_handles_whitespace_separators_identifier_prefixes_and_br_tags() {
     assert_eq!(cues[1].text, "Second");
     assert_eq!(cues[2].text, "Third");
 
-    let br_vtt =
-        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello<br>world and <br/>again<i>!</i>\n";
+    let br_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello<br>world and <br/>again<i>!</i>\n";
     let cues = parse_vtt_cues(br_vtt);
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].text, "Hello\nworld and \nagain!");

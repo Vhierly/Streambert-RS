@@ -170,23 +170,19 @@ impl MagnetStreamer {
         self.session
             .get_or_try_init(|| async {
                 let session_dir = self.session_dir.clone();
-                let session_lock = tokio::task::spawn_blocking(
-                    move || -> std::io::Result<std::fs::File> {
+                let session_lock =
+                    tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
                         let root = std::env::temp_dir().join("streambert-rs-p2p");
                         let _ = std::fs::create_dir_all(&root);
                         cleanup_stale_p2p_dirs(&root, &session_dir);
                         std::fs::create_dir_all(&session_dir)?;
                         acquire_session_dir_lock(&session_dir)
-                    },
-                )
-                .await
-                .map_err(|err| {
-                    MediaError::Network(format!("P2P session setup task failed: {err}"))
-                })??;
-                *self
-                    .session_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(session_lock);
+                    })
+                    .await
+                    .map_err(|err| {
+                        MediaError::Network(format!("P2P session setup task failed: {err}"))
+                    })??;
+                *self.session_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_lock);
                 let opts = default_p2p_session_options();
                 Session::new_with_opts(self.session_dir.clone(), opts)
                     .await
@@ -517,9 +513,7 @@ async fn wait_for_generation_change(rx: &mut watch::Receiver<u64>, expected_gen:
 }
 
 fn release_session_lock(slot: &Mutex<Option<File>>) {
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 fn acquire_session_dir_lock(dir: &Path) -> std::io::Result<File> {
@@ -567,11 +561,7 @@ fn cleanup_stale_p2p_dirs_older_than(root: &Path, current_dir: &Path, stale_afte
         }
         let lock_path = path.join(SESSION_LOCK_FILE);
         if lock_path.is_file() {
-            let Ok(lock_file) = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            else {
+            let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
                 continue;
             };
             if lock_file.try_lock().is_err() {

@@ -177,9 +177,7 @@ pub fn validate_manifest(
         .get("logo")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| {
-            Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-        })
+        .filter(|s| Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
         .map(ToOwned::to_owned);
     let types = obj
         .get("types")
@@ -762,9 +760,7 @@ mod tests {
     fn is_hls_url_matches_path_extension_only() {
         assert!(is_hls_url("https://cdn.example/master.m3u8"));
         assert!(is_hls_url("https://cdn.example/live/PLAYLIST.M3U8?token=1"));
-        assert!(!is_hls_url(
-            "https://cdn.example/video.mp4?ref=clip.m3u8"
-        ));
+        assert!(!is_hls_url("https://cdn.example/video.mp4?ref=clip.m3u8"));
         assert!(!is_hls_url(
             "https://cdn.example/video.mp4?next=/stream/master.m3u8"
         ));
