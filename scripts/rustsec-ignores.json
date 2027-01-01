@@ -1,0 +1,46 @@
+{
+  "ignores": [
+    {
+      "id": "RUSTSEC-2026-0293",
+      "crate": "ringbuf",
+      "version": "0.4.8",
+      "reason": "ringbuf 0.4.8 via librqbit 9.1.0 -> librqbit-utp 0.7.0 (latest stable); librqbit-utp only instantiates SharedRb<Heap<u8>> where needs_drop::<u8>() is false, so the panic-on-drop double-free in Consumer::skip/clear cannot occur. Remove once librqbit-utp updates ringbuf >= 0.5.2."
+    },
+    {
+      "id": "RUSTSEC-2026-0724",
+      "crate": "zbus",
+      "version": "4.4.0",
+      "reason": "zbus 4.4.0 via keyring 3.6 -> secret-service 4.0 (unbuilt optional path); Streambert is a short-lived D-Bus client, not a bus service, so the peer-triggered DoS does not apply. Remove once keyring/secret-service allow zbus >= 5.19.1."
+    },
+    {
+      "id": "RUSTSEC-2026-0740",
+      "crate": "zbus",
+      "version": "4.4.0",
+      "reason": "Same unbuilt optional keyring 3.x -> secret-service 4 path; Linux uses sync-secret-service (dbus-secret-service 4.2.0), not zbus 4."
+    },
+    {
+      "id": "RUSTSEC-2026-0741",
+      "crate": "zvariant",
+      "version": "4.2.0",
+      "reason": "zvariant 4.2.0 is only reachable through the same unbuilt optional zbus 4.4.0 path."
+    },
+    {
+      "id": "RUSTSEC-2026-0752",
+      "crate": "zbus",
+      "version": "4.4.0",
+      "reason": "Same unbuilt optional keyring 3.x -> secret-service 4 path; no fix exists for zbus 4 (zbus 5.19.3 and 6.12.0 in Cargo.lock are patched)."
+    }
+  ],
+  "unbuiltOnLinux": [
+    {
+      "crate": "zbus",
+      "version": "4.4.0",
+      "advisory": "RUSTSEC-2026-0724"
+    },
+    {
+      "crate": "zvariant",
+      "version": "4.2.0",
+      "advisory": "RUSTSEC-2026-0741"
+    }
+  ]
+}

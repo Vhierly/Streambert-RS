@@ -29,7 +29,7 @@ function buildMinisignPublicKey({
   );
 }
 
-function runVerifier(configPubkey, envPubkey) {
+function runVerifier(configPubkey, envPubkey, extraEnv = {}) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pubkey-verifier-test-"));
   const configPath = path.join(tempDir, "tauri.conf.json");
   fs.writeFileSync(
@@ -40,7 +40,12 @@ function runVerifier(configPubkey, envPubkey) {
   try {
     return spawnSync(process.execPath, [SCRIPT, "--config", configPath], {
       encoding: "utf8",
-      env: { ...process.env, REPO_UPDATER_PUBKEY: envPubkey },
+      env: {
+        ...process.env,
+        REPO_UPDATER_PUBKEY: envPubkey,
+        IS_TAG_RELEASE: "false",
+        ...extraEnv,
+      },
     });
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -71,9 +76,17 @@ test("rejects repo variable with a different key id", () => {
   assert.match(result.stderr, /key id/i);
 });
 
-test("skips parity when repo variable is unset", () => {
+test("skips parity on non-tag runs when repo variable is unset", () => {
   const configKey = buildMinisignPublicKey();
   const result = runVerifier(configKey, "");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /sole authoritative pubkey/);
+});
+
+test("fails a tag release when repo variable is unset", () => {
+  const configKey = buildMinisignPublicKey();
+  const result = runVerifier(configKey, "", { IS_TAG_RELEASE: "true" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /TAURI_UPDATER_PUBKEY is not set/i);
+  assert.doesNotMatch(result.stdout, /sole authoritative pubkey/);
 });

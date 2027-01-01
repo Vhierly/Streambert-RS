@@ -160,6 +160,30 @@ export function verifyVersionParity(
     }
   }
 
+  let readme = "";
+  try {
+    readme = fs.readFileSync(path.join(rootDir, "README.md"), "utf8");
+  } catch (err) {
+    failures.push(`README.md: failed to read file (${err.message})`);
+  }
+  if (readme) {
+    const badgeMatch = readme.match(
+      /!\[Version\]\(https:\/\/img\.shields\.io\/badge\/Version-([^)]+)-c8a96e\)/,
+    );
+    const badgeVersion = badgeMatch ? badgeMatch[1].replace(/--/g, "-") : undefined;
+    check("README.md", "version badge", expected, badgeVersion);
+
+    const whatsNewMatch = readme.match(/^### What's New in v(.+)$/m);
+    const whatsNewVersion = whatsNewMatch ? whatsNewMatch[1].trim() : undefined;
+    if (whatsNewVersion !== expected) {
+      failures.push(
+        `README.md (What's New heading): expected "### What's New in v${expected}", got ${formatActual(
+          whatsNewMatch ? whatsNewMatch[0] : undefined,
+        )}`,
+      );
+    }
+  }
+
   if (ref.startsWith("refs/tags/v") && refName !== `v${expected}`) {
     failures.push(`Git tag '${refName}' does not match manifest version 'v${expected}'`);
   }

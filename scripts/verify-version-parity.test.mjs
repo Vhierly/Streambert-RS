@@ -37,6 +37,18 @@ function writeFixture(root, { version = "1.2.3" } = {}) {
     packages: { "": { name: "streambert", version } },
   });
   writeJson(root, "apps/desktop/src-tauri/tauri.conf.json", { version });
+  writeText(
+    root,
+    "README.md",
+    [
+      "# Streambert-RS",
+      "",
+      `![Version](https://img.shields.io/badge/Version-${version}-c8a96e)`,
+      "",
+      `### What's New in v${version}`,
+      "",
+    ].join("\n"),
+  );
 
   const cargoManifest = (name, manifestVersion) =>
     `[package]\nname = "${name}"\nversion = "${manifestVersion}"\nedition = "2021"\n`;
@@ -142,6 +154,49 @@ test("reports Cargo.lock drift and missing streambert entries", () => {
         failure.includes("missing expected workspace package entry streambert-core"),
       ),
     );
+  });
+});
+
+test("reports README version badge drift", () => {
+  withFixture({}, (root) => {
+    writeText(
+      root,
+      "README.md",
+      [
+        "# Streambert-RS",
+        "",
+        "![Version](https://img.shields.io/badge/Version-1.2.2-c8a96e)",
+        "",
+        "### What's New in v1.2.3",
+        "",
+      ].join("\n"),
+    );
+    const { failures } = verifyVersionParity(root, {});
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /README\.md/);
+    assert.match(failures[0], /version badge/);
+    assert.match(failures[0], /expected version 1\.2\.3, got "1\.2\.2"/);
+  });
+});
+
+test("reports missing README What's New heading for the release version", () => {
+  withFixture({}, (root) => {
+    writeText(
+      root,
+      "README.md",
+      [
+        "# Streambert-RS",
+        "",
+        "![Version](https://img.shields.io/badge/Version-1.2.3-c8a96e)",
+        "",
+        "### What's New in v1.2.2",
+        "",
+      ].join("\n"),
+    );
+    const { failures } = verifyVersionParity(root, {});
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /README\.md/);
+    assert.match(failures[0], /What's New in v1\.2\.3/);
   });
 });
 

@@ -25,6 +25,10 @@ function fail(message) {
   process.exit(1);
 }
 
+function isTagRelease() {
+  return process.env.IS_TAG_RELEASE === "true" || (process.env.GITHUB_REF ?? "").startsWith("refs/tags/v");
+}
+
 function parseArgs(argv) {
   const options = {
     checkSigningKey: false,
@@ -98,6 +102,11 @@ function loadConfiguredPubkey(configPath) {
 function verifyRepoVariableParity(configKey) {
   const repoPubkey = (process.env.REPO_UPDATER_PUBKEY ?? "").trim();
   if (!repoPubkey) {
+    if (isTagRelease()) {
+      fail(
+        "vars.TAURI_UPDATER_PUBKEY is not set; tag releases require the repository variable to match tauri.conf.json.",
+      );
+    }
     console.log("No vars.TAURI_UPDATER_PUBKEY configured; tauri.conf.json is the sole authoritative pubkey.");
     return;
   }
@@ -120,7 +129,7 @@ function verifyRepoVariableParity(configKey) {
 function verifySigningIdentity(configKey) {
   const privateKey = (process.env.TAURI_SIGNING_PRIVATE_KEY ?? "").trim();
   if (!privateKey) {
-    if (process.env.IS_TAG_RELEASE === "true") {
+    if (isTagRelease()) {
       fail("TAURI_SIGNING_PRIVATE_KEY is not set; tag releases require a signing identity.");
     }
     console.log("No signing key configured; skipping signing identity check for unsigned manual dispatch build.");

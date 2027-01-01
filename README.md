@@ -5,7 +5,7 @@
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
 ![Version](https://img.shields.io/badge/Version-0.6.6-c8a96e)
-![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)
+![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
 ![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)
@@ -82,9 +82,9 @@ All screenshots below are captured automatically by `scripts/capture-screenshots
 
 ### Prerequisites
 
-- **Rust `1.89+`** (workspace MSRV declared in every crate manifest; CI tracks stable Rust, and the local verification commands below use `cargo +1.95.0`)
+- **Rust `1.95+`** (workspace MSRV declared in every crate manifest and pinned to `1.95.0` by `rust-toolchain.toml`; the locked Tauri/dependency graph requires 1.95, CI runs pinned `1.95.0` with a separate MSRV job, and local verification commands use `cargo +1.95.0`)
   - **Windows:** Visual Studio Build Tools with the C++ / MSVC (`vcvars64`) toolchain
-- **Node.js `20+`** and `npm`
+- **Node.js `24+`** and `npm` (enforced by `engines.node` in `apps/desktop/package.json`)
 - **System WebView2** (built into Windows 11 and modern Windows 10; on Linux/macOS, standard Tauri v2 WebKit dependencies apply)
 
 ### Fresh-Clone Build Order
@@ -99,13 +99,13 @@ npm run build
 cd ../..
 
 # 2. Build the Rust workspace (core crates + Tauri v2 desktop backend)
-cargo +1.95.0 build --workspace
+cargo +1.95.0 build --workspace --locked
 
 # 3. Build a standalone release executable (embeds apps/desktop/dist, no Vite server required)
-cargo +1.95.0 build --release -p streambert-desktop --features custom-protocol
+cargo +1.95.0 build --release -p streambert-desktop --features custom-protocol --locked
 
 # 4. Build official installers (NSIS .exe Setup & WiX .msi on Windows in target/release/bundle/)
-npm --prefix apps/desktop run tauri build
+npm --prefix apps/desktop run tauri -- build -- --locked
 ```
 
 `tauri-build` regenerates `apps/desktop/src-tauri/gen/schemas/` (ACL manifests, `capabilities.json`, and desktop/windows JSON schemas referenced by `capabilities/default.json` for editor validation) on every Rust/Tauri build. The generated directory is gitignored and not tracked.
@@ -133,23 +133,27 @@ npm --prefix apps/desktop run typecheck
 npm --prefix apps/desktop run test
 npm --prefix apps/desktop run build
 
-# Verify script syntax, release script tests, and manifest/updater parity
+# Verify script syntax, release script tests, manifest/updater parity, and licenses
 node --check scripts/capture-screenshots.mjs
 node --check scripts/verify-updater-pubkey.mjs
 node --check scripts/verify-version-parity.mjs
-node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs
+node --check scripts/verify-licenses.mjs
+node --check scripts/audit-rust.mjs
+node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs scripts/verify-licenses.test.mjs scripts/audit-rust.test.mjs
 node scripts/verify-updater-pubkey.mjs
 node scripts/verify-version-parity.mjs
+node scripts/verify-licenses.mjs --output THIRD_PARTY_NOTICES.md
+node scripts/audit-rust.mjs --check-graph-only
 
 # Rust formatting & Clippy lints
 cargo +1.95.0 fmt --all -- --check
-cargo +1.95.0 clippy --workspace --all-targets -- -D warnings
+cargo +1.95.0 clippy --workspace --all-targets --locked -- -D warnings
 
 # Verify desktop custom-protocol build
-cargo +1.95.0 check -p streambert-desktop --features custom-protocol
+cargo +1.95.0 check -p streambert-desktop --features custom-protocol --locked
 
 # Rust workspace unit & integration tests (requires local loopback TCP for wiremock tests)
-cargo +1.95.0 test --workspace
+cargo +1.95.0 test --workspace --locked
 ```
 
 > **Note:** Several integration tests bind ephemeral `127.0.0.1` `wiremock` servers and require local loopback TCP access (not blocked by a restrictive sandbox).
@@ -158,21 +162,23 @@ cargo +1.95.0 test --workspace
 
 ## CI & Release Packaging
 
-- **Continuous Integration (`.github/workflows/ci.yml`):** Cancels superseded pull-request runs via `concurrency`, pins all external Actions by commit SHA, and runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `node scripts/verify-version-parity.mjs`, `node --check scripts/verify-updater-pubkey.mjs`, `node scripts/verify-updater-pubkey.mjs` with `vars.TAURI_UPDATER_PUBKEY`, `node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol`, `cargo test --workspace`) with OS-isolated `Swatinem/rust-cache@v2` keys (`prefix-key: "v1-rust"`, `key: ${{ matrix.os }}`), plus a `security-audit` job running production `npm --prefix apps/desktop audit --omit=dev --audit-level=high`, blocking full `npm --prefix apps/desktop audit --audit-level=high`, and `taiki-e/install-action@cargo-audit` (`cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752`).
+- **Continuous Integration (`.github/workflows/ci.yml`):** Cancels superseded pull-request runs via `concurrency`, pins all external Actions by commit SHA, and runs `check-and-test` on `windows-latest`, `macos-latest`, and `ubuntu-22.04` with pinned Node 24 (`engines.node >=24`) and Rust `1.95.0` (`rust-toolchain.toml`; `--locked` on every cargo command plus a `Cargo.lock` drift gate) (`npm ci`, `typecheck`, `test`, `build`, `node --check scripts/capture-screenshots.mjs`, `node --check scripts/verify-updater-pubkey.mjs`, `node --check scripts/verify-version-parity.mjs`, `node --check scripts/verify-licenses.mjs`, `node --check scripts/audit-rust.mjs`, `node scripts/verify-version-parity.mjs`, `node scripts/verify-updater-pubkey.mjs` with `vars.TAURI_UPDATER_PUBKEY`, `node --test` over all five release script test files, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check -p streambert-desktop --features custom-protocol --locked`, `cargo test --workspace --locked`) with OS-isolated `Swatinem/rust-cache@v2` keys (`prefix-key: "v1-rust"`, `key: ${{ matrix.os }}`), an `msrv` job pinning Rust `1.95.0` for `cargo check --workspace --locked`, plus a `security-audit` job running production `npm --prefix apps/desktop audit --omit=dev --audit-level=high`, blocking full `npm --prefix apps/desktop audit --audit-level=high`, `node scripts/verify-licenses.mjs` (SPDX expression gate over `cargo metadata --locked` and `apps/desktop/package-lock.json`), and `node scripts/audit-rust.mjs` (`taiki-e/install-action@cargo-audit` plus the shared ignore list and Linux build-graph assertion).
 - **Dependency Audit Status:**
   - Both production (`npm --prefix apps/desktop audit --omit=dev --audit-level=high`) and full (`npm --prefix apps/desktop audit --audit-level=high`) npm dependency trees report `0` vulnerabilities after upgrading `vitest` to `^4.1.12` and `jsdom` to `^29.1.1` (resolving patched `parse5` `8.1.1`). Both audit commands are blocking in CI.
   - Rust workspace uses `rusqlite` `0.41` (`libsqlite3-sys >= 0.39.0`, SQLite `3.54+`), resolving `RUSTSEC-2026-0459`. `RUSTSEC-2026-0543` (`chrono`) is an informational unmaintained warning.
-  - CI's `cargo-audit` command accepts five ignored advisories, mirrored from `.github/workflows/ci.yml`:
+  - `scripts/audit-rust.mjs` derives every `cargo-audit --ignore` flag from `scripts/rustsec-ignores.json` (CI and release `verify` both invoke the script, so flags cannot drift) and asserts ignored optional crates `zbus 4.4.0` and `zvariant 4.2.0` are absent from the Linux `streambert-desktop` build graph. Five advisories are currently ignored:
+    - `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit 9.1.0 -> librqbit-utp 0.7.0`, latest stable): unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`), so the panic-on-drop double-free in `Consumer::skip/clear` cannot occur; remove once `librqbit-utp` updates `ringbuf >= 0.5.2`.
+    - `RUSTSEC-2026-0724` (`zbus 4.4.0` via `keyring 3.6 -> secret-service 4.0`): `keyring 3.x` pins `secret-service 4.x`; Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply; remove once `keyring`/`secret-service` allow `zbus >= 5.19.1` (`zbus 5/6` in `Cargo.lock` are 5.19.3/6.12.0, already patched).
     - `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit 9.1.0 -> librqbit-utp 0.7.0`, latest stable): unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`), so the panic-on-drop double-free in `Consumer::skip/clear` cannot occur; remove once `librqbit-utp` updates `ringbuf >= 0.5.2`.
     - `RUSTSEC-2026-0724` (`zbus 4.4.0` via `keyring 3.6 -> secret-service 4.0`): `keyring 3.x` pins `secret-service 4.x`; Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply; remove once `keyring`/`secret-service` allow `zbus >= 5.19.1` (`zbus 5/6` in `Cargo.lock` are 5.19.3/6.12.0, already patched).
     - `RUSTSEC-2026-0740` (`zbus 4.4.0`) and `RUSTSEC-2026-0741` (`zvariant 4.2.0` via `zbus 4.4.0`): same unbuilt optional `keyring 3.x -> secret-service 4` path; Linux uses `sync-secret-service` (`dbus-secret-service 4.2.0`), not `zbus 4`.
     - `RUSTSEC-2026-0752` (`zbus 4.4.0`): same unbuilt optional `keyring 3.x -> secret-service 4` path, and no fix exists for zbus 4; the built `zbus 5.19.3` and `zbus 6.12.0` in `Cargo.lock` are patched.
 - **Cross-Platform Release & Auto-Updates (`.github/workflows/release.yml`):**
-  - `release-preflight` runs `scripts/verify-version-parity.mjs` (tag and manifest parity), requires `TAURI_SIGNING_PRIVATE_KEY` for any `v*` tag ref — tag push or manual `workflow_dispatch` (failing fast when signing material is missing) — allows unsigned manual `workflow_dispatch` builds only on non-tag refs, and runs `scripts/verify-updater-pubkey.mjs` to verify `vars.TAURI_UPDATER_PUBKEY` parity (key id and full Ed25519 public-key bytes) against the single authoritative `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json`.
-  - `verify` runs a three-OS matrix mirroring CI (frontend typecheck/tests/build, screenshot syntax, cargo fmt/clippy, custom-protocol check, workspace tests, production/full npm audit, and cargo-audit with the same five documented ignores) and enforces that tagged commits are reachable from `origin/main` (including tag-ref manual dispatches).
-  - Version parity is enforced in CI, `release-preflight`, and `build-release` via the shared `scripts/verify-version-parity.mjs`, covering `apps/desktop/package.json`, `package-lock.json` (root and `packages[""]`), `apps/desktop/src-tauri/tauri.conf.json`, all five workspace package manifests (`crates/streambert-{core,media,downloads,library}` and `apps/desktop/src-tauri`), every `streambert-*` entry in `Cargo.lock`, and the `v*` tag name before building.
-  - `build-release` probes `TAURI_SIGNING_PRIVATE_KEY` identity against the configured Minisign pubkey (`scripts/verify-updater-pubkey.mjs --check-signing-key`) before building Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.app.tar.gz` + `.dmg`), and Linux (`.AppImage`, `.deb`) installers; verifies expected bundles are non-empty, requires signed updater artifacts (`.exe.sig`, `.app.tar.gz.sig`, `.AppImage.sig`) for tag releases or signed builds, and rejects filename collisions.
-  - `publish-release` generates `latest.json` only when all three signed platform entries exist, then publishes `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`) alongside all release assets.
+  - `release-preflight` checks syntax of all five release scripts, runs `scripts/verify-version-parity.mjs` (tag and manifest parity, README version badge and `What's New in v<version>` heading), requires `TAURI_SIGNING_PRIVATE_KEY` for any `v*` tag ref — tag push or manual `workflow_dispatch` (failing fast when signing material is missing) — allows unsigned manual `workflow_dispatch` builds only on non-tag refs, and runs `scripts/verify-updater-pubkey.mjs` to verify `vars.TAURI_UPDATER_PUBKEY` parity (key id and full Ed25519 public-key bytes) against the single authoritative `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json`; tag releases fail when `vars.TAURI_UPDATER_PUBKEY` is unset while non-tag runs keep the skip fallback.
+  - `verify` runs a three-OS matrix pinning Node 24 and Rust `1.95.0` with `--locked` cargo commands and a `Cargo.lock` drift gate (frontend typecheck/tests/build, all five script tests, cargo fmt/clippy, custom-protocol check, workspace tests, production/full npm audit, license gate with third-party notices upload, and `scripts/audit-rust.mjs` with the shared ignore list + Linux graph assertion) and enforces that tagged commits are reachable from `origin/main` (including tag-ref manual dispatches).
+  - Version parity is enforced in CI, `release-preflight`, and `build-release` via the shared `scripts/verify-version-parity.mjs`, covering `apps/desktop/package.json`, `package-lock.json` (root and `packages[""]`), `apps/desktop/src-tauri/tauri.conf.json`, all five workspace package manifests (`crates/streambert-{core,media,downloads,library}` and `apps/desktop/src-tauri`), every `streambert-*` entry in `Cargo.lock`, the README version badge + `What's New` heading, and the `v*` tag name before building.
+  - `build-release` verifies `Cargo.lock` with `cargo metadata --locked` before Tauri builds and fails if the Tauri build modifies `Cargo.lock`; probes `TAURI_SIGNING_PRIVATE_KEY` identity against the configured Minisign pubkey (`scripts/verify-updater-pubkey.mjs --check-signing-key`) before building Windows (`.exe` NSIS, `.msi` WiX), macOS (`arm64` `.app.tar.gz` + `.dmg`), and Linux (`.AppImage`, `.deb`) installers; verifies expected bundles are non-empty, requires signed updater artifacts (`.exe.sig`, `.app.tar.gz.sig`, `.AppImage.sig`) for tag releases or signed builds, and rejects filename collisions.
+  - `verify`'s license job generates `THIRD_PARTY_NOTICES.md` from `Cargo.lock` and `package-lock.json`; `publish-release` generates `latest.json` only when all three signed platform entries exist, then publishes `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`) alongside all release assets including `THIRD_PARTY_NOTICES.md`.
   - Concurrent runs for the same ref serialize via the `release-${{ github.ref }}` concurrency group (`cancel-in-progress: false`) so overlapping runs cannot race release creation or `latest.json` upload.
 
 ---
@@ -218,6 +224,8 @@ If `apps/desktop/dist/index.html` is missing (such as on a fresh clone) or `--bu
 ```text
 streambert-rs/
 ├── Cargo.toml                         # Rust workspace root, [workspace.dependencies] & [profile.release]
+├── Cargo.lock                         # Locked dependency graph (all CI/build commands use --locked)
+├── rust-toolchain.toml                # Pinned Rust 1.95.0 toolchain (clippy + rustfmt)
 ├── CHANGELOG.md                       # Release history and tracked fixes
 ├── LICENSE                            # GNU General Public License v3.0
 ├── README.md
@@ -369,9 +377,14 @@ streambert-rs/
 ├── scripts/
 │   ├── capture-screenshots.mjs        # Automated 7-view Playwright screenshot CLI + read-only proxies
 │   ├── capture-screenshots.test.mjs   # Screenshot proxy read-only guard tests
+│   ├── audit-rust.mjs                 # Shared cargo-audit ignores + Linux build-graph assertion
+│   ├── audit-rust.test.mjs            # Audit wrapper/config regression tests
+│   ├── rustsec-ignores.json           # Single source of ignored RUSTSEC IDs, rationales & graph checks
+│   ├── verify-licenses.mjs            # SPDX license gate + third-party notices generator
+│   ├── verify-licenses.test.mjs       # License gate/notices regression tests
 │   ├── verify-updater-pubkey.mjs      # Release parity check: config pubkey vs repo var/signing key
 │   ├── verify-updater-pubkey.test.mjs # Updater pubkey verifier regression tests
-│   ├── verify-version-parity.mjs      # Shared manifest/tag version-parity gate
+│   ├── verify-version-parity.mjs      # Shared manifest/README/tag version-parity gate
 │   └── verify-version-parity.test.mjs # Version-parity script regression tests
 └── docs/
     ├── screenshots/                   # Generated README PNGs
