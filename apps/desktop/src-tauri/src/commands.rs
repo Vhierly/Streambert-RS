@@ -43,6 +43,7 @@ const MAX_TMDB_PAGE: u32 = 500;
 const MAX_TV_SEASON_NUMBER: u32 = 1000;
 const MAX_TV_EPISODE_NUMBER: u32 = 10_000;
 const MAX_EPISODE_LENGTH_SECS: u32 = 86_400;
+const MAX_LIBRARY_GENRES: usize = 100;
 
 async fn run_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
 where
@@ -202,6 +203,43 @@ fn validate_optional_imdb_id(value: Option<&str>, field: &str) -> Result<(), Str
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("{field} must be a tt-prefixed IMDb ID"));
     }
+    Ok(())
+}
+
+fn validate_watch_progress_metadata(
+    imdb_id: Option<&str>,
+    anilist_id: Option<u64>,
+    total_episodes: Option<u32>,
+) -> Result<(), String> {
+    validate_optional_imdb_id(imdb_id, "imdb_id")?;
+    validate_optional_positive_id(anilist_id, "anilist_id")?;
+    if let Some(total) = total_episodes {
+        if total > MAX_TV_EPISODE_NUMBER {
+            return Err(format!(
+                "total_episodes exceeds maximum of {MAX_TV_EPISODE_NUMBER}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_upsert_library_entry_request(req: &UpsertLibraryEntryRequest) -> Result<(), String> {
+    validate_non_empty_bounded(&req.title, "library title", MAX_TEXT_LEN)?;
+    validate_optional_bounded(req.id.as_deref(), "library entry ID", MAX_ID_LEN)?;
+    validate_optional_bounded(req.external_id.as_deref(), "external ID", MAX_ID_LEN)?;
+    validate_optional_bounded(req.poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
+    validate_optional_bounded(req.backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
+    validate_optional_bounded(req.notes.as_deref(), "notes", MAX_TEXT_LEN)?;
+    if req.genres.len() > MAX_LIBRARY_GENRES {
+        return Err(format!(
+            "genres exceeds maximum count of {MAX_LIBRARY_GENRES}"
+        ));
+    }
+    for genre in &req.genres {
+        validate_non_empty_bounded(genre, "genre", MAX_ID_LEN)?;
+    }
+    validate_optional_bounded(req.next_air_date.as_deref(), "next_air_date", MAX_ID_LEN)?;
+    validate_optional_bounded(req.source.as_deref(), "source", MAX_ID_LEN)?;
     Ok(())
 }
 
@@ -625,7 +663,7 @@ pub async fn save_watch_progress(
     validate_optional_bounded(poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
     validate_optional_bounded(backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
     validate_optional_bounded(episode_name.as_deref(), "episode_name", MAX_TEXT_LEN)?;
-    validate_optional_bounded(imdb_id.as_deref(), "imdb_id", MAX_ID_LEN)?;
+    validate_watch_progress_metadata(imdb_id.as_deref(), anilist_id, total_episodes)?;
     let sync_meta = WatchProgressSyncMeta {
         imdb_id,
         anilist_id,
@@ -952,12 +990,7 @@ pub async fn upsert_library_entry(
     state: State<'_, AppState>,
     req: UpsertLibraryEntryRequest,
 ) -> Result<LibraryEntry, String> {
-    validate_non_empty_bounded(&req.title, "library title", MAX_TEXT_LEN)?;
-    validate_optional_bounded(req.id.as_deref(), "library entry ID", MAX_ID_LEN)?;
-    validate_optional_bounded(req.external_id.as_deref(), "external ID", MAX_ID_LEN)?;
-    validate_optional_bounded(req.poster_path.as_deref(), "poster_path", MAX_URL_LEN)?;
-    validate_optional_bounded(req.backdrop_path.as_deref(), "backdrop_path", MAX_URL_LEN)?;
-    validate_optional_bounded(req.notes.as_deref(), "notes", MAX_TEXT_LEN)?;
+    validate_upsert_library_entry_request(&req)?;
     run_blocking_result(&state, move |s| s.upsert_library_entry(req)).await
 }
 
@@ -1482,6 +1515,24 @@ mod tests {
         assert!(validate_skip_segment_request(1, 1, 1, None, None, Some(&oversized)).is_err());
     }
 
+    #[test]
+    fn validate_watch_progress_metadata_rejects_invalid_identifiers_and_totals() {
+        assert!(validate_watch_progress_metadata(None, None, None).is_ok());
+        assert!(validate_watch_progress_metadata(
+            Some("tt0903747"),
+            Some(1),
+            Some(MAX_TV_EPISODE_NUMBER)
+        )
+        .is_ok());
+        assert!(validate_watch_progress_metadata(Some("not-an-imdb-id"), None, None).is_err());
+        assert!(validate_watch_progress_metadata(Some("tt"), None, None).is_err());
+        assert!(validate_watch_progress_metadata(Some("tt12ab"), None, None).is_err());
+        assert!(validate_watch_progress_metadata(None, Some(0), None).is_err());
+        assert!(
+            validate_watch_progress_metadata(None, None, Some(MAX_TV_EPISODE_NUMBER + 1)).is_err()
+        );
+    }
+
     #[tokio::test]
     async fn skip_and_subtitle_commands_reject_invalid_inputs_before_dispatch() {
         use std::sync::Arc;
@@ -1552,6 +1603,138 @@ mod tests {
                 .await
                 .expect_err("invalid subtitle IMDb ID must be rejected");
         assert!(err.contains("IMDb ID"));
+    }
+
+    #[tokio::test]
+    async fn upsert_library_entry_rejects_unbounded_fields_before_dispatch() {
+        use std::sync::Arc;
+        use tauri::Manager;
+
+        let state = AppState::new(
+            streambert_core::storage::Storage::open_in_memory().unwrap(),
+            Arc::new(streambert_core::secrets::MemorySecretStore::new()),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+
+        let base = UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: Some(1),
+            external_id: None,
+            title: "Bounded Entry".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::PlanToWatch,
+            rating: None,
+            episodes_watched: 0,
+            total_episodes: None,
+            runtime_mins: None,
+            genres: vec!["Action".to_owned()],
+            next_air_date: None,
+            notes: None,
+            source: None,
+        };
+
+        let mut too_many_genres = base.clone();
+        too_many_genres.genres = vec!["Action".to_owned(); MAX_LIBRARY_GENRES + 1];
+        assert!(
+            upsert_library_entry(state.clone(), too_many_genres)
+                .await
+                .is_err(),
+            "genre count above {MAX_LIBRARY_GENRES} must be rejected"
+        );
+
+        let mut oversized_genre = base.clone();
+        oversized_genre.genres = vec!["g".repeat(MAX_ID_LEN + 1)];
+        assert!(
+            upsert_library_entry(state.clone(), oversized_genre)
+                .await
+                .is_err(),
+            "oversized genre must be rejected"
+        );
+
+        let mut oversized_next_air_date = base.clone();
+        oversized_next_air_date.next_air_date = Some("d".repeat(MAX_ID_LEN + 1));
+        assert!(
+            upsert_library_entry(state.clone(), oversized_next_air_date)
+                .await
+                .is_err(),
+            "oversized next_air_date must be rejected"
+        );
+
+        let mut oversized_source = base.clone();
+        oversized_source.source = Some("s".repeat(MAX_ID_LEN + 1));
+        assert!(
+            upsert_library_entry(state.clone(), oversized_source)
+                .await
+                .is_err(),
+            "oversized source must be rejected"
+        );
+
+        upsert_library_entry(state.clone(), base)
+            .await
+            .expect("bounded library entry must still be accepted");
+    }
+
+    #[tokio::test]
+    async fn save_watch_progress_rejects_invalid_metadata_before_dispatch() {
+        use std::sync::Arc;
+        use tauri::Manager;
+
+        let state = AppState::new(
+            streambert_core::storage::Storage::open_in_memory().unwrap(),
+            Arc::new(streambert_core::secrets::MemorySecretStore::new()),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+
+        let cases = [
+            (
+                "malformed imdb_id",
+                Some("not-an-imdb-id".to_owned()),
+                None,
+                None,
+            ),
+            ("zero anilist_id", None, Some(0), None),
+            ("huge total_episodes", None, None, Some(u32::MAX)),
+        ];
+        for (label, imdb_id, anilist_id, total_episodes) in cases {
+            let err = save_watch_progress(
+                state.clone(),
+                MediaKind::Tv,
+                1,
+                Some(1),
+                Some(1),
+                10.0,
+                100.0,
+                Some("Title".to_owned()),
+                None,
+                None,
+                Some("Episode".to_owned()),
+                imdb_id,
+                anilist_id,
+                Some(false),
+                total_episodes,
+            )
+            .await
+            .expect_err("invalid watch progress metadata must be rejected");
+            assert!(!err.is_empty(), "{label}: error must have a message");
+        }
     }
 
     #[test]
