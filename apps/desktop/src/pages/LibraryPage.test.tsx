@@ -103,7 +103,7 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
       expect(upsertSpy).toHaveBeenCalledTimes(1);
     });
 
-    releaseFirst?.();
+    (releaseFirst as (() => void) | null)?.();
 
     await waitFor(() => {
       expect(upsertSpy).toHaveBeenCalledTimes(2);

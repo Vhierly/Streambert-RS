@@ -400,7 +400,7 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
       expect.objectContaining({ max_concurrent: 4 }),
     );
 
-    releaseUpdate?.();
+    (releaseUpdate as (() => void) | null)?.();
     await waitFor(() => {
       expect(btn4x).not.toBeDisabled();
     });
