@@ -645,17 +645,26 @@ pub fn export_diagnostic_logs(
     }
 
     let line_count = lines.len();
-    let mut body = cap_tail_lines(&lines, MAX_EXPORT_BYTES);
-    if body.is_empty() {
-        body = "(no log entries recorded yet)".to_owned();
-    }
 
     let now = Utc::now();
-    let header = format!(
+    let mut header = format!(
         "# Streambert-RS Diagnostic Logs\n# Version: {app_version}\n# Exported: {}\n# Logs directory: {}\n",
         now.to_rfc3339_opts(SecondsFormat::Secs, true),
         logs_dir.to_string_lossy()
     );
+    if header.len() + 1 > MAX_EXPORT_BYTES {
+        header = truncate_to_char_boundary(&header, MAX_EXPORT_BYTES.saturating_sub(1)).to_owned();
+    }
+    let body_budget = MAX_EXPORT_BYTES.saturating_sub(header.len() + 1);
+    let mut body = cap_tail_lines(&lines, body_budget);
+    if body.is_empty() {
+        const EMPTY_BODY: &str = "(no log entries recorded yet)";
+        body = if EMPTY_BODY.len() <= body_budget {
+            EMPTY_BODY.to_owned()
+        } else {
+            truncate_to_char_boundary(EMPTY_BODY, body_budget).to_owned()
+        };
+    }
     let logs_text = format!("{header}{body}\n");
 
     let sequence = EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -893,6 +902,39 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftover_tmp, 0);
+    }
+
+    #[test]
+    fn diagnostic_export_total_size_never_exceeds_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let line = "a".repeat(4095);
+        let mut content = String::with_capacity(600 * 4096);
+        for _ in 0..600 {
+            content.push_str(&line);
+            content.push('\n');
+        }
+        fs::write(logs_dir.join(LOG_FILE_NAME), content).unwrap();
+
+        let exported = export_diagnostic_logs(&logs_dir, "0.6.6").unwrap();
+        assert!(
+            exported.logs_text.len() <= MAX_EXPORT_BYTES,
+            "exported text {} exceeds total cap {}",
+            exported.logs_text.len(),
+            MAX_EXPORT_BYTES
+        );
+        let on_disk = fs::metadata(&exported.saved_path).unwrap().len() as usize;
+        assert!(
+            on_disk <= MAX_EXPORT_BYTES,
+            "saved export {} exceeds total cap {}",
+            on_disk,
+            MAX_EXPORT_BYTES
+        );
+        assert!(exported
+            .logs_text
+            .contains("# Streambert-RS Diagnostic Logs"));
     }
 
     #[test]
