@@ -33,7 +33,7 @@ jobs:
       - name: Require TAURI_SIGNING_PRIVATE_KEY for tag releases
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           if [ "${IS_TAG_RELEASE}" = "true" ]; then
@@ -43,7 +43,7 @@ jobs:
             fi
             echo "TAURI_SIGNING_PRIVATE_KEY is configured for tag release ${GITHUB_REF}."
           else
-            echo "Manual dispatch build: signing key not required; unsigned fallback allowed."
+            echo "Non-tag build (manual dispatch): signing key not required; unsigned fallback allowed."
           fi
 
       - name: Verify updater public key parity
@@ -70,7 +70,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify tagged commit is reachable from origin/main
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-22.04'
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-22.04'
         shell: bash
         run: |
           set -euo pipefail
@@ -227,7 +227,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           node scripts/verify-updater-pubkey.mjs --check-signing-key
@@ -239,7 +239,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
@@ -259,7 +259,7 @@ jobs:
         shell: bash
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           shopt -s nullglob
