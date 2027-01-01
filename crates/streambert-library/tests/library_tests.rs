@@ -1841,6 +1841,249 @@ fn test_snapshot_export_restore_merge_replace_and_validation_rollback() {
     assert!(store.list_collections().unwrap().is_empty());
 }
 
+#[test]
+fn test_restore_snapshot_canonicalizes_legacy_v4_v5_ids_and_collection_refs() {
+    let source = LibraryStore::open_in_memory().unwrap();
+    let ext_tv = source
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: None,
+            external_id: Some("tt0944947".to_owned()),
+            title: "Legacy Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(8),
+            episodes_watched: 3,
+            total_episodes: Some(10),
+            runtime_mins: None,
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("imdb".to_owned()),
+        })
+        .unwrap();
+    let manual_movie = source
+        .upsert_entry(movie_manual_request("Legacy Film"))
+        .unwrap();
+    let v4_tv = source
+        .upsert_entry(UpsertLibraryEntryRequest {
+            media_kind: MediaKind::Tv,
+            title: "Spider-Man".to_owned(),
+            ..movie_manual_request("Spider-Man")
+        })
+        .unwrap();
+    let non_ascii_tv = source
+        .upsert_entry(UpsertLibraryEntryRequest {
+            media_kind: MediaKind::Tv,
+            title: "進撃の巨人".to_owned(),
+            ..movie_manual_request("進撃の巨人")
+        })
+        .unwrap();
+    assert_eq!(ext_tv.id, "ext:tv:tt0944947");
+    assert!(manual_movie.id.starts_with("custom:movie:legacy-film-"));
+    assert!(v4_tv.id.starts_with("custom:tv:spider-man-"));
+    let non_ascii_suffix = non_ascii_tv
+        .id
+        .strip_prefix("custom:tv:")
+        .expect("v5 non-ascii id");
+
+    let col = source.create_collection("Legacy Favorites", None).unwrap();
+    for entry in [&ext_tv, &manual_movie, &v4_tv, &non_ascii_tv] {
+        source.add_to_collection(&col.id, &entry.id).unwrap();
+    }
+
+    let mut legacy = source.export_snapshot().unwrap();
+    let to_legacy = |canonical: &str| -> String {
+        if canonical == ext_tv.id {
+            "ext:tt0944947".to_owned()
+        } else if canonical == manual_movie.id {
+            "custom:legacy-film".to_owned()
+        } else if canonical == v4_tv.id {
+            "custom:tv:spider-man".to_owned()
+        } else if canonical == non_ascii_tv.id {
+            format!("custom:{non_ascii_suffix}")
+        } else {
+            canonical.to_owned()
+        }
+    };
+    for entry in &mut legacy.entries {
+        entry.id = to_legacy(&entry.id);
+    }
+    for collection in &mut legacy.collections {
+        collection.entry_ids = collection
+            .entry_ids
+            .iter()
+            .map(|id| to_legacy(id))
+            .collect();
+        // Canonical and legacy references to the same entry must collapse to one link.
+        collection.entry_ids.push(manual_movie.id.clone());
+    }
+
+    let target = LibraryStore::open_in_memory().unwrap();
+    let stats = target.restore_snapshot(&legacy, true).unwrap();
+    assert_eq!(stats.entries_restored, 4);
+    assert_eq!(stats.collections_restored, 1);
+
+    assert!(target.get_entry("ext:tt0944947").unwrap().is_none());
+    assert!(target.get_entry("custom:legacy-film").unwrap().is_none());
+    assert!(target.get_entry("custom:tv:spider-man").unwrap().is_none());
+    assert_eq!(
+        target.get_entry("ext:tv:tt0944947").unwrap().unwrap().title,
+        "Legacy Show"
+    );
+    assert_eq!(
+        target.get_entry(&manual_movie.id).unwrap().unwrap().title,
+        "Legacy Film"
+    );
+    assert_eq!(
+        target.get_entry(&v4_tv.id).unwrap().unwrap().title,
+        "Spider-Man"
+    );
+    assert_eq!(
+        target.get_entry(&non_ascii_tv.id).unwrap().unwrap().title,
+        "進撃の巨人"
+    );
+
+    let cols = target.list_collections().unwrap();
+    assert_eq!(cols.len(), 1);
+    let mut restored_ids = cols[0].entry_ids.clone();
+    restored_ids.sort();
+    let mut expected = vec![
+        ext_tv.id.clone(),
+        manual_movie.id.clone(),
+        v4_tv.id.clone(),
+        non_ascii_tv.id.clone(),
+    ];
+    expected.sort();
+    assert_eq!(restored_ids, expected);
+}
+
+#[test]
+fn test_restore_snapshot_canonical_collision_is_atomic_in_merge_and_replace() {
+    let source = LibraryStore::open_in_memory().unwrap();
+    let movie = source
+        .upsert_entry(movie_manual_request("Legacy Film"))
+        .unwrap();
+    let col = source.create_collection("Legacy Favorites", None).unwrap();
+    source.add_to_collection(&col.id, &movie.id).unwrap();
+
+    let mut collision = source.export_snapshot().unwrap();
+    let mut legacy_entry = collision.entries[0].clone();
+    legacy_entry.id = "custom:legacy-film".to_owned();
+    collision.entries.push(legacy_entry);
+    collision.collections[0].entry_ids = vec!["custom:legacy-film".to_owned(), movie.id.clone()];
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let existing = store
+        .upsert_entry(movie_manual_request("Existing Film"))
+        .unwrap();
+    let existing_col = store.create_collection("Existing", None).unwrap();
+    store
+        .add_to_collection(&existing_col.id, &existing.id)
+        .unwrap();
+
+    for replace in [false, true] {
+        let err = store
+            .restore_snapshot(&collision, replace)
+            .expect_err("canonical duplicate entries must be rejected");
+        assert!(
+            matches!(err, LibraryError::InvalidInput(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(store.list_entries(None).unwrap().len(), 1);
+        assert_eq!(
+            store.get_entry(&existing.id).unwrap().unwrap().title,
+            "Existing Film"
+        );
+        assert_eq!(store.list_collections().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn test_restore_snapshot_merge_updates_existing_canonical_row_from_legacy_id() {
+    let source = LibraryStore::open_in_memory().unwrap();
+    let mut created = source
+        .upsert_entry(movie_manual_request("Legacy Film"))
+        .unwrap();
+    let mut update = UpsertLibraryEntryRequest::from_entry(&created);
+    update.status = LibraryStatus::Completed;
+    update.rating = Some(8);
+    created = source.upsert_entry(update).unwrap();
+    let col = source.create_collection("Legacy Favorites", None).unwrap();
+    source.add_to_collection(&col.id, &created.id).unwrap();
+
+    let mut legacy = source.export_snapshot().unwrap();
+    legacy.entries[0].id = "custom:legacy-film".to_owned();
+    legacy.collections[0].entry_ids = vec!["custom:legacy-film".to_owned()];
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    store
+        .upsert_entry(movie_manual_request("Legacy Film"))
+        .unwrap();
+    let stats = store.restore_snapshot(&legacy, false).unwrap();
+    assert_eq!(stats.entries_restored, 1);
+    assert_eq!(stats.collections_restored, 1);
+    assert_eq!(store.list_entries(None).unwrap().len(), 1);
+    assert!(store.get_entry("custom:legacy-film").unwrap().is_none());
+    let restored = store.get_entry(&created.id).unwrap().unwrap();
+    assert_eq!(restored.status, LibraryStatus::Completed);
+    assert_eq!(restored.rating, Some(8));
+    let cols = store.list_collections().unwrap();
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].entry_ids, vec![created.id]);
+}
+
+#[test]
+fn test_restore_snapshot_merge_rejects_canonical_kind_collision() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let existing = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: Some("ext:movie:shared-id".to_owned()),
+            media_kind: MediaKind::Tv,
+            title: "Existing Show".to_owned(),
+            ..movie_manual_request("Existing Show")
+        })
+        .unwrap();
+    assert_eq!(existing.id, "ext:movie:shared-id");
+
+    let source = LibraryStore::open_in_memory().unwrap();
+    let movie = source
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: None,
+            external_id: Some("shared-id".to_owned()),
+            title: "Backup Movie".to_owned(),
+            ..movie_manual_request("Backup Movie")
+        })
+        .unwrap();
+    assert_eq!(movie.id, "ext:movie:shared-id");
+    let mut legacy = source.export_snapshot().unwrap();
+    legacy.entries[0].id = "ext:shared-id".to_owned();
+
+    let err = store
+        .restore_snapshot(&legacy, false)
+        .expect_err("merge restore must not overwrite a different-kind existing row");
+    assert!(
+        matches!(err, LibraryError::InvalidInput(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(store.list_entries(None).unwrap().len(), 1);
+    let unchanged = store.get_entry("ext:movie:shared-id").unwrap().unwrap();
+    assert_eq!(unchanged.media_kind, MediaKind::Tv);
+    assert_eq!(unchanged.title, "Existing Show");
+
+    // Replace mode clears the existing row first, so the canonicalized backup entry is safe.
+    let stats = store.restore_snapshot(&legacy, true).unwrap();
+    assert_eq!(stats.entries_restored, 1);
+    assert_eq!(store.list_entries(None).unwrap().len(), 1);
+    let replaced = store.get_entry("ext:movie:shared-id").unwrap().unwrap();
+    assert_eq!(replaced.media_kind, MediaKind::Movie);
+    assert_eq!(replaced.title, "Backup Movie");
+}
+
 #[tokio::test]
 async fn test_library_store_clone_spawn_blocking_and_oauth_arc() {
     let dir = tempdir().expect("tempdir");

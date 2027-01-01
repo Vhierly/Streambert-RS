@@ -1086,15 +1086,16 @@ impl LibraryStore {
         snapshot: &LibraryBackupSnapshot,
         replace_existing: bool,
     ) -> Result<LibraryRestoreStats> {
-        validate_snapshot_structure(snapshot)?;
+        let normalized = canonicalize_restore_snapshot(snapshot)?;
+        validate_snapshot_structure(&normalized)?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         // Pre-validate every collection's entry references before modifying any table.
         let snapshot_entry_ids: HashSet<&str> =
-            snapshot.entries.iter().map(|e| e.id.trim()).collect();
-        for col in &snapshot.collections {
+            normalized.entries.iter().map(|e| e.id.trim()).collect();
+        for col in &normalized.collections {
             for eid in &col.entry_ids {
                 let clean_eid = eid.trim();
                 if clean_eid.is_empty() {
@@ -1114,6 +1115,30 @@ impl LibraryStore {
             }
         }
 
+        // In merge mode a canonicalized backup entry may collide with an existing canonical row.
+        // Same-kind collisions are a normal merge update; cross-kind collisions must not silently
+        // flip the existing row's media_kind.
+        if !replace_existing {
+            for entry in &normalized.entries {
+                let id = entry.id.trim();
+                let existing_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT media_kind FROM library_entries WHERE id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing_kind
+                    .as_deref()
+                    .is_some_and(|kind| kind != media_kind_to_str(entry.media_kind))
+                {
+                    return Err(LibraryError::InvalidInput(format!(
+                        "snapshot entry '{id}' collides with an existing entry of a different media kind"
+                    )));
+                }
+            }
+        }
+
         if replace_existing {
             tx.execute_batch(
                 "DELETE FROM collection_items;
@@ -1127,7 +1152,7 @@ impl LibraryStore {
         }
 
         let mut entries_restored = 0usize;
-        for entry in &snapshot.entries {
+        for entry in &normalized.entries {
             let id = entry.id.trim();
             let title = entry.title.trim();
             let tmdb_i64 = entry
@@ -1224,7 +1249,7 @@ impl LibraryStore {
         }
 
         let mut collections_restored = 0usize;
-        for col in &snapshot.collections {
+        for col in &normalized.collections {
             let col_id = col.id.trim();
             let col_name = col.name.trim();
             let clean_desc = col
@@ -1325,6 +1350,95 @@ fn list_collections_with_conn(conn: &Connection) -> Result<Vec<CustomCollection>
         }
     }
     Ok(collections)
+}
+
+/// Maps legacy v4/v5 entry IDs in a backup snapshot to their canonical forms before validation
+/// and insert, mirroring the schema migrations applied to an existing library database.
+fn canonicalize_restore_snapshot(
+    snapshot: &LibraryBackupSnapshot,
+) -> Result<LibraryBackupSnapshot> {
+    let mut id_map: HashMap<String, String> = HashMap::with_capacity(snapshot.entries.len());
+    let mut entries = Vec::with_capacity(snapshot.entries.len());
+    for entry in &snapshot.entries {
+        let legacy_id = entry.id.trim();
+        let kind = media_kind_to_str(entry.media_kind);
+        let canonical_id = canonicalize_restore_entry_id(
+            legacy_id,
+            kind,
+            entry.external_id.as_deref(),
+            &entry.title,
+        );
+        if canonical_id != legacy_id {
+            id_map.insert(legacy_id.to_owned(), canonical_id.clone());
+        }
+        let mut canonical_entry = entry.clone();
+        canonical_entry.id = canonical_id;
+        entries.push(canonical_entry);
+    }
+
+    let mut collections = Vec::with_capacity(snapshot.collections.len());
+    for col in &snapshot.collections {
+        let mut canonical_col = col.clone();
+        let mut seen: HashSet<String> = HashSet::with_capacity(col.entry_ids.len());
+        canonical_col.entry_ids = col
+            .entry_ids
+            .iter()
+            .filter_map(|eid| {
+                let clean = eid.trim();
+                let mapped = id_map
+                    .get(clean)
+                    .cloned()
+                    .unwrap_or_else(|| clean.to_owned());
+                if seen.insert(mapped.clone()) {
+                    Some(mapped)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        collections.push(canonical_col);
+    }
+
+    Ok(LibraryBackupSnapshot {
+        entries,
+        collections,
+        sync_states: snapshot.sync_states.clone(),
+        scrobble_settings: snapshot.scrobble_settings,
+    })
+}
+
+fn canonicalize_restore_entry_id(
+    id: &str,
+    kind: &str,
+    external_id: Option<&str>,
+    title: &str,
+) -> String {
+    // Schema v4 migration: add the media kind to legacy kindless ext:/custom: IDs.
+    let after_v4 = if let Some(suffix) = id.strip_prefix("custom:") {
+        if suffix.starts_with("movie:") || suffix.starts_with("tv:") {
+            id.to_owned()
+        } else {
+            format!("custom:{kind}:{suffix}")
+        }
+    } else if let Some(suffix) = id.strip_prefix("ext:") {
+        let ext = external_id.map(str::trim).unwrap_or("");
+        if !ext.is_empty() && suffix.eq_ignore_ascii_case(ext) {
+            format!("ext:{kind}:{}", suffix.to_ascii_lowercase())
+        } else {
+            id.to_owned()
+        }
+    } else {
+        id.to_owned()
+    };
+
+    // Schema v5 migration: replace legacy manual slug IDs with the hashed canonical form.
+    if after_v4 == legacy_manual_canonical_id(kind, title) {
+        let hashed = manual_canonical_id(kind, title);
+        if hashed != after_v4 {
+            return hashed;
+        }
+    }
+    after_v4
 }
 
 fn validate_snapshot_structure(snapshot: &LibraryBackupSnapshot) -> Result<()> {
