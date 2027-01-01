@@ -786,6 +786,69 @@ fn test_sanitize_filename_dotted_titles_slashes_and_windows_reserved() {
 }
 
 #[tokio::test]
+async fn test_enqueue_preserves_audio_and_subtitle_url_extensions() {
+    let server = MockServer::start().await;
+    let cases = [
+        ("/audio.mp3", "mp3"),
+        ("/audio.flac", "flac"),
+        ("/audio.unknown", "mp4"),
+        ("/episode.mkv", "mkv"),
+        ("/subtitles.srt", "srt"),
+        ("/subtitles.vtt", "vtt"),
+    ];
+    for (url_path, _) in cases {
+        Mock::given(method("GET"))
+            .and(path(url_path))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"DATA".to_vec()))
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 4,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    for (url_path, ext) in cases {
+        let job = manager
+            .enqueue(EnqueueDownloadRequest {
+                title: format!("Song {}", ext),
+                url: format!("{}{}", server.uri(), url_path),
+                referer: None,
+                filename: None,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            })
+            .expect("enqueue");
+        assert!(
+            job.output_path.ends_with(&format!(".{ext}")),
+            "expected .{ext} for {url_path}, got {}",
+            job.output_path
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_http_truncated_eof_never_completes_and_retries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

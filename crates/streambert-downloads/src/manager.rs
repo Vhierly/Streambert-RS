@@ -26,10 +26,9 @@ use crate::tools::detect_download_tools;
 use crate::types::{
     default_download_dir, sanitize_filename, validate_download_source_with_policy_and_filter,
     DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,
-    DownloadToolsStatus, EnqueueDownloadRequest,
+    DownloadToolsStatus, EnqueueDownloadRequest, KNOWN_MEDIA_EXTENSIONS,
 };
 
-const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const DIR_USAGE_CACHE_TTL: Duration = Duration::from_secs(5);
 const PROGRESS_EMIT_THROTTLE: Duration = Duration::from_millis(400);
