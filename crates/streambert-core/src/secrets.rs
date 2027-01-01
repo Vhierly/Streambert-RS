@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{CoreError, Result};
 
@@ -269,6 +269,11 @@ struct EncryptedSecretEnvelope {
 }
 
 /// Local encrypted JSON file-backed [`SecretStore`] used when the OS keyring is unavailable.
+///
+/// On Windows the AES-256-GCM key file is wrapped with user-scoped DPAPI. On non-Windows
+/// platforms the key is stored as base64 in a sibling `.key` file guarded only by strict
+/// `0o600` permissions on Unix; the data directory holds both ciphertext and key and must
+/// be treated as sensitive (for example, do not sync it to untrusted storage).
 pub struct FileSecretStore {
     path: PathBuf,
     lock: Mutex<()>,
@@ -300,6 +305,8 @@ impl FileSecretStore {
         if !kp.exists() {
             return Ok(None);
         }
+        #[cfg(unix)]
+        enforce_private_permissions(&kp)?;
         let mut raw = fs::read_to_string(&kp)
             .map_err(|err| CoreError::SecretStore(format!("read secret key failed: {err}")))?;
         let decode_res = decode_key_from_disk(raw.trim());
@@ -315,10 +322,8 @@ impl FileSecretStore {
     }
 
     fn persist_key(&self, key: &[u8; 32]) -> Result<()> {
-        let mut encoded = encode_key_for_disk(key)?;
-        let write_res = write_bytes_atomic_private(&self.key_path(), encoded.as_bytes());
-        encoded.zeroize();
-        write_res
+        let encoded = encode_key_for_disk(key)?;
+        write_bytes_atomic_private(&self.key_path(), encoded.as_bytes())
     }
 
     fn load_or_create_key(&self) -> Result<[u8; 32]> {
@@ -437,6 +442,8 @@ impl FileSecretStore {
         if !self.path.exists() {
             return Ok((HashMap::new(), false));
         }
+        #[cfg(unix)]
+        enforce_private_permissions(&self.path)?;
         let mut raw = fs::read_to_string(&self.path)
             .map_err(|err| CoreError::SecretStore(format!("read secret file failed: {err}")))?;
         if raw.trim().is_empty() {
@@ -476,7 +483,7 @@ impl FileSecretStore {
     }
 }
 
-fn encode_key_for_disk(key: &[u8; 32]) -> Result<String> {
+fn encode_key_for_disk(key: &[u8; 32]) -> Result<Zeroizing<String>> {
     #[cfg(target_os = "windows")]
     {
         let mut protected = windows_dpapi::encrypt_data(
@@ -491,13 +498,16 @@ fn encode_key_for_disk(key: &[u8; 32]) -> Result<String> {
         })?;
         let mut b64 = BASE64_STANDARD.encode(&protected);
         protected.zeroize();
-        let out = format!("{WINDOWS_DPAPI_KEY_PREFIX}{b64}");
+        let out = Zeroizing::new(format!("{WINDOWS_DPAPI_KEY_PREFIX}{b64}"));
         b64.zeroize();
         Ok(out)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(BASE64_STANDARD.encode(key))
+        // No platform key-protection API is assumed here; the caller writes this
+        // encoded key with strict 0600 permissions on Unix. Zeroizing wipes the
+        // intermediate base64 buffer as soon as the write finishes.
+        Ok(Zeroizing::new(BASE64_STANDARD.encode(key)))
     }
 }
 
@@ -740,8 +750,14 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                             "Primary secret store failed migrating fallback entry; keeping fallback active"
                         );
                         self.using_fallback.store(true, Ordering::Release);
+                    } else if let Err(fallback_err) = self.fallback.delete(key) {
+                        tracing::warn!(
+                            key = key,
+                            error = %fallback_err,
+                            "Fallback secret store delete failed after migrating entry to primary"
+                        );
+                        return Err(fallback_err);
                     } else {
-                        let _ = self.fallback.delete(key);
                         self.using_fallback.store(false, Ordering::Release);
                     }
                     Ok(Some(secret))
@@ -768,12 +784,27 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
             return self.delete(key);
         }
         match self.primary.set(key, value) {
-            Ok(()) => {
-                // Clean up any stale fallback copy without hiding primary storage guarantees.
-                let _ = self.fallback.delete(key);
-                self.using_fallback.store(false, Ordering::Release);
-                Ok(())
-            }
+            Ok(()) => match self.fallback.delete(key) {
+                Ok(()) => {
+                    self.using_fallback.store(false, Ordering::Release);
+                    Ok(())
+                }
+                Err(fallback_err) => {
+                    // A fallback read error means presence cannot be ruled out, so treat it as present.
+                    let fallback_may_hold_key = !matches!(self.fallback.get(key), Ok(None));
+                    if fallback_may_hold_key {
+                        tracing::warn!(
+                            key = key,
+                            error = %fallback_err,
+                            "Fallback secret store delete failed after primary write"
+                        );
+                        Err(fallback_err)
+                    } else {
+                        self.using_fallback.store(false, Ordering::Release);
+                        Ok(())
+                    }
+                }
+            },
             Err(primary_err) => match self.fallback.set(key, value) {
                 Ok(()) => {
                     tracing::warn!(
