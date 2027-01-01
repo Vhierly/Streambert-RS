@@ -42,6 +42,7 @@ const MAX_BLOCKED_DOMAINS: usize = 2000;
 const MAX_TMDB_PAGE: u32 = 500;
 const MAX_TV_SEASON_NUMBER: u32 = 1000;
 const MAX_TV_EPISODE_NUMBER: u32 = 10_000;
+const MAX_EPISODE_LENGTH_SECS: u32 = 86_400;
 
 async fn run_blocking<T, F>(state: &State<'_, AppState>, f: F) -> Result<T, String>
 where
@@ -166,6 +167,58 @@ fn validate_stremio_stream_coordinates(
 ) -> Result<(), String> {
     validate_optional_tv_season_number(season)?;
     validate_optional_tv_episode_number(episode)
+}
+
+fn validate_optional_positive_id(value: Option<u64>, field: &str) -> Result<(), String> {
+    match value {
+        Some(id) => validate_positive_id(id, field),
+        None => Ok(()),
+    }
+}
+
+fn validate_optional_episode_length_secs(value: Option<u32>) -> Result<(), String> {
+    if let Some(secs) = value {
+        if secs > MAX_EPISODE_LENGTH_SECS {
+            return Err(format!(
+                "episode_length_secs exceeds maximum of {MAX_EPISODE_LENGTH_SECS}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_imdb_id(value: Option<&str>, field: &str) -> Result<(), String> {
+    validate_optional_bounded(value, field, MAX_ID_LEN)?;
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Some(digits) = trimmed.strip_prefix("tt") else {
+        return Err(format!("{field} must be a tt-prefixed IMDb ID"));
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{field} must be a tt-prefixed IMDb ID"));
+    }
+    Ok(())
+}
+
+fn validate_skip_segment_request(
+    tmdb_id: u64,
+    season: u32,
+    episode: u32,
+    mal_id: Option<u64>,
+    episode_length_secs: Option<u32>,
+    imdb_id: Option<&str>,
+) -> Result<(), String> {
+    validate_positive_id(tmdb_id, "tmdb_id")?;
+    validate_tv_season_number(season)?;
+    validate_tv_episode_number(episode)?;
+    validate_optional_positive_id(mal_id, "mal_id")?;
+    validate_optional_episode_length_secs(episode_length_secs)?;
+    validate_optional_imdb_id(imdb_id, "imdb_id")
 }
 
 fn validate_backup_json(backup_json: &str) -> Result<(), String> {
@@ -441,6 +494,14 @@ pub async fn fetch_skip_segments(
     imdb_id: Option<String>,
     is_anime: Option<bool>,
 ) -> Result<Vec<SkipSegment>, String> {
+    validate_skip_segment_request(
+        tmdb_id,
+        season,
+        episode,
+        mal_id,
+        episode_length_secs,
+        imdb_id.as_deref(),
+    )?;
     Ok(state
         .fetch_skip_segments(
             tmdb_id,
@@ -647,6 +708,8 @@ pub async fn search_online_subtitles(
     episode: Option<u32>,
 ) -> Result<Vec<OnlineSubtitleItem>, String> {
     validate_non_empty_bounded(&imdb_id, "IMDb ID", MAX_QUERY_LEN)?;
+    validate_optional_imdb_id(Some(&imdb_id), "IMDb ID")?;
+    validate_stremio_stream_coordinates(season, episode)?;
     Ok(state
         .search_online_subtitles(media_kind, &imdb_id, season, episode)
         .await)
@@ -1386,6 +1449,109 @@ mod tests {
             validate_stremio_stream_coordinates(Some(1), Some(MAX_TV_EPISODE_NUMBER + 1)).is_err()
         );
         assert!(validate_stremio_stream_coordinates(None, Some(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn validate_skip_segment_request_rejects_invalid_coordinates() {
+        assert!(validate_skip_segment_request(1, 1, 1, Some(1), Some(1440), Some("tt123")).is_ok());
+        assert!(validate_skip_segment_request(1, 0, 0, None, None, None).is_ok());
+
+        assert!(validate_skip_segment_request(0, 1, 1, None, None, None).is_err());
+        assert!(
+            validate_skip_segment_request(1, MAX_TV_SEASON_NUMBER + 1, 1, None, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_skip_segment_request(1, 1, MAX_TV_EPISODE_NUMBER + 1, None, None, None)
+                .is_err()
+        );
+        assert!(validate_skip_segment_request(1, 1, 1, Some(0), None, None).is_err());
+        assert!(validate_skip_segment_request(
+            1,
+            1,
+            1,
+            None,
+            Some(MAX_EPISODE_LENGTH_SECS + 1),
+            None
+        )
+        .is_err());
+        assert!(validate_skip_segment_request(1, 1, 1, None, None, Some("bad")).is_err());
+        assert!(validate_skip_segment_request(1, 1, 1, None, None, Some("tt")).is_err());
+        assert!(validate_skip_segment_request(1, 1, 1, None, None, Some("tt12ab")).is_err());
+        let oversized = format!("tt{}", "1".repeat(MAX_ID_LEN));
+        assert!(validate_skip_segment_request(1, 1, 1, None, None, Some(&oversized)).is_err());
+    }
+
+    #[tokio::test]
+    async fn skip_and_subtitle_commands_reject_invalid_inputs_before_dispatch() {
+        use std::sync::Arc;
+        use tauri::Manager;
+
+        let state = AppState::new(
+            streambert_core::storage::Storage::open_in_memory().unwrap(),
+            Arc::new(streambert_core::secrets::MemorySecretStore::new()),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+
+        for (tmdb_id, season, episode, mal_id, length, imdb_id) in [
+            (0u64, 1u32, 1u32, None, None, None),
+            (1, MAX_TV_SEASON_NUMBER + 1, 1, None, None, None),
+            (1, 1, MAX_TV_EPISODE_NUMBER + 1, None, None, None),
+            (1, 1, 1, Some(0), None, None),
+            (1, 1, 1, None, Some(u32::MAX), None),
+            (1, 1, 1, None, None, Some("not-an-imdb".to_owned())),
+            (1, 1, 1, None, None, Some("x".repeat(MAX_ID_LEN + 10))),
+        ] {
+            let err = fetch_skip_segments(
+                state.clone(),
+                tmdb_id,
+                season,
+                episode,
+                mal_id,
+                length,
+                imdb_id,
+                None,
+            )
+            .await
+            .expect_err("invalid skip coordinates must be rejected");
+            assert!(!err.is_empty());
+        }
+
+        let err = search_online_subtitles(
+            state.clone(),
+            MediaKind::Tv,
+            "tt0903747".to_owned(),
+            Some(MAX_TV_SEASON_NUMBER + 1),
+            Some(1),
+        )
+        .await
+        .expect_err("invalid subtitle season must be rejected");
+        assert!(err.contains("season_number"));
+
+        let err = search_online_subtitles(
+            state.clone(),
+            MediaKind::Tv,
+            "tt0903747".to_owned(),
+            Some(1),
+            Some(MAX_TV_EPISODE_NUMBER + 1),
+        )
+        .await
+        .expect_err("invalid subtitle episode must be rejected");
+        assert!(err.contains("episode_number"));
+
+        let err =
+            search_online_subtitles(state, MediaKind::Movie, "bad-imdb".to_owned(), None, None)
+                .await
+                .expect_err("invalid subtitle IMDb ID must be rejected");
+        assert!(err.contains("IMDb ID"));
     }
 
     #[test]

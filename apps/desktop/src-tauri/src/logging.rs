@@ -16,7 +16,10 @@ const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES: usize = 3;
 const MAX_EXPORT_BYTES: usize = 2 * 1024 * 1024;
 
+const TRUNCATION_MARKER: &str = "\n...[truncated]";
+
 static INIT: OnceLock<()> = OnceLock::new();
+static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Exported diagnostic log bundle returned to the UI and saved under `logs/`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -655,11 +658,18 @@ pub fn export_diagnostic_logs(
     );
     let logs_text = format!("{header}{body}\n");
 
-    let file_name = format!("streambert-diagnostics-{}.log", now.format("%Y%m%d-%H%M%S"));
+    let sequence = EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!(
+        "streambert-diagnostics-{}-{sequence:04}.log",
+        now.format("%Y%m%d-%H%M%S-%3f")
+    );
     let saved_path = logs_dir.join(&file_name);
     let tmp_path = logs_dir.join(format!(".{file_name}.tmp"));
     fs::write(&tmp_path, logs_text.as_bytes())?;
-    fs::rename(&tmp_path, &saved_path)?;
+    if let Err(err) = fs::rename(&tmp_path, &saved_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     Ok(DiagnosticLogExport {
         logs_text,
@@ -671,15 +681,32 @@ pub fn export_diagnostic_logs(
     })
 }
 
+fn truncate_to_char_boundary(line: &str, max_bytes: usize) -> &str {
+    let mut cut = max_bytes.min(line.len());
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &line[..cut]
+}
+
 fn cap_tail_lines(lines: &[String], max_bytes: usize) -> String {
-    if lines.is_empty() {
+    if lines.is_empty() || max_bytes == 0 {
         return String::new();
     }
     let mut total = 0usize;
     let mut start = lines.len();
     for (idx, line) in lines.iter().enumerate().rev() {
-        let needed = line.len().saturating_add(1);
-        if total.saturating_add(needed) > max_bytes && start < lines.len() {
+        let separator = usize::from(idx + 1 < lines.len());
+        let needed = line.len().saturating_add(separator);
+        if total.saturating_add(needed) > max_bytes {
+            if start == lines.len() {
+                if max_bytes <= TRUNCATION_MARKER.len() {
+                    return truncate_to_char_boundary(line, max_bytes).to_owned();
+                }
+                let budget = max_bytes - TRUNCATION_MARKER.len();
+                let prefix = truncate_to_char_boundary(line, budget);
+                return format!("{prefix}{TRUNCATION_MARKER}");
+            }
             break;
         }
         total = total.saturating_add(needed);
@@ -813,6 +840,89 @@ mod tests {
         assert!(!exported.logs_text.contains("should be filtered out"));
         assert!(exported.logs_text.contains("[REDACTED]"));
         assert!(PathBuf::from(&exported.saved_path).is_file());
+    }
+
+    #[test]
+    fn diagnostic_export_names_are_unique_within_same_second() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        fs::write(logs_dir.join(LOG_FILE_NAME), "first-entry\n").unwrap();
+        let first = export_diagnostic_logs(&logs_dir, "0.6.6").unwrap();
+        fs::write(logs_dir.join(LOG_FILE_NAME), "second-entry\n").unwrap();
+        let second = export_diagnostic_logs(&logs_dir, "0.6.6").unwrap();
+
+        assert_ne!(first.file_name, second.file_name);
+        assert_ne!(first.saved_path, second.saved_path);
+        assert!(PathBuf::from(&first.saved_path).is_file());
+        assert!(PathBuf::from(&second.saved_path).is_file());
+        let first_text = fs::read_to_string(&first.saved_path).unwrap();
+        let second_text = fs::read_to_string(&second.saved_path).unwrap();
+        assert!(first_text.contains("first-entry"));
+        assert!(second_text.contains("second-entry"));
+        assert_ne!(first_text, second_text);
+    }
+
+    #[test]
+    fn diagnostic_exports_are_safe_to_run_concurrently() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs_dir = temp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(logs_dir.join(LOG_FILE_NAME), "concurrent-entry\n").unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = logs_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                export_diagnostic_logs(&dir, "0.6.6").unwrap()
+            }));
+        }
+        let exports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut names: Vec<_> = exports.iter().map(|e| e.file_name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), exports.len());
+        for export in &exports {
+            assert!(PathBuf::from(&export.saved_path).is_file());
+            assert!(export.logs_text.contains("concurrent-entry"));
+        }
+        let leftover_tmp = fs::read_dir(&logs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmp, 0);
+    }
+
+    #[test]
+    fn cap_tail_lines_truncates_single_oversized_line_within_budget() {
+        let huge = format!("prefix-{}-suffix", "a".repeat(4096));
+        let body = cap_tail_lines(&[huge], 512);
+        assert!(body.len() <= 512, "body len {} exceeded budget", body.len());
+        assert!(
+            body.contains("truncated"),
+            "missing truncation marker: {body}"
+        );
+        assert!(body.starts_with("prefix-"));
+    }
+
+    #[test]
+    fn cap_tail_lines_truncates_utf8_without_splitting_codepoints() {
+        let huge = "é".repeat(1024);
+        let body = cap_tail_lines(&[huge], 301);
+        assert!(body.len() <= 301);
+        assert!(body.is_char_boundary(body.len()));
+        assert!(body.contains("truncated"));
+    }
+
+    #[test]
+    fn cap_tail_lines_keeps_newest_lines_under_budget() {
+        let lines = vec!["old".to_owned(), "middle".to_owned(), "new".to_owned()];
+        assert_eq!(cap_tail_lines(&lines, 100), "old\nmiddle\nnew");
+        assert_eq!(cap_tail_lines(&lines, 10), "middle\nnew");
+        assert_eq!(cap_tail_lines(&lines, 3), "new");
+        assert_eq!(cap_tail_lines(&lines, 0), "");
     }
 
     #[test]

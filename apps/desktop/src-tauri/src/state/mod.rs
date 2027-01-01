@@ -127,7 +127,7 @@ pub struct AppState {
     library: Arc<LibraryStore>,
     discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
-    magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     background_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
     background_tasks: Arc<Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>>,
     event_emitter: Arc<RwLock<Option<AppEventEmitter>>>,
@@ -466,10 +466,15 @@ impl AppState {
                 tracked.abort_handle.abort();
             }
         }
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            for (_, handle) in guard.drain() {
-                handle.abort();
-            }
+        let magnet_handles: Vec<_> = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in &magnet_handles {
+            handle.abort();
         }
         let background_handles: Vec<_> = self
             .background_tasks
@@ -478,6 +483,9 @@ impl AppState {
             .drain(..)
             .collect();
         for handle in background_handles {
+            let _ = handle.await;
+        }
+        for handle in magnet_handles {
             let _ = handle.await;
         }
         let _ = self.discord_rpc.shutdown();
@@ -522,8 +530,10 @@ impl AppState {
             .client_rebuild_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
+        // Clear cached TMDB responses before persisting the secret so a cache
+        // failure cannot leave a new token paired with stale cached data.
         self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
+        self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
@@ -577,8 +587,10 @@ impl AppState {
             .client_rebuild_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.secrets.delete(TMDB_TOKEN_KEY)?;
+        // Clear cached TMDB responses first so a failed cache deletion leaves
+        // both the stored secret and the active client untouched.
         self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
+        self.secrets.delete(TMDB_TOKEN_KEY)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.invalidate_new_episodes_cache();
         self.bootstrap()

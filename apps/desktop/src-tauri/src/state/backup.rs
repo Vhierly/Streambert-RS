@@ -465,26 +465,47 @@ impl AppState {
             .storage
             .restore_settings_snapshot_with_mode(&settings_to_restore, replace_existing)?;
 
-        if let Some(ref rows) = watch_progress_rows {
-            if replace_existing {
-                self.storage.replace_watch_progress_rows(rows, 200)?;
-            } else {
-                self.storage.merge_watch_progress_rows(rows, 200)?;
+        let rollback_storage_and_library = || -> Vec<String> {
+            let mut errors = Vec::new();
+            if let Err(err) = self
+                .storage
+                .restore_settings_snapshot_with_mode(&pre_restore_settings, true)
+            {
+                errors.push(format!("settings rollback failed: {err}"));
             }
-            settings_restored += 1;
-        } else if replace_existing {
-            self.storage.clear_watch_progress_rows()?;
-        }
-
-        let rollback_storage_and_library = || {
-            let _ = self
+            if let Err(err) = self
                 .storage
-                .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
-            let _ = self
-                .storage
-                .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
-            let _ = self.library.restore_snapshot(&pre_restore_library, true);
+                .replace_watch_progress_rows(&pre_restore_watch_progress, 200)
+            {
+                errors.push(format!("watch progress rollback failed: {err}"));
+            }
+            if let Err(err) = self.library.restore_snapshot(&pre_restore_library, true) {
+                errors.push(format!("library rollback failed: {err}"));
+            }
+            errors
         };
+
+        let watch_progress_result = if let Some(ref rows) = watch_progress_rows {
+            if replace_existing {
+                self.storage.replace_watch_progress_rows(rows, 200)
+            } else {
+                self.storage.merge_watch_progress_rows(rows, 200)
+            }
+        } else if replace_existing {
+            self.storage.clear_watch_progress_rows()
+        } else {
+            Ok(())
+        };
+        if let Err(err) = watch_progress_result {
+            let rollback_errors = rollback_storage_and_library();
+            return Err(CoreError::Storage(format!(
+                "watch progress restore failed{}: {err}",
+                rollback_outcome_suffix(&rollback_errors)
+            )));
+        }
+        if watch_progress_rows.is_some() {
+            settings_restored += 1;
+        }
 
         let (library_entries_restored, collections_restored) =
             if let Some(ref library_snapshot) = parsed.library {
@@ -494,14 +515,10 @@ impl AppState {
                 {
                     Ok(stats) => (stats.entries_restored, stats.collections_restored),
                     Err(err) => {
-                        let _ = self
-                            .storage
-                            .restore_settings_snapshot_with_mode(&pre_restore_settings, true);
-                        let _ = self
-                            .storage
-                            .replace_watch_progress_rows(&pre_restore_watch_progress, 200);
+                        let rollback_errors = rollback_storage_and_library();
                         return Err(CoreError::Storage(format!(
-                            "library restore failed (settings rolled back): {err}"
+                            "library restore failed{}: {err}",
+                            rollback_outcome_suffix(&rollback_errors)
                         )));
                     }
                 }
@@ -511,38 +528,54 @@ impl AppState {
 
         if let Some(dl_settings) = parsed.download_settings {
             if let Err(err) = self.downloads.update_settings(dl_settings.clone()) {
-                rollback_storage_and_library();
-                let _ = self
+                let mut rollback_errors = rollback_storage_and_library();
+                if let Err(rb_err) = self
                     .downloads
-                    .update_settings(pre_restore_dl_settings.clone());
+                    .update_settings(pre_restore_dl_settings.clone())
+                {
+                    rollback_errors.push(format!("download settings rollback failed: {rb_err}"));
+                }
                 return Err(CoreError::Storage(format!(
-                    "download settings restore failed for '{}' (state rolled back): {err}",
-                    dl_settings.download_dir
+                    "download settings restore failed for '{}'{}: {err}",
+                    dl_settings.download_dir,
+                    rollback_outcome_suffix(&rollback_errors)
                 )));
             }
         }
 
         // Reload persisted runtime configurations into live clients, rolling back all DBs on error.
         if let Err(err) = self.set_doh_settings(target_doh) {
-            rollback_storage_and_library();
-            let _ = self
+            let mut rollback_errors = rollback_storage_and_library();
+            if let Err(rb_err) = self
                 .downloads
-                .update_settings(pre_restore_dl_settings.clone());
-            let _ = self.set_doh_settings(pre_restore_doh);
+                .update_settings(pre_restore_dl_settings.clone())
+            {
+                rollback_errors.push(format!("download settings rollback failed: {rb_err}"));
+            }
+            if let Err(rb_err) = self.set_doh_settings(pre_restore_doh.clone()) {
+                rollback_errors.push(format!("DoH settings rollback failed: {rb_err}"));
+            }
             return Err(CoreError::Storage(format!(
-                "DoH settings restore failed (state rolled back): {err}"
+                "DoH settings restore failed{}: {err}",
+                rollback_outcome_suffix(&rollback_errors)
             )));
         }
         let discord = match DiscordRpcSettings::load(&self.storage) {
             Ok(loaded) => loaded,
             Err(err) => {
-                rollback_storage_and_library();
-                let _ = self
+                let mut rollback_errors = rollback_storage_and_library();
+                if let Err(rb_err) = self
                     .downloads
-                    .update_settings(pre_restore_dl_settings.clone());
-                let _ = self.set_doh_settings(pre_restore_doh);
+                    .update_settings(pre_restore_dl_settings.clone())
+                {
+                    rollback_errors.push(format!("download settings rollback failed: {rb_err}"));
+                }
+                if let Err(rb_err) = self.set_doh_settings(pre_restore_doh.clone()) {
+                    rollback_errors.push(format!("DoH settings rollback failed: {rb_err}"));
+                }
                 return Err(CoreError::Storage(format!(
-                    "Discord RPC settings restore failed (state rolled back): {err}"
+                    "Discord RPC settings restore failed{}: {err}",
+                    rollback_outcome_suffix(&rollback_errors)
                 )));
             }
         };
@@ -640,6 +673,14 @@ impl AppState {
         let bytes = std::fs::read(&canonical)?;
         String::from_utf8(bytes)
             .map_err(|err| CoreError::Parse(format!("backup file is not valid UTF-8: {err}")))
+    }
+}
+
+fn rollback_outcome_suffix(errors: &[String]) -> String {
+    if errors.is_empty() {
+        " (state rolled back)".to_owned()
+    } else {
+        format!(" (rollback incomplete: {})", errors.join("; "))
     }
 }
 
@@ -808,6 +849,24 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
         }
         let _: Vec<StremioAddon> = serde_json::from_value(raw_addons.clone()).map_err(|err| {
             CoreError::Parse(format!("backup contains malformed stremio_addons: {err}"))
+        })?;
+    }
+    if let Some(raw_auto_backup) = settings_obj.get(AUTO_BACKUP_SETTINGS_KEY) {
+        if raw_auto_backup.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null auto_backup_settings".to_owned(),
+            ));
+        }
+        let auto_backup: AutoBackupSettings = serde_json::from_value(raw_auto_backup.clone())
+            .map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed auto_backup_settings: {err}"
+                ))
+            })?;
+        auto_backup.validate().map_err(|err| {
+            CoreError::Parse(format!(
+                "backup contains invalid auto_backup_settings: {err}"
+            ))
         })?;
     }
     if let Some(raw_progress) = settings_obj.get(WATCH_PROGRESS_KEY) {

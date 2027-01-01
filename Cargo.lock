@@ -5124,6 +5124,7 @@ version = "0.6.6"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "streambert-core",

@@ -572,23 +572,19 @@ async fn app_state_manages_offline_downloads_and_settings() {
         })
         .unwrap();
 
-    let mut final_status = queued.status;
-    let mut final_path = queued.output_path.clone();
-    for _ in 0..80 {
-        let s = state.get_downloads_snapshot().unwrap();
-        if let Some(job) = s.jobs.into_iter().find(|j| j.id == queued.id) {
-            final_status = job.status;
-            final_path = job.output_path;
-            if final_status == streambert_downloads::DownloadStatus::Completed {
-                break;
+    let final_path = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let snapshot = state.get_downloads_snapshot().unwrap();
+            if let Some(job) = snapshot.jobs.into_iter().find(|j| j.id == queued.id) {
+                if job.status == streambert_downloads::DownloadStatus::Completed {
+                    break job.output_path;
+                }
             }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        final_status,
-        streambert_downloads::DownloadStatus::Completed
-    );
+    })
+    .await
+    .expect("download job did not complete before timeout");
     assert_eq!(std::fs::read(&final_path).unwrap(), b"OFFLINE_VIDEO_BYTES");
 }
 
@@ -1180,6 +1176,194 @@ async fn test_backup_preview_flags_unavailable_download_dir_and_restore_rolls_ba
 }
 
 #[tokio::test]
+async fn test_backup_restore_rolls_back_settings_when_watch_progress_restore_fails() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-09T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+
+    let raw = rusqlite::Connection::open(dir.path().join("streambert.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_watch_progress
+         BEFORE INSERT ON watch_progress
+         BEGIN
+             SELECT RAISE(ABORT, 'watch progress blocked');
+         END;",
+    )
+    .unwrap();
+
+    let backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR",
+            "watch_progress_v1": [{
+                "key": "movie:999",
+                "media_kind": "Movie",
+                "tmdb_id": 999,
+                "season": null,
+                "episode": null,
+                "position_secs": 12.0,
+                "duration_secs": 120.0,
+                "updated_at": 1700000000
+            }]
+        }
+    }));
+
+    let err = state
+        .restore_app_backup(&backup, true)
+        .await
+        .expect_err("watch progress restore failure must fail the restore");
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("watch progress restore failed"),
+        "unexpected error: {err_text}"
+    );
+    assert_eq!(
+        state.bootstrap().unwrap().tmdb_language,
+        "en-US",
+        "settings must roll back when watch progress restore fails"
+    );
+    assert!(
+        err_text.contains("state rolled back"),
+        "rollback completed, so message should report it: {err_text}"
+    );
+    assert_eq!(
+        state.list_watch_progress().unwrap().len(),
+        0,
+        "failed watch progress restore must leave existing progress unchanged"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_backup_restore_reports_incomplete_rollback_instead_of_claiming_success() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-09T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+    let before_dl_settings = state.get_downloads_snapshot().unwrap().settings;
+
+    let raw = rusqlite::Connection::open(dir.path().join("streambert.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_settings_rollback
+         BEFORE INSERT ON settings
+         WHEN NEW.value = '\"en-US\"'
+         BEGIN
+             SELECT RAISE(ABORT, 'settings rollback blocked');
+         END;",
+    )
+    .unwrap();
+
+    // Library failure occurs after settings are restored, forcing a rollback.
+    let broken_lib_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR"
+        },
+        "library": {
+            "version": 1,
+            "exported_at": "2026-12-07T00:00:00Z",
+            "entries": [],
+            "collections": [{
+                "id": "col-broken",
+                "name": "Broken Collection",
+                "description": null,
+                "entry_ids": ["tmdb:movie:99999999"],
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }],
+            "sync_states": []
+        }
+    }));
+    let err = state
+        .restore_app_backup(&broken_lib_backup, true)
+        .await
+        .expect_err("broken library must fail the restore");
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("rollback incomplete"),
+        "rollback failure must be reported explicitly: {err_text}"
+    );
+    assert!(
+        !err_text.contains("state rolled back"),
+        "must not claim state rolled back when rollback failed: {err_text}"
+    );
+    assert_eq!(
+        state.bootstrap().unwrap().tmdb_language,
+        "fr-FR",
+        "blocked rollback leaves restored value, matching the incomplete-rollback report"
+    );
+
+    // Download failure also reports rollback errors rather than claiming success.
+    raw.execute_batch(
+        "CREATE TRIGGER block_settings_rollback_fr
+         BEFORE INSERT ON settings
+         WHEN NEW.value = '\"fr-FR\"'
+         BEGIN
+             SELECT RAISE(ABORT, 'settings rollback blocked');
+         END;",
+    )
+    .unwrap();
+    let blocker_file = dir.path().join("not-a-download-dir.txt");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let invalid_dir = blocker_file.to_string_lossy().into_owned();
+    let bad_dl_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "de-DE"
+        },
+        "download_settings": {
+            "download_dir": invalid_dir,
+            "max_concurrent": 3,
+            "disk_quota_mb": 500,
+            "speed_limit_kbps": 100,
+            "auto_resume_on_startup": true
+        }
+    }));
+    let dl_err = state
+        .restore_app_backup(&bad_dl_backup, true)
+        .await
+        .expect_err("unavailable download_dir must fail restore");
+    let dl_text = dl_err.to_string();
+    assert!(dl_text.contains("download settings restore failed"));
+    assert!(
+        dl_text.contains("rollback incomplete"),
+        "download rollback failure must be reported: {dl_text}"
+    );
+    assert!(
+        !dl_text.contains("state rolled back"),
+        "must not claim state rolled back when rollback failed: {dl_text}"
+    );
+    let _ = before_dl_settings;
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_backup_preview_blank_download_dir_matches_restore_normalization() {
     use streambert_core::storage::sha256_hex;
 
@@ -1610,6 +1794,63 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
             "privacy_block_stats blocked_total null",
             json!({ "privacy_block_stats": { "blocked_total": null } }),
         ),
+        (
+            "auto_backup_settings null",
+            json!({ "auto_backup_settings": null }),
+        ),
+        (
+            "auto_backup_settings garbage",
+            json!({ "auto_backup_settings": "garbage" }),
+        ),
+        (
+            "auto_backup_settings interval_hours zero",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 0,
+                    "max_retained": 5
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings interval_hours too large",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 721,
+                    "max_retained": 5
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings max_retained zero",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24,
+                    "max_retained": 0
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings max_retained too large",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24,
+                    "max_retained": 51
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings missing field",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24
+                }
+            }),
+        ),
     ];
 
     for (label, settings_val) in invalid_settings_cases {
@@ -1648,6 +1889,29 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
     assert_eq!(
         restored_stats.recent_blocked[0].domain,
         "ads.doubleclick.net"
+    );
+
+    let valid_auto_backup = sign_v2(json!({
+        "settings": {
+            "auto_backup_settings": {
+                "enabled": true,
+                "interval_hours": 6,
+                "max_retained": 3
+            }
+        }
+    }));
+    assert!(state.preview_app_backup(&valid_auto_backup).await.is_ok());
+    state
+        .restore_app_backup(&valid_auto_backup, false)
+        .await
+        .expect("valid auto_backup_settings backup must restore cleanly");
+    assert_eq!(
+        state.get_auto_backup_settings().await.unwrap(),
+        AutoBackupSettings {
+            enabled: true,
+            interval_hours: 6,
+            max_retained: 3,
+        }
     );
 
     state.shutdown().await;
@@ -1890,6 +2154,51 @@ async fn test_register_local_media_forces_remux_and_enforces_ts_and_external_pla
 }
 
 #[tokio::test]
+async fn test_register_local_media_rejects_remux_file_when_ffmpeg_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts_path = dir.path().join("needs_remux.ts");
+    let mut ts_bytes = vec![0u8; 376];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    std::fs::write(&ts_path, &ts_bytes).unwrap();
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    assert!(
+        !state.get_ffmpeg_status().available,
+        "test requires no host/managed FFmpeg"
+    );
+
+    let err = state
+        .register_local_media(&ts_path.to_string_lossy())
+        .await
+        .expect_err("remux-required media must fail when FFmpeg setup is unavailable");
+    let text = err.to_string();
+    assert!(
+        text.contains("FFmpeg"),
+        "error must identify FFmpeg setup failure: {text}"
+    );
+
+    // Plain MP4 still registers offline without FFmpeg because no remux/subtitle work is promised.
+    let mp4_path = dir.path().join("plain.mp4");
+    std::fs::write(&mp4_path, b"plain-mp4").unwrap();
+    let reg = state
+        .register_local_media(&mp4_path.to_string_lossy())
+        .await
+        .expect("plain MP4 should register without FFmpeg");
+    assert!(!reg.needs_audio_remux);
+    assert!(reg.remux_url.is_none());
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_app_state_startup_prunes_expired_cache_entries() {
     let app_dir = tempfile::tempdir().unwrap();
     let db_path = app_dir.path().join("streambert.db");
@@ -1903,17 +2212,18 @@ async fn test_app_state_startup_prunes_expired_cache_entries() {
 
     let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
 
-    // Poll briefly until startup spawn_blocking cache prune finishes.
+    // Wait until the startup spawn_blocking cache prune finishes.
     let check_storage = Storage::open(&db_path).unwrap();
-    let mut pruned = false;
-    for _ in 0..50 {
-        if check_storage.get_cache("expired_key", 0).unwrap().is_none() {
-            pruned = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if check_storage.get_cache("expired_key", 0).unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(pruned, "expired cache entry must be pruned on startup");
+    })
+    .await
+    .expect("expired cache entry must be pruned on startup");
     assert_eq!(
         check_storage.get_cache("live_key", 0).unwrap().as_deref(),
         Some("fresh")
@@ -2252,19 +2562,17 @@ async fn test_disconnect_cloud_provider_aborts_inflight_oauth_session_and_stops_
         "{}?code=late-code&state={}",
         started.redirect_uri, started.state
     );
-    let mut listener_closed = false;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-        if client.get(&callback_url).send().await.is_err() {
-            listener_closed = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            tokio::task::yield_now().await;
+            if client.get(&callback_url).send().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        listener_closed,
-        "loopback listener must stop accepting callbacks after disconnect"
-    );
+    })
+    .await
+    .expect("loopback listener must stop accepting callbacks after disconnect");
 
     assert!(secrets
         .get(secret_key_for_provider(SyncProvider::AniList))
@@ -2328,21 +2636,19 @@ async fn test_start_oauth_pkce_fast_completion_does_not_strand_session() {
         let resp = client.get(&callback_url).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-        let mut cleaned_up = false;
-        for _ in 0..100 {
-            let stored = secrets
-                .get(secret_key_for_provider(SyncProvider::AniList))
-                .unwrap();
-            if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
-                cleaned_up = true;
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let stored = secrets
+                    .get(secret_key_for_provider(SyncProvider::AniList))
+                    .unwrap();
+                if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            cleaned_up,
-            "completed OAuth session must be removed from oauth_sessions"
-        );
+        })
+        .await
+        .expect("completed OAuth session must be removed from oauth_sessions");
 
         let stored = secrets
             .get(secret_key_for_provider(SyncProvider::AniList))
@@ -2542,7 +2848,7 @@ async fn test_new_episodes_cache_invalidated_on_library_and_watch_progress_mutat
         .unwrap();
     assert!(after_delete.is_empty());
 
-    // 5. import_library_file invalidates cache even when empty result was cached after transient 500.
+    // 5. transient TMDB failure is not cached; import_library_file still refreshes cached alerts.
     state
         .upsert_library_entry(UpsertLibraryEntryRequest {
             id: None,
@@ -2568,12 +2874,13 @@ async fn test_new_episodes_cache_invalidated_on_library_and_watch_progress_mutat
         .await
         .unwrap();
     assert!(transient_empty.is_empty());
-    // Still cached as empty within TTL before import.
-    assert!(state
+    // Transient 500 must not poison the cache: the next call retries within TTL.
+    let retried = state
         .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_080)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].tmdb_id, 301);
 
     let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
         tt15239678,9,\"Dune: Part Two\",movie,166,\"Action\"\n";
@@ -3043,29 +3350,29 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         })
         .unwrap();
 
-    let mut saw_completed_event = false;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            saw_completed_event = guard.iter().any(|(name, payload)| {
-                name == "downloads://snapshot"
-                    && payload["jobs"].as_array().is_some_and(|jobs| {
-                        jobs.iter().any(|j| {
-                            j["id"].as_str() == Some(job.id.as_str())
-                                && j["status"].as_str() == Some(DownloadStatus::Completed.as_str())
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let saw_completed_event = {
+                let guard = loopback_events.lock().unwrap();
+                guard.iter().any(|(name, payload)| {
+                    name == "downloads://snapshot"
+                        && payload["jobs"].as_array().is_some_and(|jobs| {
+                            jobs.iter().any(|j| {
+                                j["id"].as_str() == Some(job.id.as_str())
+                                    && j["status"].as_str()
+                                        == Some(DownloadStatus::Completed.as_str())
+                            })
                         })
-                    })
-            });
+                })
+            };
+            if saw_completed_event {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if saw_completed_event {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(
-        saw_completed_event,
-        "expected downloads://snapshot event for completed job"
-    );
+    })
+    .await
+    .expect("expected downloads://snapshot event for completed job");
 
     // Successful loopback OAuth emits oauth://completed { ok: true }.
     let started_ok = loopback_state
@@ -3091,30 +3398,33 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         .unwrap();
     assert!(cb_resp.status().is_success());
 
-    let mut oauth_ok_event: Option<OAuthCompletedEvent> = None;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            oauth_ok_event = guard
-                .iter()
-                .filter(|(name, _)| name == "oauth://completed")
-                .filter_map(|(_, val)| {
-                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
-                })
-                .find(|ev| ev.provider == SyncProvider::AniList);
+    let oauth_ok_event = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            {
+                let guard = loopback_events.lock().unwrap();
+                if let Some(event) = guard
+                    .iter()
+                    .filter(|(name, _)| name == "oauth://completed")
+                    .filter_map(|(_, val)| {
+                        serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                    })
+                    .find(|ev| ev.provider == SyncProvider::AniList)
+                {
+                    break event;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if oauth_ok_event.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .expect("expected oauth://completed success event");
     assert_eq!(
         oauth_ok_event,
-        Some(OAuthCompletedEvent {
+        OAuthCompletedEvent {
             provider: SyncProvider::AniList,
             ok: true,
             error: None,
-        })
+        }
     );
 
     // Failed loopback OAuth emits oauth://completed { ok: false, error: Some(...) }.
@@ -3130,24 +3440,26 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         .send()
         .await;
 
-    let mut oauth_err_event: Option<OAuthCompletedEvent> = None;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            oauth_err_event = guard
-                .iter()
-                .filter(|(name, _)| name == "oauth://completed")
-                .filter_map(|(_, val)| {
-                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
-                })
-                .find(|ev| ev.provider == SyncProvider::Trakt);
+    let oauth_err_event = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            {
+                let guard = loopback_events.lock().unwrap();
+                if let Some(event) = guard
+                    .iter()
+                    .filter(|(name, _)| name == "oauth://completed")
+                    .filter_map(|(_, val)| {
+                        serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                    })
+                    .find(|ev| ev.provider == SyncProvider::Trakt)
+                {
+                    break event;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if oauth_err_event.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let oauth_err_event = oauth_err_event.expect("expected Trakt oauth://completed failure event");
+    })
+    .await
+    .expect("expected Trakt oauth://completed failure event");
     assert!(!oauth_err_event.ok);
     assert!(oauth_err_event.error.is_some());
 
@@ -3418,20 +3730,21 @@ async fn test_open_download_folder_validates_completed_path_and_backup_preserves
         .is_err());
 
     // Wait for completion.
-    let mut completed = false;
-    for _ in 0..80 {
-        let snap = loopback_state.get_downloads_snapshot().unwrap();
-        if snap
-            .jobs
-            .iter()
-            .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
-        {
-            completed = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let snap = loopback_state.get_downloads_snapshot().unwrap();
+            if snap
+                .jobs
+                .iter()
+                .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(completed, "reveal test job did not complete");
+    })
+    .await
+    .expect("reveal test job did not complete");
 
     let resolved = loopback_state
         .resolve_completed_download_path_for_reveal(&job.id)

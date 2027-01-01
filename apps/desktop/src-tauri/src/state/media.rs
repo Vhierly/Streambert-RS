@@ -282,12 +282,29 @@ impl AppState {
                     CoreError::Storage(format!("local media validation task failed: {err}"))
                 })??;
         let server = self.ensure_media_server().await?;
+        let mut ffmpeg_setup_error: Option<String> = None;
         if server.ffmpeg_bin().is_none() {
             if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
                 server.set_ffmpeg_bin(ffmpeg_bin);
             } else if !self.url_policy.allows_loopback() {
-                let _ = self.ensure_ffmpeg().await;
+                if let Err(err) = self.ensure_ffmpeg().await {
+                    ffmpeg_setup_error = Some(err.to_string());
+                }
             }
+        }
+        let file_name = validated_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let container_needs_remux =
+            container_requires_remux(&file_name) || filename_suggests_audio_remux(&file_name);
+        if container_needs_remux && server.ffmpeg_bin().is_none() {
+            let reason = ffmpeg_setup_error.unwrap_or_else(|| {
+                "FFmpeg executable was not found on PATH or app storage".to_owned()
+            });
+            return Err(MediaError::Process(format!(
+                "FFmpeg setup failed for remux of '{file_name}': {reason}"
+            )));
         }
         let server_reg = Arc::clone(server);
         let reg_path = validated_path.clone();
@@ -314,10 +331,11 @@ impl AppState {
             reg.needs_video_transcode = probe.needs_video_transcode;
             reg.audio_tracks = probe.audio_tracks;
             reg.embedded_subs = probe.embedded_subs;
-        } else if container_requires_remux(&reg.file_name)
-            || filename_suggests_audio_remux(&reg.file_name)
-        {
-            reg.needs_audio_remux = true;
+        } else {
+            if container_needs_remux {
+                reg.needs_audio_remux = true;
+            }
+            reg.remux_url = None;
         }
         Ok(reg)
     }
@@ -350,10 +368,13 @@ impl AppState {
         .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
 
         let server = self.ensure_media_server().await?;
+        let mut ffmpeg_setup_error: Option<String> = None;
         if server.ffmpeg_bin().is_none() {
-            let _ = self.ensure_ffmpeg().await;
+            if let Err(err) = self.ensure_ffmpeg().await {
+                ffmpeg_setup_error = Some(err.to_string());
+            }
         }
-        let info = self
+        let mut info = self
             .magnet_streamer
             .start_stream_with_filter(magnet_uri, file_idx, server, |url| {
                 matches!(
@@ -362,6 +383,25 @@ impl AppState {
                 )
             })
             .await?;
+        let requires_ffmpeg =
+            info.needs_audio_remux || info.needs_video_transcode || !info.embedded_subs.is_empty();
+        if requires_ffmpeg && server.ffmpeg_bin().is_none() {
+            let reason = ffmpeg_setup_error.unwrap_or_else(|| {
+                "FFmpeg executable was not found on PATH or app storage".to_owned()
+            });
+            if let Err(stop_err) = self.stop_magnet_stream(&info.token).await {
+                tracing::warn!(
+                    error = %stop_err,
+                    "failed to stop magnet stream after FFmpeg setup failure"
+                );
+            }
+            return Err(MediaError::Process(format!(
+                "FFmpeg setup failed for magnet stream remux/subtitles: {reason}"
+            )));
+        }
+        if server.ffmpeg_bin().is_none() {
+            info.remux_url = None;
+        }
         if let Ok(status) = self.magnet_streamer.get_status(&info.token) {
             if let Ok(payload) = serde_json::to_value(&status) {
                 self.emit_event("magnet://status", payload);
@@ -371,48 +411,53 @@ impl AppState {
         Ok(info)
     }
 
-    fn spawn_magnet_watcher(&self, token: String) {
+    pub(super) fn spawn_magnet_watcher(&self, token: String) {
         if !self.has_event_emitter() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let magnet_streamer = Arc::clone(&self.magnet_streamer);
-        let event_emitter = Arc::clone(&self.event_emitter);
-        let watchers = Arc::clone(&self.magnet_watchers);
+        let state_for_task = self.clone();
         let token_for_task = token.clone();
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        let mut watchers = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_shutting_down() {
+            return;
+        }
 
         let join = runtime.spawn(async move {
             let mut last_sent: Option<MagnetStreamStatus> = None;
             loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                let Ok(status) = magnet_streamer.get_status(&token_for_task) else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+                }
+                if *shutdown_rx.borrow() || state_for_task.is_shutting_down() {
+                    break;
+                }
+                let Ok(status) = state_for_task.magnet_streamer.get_status(&token_for_task) else {
                     break;
                 };
                 let changed = last_sent.as_ref().is_none_or(|prev| prev != &status);
                 if changed {
                     if let Ok(payload) = serde_json::to_value(&status) {
-                        let emitter = event_emitter
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        if let Some(cb) = emitter {
-                            cb("magnet://status", payload);
-                        }
+                        state_for_task.emit_event("magnet://status", payload);
                     }
                     last_sent = Some(status);
                 }
             }
-            if let Ok(mut guard) = watchers.lock() {
+            if let Ok(mut guard) = state_for_task.magnet_watchers.lock() {
                 guard.remove(&token_for_task);
             }
         });
 
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            if let Some(previous) = guard.insert(token, join.abort_handle()) {
-                previous.abort();
-            }
+        if let Some(previous) = watchers.insert(token, join) {
+            previous.abort();
         }
     }
 
@@ -426,10 +471,14 @@ impl AppState {
 
     /// Stops an active magnet stream and releases its HTTP token and temporary P2P files.
     pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            if let Some(handle) = guard.remove(token) {
-                handle.abort();
-            }
+        let watcher = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        if let Some(handle) = watcher {
+            handle.abort();
+            let _ = handle.await;
         }
         let server = self.media_server.get().map(|arc| arc.as_ref());
         self.magnet_streamer.stop_stream(token, server).await?;
