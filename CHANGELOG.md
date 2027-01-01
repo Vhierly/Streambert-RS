@@ -69,7 +69,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **#311 — Generated Tauri schema files are no longer tracked** (`.gitignore`, `README.md`, `apps/desktop/src-tauri/gen/schemas/*`): Removed the committed `gen/schemas` JSON files from git and ignored the directory; `tauri-build` regenerates the schemas on every build and `capabilities/default.json` continues to reference them only for editor validation.
 - **#312 — Workspace and desktop package metadata now declare the GPL-3.0-only license** (`Cargo.toml`, `crates/*/Cargo.toml`, `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/package.json`, `apps/desktop/package-lock.json`): Added SPDX `GPL-3.0-only` via `[workspace.package]` inheritance across all five workspace crates and to the npm manifest/lockfile root and Tauri bundle metadata so `cargo metadata` and packaging tools report the license consistently.
 
-
 ## [0.6.6] - 2026-12-31
 
 Hardening sweep across secret-store deletion/memory hygiene, DoH TTL and HLS quota accounting, download directory validation, backup/download integrity, IPC bounds and coordinated shutdown, updater/release parity, library sync/scrobble state, external player and playback fixes, and test/CI stability.
