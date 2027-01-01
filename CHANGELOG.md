@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **AniList OAuth connect (`invalid_client`)** (`crates/streambert-library/src/oauth/{mod,loopback,token}.rs`, `crates/streambert-library/src/lib.rs`, `apps/desktop/src-tauri/src/{commands,state/oauth}.rs`, `apps/desktop/src/{lib/ipc.ts,lib/demo/runtime.ts,pages/LibraryPage.tsx}`, `crates/streambert-library/tests/library_tests.rs`, `apps/desktop/src-tauri/tests/state_tests.rs`, `apps/desktop/src/{lib/ipc.test.ts,pages/LibraryPage.test.tsx}`): Production loopback OAuth now binds the fixed `127.0.0.1:53682` port so the redirect URI is always `http://127.0.0.1:53682/callback` (ephemeral ports remain for tests); the sync cards gained an optional Client Secret field that is passed transiently to the pending OAuth session (redacted in `Debug`, never persisted) and sent as `client_secret` on the token exchange, fixing AniList's `invalid_client`/`Client authentication failed` rejection while leaving Trakt's public-client flow unchanged when the secret is empty; manual OAuth code completion reuses the pending session secret; added regression tests for fixed-port redirect, secret forwarding/omission, manual completion, IPC argument contract, and UI secret handling.
+
 ## [1.0.0] - 2027-01-01
 
 First stable release: closes the v1.0.0 readiness audit sweep (#255–#312) and merged v1 readiness fix PRs (#325–#337), bumps the built zbus dependency for RUSTSEC-2026-0752, and ships refreshed docs, license/version metadata, and release gates.

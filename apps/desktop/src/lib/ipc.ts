@@ -762,11 +762,15 @@ export const api = {
     return callDemo((d) => d.getSyncStatuses());
   },
 
-  async startOAuthPkce(provider: SyncProvider, clientId: string): Promise<OAuthStartResult> {
+  async startOAuthPkce(
+    provider: SyncProvider,
+    clientId: string,
+    clientSecret: string | null = null,
+  ): Promise<OAuthStartResult> {
     if (!isDemoMode()) {
-      return invoke<OAuthStartResult>("start_oauth_pkce", { provider, clientId });
+      return invoke<OAuthStartResult>("start_oauth_pkce", { provider, clientId, clientSecret });
     }
-    return callDemo((d) => d.startOAuthPkce(provider, clientId));
+    return callDemo((d) => d.startOAuthPkce(provider, clientId, clientSecret));
   },
 
   async completeOAuthCode(provider: SyncProvider, code: string): Promise<void> {

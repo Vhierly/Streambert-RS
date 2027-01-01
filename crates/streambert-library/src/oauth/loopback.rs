@@ -11,7 +11,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::sync::enrich_account_name;
-use super::token::exchange_authorization_code_with_arc;
+use super::token::exchange_authorization_code_with_arc_and_secret;
 use super::{
     generate_pkce_pair, sanitize_single_line, OAuthEndpoints, PendingOAuthSession,
     StartedLoopbackOAuth, CALLBACK_SOCKET_IO_TIMEOUT, MAX_CALLBACK_REQUEST_BYTES,
@@ -48,12 +48,35 @@ pub async fn start_loopback_oauth_with_policy(
     secrets: Arc<dyn SecretStore>,
     policy: UrlPolicy,
 ) -> Result<StartedLoopbackOAuth> {
+    start_loopback_oauth_on_port(
+        provider, client_id, None, endpoints, http, secrets, policy, 0,
+    )
+    .await
+}
+
+/// Binds a `127.0.0.1` loopback listener on `port` (0 selects an ephemeral port) and builds an
+/// RFC 7636 S256 authorize URL. `client_secret` is sent only to the token endpoint when present.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_loopback_oauth_on_port(
+    provider: SyncProvider,
+    client_id: &str,
+    client_secret: Option<&str>,
+    endpoints: OAuthEndpoints,
+    http: reqwest::Client,
+    secrets: Arc<dyn SecretStore>,
+    policy: UrlPolicy,
+    port: u16,
+) -> Result<StartedLoopbackOAuth> {
     let clean_client_id = client_id.trim();
     if clean_client_id.is_empty() {
         return Err(LibraryError::InvalidInput(
             "OAuth client ID cannot be empty".to_owned(),
         ));
     }
+    let clean_client_secret = client_secret
+        .map(str::trim)
+        .filter(|secret| !secret.is_empty())
+        .map(SecretString::from);
 
     let require_https = !policy.allows_loopback();
     let mut auth_url = validate_http_url(&endpoints.authorize_url, require_https, policy)?;
@@ -61,9 +84,15 @@ pub async fn start_loopback_oauth_with_policy(
     // The session exposes api_url to callers for account enrichment, so gate it here too.
     validate_http_url(&endpoints.api_url, require_https, policy)?;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|err| {
+            LibraryError::OAuth(format!(
+                "failed to bind OAuth loopback listener on 127.0.0.1:{port}: {err}"
+            ))
+        })?;
+    let bound_port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://127.0.0.1:{bound_port}/callback");
     let (raw_verifier, challenge) = generate_pkce_pair();
     let verifier = SecretString::from(raw_verifier);
     let state = Uuid::new_v4().simple().to_string();
@@ -87,6 +116,7 @@ pub async fn start_loopback_oauth_with_policy(
     let session = PendingOAuthSession {
         provider,
         client_id: clean_client_id.to_owned(),
+        client_secret: clean_client_secret.clone(),
         verifier: verifier.clone(),
         redirect_uri: redirect_uri.clone(),
         state: state.clone(),
@@ -99,9 +129,10 @@ pub async fn start_loopback_oauth_with_policy(
     let api_url = endpoints.api_url;
     let completion = tokio::spawn(async move {
         let code = wait_for_oauth_callback(listener, &state).await?;
-        let exchange_res = exchange_authorization_code_with_arc(
+        let exchange_res = exchange_authorization_code_with_arc_and_secret(
             provider,
             &client_id_owned,
+            clean_client_secret.as_ref().map(SecretString::expose),
             &code,
             verifier.expose(),
             &redirect_uri,

@@ -16,7 +16,7 @@ use streambert_library::oauth::{
     exchange_authorization_code_with_policy, flush_scrobble_queue_for_provider_with_arc,
     flush_scrobble_queue_for_provider_with_policy, flush_scrobble_queue_from_endpoints,
     generate_pkce_pair, get_sync_statuses, refresh_access_token, start_loopback_oauth,
-    start_loopback_oauth_with_policy, sync_provider_from_endpoints,
+    start_loopback_oauth_on_port, start_loopback_oauth_with_policy, sync_provider_from_endpoints,
     sync_provider_from_endpoints_with_arc, sync_provider_from_endpoints_with_policy,
     OAuthEndpoints,
 };
@@ -421,6 +421,137 @@ async fn test_oauth_pkce_s256_challenge_and_loopback_exchange() {
 
     disconnect_provider(SyncProvider::AniList, &store, secrets.as_ref()).unwrap();
     assert!(secrets.get(ANILIST_TOKEN_KEY).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_loopback_oauth_on_fixed_port_sends_client_secret() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"client_id\":\"62623\""))
+        .and(body_string_contains(
+            "\"client_secret\":\"anilist-secret-xyz\"",
+        ))
+        .and(body_string_contains(
+            "\"grant_type\":\"authorization_code\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "anilist-secret-token",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+
+    // Reserve a free loopback port, then release it for the OAuth listener.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", server.uri()),
+        token_url: format!("{}/oauth/token", server.uri()),
+        api_url: server.uri(),
+    };
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let http = make_client();
+    let started = start_loopback_oauth_on_port(
+        SyncProvider::AniList,
+        "62623",
+        Some("anilist-secret-xyz"),
+        endpoints,
+        http.clone(),
+        Arc::clone(&secrets),
+        UrlPolicy::AllowLoopbackForTests,
+        port,
+    )
+    .await
+    .expect("start fixed-port oauth");
+
+    assert_eq!(
+        started.result.redirect_uri,
+        format!("http://127.0.0.1:{port}/callback")
+    );
+    assert_eq!(
+        started.session.client_secret.as_ref().map(|s| s.expose()),
+        Some("anilist-secret-xyz")
+    );
+    let dbg = format!("{:?}", started.session);
+    assert!(!dbg.contains("anilist-secret-xyz"));
+    assert!(!dbg.contains(started.session.verifier.expose()));
+    assert!(!dbg.contains(&started.session.state));
+
+    let callback = http
+        .get(format!(
+            "{}?code=auth-code-fixed&state={}",
+            started.result.redirect_uri, started.result.state
+        ))
+        .send()
+        .await
+        .expect("send callback");
+    assert_eq!(callback.status().as_u16(), 200);
+    started
+        .completion
+        .await
+        .expect("completion join")
+        .expect("secret-bearing token exchange must succeed");
+
+    let stored = secrets
+        .get(ANILIST_TOKEN_KEY)
+        .unwrap()
+        .expect("token saved");
+    assert_eq!(stored.expose(), "anilist-secret-token");
+
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/oauth/token")
+        .map(|req| String::from_utf8_lossy(&req.body).into_owned())
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("\"client_secret\":\"anilist-secret-xyz\""));
+}
+
+#[tokio::test]
+async fn test_exchange_authorization_code_omits_client_secret_when_absent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "public-client-token",
+            "expires_in": 3600
+        })))
+        .mount(&server)
+        .await;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let http = make_client();
+    exchange_authorization_code_with_arc(
+        SyncProvider::Trakt,
+        "public-client-id",
+        "code-no-secret",
+        "verifier",
+        "http://127.0.0.1:53682/callback",
+        &format!("{}/oauth/token", server.uri()),
+        &http,
+        Arc::clone(&secrets),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .await
+    .expect("public client token exchange");
+
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/oauth/token")
+        .map(|req| String::from_utf8_lossy(&req.body).into_owned())
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    assert!(!bodies[0].contains("client_secret"));
+    assert!(bodies[0].contains("\"client_id\":\"public-client-id\""));
 }
 
 #[tokio::test]

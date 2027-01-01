@@ -179,15 +179,28 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
     expect(await screen.findByText(/Imported 1/i)).toBeInTheDocument();
 
-    // Cloud Sync card: enter Client ID, connect PKCE, then Sync Now.
+    // Cloud Sync card: enter Client ID + Client Secret, connect PKCE, then Sync Now.
     const anilistCard = screen.getByTestId("sync-card-anilist");
     fireEvent.change(within(anilistCard).getByLabelText("Client ID"), {
       target: { value: "demo-anilist-client" },
     });
+    const secretInput = within(anilistCard).getByLabelText("Client Secret");
+    expect(secretInput).toHaveAttribute("type", "password");
+    expect(secretInput).toHaveAttribute("autocomplete", "off");
+    fireEvent.change(secretInput, {
+      target: { value: "demo-anilist-secret" },
+    });
     fireEvent.click(within(anilistCard).getByRole("button", { name: "Connect PKCE" }));
 
     await waitFor(() => {
-      expect(oauthSpy).toHaveBeenCalledWith("anilist", "demo-anilist-client");
+      expect(oauthSpy).toHaveBeenCalledWith(
+        "anilist",
+        "demo-anilist-client",
+        "demo-anilist-secret",
+      );
+    });
+    await waitFor(() => {
+      expect(within(anilistCard).getByLabelText("Client Secret")).toHaveValue("");
     });
 
     const syncBtn = await within(anilistCard).findByRole("button", { name: "Sync Now" });
@@ -364,7 +377,7 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
         { provider: "anilist", connected: false, last_synced_at: null, last_summary: null },
         { provider: "trakt", connected: false, last_synced_at: null, last_summary: null },
       ]);
-    vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
+    const oauthSpy = vi.spyOn(api, "startOAuthPkce").mockResolvedValue({
       provider: "anilist",
       authorize_url: "https://oauth.example.invalid/anilist",
       redirect_uri: "http://127.0.0.1:45678/callback",
@@ -374,8 +387,11 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     let capturedPollCallback: (() => void) | null = null;
     const setIntervalSpy = vi
       .spyOn(window, "setInterval")
-      .mockImplementation((cb: TimerHandler) => {
-        capturedPollCallback = cb as () => void;
+      .mockImplementation((cb: TimerHandler, ms?: number) => {
+        // `waitFor` also schedules short intervals through window.setInterval.
+        if (ms === 10_000) {
+          capturedPollCallback = cb as () => void;
+        }
         return 1 as unknown as number;
       });
     vi.spyOn(window, "clearInterval").mockImplementation(() => {});
@@ -392,6 +408,9 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
     fireEvent.click(within(anilistCard).getByRole("button", { name: "Connect PKCE" }));
 
+    await waitFor(() => {
+      expect(oauthSpy).toHaveBeenCalledWith("anilist", "anilist-client");
+    });
     await waitFor(() => {
       expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
     });

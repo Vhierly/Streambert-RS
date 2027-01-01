@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use streambert_library::{
-    disconnect_provider, enrich_account_name, exchange_authorization_code_with_arc,
+    disconnect_provider, enrich_account_name, exchange_authorization_code_with_arc_and_secret,
     flush_scrobble_queue_for_provider_with_arc, get_sync_statuses as read_sync_statuses,
-    start_loopback_oauth_with_policy, sync_provider_from_endpoints_with_arc, LibraryError,
+    start_loopback_oauth_on_port, sync_provider_from_endpoints_with_arc, LibraryError,
     OAuthEndpoints, OAuthStartResult, PendingOAuthSession, ScrobbleFlushResult, SyncProvider,
-    SyncProviderStatus, SyncRunResult,
+    SyncProviderStatus, SyncRunResult, PRODUCTION_LOOPBACK_PORT,
 };
 
 use super::AppState;
@@ -43,35 +43,55 @@ impl AppState {
         read_sync_statuses(&self.library, self.secrets.as_ref())
     }
 
-    /// Starts a local loopback OAuth 2.0 PKCE session and returns the browser authorize URL.
+    /// Starts a local loopback OAuth 2.0 PKCE session on the fixed production port and returns
+    /// the browser authorize URL. `client_secret` is optional and only used for the token exchange.
     pub async fn start_oauth_pkce(
         &self,
         provider: SyncProvider,
         client_id: &str,
+        client_secret: Option<&str>,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
-        self.start_oauth_pkce_with_endpoints(
+        self.start_oauth_pkce_with_options(
             provider,
             client_id,
+            client_secret,
             OAuthEndpoints::production(provider),
+            PRODUCTION_LOOPBACK_PORT,
         )
         .await
     }
 
-    /// Starts a local loopback OAuth 2.0 PKCE session against explicit [`OAuthEndpoints`].
+    /// Starts a local loopback OAuth 2.0 PKCE session against explicit [`OAuthEndpoints`]
+    /// on an ephemeral port (used by tests with loopback mock servers).
     pub async fn start_oauth_pkce_with_endpoints(
         &self,
         provider: SyncProvider,
         client_id: &str,
         endpoints: OAuthEndpoints,
     ) -> std::result::Result<OAuthStartResult, LibraryError> {
+        self.start_oauth_pkce_with_options(provider, client_id, None, endpoints, 0)
+            .await
+    }
+
+    /// Starts a loopback OAuth session with explicit endpoints, port and optional client secret.
+    pub async fn start_oauth_pkce_with_options(
+        &self,
+        provider: SyncProvider,
+        client_id: &str,
+        client_secret: Option<&str>,
+        endpoints: OAuthEndpoints,
+        port: u16,
+    ) -> std::result::Result<OAuthStartResult, LibraryError> {
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let started = start_loopback_oauth_with_policy(
+        let started = start_loopback_oauth_on_port(
             provider,
             client_id,
+            client_secret,
             endpoints,
             http,
             Arc::clone(&self.secrets),
             self.url_policy,
+            port,
         )
         .await?;
 
@@ -205,9 +225,10 @@ impl AppState {
                 .ok_or_else(|| LibraryError::OAuth("no active OAuth PKCE session".to_owned()))?
         };
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        exchange_authorization_code_with_arc(
+        exchange_authorization_code_with_arc_and_secret(
             provider,
             &session.client_id,
+            session.client_secret.as_ref().map(|secret| secret.expose()),
             code.trim(),
             session.verifier.expose(),
             &session.redirect_uri,

@@ -96,6 +96,10 @@ export function LibraryPage({
     anilist: "",
     trakt: "",
   });
+  const [clientSecrets, setClientSecrets] = useState<Record<SyncProvider, string>>({
+    anilist: "",
+    trakt: "",
+  });
   const [authUrlNotice, setAuthUrlNotice] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [busyProvider, setBusyProvider] = useState<SyncProvider | null>(null);
@@ -474,13 +478,17 @@ export function LibraryPage({
       setError(`Enter your ${provider === "anilist" ? "AniList" : "Trakt"} OAuth Client ID first.`);
       return;
     }
+    const clientSecret = clientSecrets[provider].trim();
     setBusyProvider(provider);
     setError(null);
     setAuthUrlNotice(null);
     try {
-      const res = await api.startOAuthPkce(provider, clientId);
+      const res = clientSecret
+        ? await api.startOAuthPkce(provider, clientId, clientSecret)
+        : await api.startOAuthPkce(provider, clientId);
+      setClientSecrets((prev) => ({ ...prev, [provider]: "" }));
       setAuthUrlNotice(
-        `OAuth PKCE ready for ${provider}. Authorize URL: ${res.authorize_url}`,
+        `OAuth PKCE ready for ${provider}. Redirect URL: ${res.redirect_uri}. Authorize URL: ${res.authorize_url}`,
       );
       if (typeof window !== "undefined" && res.authorize_url.startsWith("https://")) {
         window.open?.(res.authorize_url, "_blank", "noopener,noreferrer");
@@ -1448,6 +1456,24 @@ export function LibraryPage({
                       }
                       className={inputClass}
                     />
+                    <input
+                      type="password"
+                      aria-label="Client Secret"
+                      autoComplete="off"
+                      placeholder={`${label} OAuth Client Secret (optional)`}
+                      value={clientSecrets[provider]}
+                      onChange={(e) =>
+                        setClientSecrets((prev) => ({ ...prev, [provider]: e.target.value }))
+                      }
+                      className={inputClass}
+                    />
+                    {provider === "anilist" ? (
+                      <p className="text-[11px] text-ink-muted">
+                        AniList token exchange requires the Client Secret and the registered
+                        Redirect URL http://127.0.0.1:53682/callback. The secret is used only for
+                        this connection and is not saved to disk.
+                      </p>
+                    ) : null}
 
                     {st.last_summary ? (
                       <p className="text-[12px] text-ink-muted">Last sync: {st.last_summary}</p>
