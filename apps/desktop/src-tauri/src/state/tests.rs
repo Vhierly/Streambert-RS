@@ -738,3 +738,300 @@ fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
     assert!(!state.bootstrap().unwrap().has_tmdb_token);
     assert!(state.require_tmdb().is_err());
 }
+
+#[tokio::test]
+async fn new_episodes_storage_read_error_is_propagated_and_not_cached() {
+    use streambert_core::secrets::MemorySecretStore;
+    use streambert_core::url_guard::UrlPolicy;
+    use streambert_downloads::DownloadStore;
+    use streambert_library::{LibraryStatus, LibraryStore, UpsertLibraryEntryRequest};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Library Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 3,
+                "name": "Episode Three",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let library_db_path = dir.path().join("library.db");
+    let storage = Storage::open(&db_path).unwrap();
+    let library_store = LibraryStore::open(&library_db_path).unwrap();
+    let state = AppState::init_with_data_dir(
+        storage,
+        Arc::new(MemorySecretStore::new()),
+        server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        DownloadStore::open_in_memory().unwrap(),
+        library_store,
+        dir.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    state.set_tmdb_token("test-token").unwrap();
+    state
+        .upsert_library_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: Some(201),
+            external_id: None,
+            title: "Library Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: None,
+            episodes_watched: 1,
+            total_episodes: Some(5),
+            runtime_mins: Some(24),
+            genres: vec![],
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+
+    let raw_library = rusqlite::Connection::open(&library_db_path).unwrap();
+    raw_library
+        .execute_batch("ALTER TABLE library_entries RENAME TO library_entries_offline;")
+        .unwrap();
+    let library_err = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_000)
+        .await
+        .expect_err("library storage read failure must be propagated");
+    assert!(
+        library_err.to_string().contains("storage"),
+        "unexpected library read error: {library_err}"
+    );
+    assert!(
+        state.new_episodes_cache.try_read().unwrap().is_none(),
+        "library read failure must not cache an empty alert list"
+    );
+    raw_library
+        .execute_batch("ALTER TABLE library_entries_offline RENAME TO library_entries;")
+        .unwrap();
+
+    let raw_storage = rusqlite::Connection::open(&db_path).unwrap();
+    raw_storage
+        .execute_batch("ALTER TABLE watch_progress RENAME TO watch_progress_offline;")
+        .unwrap();
+    let progress_err = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_010)
+        .await
+        .expect_err("watch-progress storage read failure must be propagated");
+    assert!(
+        progress_err.to_string().contains("storage"),
+        "unexpected watch-progress read error: {progress_err}"
+    );
+    assert!(
+        state.new_episodes_cache.try_read().unwrap().is_none(),
+        "watch-progress read failure must not cache an empty alert list"
+    );
+    raw_storage
+        .execute_batch("ALTER TABLE watch_progress_offline RENAME TO watch_progress;")
+        .unwrap();
+
+    let alerts = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_020)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].tmdb_id, 201);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn new_episodes_partial_tmdb_failure_is_not_cached() {
+    use streambert_core::secrets::MemorySecretStore;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/101"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 101,
+            "name": "Flaky Show",
+            "number_of_episodes": 10,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 2,
+                "name": "Half Loop",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 201,
+            "name": "Healthy Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 3,
+                "name": "Episode Three",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_tmdb_token("test-token").unwrap();
+    state
+        .save_watch_progress(
+            MediaKind::Tv,
+            101,
+            Some(1),
+            Some(1),
+            120.0,
+            1800.0,
+            Some("Flaky Show".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    state
+        .save_watch_progress(
+            MediaKind::Tv,
+            201,
+            Some(1),
+            Some(1),
+            120.0,
+            1800.0,
+            Some("Healthy Show".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let partial = state
+        .check_new_episodes_on_date(true, "2026-12-07", 1_796_550_000)
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].tmdb_id, 201);
+    assert!(
+        state.new_episodes_cache.try_read().unwrap().is_none(),
+        "partial TMDB failure must not populate the new-episodes cache"
+    );
+
+    let retried = state
+        .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_010)
+        .await
+        .unwrap();
+    let ids: Vec<u64> = retried.iter().map(|alert| alert.tmdb_id).collect();
+    assert!(ids.contains(&101), "failed show must be retried: {ids:?}");
+    assert!(ids.contains(&201), "healthy show must remain: {ids:?}");
+    assert_eq!(retried.len(), 2);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.url.path() == "/tv/101")
+            .count(),
+        2,
+        "failed TMDB fetch must be retried instead of serving a cached partial list"
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn new_episodes_import_invalidates_cached_alerts() {
+    use streambert_core::secrets::MemorySecretStore;
+    use streambert_library::ImportFormat;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/301"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 301,
+            "name": "Import Show",
+            "number_of_episodes": 5,
+            "last_episode_to_air": {
+                "season_number": 1,
+                "episode_number": 3,
+                "name": "Episode Three",
+                "air_date": "2026-12-01"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        server.uri(),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_tmdb_token("test-token").unwrap();
+    state
+        .save_watch_progress(
+            MediaKind::Tv,
+            301,
+            Some(1),
+            Some(1),
+            120.0,
+            1800.0,
+            Some("Import Show".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let alerts = state
+        .check_new_episodes_on_date(true, "2026-12-07", 1_796_550_000)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert!(state.new_episodes_cache.try_read().unwrap().is_some());
+
+    let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
+        tt15239678,9,\"Dune: Part Two\",movie,166,\"Action\"\n";
+    state
+        .import_library_file(ImportFormat::ImdbCsv, imdb_csv)
+        .unwrap();
+    assert!(
+        state.new_episodes_cache.try_read().unwrap().is_none(),
+        "import_library_file must invalidate cached new-episode alerts"
+    );
+    state.shutdown().await;
+}

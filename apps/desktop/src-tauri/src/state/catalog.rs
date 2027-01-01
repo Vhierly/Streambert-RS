@@ -329,83 +329,82 @@ impl AppState {
         let library_bg = Arc::clone(&self.library);
         let storage_bg = self.storage.clone();
         let (library_entries, progress_list) = tokio::task::spawn_blocking(move || {
-            let entries = library_bg.list_entries(None).ok();
-            let progress = read_all_watch_progress(&storage_bg).ok();
-            (entries, progress)
+            let entries = library_bg
+                .list_entries(None)
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            let progress = read_all_watch_progress(&storage_bg)
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
+            Ok::<_, CoreError>((entries, progress))
         })
         .await
-        .map_err(|err| CoreError::Storage(format!("new episodes query task failed: {err}")))?;
+        .map_err(|err| CoreError::Storage(format!("new episodes query task failed: {err}")))??;
 
         let mut tracked: HashMap<u64, TrackedShow> = HashMap::new();
 
-        if let Some(entries) = library_entries {
-            for entry in entries {
-                if entry.media_kind != MediaKind::Tv {
-                    continue;
-                }
-                if !matches!(
-                    entry.status,
-                    LibraryStatus::Watching | LibraryStatus::OnHold
-                ) {
-                    continue;
-                }
-                let Some(tmdb_id) = entry.tmdb_id else {
-                    continue;
-                };
-                tracked.insert(
-                    tmdb_id,
-                    TrackedShow {
-                        tmdb_id,
-                        watched_se: None,
-                        lib_watched: Some(entry.episodes_watched),
-                        updated_at: entry.updated_at,
-                        fallback_title: entry.title,
-                        fallback_poster: entry.poster_path,
-                        fallback_backdrop: entry.backdrop_path,
-                    },
-                );
+        for entry in library_entries {
+            if entry.media_kind != MediaKind::Tv {
+                continue;
             }
+            if !matches!(
+                entry.status,
+                LibraryStatus::Watching | LibraryStatus::OnHold
+            ) {
+                continue;
+            }
+            let Some(tmdb_id) = entry.tmdb_id else {
+                continue;
+            };
+            tracked.insert(
+                tmdb_id,
+                TrackedShow {
+                    tmdb_id,
+                    watched_se: None,
+                    lib_watched: Some(entry.episodes_watched),
+                    updated_at: entry.updated_at,
+                    fallback_title: entry.title,
+                    fallback_poster: entry.poster_path,
+                    fallback_backdrop: entry.backdrop_path,
+                },
+            );
         }
 
-        if let Some(progress_list) = progress_list {
-            for prog in progress_list {
-                if prog.media_kind != MediaKind::Tv {
-                    continue;
-                }
-                let se = (
-                    prog.season.unwrap_or(1).max(1),
-                    prog.episode.unwrap_or(1).max(1),
-                );
-                tracked
-                    .entry(prog.tmdb_id)
-                    .and_modify(|existing| {
-                        existing.watched_se = Some(match existing.watched_se {
-                            Some(prev) if prev >= se => prev,
-                            _ => se,
-                        });
-                        if prog.updated_at > existing.updated_at {
-                            existing.updated_at = prog.updated_at;
-                        }
-                        if existing.fallback_title.is_empty() && !prog.title.is_empty() {
-                            existing.fallback_title = prog.title.clone();
-                        }
-                        if existing.fallback_poster.is_none() {
-                            existing.fallback_poster = prog.poster_path.clone();
-                        }
-                        if existing.fallback_backdrop.is_none() {
-                            existing.fallback_backdrop = prog.backdrop_path.clone();
-                        }
-                    })
-                    .or_insert_with(|| TrackedShow {
-                        tmdb_id: prog.tmdb_id,
-                        watched_se: Some(se),
-                        lib_watched: None,
-                        updated_at: prog.updated_at,
-                        fallback_title: prog.title,
-                        fallback_poster: prog.poster_path,
-                        fallback_backdrop: prog.backdrop_path,
-                    });
+        for prog in progress_list {
+            if prog.media_kind != MediaKind::Tv {
+                continue;
             }
+            let se = (
+                prog.season.unwrap_or(1).max(1),
+                prog.episode.unwrap_or(1).max(1),
+            );
+            tracked
+                .entry(prog.tmdb_id)
+                .and_modify(|existing| {
+                    existing.watched_se = Some(match existing.watched_se {
+                        Some(prev) if prev >= se => prev,
+                        _ => se,
+                    });
+                    if prog.updated_at > existing.updated_at {
+                        existing.updated_at = prog.updated_at;
+                    }
+                    if existing.fallback_title.is_empty() && !prog.title.is_empty() {
+                        existing.fallback_title = prog.title.clone();
+                    }
+                    if existing.fallback_poster.is_none() {
+                        existing.fallback_poster = prog.poster_path.clone();
+                    }
+                    if existing.fallback_backdrop.is_none() {
+                        existing.fallback_backdrop = prog.backdrop_path.clone();
+                    }
+                })
+                .or_insert_with(|| TrackedShow {
+                    tmdb_id: prog.tmdb_id,
+                    watched_se: Some(se),
+                    lib_watched: None,
+                    updated_at: prog.updated_at,
+                    fallback_title: prog.title,
+                    fallback_poster: prog.poster_path,
+                    fallback_backdrop: prog.backdrop_path,
+                });
         }
 
         if tracked.is_empty() {
@@ -426,7 +425,9 @@ impl AppState {
             let client = Arc::clone(&tmdb);
             let permit = Arc::clone(&semaphore);
             join_set.spawn(async move {
-                let _acquired = permit.acquire().await.ok()?;
+                let Ok(_acquired) = permit.acquire().await else {
+                    return None;
+                };
                 let detail = client
                     .fetch_value(&format!("/tv/{}", show.tmdb_id))
                     .await
@@ -437,9 +438,11 @@ impl AppState {
 
         let today_date = NaiveDate::parse_from_str(today_ymd, "%Y-%m-%d").ok();
         let mut alerts = Vec::new();
+        let mut had_fetch_failure = false;
 
         while let Some(res) = join_set.join_next().await {
             let Ok(Some((show, detail))) = res else {
+                had_fetch_failure = true;
                 continue;
             };
             let Some(last_ep) = detail.get("last_episode_to_air").filter(|v| !v.is_null()) else {
@@ -533,10 +536,12 @@ impl AppState {
                 .then_with(|| a.tmdb_id.cmp(&b.tmdb_id))
         });
 
-        *self
-            .new_episodes_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some((now_unix_secs, alerts.clone()));
+        if !had_fetch_failure {
+            *self
+                .new_episodes_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some((now_unix_secs, alerts.clone()));
+        }
         Ok(alerts)
     }
 }

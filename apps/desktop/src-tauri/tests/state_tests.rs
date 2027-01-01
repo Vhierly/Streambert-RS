@@ -2852,7 +2852,7 @@ async fn test_new_episodes_cache_invalidated_on_library_and_watch_progress_mutat
         .unwrap();
     assert!(after_delete.is_empty());
 
-    // 5. import_library_file invalidates cache even when empty result was cached after transient 500.
+    // 5. transient TMDB failure is not cached; import_library_file still refreshes cached alerts.
     state
         .upsert_library_entry(UpsertLibraryEntryRequest {
             id: None,
@@ -2878,12 +2878,13 @@ async fn test_new_episodes_cache_invalidated_on_library_and_watch_progress_mutat
         .await
         .unwrap();
     assert!(transient_empty.is_empty());
-    // Still cached as empty within TTL before import.
-    assert!(state
+    // Transient 500 must not poison the cache: the next call retries within TTL.
+    let retried = state
         .check_new_episodes_on_date(false, "2026-12-07", 1_796_550_080)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].tmdb_id, 301);
 
     let imdb_csv = "Const,Your Rating,Title,Title Type,Runtime (mins),Genres\n\
         tt15239678,9,\"Dune: Part Two\",movie,166,\"Action\"\n";
