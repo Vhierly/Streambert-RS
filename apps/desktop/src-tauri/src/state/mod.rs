@@ -127,7 +127,7 @@ pub struct AppState {
     library: Arc<LibraryStore>,
     discord_rpc: Arc<DiscordRpcManager>,
     oauth_sessions: Arc<Mutex<HashMap<SyncProvider, TrackedOAuthSession>>>,
-    magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    magnet_watchers: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     background_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
     background_tasks: Arc<Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>>,
     event_emitter: Arc<RwLock<Option<AppEventEmitter>>>,
@@ -466,10 +466,15 @@ impl AppState {
                 tracked.abort_handle.abort();
             }
         }
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            for (_, handle) in guard.drain() {
-                handle.abort();
-            }
+        let magnet_handles: Vec<_> = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in &magnet_handles {
+            handle.abort();
         }
         let background_handles: Vec<_> = self
             .background_tasks
@@ -478,6 +483,9 @@ impl AppState {
             .drain(..)
             .collect();
         for handle in background_handles {
+            let _ = handle.await;
+        }
+        for handle in magnet_handles {
             let _ = handle.await;
         }
         let _ = self.discord_rpc.shutdown();

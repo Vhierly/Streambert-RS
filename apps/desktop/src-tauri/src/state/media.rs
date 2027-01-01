@@ -371,48 +371,54 @@ impl AppState {
         Ok(info)
     }
 
-    fn spawn_magnet_watcher(&self, token: String) {
+    pub(super) fn spawn_magnet_watcher(&self, token: String) {
         if !self.has_event_emitter() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let magnet_streamer = Arc::clone(&self.magnet_streamer);
-        let event_emitter = Arc::clone(&self.event_emitter);
-        let watchers = Arc::clone(&self.magnet_watchers);
+        let state_for_task = self.clone();
         let token_for_task = token.clone();
+        let mut shutdown_rx = self.background_shutdown.subscribe();
+        let mut watchers = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_shutting_down() {
+            return;
+        }
 
         let join = runtime.spawn(async move {
             let mut last_sent: Option<MagnetStreamStatus> = None;
             loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
-                let Ok(status) = magnet_streamer.get_status(&token_for_task) else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+                }
+                if *shutdown_rx.borrow() || state_for_task.is_shutting_down() {
+                    break;
+                }
+                let Ok(status) = state_for_task.magnet_streamer.get_status(&token_for_task)
+                else {
                     break;
                 };
                 let changed = last_sent.as_ref().is_none_or(|prev| prev != &status);
                 if changed {
                     if let Ok(payload) = serde_json::to_value(&status) {
-                        let emitter = event_emitter
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        if let Some(cb) = emitter {
-                            cb("magnet://status", payload);
-                        }
+                        state_for_task.emit_event("magnet://status", payload);
                     }
                     last_sent = Some(status);
                 }
             }
-            if let Ok(mut guard) = watchers.lock() {
+            if let Ok(mut guard) = state_for_task.magnet_watchers.lock() {
                 guard.remove(&token_for_task);
             }
         });
 
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            if let Some(previous) = guard.insert(token, join.abort_handle()) {
-                previous.abort();
-            }
+        if let Some(previous) = watchers.insert(token, join) {
+            previous.abort();
         }
     }
 
@@ -426,10 +432,14 @@ impl AppState {
 
     /// Stops an active magnet stream and releases its HTTP token and temporary P2P files.
     pub async fn stop_magnet_stream(&self, token: &str) -> std::result::Result<(), MediaError> {
-        if let Ok(mut guard) = self.magnet_watchers.lock() {
-            if let Some(handle) = guard.remove(token) {
-                handle.abort();
-            }
+        let watcher = self
+            .magnet_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token);
+        if let Some(handle) = watcher {
+            handle.abort();
+            let _ = handle.await;
         }
         let server = self.media_server.get().map(|arc| arc.as_ref());
         self.magnet_streamer.stop_stream(token, server).await?;

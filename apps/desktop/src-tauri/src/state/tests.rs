@@ -591,6 +591,54 @@ async fn oauth_completion_watcher_is_tracked_and_gated_by_shutdown_signal() {
     assert!(state.background_tasks.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn magnet_watcher_is_tracked_joined_on_shutdown_and_rejected_after_shutdown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use streambert_core::secrets::MemorySecretStore;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let emitted_cb = Arc::clone(&emitted);
+    state.set_event_emitter(Arc::new(move |_, _| {
+        emitted_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    state.spawn_magnet_watcher("token-before-shutdown".to_owned());
+    assert_eq!(
+        state.magnet_watchers.lock().unwrap().len(),
+        1,
+        "magnet watcher must be tracked with a joinable handle"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), state.shutdown())
+        .await
+        .expect("shutdown must join magnet watcher promptly");
+    assert!(
+        state.magnet_watchers.lock().unwrap().is_empty(),
+        "shutdown must drain magnet watchers"
+    );
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        0,
+        "watcher must not emit magnet status after shutdown"
+    );
+
+    state.spawn_magnet_watcher("token-after-shutdown".to_owned());
+    assert!(
+        state.magnet_watchers.lock().unwrap().is_empty(),
+        "magnet watcher must be rejected once shutdown has begun"
+    );
+}
+
 #[test]
 fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
     use super::TMDB_TOKEN_KEY;
