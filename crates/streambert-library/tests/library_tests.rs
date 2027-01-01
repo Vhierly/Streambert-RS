@@ -27,7 +27,9 @@ use streambert_library::types::{
     ScrobbleSyncKind, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
 };
 use tempfile::tempdir;
-use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
+use wiremock::matchers::{
+    body_partial_json, body_string_contains, header, method, path, query_param,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client() -> reqwest::Client {
@@ -507,6 +509,182 @@ async fn test_sync_provider_anilist_and_trakt_via_wiremock() {
     assert!(entries
         .iter()
         .any(|e| e.external_id.as_deref() == Some("anilist:154587") && e.episodes_watched == 14));
+}
+
+#[tokio::test]
+async fn test_trakt_sync_paginates_all_pages_and_dedupes_preserving_order() {
+    let server = MockServer::start().await;
+    let page1 = serde_json::json!([
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One A",
+                "ids": { "tmdb": 101, "imdb": "tt0000101" }
+            }
+        },
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One B",
+                "ids": { "tmdb": 102, "imdb": "tt0000102" }
+            }
+        }
+    ]);
+    let page2 = serde_json::json!([
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One A",
+                "ids": { "tmdb": 101, "imdb": "tt0000101" }
+            }
+        },
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page Two C",
+                "ids": { "tmdb": 103, "imdb": "tt0000103" }
+            }
+        }
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "2")
+                .set_body_json(page1),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "2")
+                .set_body_json(page2),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("paginated trakt sync");
+    assert_eq!(res.imported, 3);
+    assert_eq!(res.updated, 0);
+    let entries = store.list_entries(None).unwrap();
+    assert_eq!(entries.len(), 3);
+    for tmdb in [101, 102, 103] {
+        assert!(
+            entries.iter().any(|e| e.tmdb_id == Some(tmdb)),
+            "missing tmdb {tmdb}"
+        );
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_sync_handles_malformed_pagination_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "not-a-number")
+                .set_body_json(serde_json::json!([{
+                    "plays": 1,
+                    "movie": {
+                        "title": "Only Movie",
+                        "ids": { "tmdb": 201, "imdb": "tt0000201" }
+                    }
+                }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with malformed header");
+    assert_eq!(res.imported, 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_sync_follows_link_next_header_pagination() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "</sync/watched/movies?page=2>; rel=\"next\"")
+                .set_body_json(serde_json::json!([{
+                    "plays": 1,
+                    "movie": {
+                        "title": "Link Page One",
+                        "ids": { "tmdb": 301, "imdb": "tt0000301" }
+                    }
+                }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+            "plays": 1,
+            "movie": {
+                "title": "Link Page Two",
+                "ids": { "tmdb": 302, "imdb": "tt0000302" }
+            }
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with Link pagination");
+    assert_eq!(res.imported, 2);
+    let entries = store.list_entries(None).unwrap();
+    assert!(entries.iter().any(|e| e.tmdb_id == Some(301)));
+    assert!(entries.iter().any(|e| e.tmdb_id == Some(302)));
+    server.verify().await;
 }
 
 #[test]

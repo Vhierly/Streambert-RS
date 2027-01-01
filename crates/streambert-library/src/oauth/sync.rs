@@ -576,12 +576,15 @@ pub(super) async fn send_json_post_with_retry(
     }
 }
 
+const MAX_TRAKT_PAGES: usize = 100;
+const TRAKT_PAGE_LIMIT: usize = 100;
+
 async fn send_trakt_get_with_retry(
     http: &reqwest::Client,
     url: &str,
     client_id: &str,
     access_token: &str,
-) -> Result<(reqwest::StatusCode, String)> {
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String)> {
     let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -600,7 +603,8 @@ async fn send_trakt_get_with_retry(
                 LibraryError::Network(e.to_string())
             })?;
         let status = resp.status();
-        let retry_delay = parse_retry_after_delay(resp.headers());
+        let headers = resp.headers().clone();
+        let retry_delay = parse_retry_after_delay(&headers);
         let text = read_bounded_text(resp, MAX_SYNC_API_BODY_BYTES).await?;
 
         if (status.as_u16() == 429 || status.as_u16() == 503) && attempt < MAX_RATE_LIMIT_RETRIES {
@@ -616,7 +620,7 @@ async fn send_trakt_get_with_retry(
             tokio::time::sleep(delay).await;
             continue;
         }
-        return Ok((status, text));
+        return Ok((status, headers, text));
     }
 }
 
@@ -883,7 +887,7 @@ async fn fetch_account_name(
         }
         SyncProvider::Trakt => {
             let base = api_url.trim_end_matches('/');
-            let (status, text) = send_trakt_get_with_retry(
+            let (status, _headers, text) = send_trakt_get_with_retry(
                 http,
                 &format!("{base}/users/settings"),
                 client_id,
@@ -1123,6 +1127,43 @@ async fn fetch_trakt_entries(
     Ok(out)
 }
 
+fn trakt_paged_url(url: &str, page: usize) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}page={page}&limit={TRAKT_PAGE_LIMIT}")
+}
+
+fn trakt_has_next_page(page: usize, headers: &reqwest::header::HeaderMap) -> bool {
+    if let Some(page_count) = headers
+        .get("x-pagination-page-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return page < page_count;
+    }
+    headers
+        .get("link")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("rel=\"next\""))
+}
+
+fn trakt_dedupe_key(item: &serde_json::Value) -> String {
+    for media_key in ["movie", "show"] {
+        let Some(ids) = item.get(media_key).and_then(|m| m.get("ids")) else {
+            continue;
+        };
+        if let Some(tmdb) = ids.get("tmdb").and_then(|v| v.as_u64()) {
+            return format!("{media_key}:tmdb:{tmdb}");
+        }
+        if let Some(imdb) = ids.get("imdb").and_then(|v| v.as_str()) {
+            return format!("{media_key}:imdb:{}", imdb.to_ascii_lowercase());
+        }
+        if let Some(trakt) = ids.get("trakt").and_then(|v| v.as_u64()) {
+            return format!("{media_key}:trakt:{trakt}");
+        }
+    }
+    format!("raw:{}", item)
+}
+
 async fn fetch_trakt_array(
     http: &reqwest::Client,
     url: &str,
@@ -1130,18 +1171,34 @@ async fn fetch_trakt_array(
     access_token: &str,
     allow_not_found: bool,
 ) -> Result<Vec<serde_json::Value>> {
-    let (status, text) = send_trakt_get_with_retry(http, url, client_id, access_token).await?;
-    if allow_not_found && status.as_u16() == 404 {
-        return Ok(Vec::new());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for page in 1..=MAX_TRAKT_PAGES {
+        let page_url = trakt_paged_url(url, page);
+        let (status, headers, text) =
+            send_trakt_get_with_retry(http, &page_url, client_id, access_token).await?;
+        if allow_not_found && status.as_u16() == 404 {
+            return Ok(out);
+        }
+        if !status.is_success() {
+            return Err(LibraryError::HttpStatus {
+                status: status.as_u16(),
+                body: sanitize_error_body(&text),
+            });
+        }
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+        let page_empty = arr.is_empty();
+        for item in arr {
+            let key = trakt_dedupe_key(&item);
+            if seen.insert(key) {
+                out.push(item);
+            }
+        }
+        if page_empty || !trakt_has_next_page(page, &headers) {
+            break;
+        }
     }
-    if !status.is_success() {
-        return Err(LibraryError::HttpStatus {
-            status: status.as_u16(),
-            body: sanitize_error_body(&text),
-        });
-    }
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&text)?;
-    Ok(arr)
+    Ok(out)
 }
 
 fn lookup_trakt_rating(
