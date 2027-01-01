@@ -177,7 +177,7 @@ pub fn validate_manifest(
         .get("logo")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
         .map(ToOwned::to_owned);
     let types = obj
         .get("types")
@@ -655,9 +655,7 @@ fn parse_stremio_stream(
         }
     }
 
-    let is_hls = url
-        .as_deref()
-        .is_some_and(|u| u.to_ascii_lowercase().contains(".m3u8"));
+    let is_hls = url.as_deref().is_some_and(is_hls_url);
 
     let file_idx = item
         .get("fileIdx")
@@ -720,6 +718,10 @@ fn parse_safe_http_url(raw: &str, policy: UrlPolicy) -> Option<String> {
         .map(|u| u.to_string())
 }
 
+fn is_hls_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|parsed| parsed.path().to_ascii_lowercase().ends_with(".m3u8"))
+}
+
 fn is_valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -748,4 +750,56 @@ fn is_valid_header_name(name: &str) -> bool {
 async fn read_bounded_json(response: reqwest::Response, max_bytes: usize) -> Result<Value> {
     let buf = read_bounded_bytes(response, max_bytes).await?;
     serde_json::from_slice(&buf).map_err(|err| MediaError::Parse(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_hls_url_matches_path_extension_only() {
+        assert!(is_hls_url("https://cdn.example/master.m3u8"));
+        assert!(is_hls_url("https://cdn.example/live/PLAYLIST.M3U8?token=1"));
+        assert!(!is_hls_url("https://cdn.example/video.mp4?ref=clip.m3u8"));
+        assert!(!is_hls_url(
+            "https://cdn.example/video.mp4?next=/stream/master.m3u8"
+        ));
+        assert!(!is_hls_url("https://cdn.example/wrong.m3u8/video.mp4"));
+        assert!(!is_hls_url("https://cdn.example/#fragment.m3u8"));
+    }
+
+    #[test]
+    fn validate_manifest_logo_accepts_case_insensitive_http_scheme_only() {
+        let manifest_with_logo = |logo: &str| {
+            let mut manifest = serde_json::json!({
+                "id": "org.example.logo",
+                "name": "Logo Test",
+                "resources": ["stream"]
+            });
+            manifest["logo"] = Value::String(logo.to_owned());
+            validate_manifest(
+                &manifest,
+                "https://addon.example/manifest.json",
+                "https://addon.example",
+            )
+            .unwrap()
+            .logo
+        };
+
+        assert_eq!(
+            manifest_with_logo("HTTPS://cdn.example/logo.png"),
+            Some("HTTPS://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(
+            manifest_with_logo("Http://cdn.example/logo.png"),
+            Some("Http://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(
+            manifest_with_logo("https://cdn.example/logo.png"),
+            Some("https://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(manifest_with_logo("javascript:alert(1)"), None);
+        assert_eq!(manifest_with_logo("ftp://cdn.example/logo.png"), None);
+        assert_eq!(manifest_with_logo("data:image/png;base64,AAAA"), None);
+    }
 }

@@ -65,6 +65,34 @@ fn test_srt_and_ass_conversion_shift_and_cue_parsing() {
 }
 
 #[test]
+fn vtt_parse_handles_whitespace_separators_identifier_prefixes_and_br_tags() {
+    let whitespace_separated =
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n \n00:00:03.000 --> 00:00:04.000\nWorld\n";
+    let cues = parse_vtt_cues(whitespace_separated);
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].text, "Hello");
+    assert_eq!(cues[1].text, "World");
+    assert!((cues[1].start_secs - 3.0).abs() < 0.01);
+
+    let identified = "WEBVTT\n\nNOTEWORTHY\n00:00:01.000 --> 00:00:02.000\nFirst\n\nSTYLED\n00:00:03.000 --> 00:00:04.000\nSecond\n\nNOTE comment\nignored\n\nSTYLE\n::cue { color: red }\n\n00:00:05.000 --> 00:00:06.000\nThird\n";
+    let cues = parse_vtt_cues(identified);
+    assert_eq!(cues.len(), 3);
+    assert_eq!(cues[0].text, "First");
+    assert_eq!(cues[1].text, "Second");
+    assert_eq!(cues[2].text, "Third");
+
+    let br_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello<br>world and <br/>again<i>!</i>\n";
+    let cues = parse_vtt_cues(br_vtt);
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "Hello\nworld and \nagain!");
+
+    let srt_with_br = "1\n00:00:01,000 --> 00:00:02,000\nHello<br>world\n";
+    let cues = parse_vtt_cues(&srt_to_vtt(srt_with_br));
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].text, "Hello\nworld");
+}
+
+#[test]
 fn ass_dialogue_keeps_commas_and_uses_timestamps_after_text() {
     for (format, dialogue) in [
         (

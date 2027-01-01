@@ -1,5 +1,7 @@
 use super::registry::BoundedLruMap;
-use super::remux::{stream_ffmpeg_chunked_response, wait_for_client_disconnect};
+use super::remux::{
+    stream_ffmpeg_chunked_response, wait_for_client_disconnect, wait_for_ffmpeg_exit,
+};
 use super::transport::{
     handle_connection_with_limits, match_allowed_origin_with_dev, parse_byte_ranges,
     parse_connection_keep_alive, serve_seekable_response, stream_file_range_with_idle_timeout,
@@ -1003,6 +1005,100 @@ async fn test_remux_chunked_stream_shutdown_during_backpressure_kills_child_prom
         .expect("server shutdown must terminate backpressured remux stream promptly")
         .unwrap()
         .unwrap();
+}
+
+fn stalled_child_command() -> Command {
+    if cfg!(target_os = "windows") {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        cmd
+    } else {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        cmd
+    }
+}
+
+fn empty_exiting_child_command() -> Command {
+    if cfg!(target_os = "windows") {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"]);
+        cmd
+    } else {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        cmd
+    }
+}
+
+#[tokio::test]
+async fn test_remux_bounded_wait_kills_and_reaps_stalled_child() {
+    let mut cmd = stalled_child_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = crate::ffmpeg::spawn_ffmpeg_command(&mut cmd).unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stalled fake child exited before the bounded wait test"
+    );
+
+    let started = tokio::time::Instant::now();
+    let _ = wait_for_ffmpeg_exit(&mut child, Duration::from_millis(150)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bounded wait took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "stalled child was not reaped after timeout"
+    );
+}
+
+#[tokio::test]
+async fn test_remux_startup_empty_child_returns_error_bounded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let mut cmd = empty_exiting_child_command();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = crate::ffmpeg::spawn_ffmpeg_command(&mut cmd).unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        stream_ffmpeg_chunked_response(
+            &mut stream,
+            child,
+            headers,
+            REMUX_CHUNK_BYTES,
+            FFMPEG_REMUX_IDLE_TIMEOUT,
+            None,
+            &mut shutdown_rx,
+        )
+        .await
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+        .await
+        .expect("empty startup child must not hang the remux response")
+        .unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 500"),
+        "expected startup error response, got: {}",
+        text.lines().next().unwrap_or("")
+    );
+    server_handle.await.unwrap().unwrap();
 }
 
 #[tokio::test]
