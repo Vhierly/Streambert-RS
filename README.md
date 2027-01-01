@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub** — rebuilt in Rust with Tauri v2 and React TypeScript. Zero ads, zero tracking, zero telemetry.
 
-![Version](https://img.shields.io/badge/Version-1.0.0-c8a96e)
+![Version](https://img.shields.io/badge/Version-1.1.0-c8a96e)
 ![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
@@ -88,7 +88,7 @@ sha256sum -c SHA256SUMS.txt
 - **Rust `1.95+`** — `rust-toolchain.toml` pins `1.95.0` (with `clippy` and `rustfmt`); local commands below use `cargo +1.95.0`.
   - **Windows:** Visual Studio 2022 Build Tools with the C++/MSVC toolchain (`vcvars64.bat`). Native dependencies (`aws-lc-sys`, `libsqlite3-sys`) need `cl.exe` on `PATH`.
   - **Linux:** Tauri v2 system dependencies (WebKitGTK and related dev packages) plus `patchelf`/AppImage tooling for bundle builds.
-  - **macOS:** Xcode Command Line Tools (Apple Silicon target for v1.0.0 builds).
+  - **macOS:** Xcode Command Line Tools (Apple Silicon target for v1.1.0 builds).
 - **Node.js `24+`** and `npm` (enforced by `engines.node` in `apps/desktop/package.json`).
 - **FFmpeg** for manual runtime testing on macOS/Linux (Windows auto-downloads it as noted above).
 
@@ -243,13 +243,10 @@ The full architecture specification lives in [`docs/superpowers/specs/2026-12-06
 
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md). Usage guardrails, installer-signing scope, DoH scope, and platform caveats are covered under [Known limitations](#known-limitations).
 
-### What's New in v1.0.0
+### What's New in v1.1.0
 
-- **Core, Catalog & Secrets Reliability:** AniList cache failures are best-effort while transport errors retry with bounded backoff; sequel-batch frontiers and partial-expansion TTL carry forward; TMDB episode-group IDs are validated before URL/cache-key use; `FallbackSecretStore` propagates delete failures (with per-key override markers so stale primary values cannot shadow newer fallback writes); non-Windows key files enforce `0o600` and zeroize encoded key buffers. `zbus` was bumped for `RUSTSEC-2026-0752`.
-- **Library 2.0 & Sync Integrity:** Canonical IDs carry media kind (schema v4) and hashed manual-title IDs (schema v5); legacy v0.6.6 backups are canonicalized on restore. Trakt sync paginates all watched/watchlist/rating pages with `extended=progress` and keeps watched shows `Completed`; AniList account names survive 401 refresh retries; ratings clear/coalesce correctly; imports preserve existing ratings/genres.
-- **Downloads, Media & Playback Hardening:** HLS byte-range/Content-Range checks, playlist-identity checkpoints, `.twbak` finalize rollback, quota snapshot race safety, bounded persistence retries, verdict-safe resume/retry rollback, symlink/junction-resolved download directories; P2P session locks after initialization, bounded torrent streams, executable-bit-gated Unix player reaping, bounded FFmpeg waits, VTT NOTE/STYLE/`<br>` handling, and player Up Next/subtitle/fullscreen/shortcut/hydration fixes.
-- **Desktop, Frontend & IPC:** Stale-response guards, serialized library episode increments and scrobble writes, busy-locked downloads settings, validated backup previews, v2 Demo backup parity, accessibility and duplicate-submit fixes; machine-checked Rust/TypeScript IPC argument contracts.
-- **Release & Supply-Chain Gates:** Rust `1.95.0` and Node 24 pinned, `--locked` Cargo builds, SPDX license allowlist and RustSec graph audits, README/tag/manifest version parity, tag-release updater-pubkey enforcement, protected `release` environment for publishing, and 3-OS CI/CodeQL gates.
+- **AniList OAuth Connect Fixed:** Production loopback OAuth binds the fixed `127.0.0.1:53682` port so the redirect URI is always `http://127.0.0.1:53682/callback`; the sync cards accept an optional Client Secret that is sent only in the token exchange and never persisted, fixing AniList's `invalid_client` / `Client authentication failed` rejection while leaving Trakt's public-client flow unchanged. Use `http://127.0.0.1:53682/callback` as the Redirect URL in your AniList app settings.
+- **Security Hardening (CodeQL sweep):** Catalog prose and subtitle tag stripping use a single-pass scanner that cannot reconstruct tags from nested or unclosed delimiters; HTML entity decoding runs in one pass so double-escaped entities are not unescaped twice; stale Discord RPC clears and test nonces are generated dynamically. All open code-scanning alerts are resolved.
 
 Full history and per-PR details are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -258,7 +255,7 @@ Full history and per-PR details are in [CHANGELOG.md](CHANGELOG.md).
 ## Known Limitations
 
 - **Platform runtime coverage:** CI builds and tests on Windows, macOS, and Linux; day-to-day manual runtime verification is performed on Windows. macOS and Linux runtime behavior is not verified locally on those hosts.
-- **macOS arm64 only:** v1.0.0 ships Apple Silicon (`arm64`) builds only. Intel Macs and Rosetta are not supported by the release artifacts.
+- **macOS arm64 only:** v1.1.0 ships Apple Silicon (`arm64`) builds only. Intel Macs and Rosetta are not supported by the release artifacts.
 - **Unsigned installers:** OS installers are unsigned (SmartScreen/Gatekeeper prompts possible), while updater artifacts are signed and verified.
 - **DoH scope:** Rust backend clients (TMDB, AniList, Stremio addons, OpenSubtitles, HTTP/HLS downloads, OAuth sync) honor DoH. WebView-rendered requests (images, YouTube trailers, direct HTML5/HLS playback) and `librqbit` P2P/DHT/tracker traffic use the host network stack and bypass DoH; P2P swarms expose the host IP to peers/trackers.
 - **FFmpeg on macOS/Linux:** automatic verified download is Windows-only; install FFmpeg yourself elsewhere.

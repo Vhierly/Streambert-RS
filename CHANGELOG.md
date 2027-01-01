@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-01
+
+Minor release: fixes AniList OAuth connection end-to-end and resolves all CodeQL code-scanning alerts.
+
 ### Fixed
 - **AniList OAuth connect (`invalid_client`)** (`crates/streambert-library/src/oauth/{mod,loopback,token}.rs`, `crates/streambert-library/src/lib.rs`, `apps/desktop/src-tauri/src/{commands,state/oauth}.rs`, `apps/desktop/src/{lib/ipc.ts,lib/demo/runtime.ts,pages/LibraryPage.tsx}`, `crates/streambert-library/tests/library_tests.rs`, `apps/desktop/src-tauri/tests/state_tests.rs`, `apps/desktop/src/{lib/ipc.test.ts,pages/LibraryPage.test.tsx}`): Production loopback OAuth now binds the fixed `127.0.0.1:53682` port so the redirect URI is always `http://127.0.0.1:53682/callback` (ephemeral ports remain for tests); the sync cards gained an optional Client Secret field that is passed transiently to the pending OAuth session (redacted in `Debug`, never persisted) and sent as `client_secret` on the token exchange, fixing AniList's `invalid_client`/`Client authentication failed` rejection while leaving Trakt's public-client flow unchanged when the secret is empty; manual OAuth code completion reuses the pending session secret; added regression tests for fixed-port redirect, secret forwarding/omission, manual completion, IPC argument contract, and UI secret handling.
 ### Security
@@ -386,7 +390,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Vhierly/Streambert-RS/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.6...v1.0.0
 [0.6.6]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...v0.6.5

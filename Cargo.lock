@@ -5097,7 +5097,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "streambert-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "streambert-desktop"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "streambert-downloads"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "librqbit",
@@ -5166,7 +5166,7 @@ dependencies = [
 
 [[package]]
 name = "streambert-library"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5187,7 +5187,7 @@ dependencies = [
 
 [[package]]
 name = "streambert-media"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "encoding_rs",
  "librqbit",
