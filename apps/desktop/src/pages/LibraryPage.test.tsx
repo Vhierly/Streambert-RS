@@ -736,4 +736,23 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     expect(screen.getByLabelText("Search library")).toHaveValue("");
     expect(rowOrder()).toEqual(["Dune", "Frieren"]);
   });
+
+  it("keeps library update errors visible after the action-triggered refresh resolves", async () => {
+    vi.spyOn(api, "upsertLibraryEntry").mockRejectedValueOnce(new Error("save failed"));
+    render(<LibraryPage />);
+
+    const frierenRow = (await screen.findByText("Frieren: Beyond Journey's End")).closest(
+      "[data-library-row]",
+    ) as HTMLElement;
+    fireEvent.click(within(frierenRow).getByRole("button", { name: /\+1 Ep/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("save failed");
+    });
+
+    // Allow the finally-triggered loadAll refresh to settle.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.getByRole("alert")).toHaveTextContent("save failed");
+    expect(within(frierenRow).getByText(/Episodes: 12 \//)).toBeInTheDocument();
+  });
 });

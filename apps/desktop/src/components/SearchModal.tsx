@@ -41,12 +41,25 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
   const [activeIndex, setActiveIndex] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const requestIdRef = useRef(0);
   const debounceTimerRef = useRef<number | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const tabRef = useRef(tab);
   tabRef.current = tab;
+
+  const optionId = (index: number) => `search-option-${index}`;
+  const listboxId = "search-results-listbox";
+  const activeOptionId =
+    results.length > 0 && results[activeIndex] ? optionId(activeIndex) : undefined;
+
+  useEffect(() => {
+    if (!open || results.length === 0) {
+      return;
+    }
+    optionRefs.current[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, results, open]);
 
   useEffect(() => {
     if (!open) {
@@ -182,7 +195,12 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
             aria-label="Search query"
+            aria-autocomplete="list"
+            aria-expanded={results.length > 0}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
             placeholder="Search movies, series, anime, people..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -231,7 +249,12 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
               No results matched your filter.
             </p>
           ) : (
-            <div role="listbox" aria-label="Search results" className="flex flex-col divide-y divide-white/[0.06]">
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label="Search results"
+              className="flex flex-col divide-y divide-white/[0.06]"
+            >
               {results.map((item, idx) => {
                 const title = getItemLabel(item);
                 const thumb = resolveMediaImageUrl(
@@ -242,6 +265,10 @@ export function SearchModal({ open, onClose, onSelectItem }: SearchModalProps) {
                 return (
                   <button
                     key={`${item.media_type ?? "item"}-${item.id}`}
+                    ref={(node) => {
+                      optionRefs.current[idx] = node;
+                    }}
+                    id={optionId(idx)}
                     type="button"
                     role="option"
                     aria-selected={isSelected}

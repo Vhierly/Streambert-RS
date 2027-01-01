@@ -1916,6 +1916,124 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
   });
 
+  it("keeps the completion threshold slider enabled during in-flight updates and applies the latest value", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const originalUpdate = api.updateScrobbleSettings.bind(api);
+    const updateSpy = vi
+      .spyOn(api, "updateScrobbleSettings")
+      .mockImplementationOnce(async (settings) => {
+        await firstGate;
+        return originalUpdate(settings);
+      })
+      .mockImplementation((settings) => originalUpdate(settings));
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const slider = await screen.findByLabelText("Completion threshold percentage");
+    await waitFor(() => expect(slider).toHaveValue("85"));
+
+    fireEvent.change(slider, { target: { value: "80" } });
+    expect(slider).not.toBeDisabled();
+    expect(slider).toHaveValue("80");
+    expect(screen.getByText("Completion threshold (80%)")).toBeInTheDocument();
+
+    fireEvent.change(slider, { target: { value: "95" } });
+    expect(slider).toHaveValue("95");
+    expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+
+    releaseFirst();
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ completion_threshold_pct: 95 }),
+      );
+    });
+    await waitFor(() => expect(slider).toHaveValue("95"));
+    expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+  });
+
+  it("surfaces Rescan players failures and preserves the detected players list", async () => {
+    const detectSpy = vi
+      .spyOn(api, "detectExternalPlayers")
+      .mockResolvedValueOnce([
+        { kind: "mpv", name: "MPV", executable_path: "C:\\Players\\mpv.exe" },
+      ])
+      .mockRejectedValueOnce(new Error("player scan failed"));
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("MPV")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Rescan players/i }));
+
+    await waitFor(() => {
+      expect(detectSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("alert")).toHaveTextContent("player scan failed");
+    });
+    expect(screen.getByText("MPV")).toBeInTheDocument();
+    expect(screen.queryByText(/No MPV or VLC binary detected/i)).not.toBeInTheDocument();
+  });
+
+  it("supports arrow-key navigation and roving tabIndex in the Restore mode radiogroup", async () => {
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const merge = await screen.findByRole("radio", { name: "Merge (keep existing)" });
+    const replace = screen.getByRole("radio", { name: "Full Replace" });
+    expect(merge).toHaveAttribute("aria-checked", "true");
+    expect(merge).toHaveAttribute("tabindex", "0");
+    expect(replace).toHaveAttribute("tabindex", "-1");
+
+    merge.focus();
+    fireEvent.keyDown(merge, { key: "ArrowRight" });
+    expect(replace).toHaveAttribute("aria-checked", "true");
+    expect(replace).toHaveAttribute("tabindex", "0");
+    expect(merge).toHaveAttribute("tabindex", "-1");
+    expect(replace).toHaveFocus();
+
+    fireEvent.keyDown(replace, { key: "ArrowLeft" });
+    expect(merge).toHaveAttribute("aria-checked", "true");
+    expect(merge).toHaveAttribute("tabindex", "0");
+    expect(replace).toHaveAttribute("tabindex", "-1");
+    expect(merge).toHaveFocus();
+  });
+
   it("formats long single-block actor biographies into collapsible paragraphs inside the filmography modal", async () => {
     const longBio =
       "Robert John Downey Jr. (born April 4, 1965) is an American actor. " +

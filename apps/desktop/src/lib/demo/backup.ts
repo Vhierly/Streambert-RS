@@ -155,6 +155,12 @@ function normalizeLegacyDemoBackup(obj: Record<string, unknown>): DemoBackupData
   return data;
 }
 
+function validateStringArray(value: unknown, label: string): void {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new Error(`Backup ${label} must be an array of strings.`);
+  }
+}
+
 function validateBackupData(raw: unknown): DemoBackupData {
   if (!isObject(raw)) {
     throw new Error("Backup data payload must be a JSON object.");
@@ -163,44 +169,206 @@ function validateBackupData(raw: unknown): DemoBackupData {
     if (!isObject(raw.settings)) {
       throw new Error("Backup settings payload must be a JSON object.");
     }
-    if (Object.keys(raw.settings).some((k) => !k.trim())) {
+    const settings = raw.settings;
+    if (Object.keys(settings).some((k) => !k.trim())) {
       throw new Error("Backup settings contains an empty key.");
     }
-    if (raw.settings.doh_settings === null) {
+    if (settings.doh_settings === null) {
       throw new Error("Backup contains null doh_settings.");
     }
-    if (raw.settings.discord_rpc_settings === null) {
+    if (settings.doh_settings !== undefined) {
+      if (!isObject(settings.doh_settings)) {
+        throw new Error("Backup doh_settings must be a JSON object.");
+      }
+      if (
+        typeof settings.doh_settings.provider !== "string" ||
+        typeof settings.doh_settings.enabled !== "boolean"
+      ) {
+        throw new Error("Backup doh_settings is missing required fields.");
+      }
+    }
+    if (settings.discord_rpc_settings === null) {
       throw new Error("Backup contains null discord_rpc_settings.");
     }
-    if (
-      raw.settings.watch_progress_v1 !== undefined &&
-      !Array.isArray(raw.settings.watch_progress_v1)
-    ) {
-      throw new Error("Backup watch_progress_v1 must be an array.");
+    if (settings.discord_rpc_settings !== undefined) {
+      if (!isObject(settings.discord_rpc_settings)) {
+        throw new Error("Backup discord_rpc_settings must be a JSON object.");
+      }
+      if (
+        typeof settings.discord_rpc_settings.enabled !== "boolean" ||
+        (settings.discord_rpc_settings.client_id !== undefined &&
+          typeof settings.discord_rpc_settings.client_id !== "string")
+      ) {
+        throw new Error("Backup discord_rpc_settings is malformed.");
+      }
     }
-    if (
-      raw.settings.stremio_addons !== undefined &&
-      !Array.isArray(raw.settings.stremio_addons)
-    ) {
-      throw new Error("Backup stremio_addons must be an array.");
+    if (settings.privacy_filter_settings !== undefined) {
+      if (!isObject(settings.privacy_filter_settings)) {
+        throw new Error("Backup privacy_filter_settings must be a JSON object.");
+      }
+      if (settings.privacy_filter_settings.custom_blocked_domains !== undefined) {
+        validateStringArray(
+          settings.privacy_filter_settings.custom_blocked_domains,
+          "privacy_filter_settings.custom_blocked_domains",
+        );
+      }
+    }
+    if (settings.privacy_block_stats !== undefined) {
+      if (!isObject(settings.privacy_block_stats)) {
+        throw new Error("Backup privacy_block_stats must be a JSON object.");
+      }
+      const stats = settings.privacy_block_stats;
+      if (typeof stats.blocked_total !== "number" || !Number.isFinite(stats.blocked_total)) {
+        throw new Error("Backup privacy_block_stats.blocked_total must be a number.");
+      }
+      if (stats.recent_blocked !== undefined) {
+        if (!Array.isArray(stats.recent_blocked)) {
+          throw new Error("Backup privacy_block_stats.recent_blocked must be an array.");
+        }
+        stats.recent_blocked.forEach((entry, idx) => {
+          if (
+            !isObject(entry) ||
+            typeof entry.domain !== "string" ||
+            typeof entry.reason !== "string" ||
+            typeof entry.blocked_at !== "number"
+          ) {
+            throw new Error(
+              `Backup privacy_block_stats.recent_blocked[${idx}] is malformed.`,
+            );
+          }
+        });
+      }
+    }
+    if (settings.watch_progress_v1 !== undefined) {
+      if (!Array.isArray(settings.watch_progress_v1)) {
+        throw new Error("Backup watch_progress_v1 must be an array.");
+      }
+      settings.watch_progress_v1.forEach((entry, idx) => {
+        if (!isObject(entry)) {
+          throw new Error(`Backup watch_progress_v1[${idx}] must be a JSON object.`);
+        }
+        if (
+          typeof entry.key !== "string" ||
+          !entry.key.trim() ||
+          typeof entry.position_secs !== "number" ||
+          !Number.isFinite(entry.position_secs) ||
+          typeof entry.duration_secs !== "number" ||
+          !Number.isFinite(entry.duration_secs) ||
+          typeof entry.updated_at !== "number" ||
+          !Number.isFinite(entry.updated_at)
+        ) {
+          throw new Error(`Backup watch_progress_v1[${idx}] is malformed.`);
+        }
+      });
+    }
+    if (settings.stremio_addons !== undefined) {
+      if (!Array.isArray(settings.stremio_addons)) {
+        throw new Error("Backup stremio_addons must be an array.");
+      }
+      settings.stremio_addons.forEach((addon, idx) => {
+        if (!isObject(addon)) {
+          throw new Error(`Backup stremio_addons[${idx}] must be a JSON object.`);
+        }
+        if (
+          typeof addon.id !== "string" ||
+          !addon.id.trim() ||
+          typeof addon.name !== "string"
+        ) {
+          throw new Error(`Backup stremio_addons[${idx}] is missing id or name.`);
+        }
+        if (addon.types !== undefined) {
+          validateStringArray(addon.types, `stremio_addons[${idx}].types`);
+        }
+      });
     }
   }
   if (raw.library !== undefined) {
     if (!isObject(raw.library)) {
       throw new Error("Backup library payload must be a JSON object.");
     }
-    if (raw.library.entries !== undefined && !Array.isArray(raw.library.entries)) {
-      throw new Error("Backup library entries must be an array.");
+    const library = raw.library;
+    if (library.entries !== undefined) {
+      if (!Array.isArray(library.entries)) {
+        throw new Error("Backup library entries must be an array.");
+      }
+      library.entries.forEach((entry, idx) => {
+        if (!isObject(entry)) {
+          throw new Error(`Backup library entries[${idx}] must be a JSON object.`);
+        }
+        if (
+          typeof entry.id !== "string" ||
+          !entry.id.trim() ||
+          typeof entry.title !== "string"
+        ) {
+          throw new Error(`Backup library entries[${idx}] is missing id or title.`);
+        }
+        if (entry.genres !== undefined) {
+          validateStringArray(entry.genres, `library entries[${idx}].genres`);
+        }
+      });
     }
-    if (
-      raw.library.collections !== undefined &&
-      !Array.isArray(raw.library.collections)
-    ) {
-      throw new Error("Backup library collections must be an array.");
+    if (library.collections !== undefined) {
+      if (!Array.isArray(library.collections)) {
+        throw new Error("Backup library collections must be an array.");
+      }
+      library.collections.forEach((collection, idx) => {
+        if (!isObject(collection)) {
+          throw new Error(`Backup library collections[${idx}] must be a JSON object.`);
+        }
+        if (
+          typeof collection.id !== "string" ||
+          !collection.id.trim() ||
+          typeof collection.name !== "string"
+        ) {
+          throw new Error(`Backup library collections[${idx}] is missing id or name.`);
+        }
+        if (
+          !Array.isArray(collection.entry_ids) ||
+          collection.entry_ids.some((id) => typeof id !== "string")
+        ) {
+          throw new Error(
+            `Backup library collections[${idx}].entry_ids must be an array of strings.`,
+          );
+        }
+      });
+    }
+    if (library.sync_states !== undefined) {
+      if (!Array.isArray(library.sync_states)) {
+        throw new Error("Backup library sync_states must be an array.");
+      }
+      library.sync_states.forEach((sync, idx) => {
+        if (
+          !isObject(sync) ||
+          typeof sync.provider !== "string" ||
+          typeof sync.last_synced_at !== "number" ||
+          typeof sync.last_summary !== "string"
+        ) {
+          throw new Error(`Backup library sync_states[${idx}] is malformed.`);
+        }
+      });
+    }
+    if (library.scrobble_settings !== undefined && !isObject(library.scrobble_settings)) {
+      throw new Error("Backup library scrobble_settings must be a JSON object.");
     }
   }
-  if (raw.download_settings !== undefined && !isObject(raw.download_settings)) {
-    throw new Error("Backup download_settings must be a JSON object.");
+  if (raw.download_settings !== undefined) {
+    if (!isObject(raw.download_settings)) {
+      throw new Error("Backup download_settings must be a JSON object.");
+    }
+    const download = raw.download_settings;
+    if (
+      typeof download.download_dir !== "string" ||
+      typeof download.max_concurrent !== "number" ||
+      !Number.isFinite(download.max_concurrent) ||
+      typeof download.disk_quota_mb !== "number" ||
+      !Number.isFinite(download.disk_quota_mb) ||
+      (download.speed_limit_kbps !== undefined &&
+        download.speed_limit_kbps !== null &&
+        typeof download.speed_limit_kbps !== "number") ||
+      typeof download.auto_resume_on_startup !== "boolean"
+    ) {
+      throw new Error("Backup download_settings is malformed.");
+    }
   }
   return raw as DemoBackupData;
 }
@@ -227,7 +395,7 @@ export function parseDemoBackup(backupJson: string): ParsedDemoBackup {
     return {
       version: 1,
       exportedAt: typeof parsed.exported_at === "string" ? parsed.exported_at : "",
-      data: normalizeLegacyDemoBackup(parsed),
+      data: validateBackupData(normalizeLegacyDemoBackup(parsed)),
       legacy: true,
     };
   }
@@ -332,7 +500,7 @@ export async function buildDemoBackupRecord(
   const savedPath = `demo://backups/${fileName}`;
   const record: DemoBackupRecord = {
     file_name: fileName,
-    size_bytes: backupJson.length,
+    size_bytes: new TextEncoder().encode(backupJson).length,
     modified_at: exportedAt,
     backup_json: backupJson,
   };

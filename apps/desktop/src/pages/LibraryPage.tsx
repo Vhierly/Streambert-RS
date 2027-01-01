@@ -118,7 +118,7 @@ export function LibraryPage({
     };
   }, []);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (preserveError = false) => {
     const seq = ++loadSeqRef.current;
     try {
       const [allEntries, allCols, calItems, libStats, statuses, loadedScrobble] = await Promise.all([
@@ -154,7 +154,9 @@ export function LibraryPage({
         }
         return changed ? next : prev;
       });
-      setError(null);
+      if (!preserveError) {
+        setError(null);
+      }
       setPendingOAuthProvider((prev) =>
         prev && statuses.find((s) => s.provider === prev)?.connected ? null : prev,
       );
@@ -362,7 +364,7 @@ export function LibraryPage({
         return;
       }
       updateBusyEntry(id, false);
-      void loadAll();
+      void loadAll(true);
     });
     return guarded;
   }
@@ -1029,7 +1031,7 @@ export function LibraryPage({
                         onClick={() =>
                           void api
                             .deleteCustomCollection(col.id)
-                            .then(loadAll)
+                            .then(() => loadAll())
                             .catch((err) =>
                               setError(err instanceof Error ? err.message : String(err)),
                             )
@@ -1057,7 +1059,7 @@ export function LibraryPage({
                                 onClick={() =>
                                   void api
                                     .removeEntryFromCollection(col.id, eid)
-                                    .then(loadAll)
+                                    .then(() => loadAll())
                                     .catch((err) =>
                                       setError(err instanceof Error ? err.message : String(err)),
                                     )
@@ -1083,7 +1085,7 @@ export function LibraryPage({
                       }
                       void api
                         .addEntryToCollection(col.id, entryId)
-                        .then(loadAll)
+                        .then(() => loadAll())
                         .catch((err) =>
                           setError(err instanceof Error ? err.message : String(err)),
                         );

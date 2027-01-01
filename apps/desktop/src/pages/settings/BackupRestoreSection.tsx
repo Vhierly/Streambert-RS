@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { Download, Eye, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -88,6 +88,25 @@ export function BackupRestoreSection({
   const [autoBackupError, setAutoBackupError] = useState<string | null>(null);
   const [autoBackupBusy, setAutoBackupBusy] = useState(false);
   const [autoBackupStatus, setAutoBackupStatus] = useState<string | null>(null);
+  const mergeRadioRef = useRef<HTMLButtonElement | null>(null);
+  const replaceRadioRef = useRef<HTMLButtonElement | null>(null);
+
+  function handleRestoreModeKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const selectReplace = (next: boolean) => {
+      event.preventDefault();
+      setReplaceExisting(next);
+      (next ? replaceRadioRef.current : mergeRadioRef.current)?.focus();
+    };
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      selectReplace(!replaceExisting);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      selectReplace(!replaceExisting);
+    } else if (event.key === "Home") {
+      selectReplace(false);
+    } else if (event.key === "End") {
+      selectReplace(true);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -336,12 +355,15 @@ export function BackupRestoreSection({
           <div
             role="radiogroup"
             aria-label="Restore mode"
+            onKeyDown={handleRestoreModeKeyDown}
             className="inline-flex rounded-[4px] border border-white/15 bg-void p-0.5"
           >
             <button
+              ref={mergeRadioRef}
               type="button"
               role="radio"
               aria-checked={!replaceExisting}
+              tabIndex={!replaceExisting ? 0 : -1}
               onClick={() => setReplaceExisting(false)}
               className={`rounded-[3px] px-3 py-1 text-[12px] font-medium transition-colors ${
                 !replaceExisting ? "bg-brass text-void" : "text-ink-muted hover:text-ink"
@@ -350,9 +372,11 @@ export function BackupRestoreSection({
               Merge (keep existing)
             </button>
             <button
+              ref={replaceRadioRef}
               type="button"
               role="radio"
               aria-checked={replaceExisting}
+              tabIndex={replaceExisting ? 0 : -1}
               onClick={() => setReplaceExisting(true)}
               className={`rounded-[3px] px-3 py-1 text-[12px] font-medium transition-colors ${
                 replaceExisting ? "bg-brass text-void" : "text-ink-muted hover:text-ink"

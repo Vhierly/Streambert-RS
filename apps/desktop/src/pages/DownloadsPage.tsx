@@ -123,6 +123,8 @@ export function DownloadsPage({
   const [titleInput, setTitleInput] = useState("");
   const [urlInput, setUrlInput] = useState("");
   const [enqueuing, setEnqueuing] = useState(false);
+  const [busyJobIds, setBusyJobIds] = useState<Set<string>>(() => new Set());
+  const busyJobIdsRef = useRef<Set<string>>(new Set());
 
   const [offlineSession, setOfflineSession] = useState<PlaybackSession | null>(null);
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
@@ -211,15 +213,26 @@ export function DownloadsPage({
     setSavingSettings(true);
     setError(null);
     try {
-      await api.updateDownloadSettings({
+      const saved = {
         download_dir: dirInput.trim() || snapshot.settings.download_dir,
         max_concurrent: snapshot.settings.max_concurrent,
         disk_quota_mb: Math.floor(parsedQuota),
         speed_limit_kbps: speedLimitKbps,
         auto_resume_on_startup: autoResumeInput,
-      });
-      settingsDirtyRef.current = false;
+      };
+      await api.updateDownloadSettings(saved);
       await loadSnapshot();
+      settingsDirtyRef.current = false;
+      setDirInput(saved.download_dir);
+      setQuotaInput(String(saved.disk_quota_mb));
+      if (speedLimitKbps >= 1024 && speedLimitKbps % 1024 === 0) {
+        setSpeedUnit("mbps");
+        setSpeedLimitInput(String(speedLimitKbps / 1024));
+      } else {
+        setSpeedUnit("kbps");
+        setSpeedLimitInput(String(speedLimitKbps));
+      }
+      setAutoResumeInput(saved.auto_resume_on_startup);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -249,17 +262,41 @@ export function DownloadsPage({
     }
   }
 
-  async function runJobAction(action: () => Promise<unknown>) {
+  function beginJobAction(jobId: string): boolean {
+    if (busyJobIdsRef.current.has(jobId)) {
+      return false;
+    }
+    busyJobIdsRef.current.add(jobId);
+    setBusyJobIds(new Set(busyJobIdsRef.current));
+    return true;
+  }
+
+  function endJobAction(jobId: string) {
+    busyJobIdsRef.current.delete(jobId);
+    setBusyJobIds(new Set(busyJobIdsRef.current));
+  }
+
+  async function runJobAction(jobId: string | null, action: () => Promise<unknown>) {
+    if (jobId && !beginJobAction(jobId)) {
+      return;
+    }
     setError(null);
     try {
       await action();
       await loadSnapshot();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (jobId) {
+        endJobAction(jobId);
+      }
     }
   }
 
   const handlePlayOffline = useCallback(async (job: DownloadJob) => {
+    if (!beginJobAction(job.id)) {
+      return;
+    }
     setError(null);
     try {
       const reg = await api.registerLocalMedia(job.output_path);
@@ -286,6 +323,8 @@ export function DownloadsPage({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      endJobAction(job.id);
     }
   }, []);
 
@@ -307,11 +346,16 @@ export function DownloadsPage({
   const displayError = error ?? (isManaged ? managedError ?? null : standalone.error);
 
   async function handleOpenFolder(job: DownloadJob) {
+    if (!beginJobAction(job.id)) {
+      return;
+    }
     setError(null);
     try {
       await api.openDownloadFolder(job.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      endJobAction(job.id);
     }
   }
 
@@ -412,7 +456,7 @@ export function DownloadsPage({
             variant="secondary"
             size="sm"
             disabled={!snapshot || activeTotal === 0}
-            onClick={() => void runJobAction(() => api.pauseAllDownloads())}
+            onClick={() => void runJobAction(null, () => api.pauseAllDownloads())}
           >
             <Pause size={14} aria-hidden="true" />
             <span>Pause All</span>
@@ -423,7 +467,7 @@ export function DownloadsPage({
             variant="secondary"
             size="sm"
             disabled={!snapshot || pausedTotal === 0}
-            onClick={() => void runJobAction(() => api.resumeAllDownloads())}
+            onClick={() => void runJobAction(null, () => api.resumeAllDownloads())}
           >
             <Play size={14} aria-hidden="true" />
             <span>Resume All</span>
@@ -435,7 +479,7 @@ export function DownloadsPage({
               variant="secondary"
               size="sm"
               disabled={!snapshot}
-              onClick={() => void runJobAction(() => api.retryAllFailedDownloads())}
+              onClick={() => void runJobAction(null, () => api.retryAllFailedDownloads())}
             >
               <RotateCcw size={14} aria-hidden="true" />
               <span>Retry Failed</span>
@@ -458,7 +502,7 @@ export function DownloadsPage({
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => void runJobAction(() => api.clearCompletedDownloads())}
+            onClick={() => void runJobAction(null, () => api.clearCompletedDownloads())}
           >
             <Trash2 size={14} aria-hidden="true" />
             <span>Clear Completed</span>
@@ -508,8 +552,10 @@ export function DownloadsPage({
                 <input
                   type="text"
                   aria-label="Download folder"
+                  disabled={settingsBusy}
                   value={dirInput}
                   onChange={(e) => {
+                    if (settingsBusy) return;
                     settingsDirtyRef.current = true;
                     setDirInput(e.target.value);
                   }}
@@ -525,8 +571,10 @@ export function DownloadsPage({
                   type="number"
                   min={0}
                   aria-label="Disk quota MB"
+                  disabled={settingsBusy}
                   value={quotaInput}
                   onChange={(e) => {
+                    if (settingsBusy) return;
                     settingsDirtyRef.current = true;
                     setQuotaInput(e.target.value);
                   }}
@@ -544,8 +592,10 @@ export function DownloadsPage({
                     min={0}
                     step="any"
                     aria-label="Speed limit"
+                    disabled={settingsBusy}
                     value={speedLimitInput}
                     onChange={(e) => {
+                      if (settingsBusy) return;
                       settingsDirtyRef.current = true;
                       setSpeedLimitInput(e.target.value);
                     }}
@@ -553,8 +603,10 @@ export function DownloadsPage({
                   />
                   <select
                     aria-label="Speed limit unit"
+                    disabled={settingsBusy}
                     value={speedUnit}
                     onChange={(e) => {
+                      if (settingsBusy) return;
                       settingsDirtyRef.current = true;
                       setSpeedUnit(e.target.value as SpeedUnit);
                     }}
@@ -575,7 +627,9 @@ export function DownloadsPage({
               <input
                 type="checkbox"
                 checked={autoResumeInput}
+                disabled={settingsBusy}
                 onChange={(e) => {
+                  if (settingsBusy) return;
                   settingsDirtyRef.current = true;
                   setAutoResumeInput(e.target.checked);
                 }}
@@ -767,6 +821,7 @@ export function DownloadsPage({
             const etaLabel = formatEta(estimateEtaSeconds(job, displaySpeed));
             const queuedIndex = queuedOrderMap.get(job.id);
             const episodeTag = formatEpisodeTag(job.season, job.episode);
+            const jobBusy = busyJobIds.has(job.id);
             return (
               <div
                 key={job.id}
@@ -842,7 +897,10 @@ export function DownloadsPage({
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() => void runJobAction(() => api.moveDownloadToTop(job.id))}
+                      disabled={jobBusy}
+                      onClick={() =>
+                        void runJobAction(job.id, () => api.moveDownloadToTop(job.id))
+                      }
                     >
                       <ArrowUpToLine size={13} aria-hidden="true" />
                       <span>Move to Top</span>
@@ -854,7 +912,8 @@ export function DownloadsPage({
                         type="button"
                         variant="secondary"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.pauseDownload(job.id))}
+                        disabled={jobBusy}
+                        onClick={() => void runJobAction(job.id, () => api.pauseDownload(job.id))}
                       >
                         <Pause size={13} aria-hidden="true" />
                         <span>Pause</span>
@@ -863,7 +922,8 @@ export function DownloadsPage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.cancelDownload(job.id))}
+                        disabled={jobBusy}
+                        onClick={() => void runJobAction(job.id, () => api.cancelDownload(job.id))}
                       >
                         <X size={13} aria-hidden="true" />
                         <span>Cancel</span>
@@ -877,7 +937,8 @@ export function DownloadsPage({
                         type="button"
                         variant="primary"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.resumeDownload(job.id))}
+                        disabled={jobBusy}
+                        onClick={() => void runJobAction(job.id, () => api.resumeDownload(job.id))}
                       >
                         <Play size={13} aria-hidden="true" />
                         <span>Resume</span>
@@ -886,7 +947,8 @@ export function DownloadsPage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.cancelDownload(job.id))}
+                        disabled={jobBusy}
+                        onClick={() => void runJobAction(job.id, () => api.cancelDownload(job.id))}
                       >
                         <X size={13} aria-hidden="true" />
                         <span>Cancel</span>
@@ -900,7 +962,8 @@ export function DownloadsPage({
                         type="button"
                         variant="secondary"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.retryDownload(job.id))}
+                        disabled={jobBusy}
+                        onClick={() => void runJobAction(job.id, () => api.retryDownload(job.id))}
                       >
                         <RotateCcw size={13} aria-hidden="true" />
                         <span>Retry</span>
@@ -909,7 +972,10 @@ export function DownloadsPage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.removeDownload(job.id, true))}
+                        disabled={jobBusy}
+                        onClick={() =>
+                          void runJobAction(job.id, () => api.removeDownload(job.id, true))
+                        }
                       >
                         <Trash2 size={13} aria-hidden="true" />
                         <span>Remove</span>
@@ -923,6 +989,7 @@ export function DownloadsPage({
                         type="button"
                         variant="primary"
                         size="sm"
+                        disabled={jobBusy}
                         onClick={() => void handlePlayOffline(job)}
                       >
                         <CheckCircle2 size={13} aria-hidden="true" />
@@ -932,6 +999,7 @@ export function DownloadsPage({
                         type="button"
                         variant="secondary"
                         size="sm"
+                        disabled={jobBusy}
                         onClick={() => void handleOpenFolder(job)}
                       >
                         <FolderOpen size={13} aria-hidden="true" />
@@ -941,7 +1009,10 @@ export function DownloadsPage({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        onClick={() => void runJobAction(() => api.removeDownload(job.id, true))}
+                        disabled={jobBusy}
+                        onClick={() =>
+                          void runJobAction(job.id, () => api.removeDownload(job.id, true))
+                        }
                       >
                         <Trash2 size={13} aria-hidden="true" />
                         <span>Remove</span>
