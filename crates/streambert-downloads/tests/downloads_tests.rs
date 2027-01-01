@@ -2073,7 +2073,8 @@ async fn test_startup_rejects_tampered_persisted_download_dir() {
 }
 
 #[tokio::test]
-async fn test_download_dir_validation_rejects_link_into_protected_path_without_creating_directory() {
+async fn test_download_dir_validation_rejects_link_into_protected_path_without_creating_directory()
+{
     let temp = tempdir().expect("tempdir");
     let app_data_dir = temp.path().join("app_data");
     let downloads = app_data_dir.join("downloads");

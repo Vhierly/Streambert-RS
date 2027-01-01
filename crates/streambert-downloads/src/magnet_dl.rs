@@ -17,6 +17,7 @@ use tokio::sync::watch;
 
 use crate::error::{DownloadError, Result};
 use crate::http_dl::{part_path_for, ControlSignal};
+use crate::persist;
 use crate::quota::{calculate_dir_usage_async, check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
 use crate::throttle::BandwidthLimiter;
@@ -429,7 +430,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
                 job.peers = 0;
                 job.speed_bps = 0;
                 job.updated_at = Utc::now().timestamp();
-                let _ = store.update_job_async(job.clone()).await;
+                drop(persist::update_job_async(store, "magnet_quota_initial", &job).await);
                 return Err(err);
             }
         }
@@ -460,7 +461,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
     job.output_path = final_output.to_string_lossy().into_owned();
     job.total_bytes = Some(size_bytes);
     job.updated_at = Utc::now().timestamp();
-    let _ = store.update_job_async(job.clone()).await;
+    persist::update_job_async(store, "magnet_start_state", &job).await?;
 
     let initial_stats = handle.stats();
     let mut last_downloaded = initial_stats
@@ -485,7 +486,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
             job.peers = 0;
             job.speed_bps = 0;
             job.updated_at = Utc::now().timestamp();
-            store.update_job_async(job.clone()).await?;
+            persist::update_job_async(store, "magnet_signal_pause", &job).await?;
             return Ok(DownloadStatus::Paused);
         }
         if sig == ControlSignal::Cancel {
@@ -501,7 +502,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
             job.peers = 0;
             job.speed_bps = 0;
             job.updated_at = Utc::now().timestamp();
-            store.update_job_async(job.clone()).await?;
+            persist::update_job_async(store, "magnet_signal_cancel", &job).await?;
             return Ok(DownloadStatus::Cancelled);
         }
 
@@ -517,7 +518,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
             job.peers = 0;
             job.speed_bps = 0;
             job.updated_at = Utc::now().timestamp();
-            let _ = store.update_job_async(job.clone()).await;
+            drop(persist::update_job_async(store, "magnet_torrent_error", &job).await);
             return Err(DownloadError::Http(err_msg));
         }
 
@@ -551,7 +552,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
                     job.peers = 0;
                     job.speed_bps = 0;
                     job.updated_at = Utc::now().timestamp();
-                    let _ = store.update_job_async(job.clone()).await;
+                    drop(persist::update_job_async(store, "magnet_quota_stream", &job).await);
                     return Err(DownloadError::QuotaExceeded {
                         required_bytes: downloaded,
                         available_bytes: 0,
@@ -564,7 +565,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
         job.peers = peers;
         job.speed_bps = speed_bps;
         job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_progress_async(job.clone()).await;
+        drop(persist::update_job_progress_async(store, "magnet_progress", &job).await);
 
         if stats.finished {
             break;
@@ -607,7 +608,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
             job.peers = 0;
             job.speed_bps = 0;
             job.updated_at = Utc::now().timestamp();
-            let _ = store.update_job_async(job.clone()).await;
+            drop(persist::update_job_async(store, "magnet_quota_complete", &job).await);
             return Err(DownloadError::QuotaExceeded {
                 required_bytes: exact_used.saturating_sub(limit),
                 available_bytes: 0,
@@ -664,7 +665,7 @@ pub(crate) async fn download_magnet_job_with_aligner(
     job.speed_bps = 0;
     job.error_message = None;
     job.updated_at = Utc::now().timestamp();
-    store.update_job_async(job.clone()).await?;
+    persist::update_job_async(store, "magnet_finalize_completed", &job).await?;
     Ok(DownloadStatus::Completed)
 }
 

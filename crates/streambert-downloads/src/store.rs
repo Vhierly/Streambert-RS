@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
@@ -20,6 +22,10 @@ const JOB_SELECT_COLUMNS: &str = "id, title, url, referer, kind, status, media_k
 #[derive(Clone)]
 pub struct DownloadStore {
     conn: Arc<Mutex<Connection>>,
+    #[cfg(test)]
+    fail_next_job_writes: Arc<AtomicUsize>,
+    #[cfg(test)]
+    job_write_attempts: Arc<AtomicUsize>,
 }
 
 /// Which HLS `.part` stream a crash-recovery checkpoint belongs to.
@@ -191,7 +197,38 @@ impl DownloadStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            #[cfg(test)]
+            fail_next_job_writes: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            job_write_attempts: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Arms the next `count` job persistence writes to fail, for retry/error-path tests.
+    #[cfg(test)]
+    pub(crate) fn inject_job_write_failures(&self, count: usize) {
+        self.fail_next_job_writes.store(count, Ordering::SeqCst);
+        self.job_write_attempts.store(0, Ordering::SeqCst);
+    }
+
+    /// Number of job persistence write attempts observed since the last injection.
+    #[cfg(test)]
+    pub(crate) fn job_write_attempts(&self) -> usize {
+        self.job_write_attempts.load(Ordering::SeqCst)
+    }
+
+    fn note_job_write_attempt(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.job_write_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_job_writes.load(Ordering::SeqCst) > 0 {
+                self.fail_next_job_writes.fetch_sub(1, Ordering::SeqCst);
+                return Err(DownloadError::Io(std::io::Error::other(
+                    "injected persistence failure",
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -338,6 +375,7 @@ impl DownloadStore {
 
     /// Updates mutable state and progress fields of an existing job.
     pub fn update_job(&self, job: &DownloadJob) -> Result<()> {
+        self.note_job_write_attempt()?;
         let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE download_jobs SET
@@ -380,6 +418,7 @@ impl DownloadStore {
 
     /// Updates progress counters while keeping non-downloading status (`Paused`/`Cancelled`) intact.
     pub fn update_job_progress(&self, job: &DownloadJob) -> Result<bool> {
+        self.note_job_write_attempt()?;
         let conn = self.lock_conn()?;
         let affected = conn.execute(
             "UPDATE download_jobs SET
@@ -422,6 +461,7 @@ impl DownloadStore {
         bytes: u64,
         playlist_identity: &str,
     ) -> Result<()> {
+        self.note_job_write_attempt()?;
         let conn = self.lock_conn()?;
         let sql = match slot {
             HlsCheckpointSlot::Video => {
@@ -458,13 +498,7 @@ impl DownloadStore {
     ) -> Result<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.save_hls_checkpoint(
-                &job_id,
-                slot,
-                segments_done,
-                bytes,
-                &playlist_identity,
-            )
+            store.save_hls_checkpoint(&job_id, slot, segments_done, bytes, &playlist_identity)
         })
         .await
         .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
@@ -557,6 +591,7 @@ impl DownloadStore {
         status: DownloadStatus,
         error_message: Option<&str>,
     ) -> Result<()> {
+        self.note_job_write_attempt()?;
         let now = Utc::now().timestamp();
         let conn = self.lock_conn()?;
         let affected = conn.execute(

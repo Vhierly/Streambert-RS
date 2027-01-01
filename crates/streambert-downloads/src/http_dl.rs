@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::error::{DownloadError, Result};
+use crate::persist;
 use crate::quota::{check_quota_allows, DirUsageTracker, TrackedDir};
 use crate::store::DownloadStore;
 use crate::throttle::BandwidthLimiter;
@@ -432,7 +433,7 @@ pub(crate) async fn download_http_job_with_tracker(
                     job.bytes_downloaded = written;
                     job.speed_bps = 0;
                     job.updated_at = Utc::now().timestamp();
-                    let _ = store.update_job_async(job.clone()).await;
+                    drop(persist::update_job_async(store, "http_quota_initial", &job).await);
                     return Err(DownloadError::QuotaExceeded {
                         required_bytes: total.saturating_sub(written),
                         available_bytes: limit
@@ -476,7 +477,7 @@ pub(crate) async fn download_http_job_with_tracker(
         job.total_bytes = total_bytes;
         job.speed_bps = 0;
         job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_async(job.clone()).await;
+        persist::update_job_async(store, "http_start_state", &job).await?;
 
         let mut resp = resp;
         let mut last_flush = Instant::now();
@@ -497,7 +498,7 @@ pub(crate) async fn download_http_job_with_tracker(
                         job.speed_bps = 0;
                         job.peers = 0;
                         job.updated_at = Utc::now().timestamp();
-                        store.update_job_async(job.clone()).await?;
+                        persist::update_job_async(store, "http_signal_pause", &job).await?;
                         return Ok(DownloadStatus::Paused);
                     }
                     ControlSignal::Cancel => {
@@ -513,7 +514,7 @@ pub(crate) async fn download_http_job_with_tracker(
                         job.speed_bps = 0;
                         job.peers = 0;
                         job.updated_at = Utc::now().timestamp();
-                        store.update_job_async(job.clone()).await?;
+                        persist::update_job_async(store, "http_signal_cancel", &job).await?;
                         return Ok(DownloadStatus::Cancelled);
                     }
                     ControlSignal::Run => {}
@@ -557,7 +558,7 @@ pub(crate) async fn download_http_job_with_tracker(
                         job.bytes_downloaded = written;
                         job.speed_bps = 0;
                         job.updated_at = Utc::now().timestamp();
-                        let _ = store.update_job_async(job.clone()).await;
+                        drop(persist::update_job_async(store, "http_quota_stream", &job).await);
                         return Err(err);
                     }
                 }
@@ -581,7 +582,7 @@ pub(crate) async fn download_http_job_with_tracker(
                 }
                 job.bytes_downloaded = written;
                 job.updated_at = Utc::now().timestamp();
-                let _ = store.update_job_progress_async(job.clone()).await;
+                drop(persist::update_job_progress_async(store, "http_progress", &job).await);
                 bytes_since_flush = 0;
                 last_flush = Instant::now();
             }
@@ -598,7 +599,7 @@ pub(crate) async fn download_http_job_with_tracker(
         job.bytes_downloaded = written;
         job.speed_bps = 0;
         job.updated_at = Utc::now().timestamp();
-        let _ = store.update_job_async(job.clone()).await;
+        drop(persist::update_job_async(store, "http_stream_state", &job).await);
 
         if let Some(err) = stream_err {
             if response_bytes_written > 0 && progress_resets < MAX_PROGRESS_RESETS {
@@ -857,7 +858,7 @@ async fn finalize_completed(
     job.peers = 0;
     job.error_message = None;
     job.updated_at = Utc::now().timestamp();
-    store.update_job_async(job.clone()).await?;
+    persist::update_job_async(store, "http_finalize_completed", job).await?;
     Ok(DownloadStatus::Completed)
 }
 
@@ -875,7 +876,7 @@ async fn handle_early_signal(
             job.speed_bps = 0;
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
-            store.update_job_async(job.clone()).await?;
+            persist::update_job_async(store, "http_early_signal_pause", job).await?;
             Ok(Some(DownloadStatus::Paused))
         }
         ControlSignal::Cancel => {
@@ -887,7 +888,7 @@ async fn handle_early_signal(
             job.speed_bps = 0;
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
-            store.update_job_async(job.clone()).await?;
+            persist::update_job_async(store, "http_early_signal_cancel", job).await?;
             Ok(Some(DownloadStatus::Cancelled))
         }
         ControlSignal::Run => Ok(None),
@@ -1043,32 +1044,21 @@ mod tests {
 
         // Rename fails (part missing): existing output must survive.
         std::fs::write(&output_path, b"OLD").unwrap();
-        let err = finalize_completed(
-            &part_path,
-            &output_path,
-            &store,
-            &mut job,
-            3,
-            &dir_usage,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, crate::error::DownloadError::Io(_)), "got {err:?}");
+        let err = finalize_completed(&part_path, &output_path, &store, &mut job, 3, &dir_usage)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::DownloadError::Io(_)),
+            "got {err:?}"
+        );
         assert_eq!(std::fs::read(&output_path).unwrap(), b"OLD");
         assert!(!PathBuf::from(format!("{}.twbak", output_path.display())).exists());
 
         // Successful finalization promotes the part file and removes the backup.
         std::fs::write(&part_path, b"NEW").unwrap();
-        let status = finalize_completed(
-            &part_path,
-            &output_path,
-            &store,
-            &mut job,
-            3,
-            &dir_usage,
-        )
-        .await
-        .unwrap();
+        let status = finalize_completed(&part_path, &output_path, &store, &mut job, 3, &dir_usage)
+            .await
+            .unwrap();
         assert_eq!(status, DownloadStatus::Completed);
         assert_eq!(std::fs::read(&output_path).unwrap(), b"NEW");
         assert!(!part_path.exists());
