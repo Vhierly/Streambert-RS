@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -184,6 +185,31 @@ impl SecretStore for WriteAndDeleteFailingReadableStore {
     }
 }
 
+struct TransientGetWriteDeleteFailingStore {
+    inner: Arc<MemorySecretStore>,
+    fail_get: Arc<AtomicBool>,
+}
+
+impl SecretStore for TransientGetWriteDeleteFailingStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        if self.fail_get.load(Ordering::SeqCst) {
+            Err(CoreError::SecretStore(
+                "primary read temporarily failed".to_owned(),
+            ))
+        } else {
+            self.inner.get(key)
+        }
+    }
+
+    fn set(&self, _key: &str, _value: &str) -> streambert_core::error::Result<()> {
+        Err(CoreError::SecretStore("primary write failed".to_owned()))
+    }
+
+    fn delete(&self, _key: &str) -> streambert_core::error::Result<()> {
+        Err(CoreError::SecretStore("primary delete failed".to_owned()))
+    }
+}
+
 #[test]
 fn test_file_secret_store_persists_across_restarts_and_redacts_debug() {
     let dir = TempDir::new().unwrap();
@@ -256,8 +282,15 @@ fn test_fallback_secret_store_survives_primary_keyring_failure() {
     let secrets_path = dir.path().join(".secrets.json");
 
     let store = FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
-    store.set(TMDB_TOKEN_KEY, "fallback-token").unwrap();
+    let set_err = store
+        .set(TMDB_TOKEN_KEY, "fallback-token")
+        .expect_err("indeterminate primary state must fail closed even after fallback write");
+    assert!(
+        matches!(&set_err, CoreError::SecretStore(message) if message == "keyring unavailable"),
+        "unexpected set error: {set_err}"
+    );
 
+    // The fallback copy is still readable while the primary remains unavailable.
     let reopened =
         FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
     assert_eq!(
@@ -568,9 +601,13 @@ fn test_fallback_secret_store_reports_active_storage_backend() {
 
     let fallback_active =
         FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
-    fallback_active
+    let set_err = fallback_active
         .set(TMDB_TOKEN_KEY, "fallback-token")
-        .unwrap();
+        .expect_err("indeterminate primary state must fail closed");
+    assert!(
+        matches!(&set_err, CoreError::SecretStore(message) if message == "keyring unavailable"),
+        "unexpected set error: {set_err}"
+    );
     assert_eq!(
         fallback_active.storage_backend(),
         SecretStorageBackend::EncryptedFileFallback
@@ -745,6 +782,42 @@ fn test_fallback_secret_store_set_primary_write_and_delete_failure_returns_err()
         matches!(&err, CoreError::SecretStore(message) if message == "primary write failed"),
         "unexpected set error: {err}"
     );
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("old-primary-token")
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_set_primary_delete_and_get_failure_returns_err() {
+    let primary_inner = Arc::new(MemorySecretStore::new());
+    primary_inner
+        .set(TMDB_TOKEN_KEY, "old-primary-token")
+        .unwrap();
+    let fail_get = Arc::new(AtomicBool::new(true));
+    let store = FallbackSecretStore::new(
+        TransientGetWriteDeleteFailingStore {
+            inner: Arc::clone(&primary_inner),
+            fail_get: Arc::clone(&fail_get),
+        },
+        MemorySecretStore::new(),
+    );
+
+    let err = store
+        .set(TMDB_TOKEN_KEY, "new-fallback-token")
+        .expect_err("unverifiable primary state must fail closed");
+    assert!(
+        matches!(&err, CoreError::SecretStore(message) if message == "primary write failed"),
+        "unexpected set error: {err}"
+    );
+
+    // Once the primary recovers it still serves the old value. The failed set must not
+    // have reported success for a fallback value the primary can shadow.
+    fail_get.store(false, Ordering::SeqCst);
     assert_eq!(
         store
             .get(TMDB_TOKEN_KEY)

@@ -817,16 +817,19 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                         Ok(())
                     }
                     Err(delete_err) => {
-                        // If the primary still serves a value for this key, it would shadow the
-                        // new fallback copy on every read. Fail instead of reporting success.
-                        let stale_primary_is_readable =
-                            matches!(self.primary.get(key), Ok(Some(_)));
-                        if stale_primary_is_readable {
+                        // Only a confirmed miss proves no primary entry can shadow the fallback
+                        // copy later. A read error means presence cannot be ruled out.
+                        let primary_get = self.primary.get(key);
+                        let primary_may_hold_key = !matches!(&primary_get, Ok(None));
+                        if primary_may_hold_key {
+                            if primary_get.is_err() {
+                                self.using_fallback.store(true, Ordering::Release);
+                            }
                             tracing::error!(
                                 key = key,
                                 primary_error = %primary_err,
                                 delete_error = %delete_err,
-                                "Primary secret store write failed and stale primary entry could not be cleared"
+                                "Primary secret store write failed and primary may still hold a stale entry"
                             );
                             Err(primary_err)
                         } else {
@@ -834,7 +837,7 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                                 key = key,
                                 primary_error = %primary_err,
                                 delete_error = %delete_err,
-                                "Primary secret store write and cleanup failed; no readable primary entry shadows fallback"
+                                "Primary secret store write and cleanup failed; primary confirmed no entry shadows fallback"
                             );
                             self.using_fallback.store(true, Ordering::Release);
                             Ok(())
