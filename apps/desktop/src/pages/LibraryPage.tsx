@@ -106,6 +106,10 @@ export function LibraryPage({
   });
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const entriesRef = useRef<LibraryEntry[]>([]);
+  const confirmedEntriesRef = useRef<LibraryEntry[]>([]);
+  const entryChainsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const [busyEntryIds, setBusyEntryIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -128,6 +132,8 @@ export function LibraryPage({
       if (!mountedRef.current || seq !== loadSeqRef.current) {
         return;
       }
+      entriesRef.current = allEntries;
+      confirmedEntriesRef.current = allEntries;
       setEntries(allEntries);
       setCollections(allCols);
       setCalendar(calItems);
@@ -284,43 +290,119 @@ export function LibraryPage({
     setStatusFilter("all");
   }
 
-  async function handleUpdateEntry(
+  function patchLocalEntry(id: string, patch: Partial<LibraryEntry>) {
+    const next = entriesRef.current.map((item) =>
+      item.id === id ? { ...item, ...patch } : item,
+    );
+    entriesRef.current = next;
+    setEntries(next);
+  }
+
+  function updateBusyEntry(id: string, busy: boolean) {
+    setBusyEntryIds((prev) => {
+      const next = new Set(prev);
+      if (busy) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  function enqueueEntryUpdate(
+    entry: LibraryEntry,
+    patch: { status?: LibraryStatus; episodes_watched?: number; rating?: number | null },
+    optimisticPatch: Partial<LibraryEntry>,
+  ) {
+    const id = entry.id;
+    setError(null);
+    setBusyEntryIds((prev) => new Set(prev).add(id));
+    patchLocalEntry(id, optimisticPatch);
+
+    const previous = entryChainsRef.current.get(id) ?? Promise.resolve();
+    const queued = previous.then(async () => {
+      const base = confirmedEntriesRef.current.find((item) => item.id === id) ?? entry;
+      const saved = await api.upsertLibraryEntry({
+        id: base.id,
+        media_kind: base.media_kind,
+        tmdb_id: base.tmdb_id,
+        external_id: base.external_id,
+        title: base.title,
+        poster_path: base.poster_path,
+        backdrop_path: base.backdrop_path,
+        status: patch.status ?? base.status,
+        rating: patch.rating !== undefined ? patch.rating : base.rating,
+        episodes_watched: patch.episodes_watched ?? base.episodes_watched,
+        total_episodes: base.total_episodes,
+        runtime_mins: base.runtime_mins,
+        genres: base.genres,
+        next_air_date: base.next_air_date,
+        notes: base.notes,
+        source: base.source,
+      });
+      const confirmed = confirmedEntriesRef.current;
+      confirmedEntriesRef.current = confirmed.some((item) => item.id === id)
+        ? confirmed.map((item) => (item.id === id ? saved : item))
+        : [...confirmed, saved];
+    });
+
+    const guarded = queued.catch((err) => {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    });
+    entryChainsRef.current.set(id, guarded);
+    void guarded.finally(() => {
+      if (entryChainsRef.current.get(id) !== guarded) {
+        return;
+      }
+      entryChainsRef.current.delete(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      updateBusyEntry(id, false);
+      void loadAll();
+    });
+    return guarded;
+  }
+
+  function handleUpdateEntry(
     entry: LibraryEntry,
     patch: { status?: LibraryStatus; episodes_watched?: number; rating?: number | null },
   ) {
-    setError(null);
-    try {
-      await api.upsertLibraryEntry({
-        id: entry.id,
-        media_kind: entry.media_kind,
-        tmdb_id: entry.tmdb_id,
-        external_id: entry.external_id,
-        title: entry.title,
-        poster_path: entry.poster_path,
-        backdrop_path: entry.backdrop_path,
-        status: patch.status ?? entry.status,
-        rating: patch.rating !== undefined ? patch.rating : entry.rating,
-        episodes_watched: patch.episodes_watched ?? entry.episodes_watched,
-        total_episodes: entry.total_episodes,
-        runtime_mins: entry.runtime_mins,
-        genres: entry.genres,
-        next_air_date: entry.next_air_date,
-        notes: entry.notes,
-        source: entry.source,
-      });
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    return enqueueEntryUpdate(entry, patch, {
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.episodes_watched !== undefined
+        ? { episodes_watched: patch.episodes_watched }
+        : {}),
+      ...(patch.rating !== undefined ? { rating: patch.rating } : {}),
+    });
+  }
+
+  function handleIncrementEpisode(entry: LibraryEntry) {
+    const current = entriesRef.current.find((item) => item.id === entry.id) ?? entry;
+    const nextEp =
+      current.total_episodes !== null && current.total_episodes > 0
+        ? Math.min(current.total_episodes, current.episodes_watched + 1)
+        : current.episodes_watched + 1;
+    return enqueueEntryUpdate(entry, { episodes_watched: nextEp }, {
+      episodes_watched: nextEp,
+    });
   }
 
   async function handleDeleteEntry(id: string) {
     setError(null);
+    updateBusyEntry(id, true);
     try {
       await api.deleteLibraryEntry(id);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) {
+        updateBusyEntry(id, false);
+      }
     }
   }
 
@@ -814,6 +896,7 @@ export function LibraryPage({
                     <select
                       aria-label={`Status for ${entry.title}`}
                       value={entry.status}
+                      disabled={busyEntryIds.has(entry.id)}
                       onChange={(e) =>
                         void handleUpdateEntry(entry, {
                           status: e.target.value as LibraryStatus,
@@ -831,6 +914,7 @@ export function LibraryPage({
                     <select
                       aria-label={`Rating for ${entry.title}`}
                       value={entry.rating ?? ""}
+                      disabled={busyEntryIds.has(entry.id)}
                       onChange={(e) =>
                         void handleUpdateEntry(entry, {
                           rating: e.target.value ? Number(e.target.value) : null,
@@ -857,13 +941,7 @@ export function LibraryPage({
                           entry.episodes_watched >= entry.total_episodes
                         }
                         onClick={() => {
-                          const nextEp =
-                            entry.total_episodes !== null && entry.total_episodes > 0
-                              ? Math.min(entry.total_episodes, entry.episodes_watched + 1)
-                              : entry.episodes_watched + 1;
-                          void handleUpdateEntry(entry, {
-                            episodes_watched: nextEp,
-                          });
+                          void handleIncrementEpisode(entry);
                         }}
                       >
                         <Plus size={12} aria-hidden="true" />
@@ -876,6 +954,7 @@ export function LibraryPage({
                       variant="ghost"
                       size="sm"
                       aria-label={`Remove ${entry.title}`}
+                      disabled={busyEntryIds.has(entry.id)}
                       onClick={() => void handleDeleteEntry(entry.id)}
                     >
                       <Trash2 size={13} aria-hidden="true" />
