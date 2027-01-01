@@ -687,6 +687,70 @@ async fn test_trakt_sync_follows_link_next_header_pagination() {
     server.verify().await;
 }
 
+#[tokio::test]
+async fn test_trakt_sync_derives_completed_and_total_episodes_for_watched_shows() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "show": {
+                    "title": "Fully Watched",
+                    "ids": { "tmdb": 401 },
+                    "aired_episodes": 4
+                },
+                "seasons": [{
+                    "number": 1,
+                    "episodes": [{ "number": 1 }, { "number": 2 }, { "number": 3 }, { "number": 4 }]
+                }]
+            },
+            {
+                "show": {
+                    "title": "Partially Watched",
+                    "ids": { "tmdb": 402 },
+                    "aired_episodes": 10
+                },
+                "seasons": [{
+                    "number": 1,
+                    "episodes": [{ "number": 1 }, { "number": 2 }]
+                }]
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with watched shows");
+    assert_eq!(res.imported, 2);
+
+    let full = store.get_entry("tmdb:tv:401").unwrap().unwrap();
+    assert_eq!(full.status, LibraryStatus::Completed);
+    assert_eq!(full.episodes_watched, 4);
+    assert_eq!(full.total_episodes, Some(4));
+
+    let partial = store.get_entry("tmdb:tv:402").unwrap().unwrap();
+    assert_eq!(partial.status, LibraryStatus::Watching);
+    assert_eq!(partial.episodes_watched, 2);
+    assert_eq!(partial.total_episodes, Some(10));
+    server.verify().await;
+}
+
 #[test]
 fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
     let dir = tempdir().expect("tempdir");

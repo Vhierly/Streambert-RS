@@ -1297,6 +1297,18 @@ fn build_trakt_show_req(
                 })
         })
         .unwrap_or(0);
+    let total_episodes = show
+        .get("aired_episodes")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let status = if default_status == LibraryStatus::Watching
+        && total_episodes.is_some_and(|total| episodes_watched >= total)
+    {
+        LibraryStatus::Completed
+    } else {
+        default_status
+    };
 
     Some(UpsertLibraryEntryRequest {
         id: None,
@@ -1306,10 +1318,10 @@ fn build_trakt_show_req(
         title,
         poster_path: None,
         backdrop_path: None,
-        status: default_status,
+        status,
         rating,
         episodes_watched,
-        total_episodes: None,
+        total_episodes,
         runtime_mins: None,
         genres: Vec::new(),
         next_air_date: None,
