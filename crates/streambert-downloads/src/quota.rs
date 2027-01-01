@@ -98,6 +98,24 @@ impl Drop for RefreshInFlightGuard<'_> {
     }
 }
 
+#[cfg(test)]
+type RefreshScanTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static REFRESH_SCAN_TEST_HOOK: Mutex<Option<RefreshScanTestHook>> = Mutex::new(None);
+
+#[cfg(test)]
+fn run_refresh_scan_test_hook() {
+    if let Ok(mut hook) = REFRESH_SCAN_TEST_HOOK.lock() {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn run_refresh_scan_test_hook() {}
+
 /// Shared TTL-cached disk usage handle for a single download directory with atomic chunk deltas.
 pub struct TrackedDir {
     dir: PathBuf,
@@ -208,9 +226,13 @@ impl TrackedDir {
         };
 
         let _in_flight_guard = RefreshInFlightGuard { dir: self };
-        let snap_added = self.total_added.load(Ordering::Acquire);
         self.scan_count.fetch_add(1, Ordering::Relaxed);
+        run_refresh_scan_test_hook();
         let measured = calculate_dir_usage_async(self.dir.clone()).await;
+        // Sample counters after the scan: writes/removals racing the scan may already be
+        // reflected in `measured`, so excluding them from the post-snapshot delta prevents
+        // double-counting on the next estimate.
+        let snap_added = self.total_added.load(Ordering::Acquire);
         let snap_removed = self.total_removed.load(Ordering::Acquire);
         let snap = DirSnapshot {
             baseline_bytes: measured,
@@ -230,9 +252,10 @@ impl TrackedDir {
     /// Performs an unconditional recursive directory scan and updates the cached baseline.
     pub async fn refresh_usage_async(&self) -> u64 {
         let gen = self.state.lock().map(|state| state.generation).unwrap_or(0);
-        let snap_added = self.total_added.load(Ordering::Acquire);
         self.scan_count.fetch_add(1, Ordering::Relaxed);
+        run_refresh_scan_test_hook();
         let measured = calculate_dir_usage_async(self.dir.clone()).await;
+        let snap_added = self.total_added.load(Ordering::Acquire);
         let snap_removed = self.total_removed.load(Ordering::Acquire);
         if let Ok(mut state) = self.state.lock() {
             if state.generation == gen {
@@ -260,9 +283,9 @@ impl TrackedDir {
             }
             Err(_) => return calculate_dir_usage(&self.dir),
         };
-        let snap_added = self.total_added.load(Ordering::Acquire);
         self.scan_count.fetch_add(1, Ordering::Relaxed);
         let measured = calculate_dir_usage(&self.dir);
+        let snap_added = self.total_added.load(Ordering::Acquire);
         let snap_removed = self.total_removed.load(Ordering::Acquire);
         if let Ok(mut state) = self.state.lock() {
             if state.generation == gen {
@@ -280,9 +303,9 @@ impl TrackedDir {
     /// Synchronously performs an unconditional recursive directory scan and updates the cache.
     pub fn refresh_usage_sync(&self) -> u64 {
         let gen = self.state.lock().map(|state| state.generation).unwrap_or(0);
-        let snap_added = self.total_added.load(Ordering::Acquire);
         self.scan_count.fetch_add(1, Ordering::Relaxed);
         let measured = calculate_dir_usage(&self.dir);
+        let snap_added = self.total_added.load(Ordering::Acquire);
         let snap_removed = self.total_removed.load(Ordering::Acquire);
         if let Ok(mut state) = self.state.lock() {
             if state.generation == gen {
@@ -418,6 +441,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(110)).await;
         assert_eq!(tracked.usage_async().await, 1024);
         assert_eq!(tracker.scan_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_tracker_refresh_does_not_double_count_write_during_scan() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let tracker = Arc::new(DirUsageTracker::new(Duration::from_secs(10)));
+        let tracked = tracker.track_dir(temp.path());
+        let path = temp.path().join("race.bin");
+        let tracked_for_hook = Arc::clone(&tracked);
+        let path_for_hook = path.clone();
+        *REFRESH_SCAN_TEST_HOOK.lock().unwrap() = Some(Box::new(move || {
+            // Simulate a download writing while the scan is in flight: the bytes are on disk
+            // (and therefore reflected in `measured`) and also recorded in the live counters.
+            std::fs::write(&path_for_hook, vec![7u8; 4096]).expect("write race file");
+            tracked_for_hook.record_written(4096);
+        }));
+
+        let measured = tracked.refresh_usage_async().await;
+        assert_eq!(measured, 4096);
+        // Cached estimate must equal the scan baseline, not baseline + the same 4096 twice.
+        assert_eq!(tracked.usage_async().await, 4096);
     }
 
     #[tokio::test]
