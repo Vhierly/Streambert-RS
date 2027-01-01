@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| 1.0.x | Yes — security fixes and signed updates |
-| < 1.0.0 (v0.6.x and earlier) | No — please upgrade to 1.0.x |
+| 1.1.x | Yes — security fixes and signed updates |
+| < 1.1.0 (v1.0.x, v0.6.x and earlier) | No — please upgrade to 1.1.x |
 
 ## Reporting a Vulnerability
 
