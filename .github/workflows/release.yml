@@ -405,6 +405,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-release]
     if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
     runs-on: ubuntu-latest
     permissions:
       contents: write
