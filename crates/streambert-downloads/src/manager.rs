@@ -629,7 +629,7 @@ impl DownloadManager {
 
     /// Re-queues a paused or failed download job and triggers scheduling.
     pub fn resume(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let should_schedule = {
+        let (should_schedule, previous_status) = {
             let mut coord = self.coordinator.lock().map_err(|_| {
                 DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
             })?;
@@ -641,14 +641,15 @@ impl DownloadManager {
 
             match job.status {
                 DownloadStatus::Paused | DownloadStatus::Failed => {
+                    let previous_status = job.status;
                     self.store
                         .update_job_status(id, DownloadStatus::Queued, None)?;
                     if let Some(worker) = coord.active.get_mut(id) {
                         // Old worker is still flushing/exiting from pause; let it requeue when it exits.
                         worker.intent = WorkerIntent::Requeue;
-                        false
+                        (false, previous_status)
                     } else {
-                        true
+                        (true, previous_status)
                     }
                 }
                 DownloadStatus::Queued | DownloadStatus::Downloading => return Ok(job),
@@ -662,7 +663,19 @@ impl DownloadManager {
         };
 
         if should_schedule {
-            self.schedule_next()?;
+            if let Err(err) = self.schedule_next() {
+                if let Err(rollback_err) =
+                    self.store
+                        .update_job_status(id, previous_status, None)
+                {
+                    tracing::error!(
+                        job_id = %id,
+                        error = %rollback_err,
+                        "failed to restore job status after resume scheduling error"
+                    );
+                }
+                return Err(err);
+            }
         }
 
         let job = self

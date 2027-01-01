@@ -2142,6 +2142,24 @@ async fn test_schedule_next_rejects_tampered_download_dir_and_persists_canonical
         !forbidden.exists(),
         "forbidden schedule path must not be created"
     );
+    let after_failed_resume = tamper_store
+        .get_job("tampered-paused-1")
+        .expect("get job")
+        .expect("job present");
+    assert_eq!(
+        after_failed_resume.status,
+        DownloadStatus::Paused,
+        "failed resume must not strand the job in Queued"
+    );
+    let snap = manager.snapshot().expect("snapshot");
+    assert_eq!(
+        snap.jobs
+            .iter()
+            .find(|j| j.id == "tampered-paused-1")
+            .expect("job in snapshot")
+            .status,
+        DownloadStatus::Paused
+    );
 }
 
 #[tokio::test]
