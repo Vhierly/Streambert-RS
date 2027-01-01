@@ -29,6 +29,16 @@ describe("Client Subtitle Utilities", () => {
     expect(vtt).toContain("00:00:05.000 --> 00:00:07.000");
   });
 
+  it("strips nested and unclosed tags from subtitle cue text", () => {
+    const vtt = [
+      "WEBVTT",
+      "",
+      "00:00:01.000 --> 00:00:02.000",
+      "<i>Hi</i> <<b>script> <iframe",
+    ].join("\n");
+    expect(parseVttCues(vtt)).toEqual([{ startSecs: 1, endSecs: 2, text: "Hi script>" }]);
+  });
+
   it("parses VTT cues even when blocks are preceded by whitespace lines", () => {
     const vtt = [
       "WEBVTT",

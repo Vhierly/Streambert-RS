@@ -1,3 +1,4 @@
+import { stripHtmlTags } from "@/lib/textFormat";
 import type { EmbeddedSubtitleInfo, OnlineSubtitleItem, SubtitleCue } from "@/types/player";
 
 const SUBTITLE_LANG_ALIASES: Record<string, string> = {
@@ -134,7 +135,7 @@ function formatVttTimestamp(totalSecs: number): string {
 }
 
 function stripTags(text: string): string {
-  return text.replace(/<[^>]+>/g, "").trim();
+  return stripHtmlTags(text).trim();
 }
 
 export function srtToVttClient(raw: string): string {

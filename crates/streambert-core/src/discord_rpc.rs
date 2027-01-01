@@ -747,7 +747,9 @@ impl DiscordRpcManager {
             }
             if guard.generation != gen || !guard.settings.enabled {
                 guard.connected = false;
-                Some(guard.settings.show_timestamps)
+                guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+                let nonce = format!("streambert-stale-{}", guard.nonce_counter);
+                Some((guard.settings.show_timestamps, nonce))
             } else {
                 if io_result.is_err() {
                     *io_guard = None;
@@ -768,10 +770,10 @@ impl DiscordRpcManager {
             }
         };
 
-        if let Some(stale_show_ts) = stale_action {
+        if let Some((stale_show_ts, stale_nonce)) = stale_action {
             // Settings were disabled or activity cleared while I/O was in flight.
             if let Some(mut tx) = io_guard.take() {
-                let _ = send_clear_transport(&mut *tx, stale_show_ts, "streambert-stale");
+                let _ = send_clear_transport(&mut *tx, stale_show_ts, &stale_nonce);
                 if let Ok(frame) = encode_ipc_frame(OP_CLOSE, &json!({})) {
                     let _ = tx.write_all(&frame);
                 }

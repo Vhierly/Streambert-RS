@@ -16,6 +16,17 @@ describe("textFormat", () => {
     expect(normalizeProseText(null)).toBe("");
   });
 
+  it("strips unknown, nested, and unclosed HTML tags without reconstructing them", () => {
+    expect(normalizeProseText("Hello <iframe src=x>world</iframe>")).toBe("Hello world");
+    expect(normalizeProseText("safe <<script>script> text")).toBe("safe script> text");
+    expect(normalizeProseText("unclosed <script")).toBe("unclosed");
+    expect(normalizeProseText("2 < 3 and 5 > 4")).toBe("2 < 3 and 5 > 4");
+  });
+
+  it("decodes entities in a single pass without double-unescaping", () => {
+    expect(normalizeProseText("&amp;lt;b&amp;gt; &amp;amp;")).toBe("&lt;b&gt; &amp;");
+  });
+
   it("preserves explicit paragraphs and joins stray single newlines", () => {
     const raw = "Line one\nline two.\n\nSecond paragraph\ncontinues here.";
     expect(splitReadableParagraphs(raw)).toEqual([
