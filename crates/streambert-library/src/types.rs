@@ -125,11 +125,11 @@ impl UpsertLibraryEntryRequest {
         if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return id.to_owned();
         }
+        let kind = match self.media_kind {
+            MediaKind::Movie => "movie",
+            MediaKind::Tv => "tv",
+        };
         if let Some(tmdb) = self.tmdb_id {
-            let kind = match self.media_kind {
-                MediaKind::Movie => "movie",
-                MediaKind::Tv => "tv",
-            };
             return format!("tmdb:{kind}:{tmdb}");
         }
         if let Some(ext) = self
@@ -138,7 +138,7 @@ impl UpsertLibraryEntryRequest {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return format!("ext:{}", ext.to_ascii_lowercase());
+            return format!("ext:{kind}:{}", ext.to_ascii_lowercase());
         }
         let trimmed = self.title.trim();
         let lower = trimmed.to_lowercase();
@@ -156,19 +156,15 @@ impl UpsertLibraryEntryRequest {
         }
         let slug = slug.trim_matches('-');
         if slug.is_empty() || has_non_ascii {
-            let kind = match self.media_kind {
-                MediaKind::Movie => "movie",
-                MediaKind::Tv => "tv",
-            };
             let digest = Sha256::digest(format!("{kind}:{lower}").as_bytes());
             let hash_hex = hex_prefix(&digest, 8);
             if slug.is_empty() {
-                format!("custom:h-{hash_hex}")
+                format!("custom:{kind}:h-{hash_hex}")
             } else {
-                format!("custom:{slug}-{hash_hex}")
+                format!("custom:{kind}:{slug}-{hash_hex}")
             }
         } else {
-            format!("custom:{slug}")
+            format!("custom:{kind}:{slug}")
         }
     }
 }

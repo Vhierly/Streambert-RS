@@ -546,7 +546,7 @@ fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
 
     let store = LibraryStore::open(&db_path).expect("upgrade legacy db");
     assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert!(store.integrity_check().unwrap());
     store.checkpoint_wal().unwrap();
 
@@ -613,6 +613,171 @@ fn test_upsert_clears_optional_fields_and_collections_atomic() {
         store.remove_from_collection("missing-col", &created.id),
         Err(LibraryError::NotFound(_))
     ));
+}
+
+#[test]
+fn test_canonical_ids_include_media_kind_and_migrate_legacy_rows() {
+    let store = LibraryStore::open_in_memory().expect("mem");
+    let movie = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: None,
+            external_id: None,
+            title: "Fargo".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Completed,
+            rating: Some(9),
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: Some(98),
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let tv = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: None,
+            external_id: None,
+            title: "Fargo".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(8),
+            episodes_watched: 3,
+            total_episodes: Some(10),
+            runtime_mins: Some(50),
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(movie.id, "custom:movie:fargo");
+    assert_eq!(tv.id, "custom:tv:fargo");
+    assert_eq!(store.list_entries(None).unwrap().len(), 2);
+    let movie_after = store.get_entry(&movie.id).unwrap().unwrap();
+    assert_eq!(movie_after.media_kind, MediaKind::Movie);
+    assert_eq!(movie_after.status, LibraryStatus::Completed);
+    assert_eq!(movie_after.rating, Some(9));
+
+    let ext_movie = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: None,
+            external_id: Some("shared-id".to_owned()),
+            title: "Shared Movie".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Completed,
+            rating: Some(7),
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: None,
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("imdb".to_owned()),
+        })
+        .unwrap();
+    let ext_tv = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: None,
+            external_id: Some("shared-id".to_owned()),
+            title: "Shared Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(6),
+            episodes_watched: 2,
+            total_episodes: Some(8),
+            runtime_mins: None,
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("imdb".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(ext_movie.id, "ext:movie:shared-id");
+    assert_eq!(ext_tv.id, "ext:tv:shared-id");
+    assert_eq!(store.list_entries(None).unwrap().len(), 4);
+
+    // Explicit id reuse cannot flip media_kind on an existing row.
+    let mut cross_kind = UpsertLibraryEntryRequest::from_entry(&movie_after);
+    cross_kind.media_kind = MediaKind::Tv;
+    assert!(matches!(
+        store.upsert_entry(cross_kind),
+        Err(LibraryError::InvalidInput(_))
+    ));
+
+    // Legacy v3 IDs migrate to kind-qualified IDs and keep collection links.
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("migrate_ids.db");
+    drop(store);
+    {
+        let store = LibraryStore::open(&db_path).expect("create v4 db");
+        store
+            .create_collection("Legacy", None)
+            .expect("create collection");
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw");
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version = 4;
+             PRAGMA user_version = 3;
+             INSERT INTO library_entries (
+                 id, media_kind, tmdb_id, external_id, title, poster_path, backdrop_path,
+                 status, rating, episodes_watched, total_episodes, runtime_mins,
+                 genres_json, next_air_date, notes, source, created_at, updated_at
+             ) VALUES
+                 ('custom:legacy-film', 'movie', NULL, NULL, 'Legacy Film', NULL, NULL,
+                  'completed', 8, 1, 1, 100, '[]', NULL, NULL, 'manual', 100, 100),
+                 ('ext:tt0944947', 'tv', NULL, 'tt0944947', 'Legacy Show', NULL, NULL,
+                  'watching', 9, 14, NULL, NULL, '[]', NULL, NULL, 'imdb', 100, 100);
+             INSERT INTO collection_items (collection_id, entry_id, added_at)
+             SELECT id, 'custom:legacy-film', 100 FROM custom_collections LIMIT 1;
+             INSERT INTO collection_items (collection_id, entry_id, added_at)
+             SELECT id, 'ext:tt0944947', 100 FROM custom_collections LIMIT 1;",
+        )
+        .expect("seed legacy v3 rows");
+    }
+    let migrated = LibraryStore::open(&db_path).expect("migrate");
+    assert_eq!(migrated.schema_version().unwrap(), 4);
+    assert!(migrated.get_entry("custom:legacy-film").unwrap().is_none());
+    assert!(migrated.get_entry("ext:tt0944947").unwrap().is_none());
+    assert_eq!(
+        migrated
+            .get_entry("custom:movie:legacy-film")
+            .unwrap()
+            .unwrap()
+            .title,
+        "Legacy Film"
+    );
+    assert_eq!(
+        migrated
+            .get_entry("ext:tv:tt0944947")
+            .unwrap()
+            .unwrap()
+            .episodes_watched,
+        14
+    );
+    let cols = migrated.list_collections().unwrap();
+    assert_eq!(
+        cols[0].entry_ids,
+        vec![
+            "custom:movie:legacy-film".to_owned(),
+            "ext:tv:tt0944947".to_owned()
+        ]
+    );
 }
 
 #[test]
@@ -684,7 +849,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
             source: Some("imdb".to_owned()),
         })
         .unwrap();
-    assert_eq!(ext_entry.id, "ext:tt15239678");
+    assert_eq!(ext_entry.id, "ext:movie:tt15239678");
 
     let col = store.create_collection("Sci-Fi", None).unwrap();
     store.add_to_collection(&col.id, &ext_entry.id).unwrap();
@@ -710,7 +875,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
         })
         .unwrap();
     assert_eq!(promoted.id, "tmdb:movie:693134");
-    assert!(store.get_entry("ext:tt15239678").unwrap().is_none());
+    assert!(store.get_entry("ext:movie:tt15239678").unwrap().is_none());
     let cols = store.list_collections().unwrap();
     assert_eq!(cols[0].entry_ids, vec!["tmdb:movie:693134".to_owned()]);
 
@@ -719,7 +884,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
     let sum = import_into_store(&store, ImportFormat::ImdbCsv, imdb_reimport).unwrap();
     assert_eq!(sum.imported, 0);
     assert_eq!(sum.updated, 1);
-    assert!(store.get_entry("ext:tt15239678").unwrap().is_none());
+    assert!(store.get_entry("ext:movie:tt15239678").unwrap().is_none());
 }
 
 #[test]
@@ -756,17 +921,17 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     assert_eq!(res.imported, 2);
     assert_eq!(res.updated, 1);
 
-    let got = store.get_entry("ext:tt0944947").unwrap().unwrap();
+    let got = store.get_entry("ext:tv:tt0944947").unwrap().unwrap();
     assert_eq!(got.status, LibraryStatus::Watching);
     assert_eq!(got.episodes_watched, 14);
     assert_eq!(got.notes.as_deref(), Some("Season 2"));
     assert_eq!(got.rating, Some(8));
 
-    let tv_movie = store.get_entry("ext:tt9990001").unwrap().unwrap();
+    let tv_movie = store.get_entry("ext:movie:tt9990001").unwrap().unwrap();
     assert_eq!(tv_movie.media_kind, MediaKind::Movie);
     assert_eq!(tv_movie.rating, None);
 
-    let watchlist = store.get_entry("ext:tt9990002").unwrap().unwrap();
+    let watchlist = store.get_entry("ext:tv:tt9990002").unwrap().unwrap();
     assert_eq!(watchlist.status, LibraryStatus::PlanToWatch);
     assert_eq!(watchlist.media_kind, MediaKind::Tv);
 
@@ -774,7 +939,10 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     let lb_watchlist =
         "Date,Name,Year,Letterboxd URI\n2024-05-01,Arrival,2016,https://boxd.it/wl1\n";
     import_into_store(&store, ImportFormat::LetterboxdCsv, lb_watchlist).unwrap();
-    let arrival = store.get_entry("ext:https://boxd.it/wl1").unwrap().unwrap();
+    let arrival = store
+        .get_entry("ext:movie:https://boxd.it/wl1")
+        .unwrap()
+        .unwrap();
     assert_eq!(arrival.status, LibraryStatus::PlanToWatch);
     assert_eq!(arrival.episodes_watched, 0);
 
@@ -813,12 +981,12 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     let mal_res = import_into_store(&store, ImportFormat::MalXml, mal_xml).unwrap();
     assert_eq!(mal_res.imported, 2);
 
-    let your_name = store.get_entry("ext:mal:32281").unwrap().unwrap();
+    let your_name = store.get_entry("ext:movie:mal:32281").unwrap().unwrap();
     assert_eq!(your_name.media_kind, MediaKind::Movie);
     assert_eq!(your_name.runtime_mins, None);
     assert_eq!(your_name.title, "Your Name </series_title> &amp;lt;Test");
 
-    let escaped = store.get_entry("ext:mal:1").unwrap().unwrap();
+    let escaped = store.get_entry("ext:tv:mal:1").unwrap().unwrap();
     assert_eq!(escaped.title, "Escaped &lt;Title&gt; 'One'");
     assert_eq!(escaped.rating, None);
 
@@ -828,7 +996,7 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
         import_into_store(&store, ImportFormat::MalXml, bad_mal),
         Err(LibraryError::Import(_))
     ));
-    assert!(store.get_entry("ext:mal:777").unwrap().is_none());
+    assert!(store.get_entry("ext:tv:mal:777").unwrap().is_none());
 
     // Oversized import payload rejected.
     let huge = "a".repeat(16 * 1024 * 1024 + 1);
@@ -1125,7 +1293,7 @@ async fn test_oauth_redaction_probe_resilience_refresh_and_rate_limit() {
     .await
     .expect("anilist movie + 100pt score");
     assert_eq!(ani_ok.imported, 1);
-    let movie = store.get_entry("ext:anilist:100").unwrap().unwrap();
+    let movie = store.get_entry("ext:movie:anilist:100").unwrap().unwrap();
     assert_eq!(movie.media_kind, MediaKind::Movie);
     assert_eq!(movie.rating, Some(9));
 
@@ -1575,7 +1743,7 @@ async fn test_anilist_sync_queries_viewer_id_and_maps_repeating_status() {
     assert_eq!(res.imported, 1);
 
     let entry = store
-        .get_entry("ext:anilist:2001")
+        .get_entry("ext:tv:anilist:2001")
         .unwrap()
         .expect("synced entry should exist");
     assert_eq!(entry.status, LibraryStatus::Watching);
@@ -1875,7 +2043,7 @@ async fn test_sync_errors_when_client_id_missing_everywhere() {
 #[test]
 fn test_scrobble_settings_and_record_watch_completion_lifecycle() {
     let store = LibraryStore::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
 
     // Default settings + threshold normalization.
     let defaults = store.get_scrobble_settings().unwrap();
@@ -3797,11 +3965,11 @@ fn test_mal_xml_numeric_status_codes_map_to_library_statuses() {
     assert_eq!(summary.imported, 5);
 
     for (id, expected) in [
-        ("ext:mal:101", LibraryStatus::Watching),
-        ("ext:mal:102", LibraryStatus::Completed),
-        ("ext:mal:103", LibraryStatus::OnHold),
-        ("ext:mal:104", LibraryStatus::Dropped),
-        ("ext:mal:105", LibraryStatus::PlanToWatch),
+        ("ext:tv:mal:101", LibraryStatus::Watching),
+        ("ext:tv:mal:102", LibraryStatus::Completed),
+        ("ext:tv:mal:103", LibraryStatus::OnHold),
+        ("ext:tv:mal:104", LibraryStatus::Dropped),
+        ("ext:tv:mal:105", LibraryStatus::PlanToWatch),
     ] {
         let entry = store
             .get_entry(id)
@@ -3837,13 +4005,13 @@ fn test_mal_xml_entity_decoding_handles_entities_and_long_ampersand_runs() {
     assert_eq!(summary.imported, 2);
 
     let entities = store
-        .get_entry("ext:mal:201")
+        .get_entry("ext:tv:mal:201")
         .expect("query entry")
         .expect("entries present");
     assert_eq!(entities.title, "Tom & Jerry AB &bogus; <3");
 
     let long = store
-        .get_entry("ext:mal:202")
+        .get_entry("ext:tv:mal:202")
         .expect("query entry")
         .expect("long entry present");
     assert_eq!(long.title, long_title);
