@@ -572,23 +572,19 @@ async fn app_state_manages_offline_downloads_and_settings() {
         })
         .unwrap();
 
-    let mut final_status = queued.status;
-    let mut final_path = queued.output_path.clone();
-    for _ in 0..80 {
-        let s = state.get_downloads_snapshot().unwrap();
-        if let Some(job) = s.jobs.into_iter().find(|j| j.id == queued.id) {
-            final_status = job.status;
-            final_path = job.output_path;
-            if final_status == streambert_downloads::DownloadStatus::Completed {
-                break;
+    let final_path = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let snapshot = state.get_downloads_snapshot().unwrap();
+            if let Some(job) = snapshot.jobs.into_iter().find(|j| j.id == queued.id) {
+                if job.status == streambert_downloads::DownloadStatus::Completed {
+                    break job.output_path;
+                }
             }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        final_status,
-        streambert_downloads::DownloadStatus::Completed
-    );
+    })
+    .await
+    .expect("download job did not complete before timeout");
     assert_eq!(std::fs::read(&final_path).unwrap(), b"OFFLINE_VIDEO_BYTES");
 }
 
@@ -2213,17 +2209,18 @@ async fn test_app_state_startup_prunes_expired_cache_entries() {
 
     let state = AppState::for_app_data_dir(app_dir.path()).unwrap();
 
-    // Poll briefly until startup spawn_blocking cache prune finishes.
+    // Wait until the startup spawn_blocking cache prune finishes.
     let check_storage = Storage::open(&db_path).unwrap();
-    let mut pruned = false;
-    for _ in 0..50 {
-        if check_storage.get_cache("expired_key", 0).unwrap().is_none() {
-            pruned = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if check_storage.get_cache("expired_key", 0).unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(pruned, "expired cache entry must be pruned on startup");
+    })
+    .await
+    .expect("expired cache entry must be pruned on startup");
     assert_eq!(
         check_storage.get_cache("live_key", 0).unwrap().as_deref(),
         Some("fresh")
@@ -2562,19 +2559,17 @@ async fn test_disconnect_cloud_provider_aborts_inflight_oauth_session_and_stops_
         "{}?code=late-code&state={}",
         started.redirect_uri, started.state
     );
-    let mut listener_closed = false;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-        if client.get(&callback_url).send().await.is_err() {
-            listener_closed = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            tokio::task::yield_now().await;
+            if client.get(&callback_url).send().await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        listener_closed,
-        "loopback listener must stop accepting callbacks after disconnect"
-    );
+    })
+    .await
+    .expect("loopback listener must stop accepting callbacks after disconnect");
 
     assert!(secrets
         .get(secret_key_for_provider(SyncProvider::AniList))
@@ -2638,21 +2633,19 @@ async fn test_start_oauth_pkce_fast_completion_does_not_strand_session() {
         let resp = client.get(&callback_url).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
 
-        let mut cleaned_up = false;
-        for _ in 0..100 {
-            let stored = secrets
-                .get(secret_key_for_provider(SyncProvider::AniList))
-                .unwrap();
-            if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
-                cleaned_up = true;
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let stored = secrets
+                    .get(secret_key_for_provider(SyncProvider::AniList))
+                    .unwrap();
+                if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            cleaned_up,
-            "completed OAuth session must be removed from oauth_sessions"
-        );
+        })
+        .await
+        .expect("completed OAuth session must be removed from oauth_sessions");
 
         let stored = secrets
             .get(secret_key_for_provider(SyncProvider::AniList))
@@ -3354,29 +3347,29 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         })
         .unwrap();
 
-    let mut saw_completed_event = false;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            saw_completed_event = guard.iter().any(|(name, payload)| {
-                name == "downloads://snapshot"
-                    && payload["jobs"].as_array().is_some_and(|jobs| {
-                        jobs.iter().any(|j| {
-                            j["id"].as_str() == Some(job.id.as_str())
-                                && j["status"].as_str() == Some(DownloadStatus::Completed.as_str())
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let saw_completed_event = {
+                let guard = loopback_events.lock().unwrap();
+                guard.iter().any(|(name, payload)| {
+                    name == "downloads://snapshot"
+                        && payload["jobs"].as_array().is_some_and(|jobs| {
+                            jobs.iter().any(|j| {
+                                j["id"].as_str() == Some(job.id.as_str())
+                                    && j["status"].as_str()
+                                        == Some(DownloadStatus::Completed.as_str())
+                            })
                         })
-                    })
-            });
+                })
+            };
+            if saw_completed_event {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if saw_completed_event {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(
-        saw_completed_event,
-        "expected downloads://snapshot event for completed job"
-    );
+    })
+    .await
+    .expect("expected downloads://snapshot event for completed job");
 
     // Successful loopback OAuth emits oauth://completed { ok: true }.
     let started_ok = loopback_state
@@ -3402,30 +3395,33 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         .unwrap();
     assert!(cb_resp.status().is_success());
 
-    let mut oauth_ok_event: Option<OAuthCompletedEvent> = None;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            oauth_ok_event = guard
-                .iter()
-                .filter(|(name, _)| name == "oauth://completed")
-                .filter_map(|(_, val)| {
-                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
-                })
-                .find(|ev| ev.provider == SyncProvider::AniList);
+    let oauth_ok_event = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            {
+                let guard = loopback_events.lock().unwrap();
+                if let Some(event) = guard
+                    .iter()
+                    .filter(|(name, _)| name == "oauth://completed")
+                    .filter_map(|(_, val)| {
+                        serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                    })
+                    .find(|ev| ev.provider == SyncProvider::AniList)
+                {
+                    break event;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if oauth_ok_event.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    })
+    .await
+    .expect("expected oauth://completed success event");
     assert_eq!(
         oauth_ok_event,
-        Some(OAuthCompletedEvent {
+        OAuthCompletedEvent {
             provider: SyncProvider::AniList,
             ok: true,
             error: None,
-        })
+        }
     );
 
     // Failed loopback OAuth emits oauth://completed { ok: false, error: Some(...) }.
@@ -3441,24 +3437,26 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
         .send()
         .await;
 
-    let mut oauth_err_event: Option<OAuthCompletedEvent> = None;
-    for _ in 0..100 {
-        {
-            let guard = loopback_events.lock().unwrap();
-            oauth_err_event = guard
-                .iter()
-                .filter(|(name, _)| name == "oauth://completed")
-                .filter_map(|(_, val)| {
-                    serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
-                })
-                .find(|ev| ev.provider == SyncProvider::Trakt);
+    let oauth_err_event = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            {
+                let guard = loopback_events.lock().unwrap();
+                if let Some(event) = guard
+                    .iter()
+                    .filter(|(name, _)| name == "oauth://completed")
+                    .filter_map(|(_, val)| {
+                        serde_json::from_value::<OAuthCompletedEvent>(val.clone()).ok()
+                    })
+                    .find(|ev| ev.provider == SyncProvider::Trakt)
+                {
+                    break event;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        if oauth_err_event.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let oauth_err_event = oauth_err_event.expect("expected Trakt oauth://completed failure event");
+    })
+    .await
+    .expect("expected Trakt oauth://completed failure event");
     assert!(!oauth_err_event.ok);
     assert!(oauth_err_event.error.is_some());
 
@@ -3729,20 +3727,21 @@ async fn test_open_download_folder_validates_completed_path_and_backup_preserves
         .is_err());
 
     // Wait for completion.
-    let mut completed = false;
-    for _ in 0..80 {
-        let snap = loopback_state.get_downloads_snapshot().unwrap();
-        if snap
-            .jobs
-            .iter()
-            .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
-        {
-            completed = true;
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let snap = loopback_state.get_downloads_snapshot().unwrap();
+            if snap
+                .jobs
+                .iter()
+                .any(|j| j.id == job.id && j.status == DownloadStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(completed, "reveal test job did not complete");
+    })
+    .await
+    .expect("reveal test job did not complete");
 
     let resolved = loopback_state
         .resolve_completed_download_path_for_reveal(&job.id)
