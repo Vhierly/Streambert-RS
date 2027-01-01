@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **#309 — Removed unused `chrono` dependency from `streambert-media`** (`crates/streambert-media/Cargo.toml`, `Cargo.lock`): The crate had no source references to `chrono`, so the dependency was dropped and the lockfile updated while other workspace crates keep their `chrono` entries unchanged.
+- **#310 — Repository `.gitignore` now covers local agent and artifact paths** (`.gitignore`): Added `/.opencode/`, `coverage/`, `*.log`, `*.tmp`, `*.bak`, `*.tsbuildinfo`, `.env`, and `.DS_Store` so agent state and local build/log artifacts stay out of commits.
 
 ## [0.6.6] - 2026-12-31
 
