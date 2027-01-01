@@ -18,6 +18,7 @@ use crate::types::{
 const SCHEMA_VERSION_V1: i64 = 1;
 const SCHEMA_VERSION_V2: i64 = 2;
 const SCHEMA_VERSION_V3: i64 = 3;
+const SCHEMA_VERSION_V4: i64 = 4;
 const MAX_SNAPSHOT_ENTRIES: usize = 50_000;
 const MAX_SNAPSHOT_COLLECTIONS: usize = 10_000;
 
@@ -119,7 +120,15 @@ impl LibraryStore {
         Ok(status.eq_ignore_ascii_case("ok"))
     }
 
-    /// Inserts or updates a library entry keyed by its canonical ID (allowing optional fields to be cleared).
+    /// Inserts or updates a library entry keyed by its canonical ID.
+    ///
+    /// On update, `title`, `status`, `episodes_watched`, `rating`, `genres`,
+    /// `next_air_date`, `notes`, and `source` are replaced from the request, so
+    /// `None`/empty clears nullable fields. Optional metadata (`tmdb_id`,
+    /// `external_id`, `poster_path`, `backdrop_path`, `total_episodes`,
+    /// `runtime_mins`) use `COALESCE`: passing `None` preserves the existing
+    /// value instead of clearing it. Changing `media_kind` on an existing row is
+    /// rejected.
     pub fn upsert_entry(&self, req: UpsertLibraryEntryRequest) -> Result<LibraryEntry> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1558,7 +1567,70 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
     }
 
+    let v4_applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        params![SCHEMA_VERSION_V4],
+        |row| row.get(0),
+    )?;
+    if !v4_applied {
+        migrate_canonical_ids(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![SCHEMA_VERSION_V4, Utc::now().timestamp()],
+        )?;
+    }
+
     tx.commit()?;
+    Ok(())
+}
+
+fn migrate_canonical_ids(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut stmt = tx.prepare("SELECT id, media_kind, external_id FROM library_entries")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (old_id, media_kind, external_id) in rows {
+        let kind = media_kind.as_str();
+        let new_id = if let Some(suffix) = old_id.strip_prefix("custom:") {
+            if suffix.starts_with("movie:") || suffix.starts_with("tv:") {
+                None
+            } else {
+                Some(format!("custom:{kind}:{suffix}"))
+            }
+        } else if let Some(suffix) = old_id.strip_prefix("ext:") {
+            let ext = external_id.as_deref().map(str::trim).unwrap_or("");
+            if !ext.is_empty() && suffix.eq_ignore_ascii_case(ext) {
+                Some(format!("ext:{kind}:{}", suffix.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(new_id) = new_id else {
+            continue;
+        };
+        if new_id == old_id || entry_exists_in_tx(tx, &new_id)? {
+            continue;
+        }
+        tx.execute(
+            "UPDATE library_entries SET id = ?1 WHERE id = ?2",
+            params![&new_id, &old_id],
+        )?;
+        tx.execute(
+            "UPDATE collection_items SET entry_id = ?1 WHERE entry_id = ?2",
+            params![&new_id, &old_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1677,6 +1749,13 @@ fn upsert_entry_in_tx(
     }
 
     let existing = get_entry_with_conn(tx, &id)?;
+    if let Some(prev) = existing.as_ref() {
+        if prev.media_kind != req.media_kind {
+            return Err(LibraryError::InvalidInput(
+                "cannot change media_kind of an existing library entry".to_owned(),
+            ));
+        }
+    }
     let now = Utc::now().timestamp();
     let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
 

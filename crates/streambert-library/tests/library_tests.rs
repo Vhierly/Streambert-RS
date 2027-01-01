@@ -27,7 +27,9 @@ use streambert_library::types::{
     ScrobbleSyncKind, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
 };
 use tempfile::tempdir;
-use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
+use wiremock::matchers::{
+    body_partial_json, body_string_contains, header, method, path, query_param,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn make_client() -> reqwest::Client {
@@ -509,6 +511,248 @@ async fn test_sync_provider_anilist_and_trakt_via_wiremock() {
         .any(|e| e.external_id.as_deref() == Some("anilist:154587") && e.episodes_watched == 14));
 }
 
+#[tokio::test]
+async fn test_trakt_sync_paginates_all_pages_and_dedupes_preserving_order() {
+    let server = MockServer::start().await;
+    let page1 = serde_json::json!([
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One A",
+                "ids": { "tmdb": 101, "imdb": "tt0000101" }
+            }
+        },
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One B",
+                "ids": { "tmdb": 102, "imdb": "tt0000102" }
+            }
+        }
+    ]);
+    let page2 = serde_json::json!([
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page One A",
+                "ids": { "tmdb": 101, "imdb": "tt0000101" }
+            }
+        },
+        {
+            "plays": 1,
+            "movie": {
+                "title": "Page Two C",
+                "ids": { "tmdb": 103, "imdb": "tt0000103" }
+            }
+        }
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "2")
+                .set_body_json(page1),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "2")
+                .set_body_json(page2),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("paginated trakt sync");
+    assert_eq!(res.imported, 3);
+    assert_eq!(res.updated, 0);
+    let entries = store.list_entries(None).unwrap();
+    assert_eq!(entries.len(), 3);
+    for tmdb in [101, 102, 103] {
+        assert!(
+            entries.iter().any(|e| e.tmdb_id == Some(tmdb)),
+            "missing tmdb {tmdb}"
+        );
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_sync_handles_malformed_pagination_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Pagination-Page-Count", "not-a-number")
+                .set_body_json(serde_json::json!([{
+                    "plays": 1,
+                    "movie": {
+                        "title": "Only Movie",
+                        "ids": { "tmdb": 201, "imdb": "tt0000201" }
+                    }
+                }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with malformed header");
+    assert_eq!(res.imported, 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_sync_follows_link_next_header_pagination() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "</sync/watched/movies?page=2>; rel=\"next\"")
+                .set_body_json(serde_json::json!([{
+                    "plays": 1,
+                    "movie": {
+                        "title": "Link Page One",
+                        "ids": { "tmdb": 301, "imdb": "tt0000301" }
+                    }
+                }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "plays": 1,
+                "movie": {
+                    "title": "Link Page Two",
+                    "ids": { "tmdb": 302, "imdb": "tt0000302" }
+                }
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with Link pagination");
+    assert_eq!(res.imported, 2);
+    let entries = store.list_entries(None).unwrap();
+    assert!(entries.iter().any(|e| e.tmdb_id == Some(301)));
+    assert!(entries.iter().any(|e| e.tmdb_id == Some(302)));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_trakt_sync_derives_completed_and_total_episodes_for_watched_shows() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/movies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sync/watched/shows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "show": {
+                    "title": "Fully Watched",
+                    "ids": { "tmdb": 401 },
+                    "aired_episodes": 4
+                },
+                "seasons": [{
+                    "number": 1,
+                    "episodes": [{ "number": 1 }, { "number": 2 }, { "number": 3 }, { "number": 4 }]
+                }]
+            },
+            {
+                "show": {
+                    "title": "Partially Watched",
+                    "ids": { "tmdb": 402 },
+                    "aired_episodes": 10
+                },
+                "seasons": [{
+                    "number": 1,
+                    "episodes": [{ "number": 1 }, { "number": 2 }]
+                }]
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(TRAKT_TOKEN_KEY, "trakt-tok").unwrap();
+    let res = sync_provider_from_endpoints(
+        SyncProvider::Trakt,
+        "trakt-cid",
+        &server.uri(),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("trakt sync with watched shows");
+    assert_eq!(res.imported, 2);
+
+    let full = store.get_entry("tmdb:tv:401").unwrap().unwrap();
+    assert_eq!(full.status, LibraryStatus::Completed);
+    assert_eq!(full.episodes_watched, 4);
+    assert_eq!(full.total_episodes, Some(4));
+
+    let partial = store.get_entry("tmdb:tv:402").unwrap().unwrap();
+    assert_eq!(partial.status, LibraryStatus::Watching);
+    assert_eq!(partial.episodes_watched, 2);
+    assert_eq!(partial.total_episodes, Some(10));
+    server.verify().await;
+}
+
 #[test]
 fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
     let dir = tempdir().expect("tempdir");
@@ -546,7 +790,7 @@ fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
 
     let store = LibraryStore::open(&db_path).expect("upgrade legacy db");
     assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert!(store.integrity_check().unwrap());
     store.checkpoint_wal().unwrap();
 
@@ -572,17 +816,17 @@ fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
 }
 
 #[test]
-fn test_upsert_clears_optional_fields_and_collections_atomic() {
+fn test_upsert_clears_nullable_fields_and_preserves_existing_metadata() {
     let store = LibraryStore::open_in_memory().expect("mem");
     let created = store
         .upsert_entry(UpsertLibraryEntryRequest {
             id: None,
             media_kind: MediaKind::Tv,
             tmdb_id: Some(99),
-            external_id: None,
+            external_id: Some("tt0000099".to_owned()),
             title: "Show X".to_owned(),
             poster_path: Some("/p.jpg".to_owned()),
-            backdrop_path: None,
+            backdrop_path: Some("/b.jpg".to_owned()),
             status: LibraryStatus::Watching,
             rating: Some(9),
             episodes_watched: 5,
@@ -596,23 +840,200 @@ fn test_upsert_clears_optional_fields_and_collections_atomic() {
         .unwrap();
 
     let mut cleared_req = UpsertLibraryEntryRequest::from_entry(&created);
+    cleared_req.tmdb_id = None;
+    cleared_req.external_id = None;
+    cleared_req.poster_path = None;
+    cleared_req.backdrop_path = None;
+    cleared_req.total_episodes = None;
+    cleared_req.runtime_mins = None;
     cleared_req.rating = None;
     cleared_req.notes = None;
     cleared_req.next_air_date = None;
     cleared_req.genres = Vec::new();
     let cleared = store.upsert_entry(cleared_req).unwrap();
 
+    // Nullable fields are replaced, so None/empty clears them.
     assert_eq!(cleared.rating, None);
     assert_eq!(cleared.notes, None);
     assert_eq!(cleared.next_air_date, None);
     assert!(cleared.genres.is_empty());
-    // Metadata not explicitly cleared stays intact.
+    // Optional metadata fields use COALESCE, so None preserves existing values.
+    assert_eq!(cleared.tmdb_id, Some(99));
+    assert_eq!(cleared.external_id.as_deref(), Some("tt0000099"));
     assert_eq!(cleared.poster_path.as_deref(), Some("/p.jpg"));
+    assert_eq!(cleared.backdrop_path.as_deref(), Some("/b.jpg"));
+    assert_eq!(cleared.total_episodes, Some(12));
+    assert_eq!(cleared.runtime_mins, Some(24));
 
     assert!(matches!(
         store.remove_from_collection("missing-col", &created.id),
         Err(LibraryError::NotFound(_))
     ));
+}
+
+#[test]
+fn test_canonical_ids_include_media_kind_and_migrate_legacy_rows() {
+    let store = LibraryStore::open_in_memory().expect("mem");
+    let movie = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: None,
+            external_id: None,
+            title: "Fargo".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Completed,
+            rating: Some(9),
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: Some(98),
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    let tv = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: None,
+            external_id: None,
+            title: "Fargo".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(8),
+            episodes_watched: 3,
+            total_episodes: Some(10),
+            runtime_mins: Some(50),
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("manual".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(movie.id, "custom:movie:fargo");
+    assert_eq!(tv.id, "custom:tv:fargo");
+    assert_eq!(store.list_entries(None).unwrap().len(), 2);
+    let movie_after = store.get_entry(&movie.id).unwrap().unwrap();
+    assert_eq!(movie_after.media_kind, MediaKind::Movie);
+    assert_eq!(movie_after.status, LibraryStatus::Completed);
+    assert_eq!(movie_after.rating, Some(9));
+
+    let ext_movie = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Movie,
+            tmdb_id: None,
+            external_id: Some("shared-id".to_owned()),
+            title: "Shared Movie".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Completed,
+            rating: Some(7),
+            episodes_watched: 1,
+            total_episodes: Some(1),
+            runtime_mins: None,
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("imdb".to_owned()),
+        })
+        .unwrap();
+    let ext_tv = store
+        .upsert_entry(UpsertLibraryEntryRequest {
+            id: None,
+            media_kind: MediaKind::Tv,
+            tmdb_id: None,
+            external_id: Some("shared-id".to_owned()),
+            title: "Shared Show".to_owned(),
+            poster_path: None,
+            backdrop_path: None,
+            status: LibraryStatus::Watching,
+            rating: Some(6),
+            episodes_watched: 2,
+            total_episodes: Some(8),
+            runtime_mins: None,
+            genres: Vec::new(),
+            next_air_date: None,
+            notes: None,
+            source: Some("imdb".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(ext_movie.id, "ext:movie:shared-id");
+    assert_eq!(ext_tv.id, "ext:tv:shared-id");
+    assert_eq!(store.list_entries(None).unwrap().len(), 4);
+
+    // Explicit id reuse cannot flip media_kind on an existing row.
+    let mut cross_kind = UpsertLibraryEntryRequest::from_entry(&movie_after);
+    cross_kind.media_kind = MediaKind::Tv;
+    assert!(matches!(
+        store.upsert_entry(cross_kind),
+        Err(LibraryError::InvalidInput(_))
+    ));
+
+    // Legacy v3 IDs migrate to kind-qualified IDs and keep collection links.
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("migrate_ids.db");
+    drop(store);
+    {
+        let store = LibraryStore::open(&db_path).expect("create v4 db");
+        store
+            .create_collection("Legacy", None)
+            .expect("create collection");
+        drop(store);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw");
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version = 4;
+             PRAGMA user_version = 3;
+             INSERT INTO library_entries (
+                 id, media_kind, tmdb_id, external_id, title, poster_path, backdrop_path,
+                 status, rating, episodes_watched, total_episodes, runtime_mins,
+                 genres_json, next_air_date, notes, source, created_at, updated_at
+             ) VALUES
+                 ('custom:legacy-film', 'movie', NULL, NULL, 'Legacy Film', NULL, NULL,
+                  'completed', 8, 1, 1, 100, '[]', NULL, NULL, 'manual', 100, 100),
+                 ('ext:tt0944947', 'tv', NULL, 'tt0944947', 'Legacy Show', NULL, NULL,
+                  'watching', 9, 14, NULL, NULL, '[]', NULL, NULL, 'imdb', 100, 100);
+             INSERT INTO collection_items (collection_id, entry_id, added_at)
+             SELECT id, 'custom:legacy-film', 100 FROM custom_collections LIMIT 1;
+             INSERT INTO collection_items (collection_id, entry_id, added_at)
+             SELECT id, 'ext:tt0944947', 100 FROM custom_collections LIMIT 1;",
+        )
+        .expect("seed legacy v3 rows");
+    }
+    let migrated = LibraryStore::open(&db_path).expect("migrate");
+    assert_eq!(migrated.schema_version().unwrap(), 4);
+    assert!(migrated.get_entry("custom:legacy-film").unwrap().is_none());
+    assert!(migrated.get_entry("ext:tt0944947").unwrap().is_none());
+    assert_eq!(
+        migrated
+            .get_entry("custom:movie:legacy-film")
+            .unwrap()
+            .unwrap()
+            .title,
+        "Legacy Film"
+    );
+    assert_eq!(
+        migrated
+            .get_entry("ext:tv:tt0944947")
+            .unwrap()
+            .unwrap()
+            .episodes_watched,
+        14
+    );
+    let cols = migrated.list_collections().unwrap();
+    assert_eq!(
+        cols[0].entry_ids,
+        vec![
+            "custom:movie:legacy-film".to_owned(),
+            "ext:tv:tt0944947".to_owned()
+        ]
+    );
 }
 
 #[test]
@@ -684,7 +1105,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
             source: Some("imdb".to_owned()),
         })
         .unwrap();
-    assert_eq!(ext_entry.id, "ext:tt15239678");
+    assert_eq!(ext_entry.id, "ext:movie:tt15239678");
 
     let col = store.create_collection("Sci-Fi", None).unwrap();
     store.add_to_collection(&col.id, &ext_entry.id).unwrap();
@@ -710,7 +1131,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
         })
         .unwrap();
     assert_eq!(promoted.id, "tmdb:movie:693134");
-    assert!(store.get_entry("ext:tt15239678").unwrap().is_none());
+    assert!(store.get_entry("ext:movie:tt15239678").unwrap().is_none());
     let cols = store.list_collections().unwrap();
     assert_eq!(cols[0].entry_ids, vec!["tmdb:movie:693134".to_owned()]);
 
@@ -719,7 +1140,7 @@ fn test_canonical_id_non_ascii_and_ext_to_tmdb_promotion() {
     let sum = import_into_store(&store, ImportFormat::ImdbCsv, imdb_reimport).unwrap();
     assert_eq!(sum.imported, 0);
     assert_eq!(sum.updated, 1);
-    assert!(store.get_entry("ext:tt15239678").unwrap().is_none());
+    assert!(store.get_entry("ext:movie:tt15239678").unwrap().is_none());
 }
 
 #[test]
@@ -756,17 +1177,17 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     assert_eq!(res.imported, 2);
     assert_eq!(res.updated, 1);
 
-    let got = store.get_entry("ext:tt0944947").unwrap().unwrap();
+    let got = store.get_entry("ext:tv:tt0944947").unwrap().unwrap();
     assert_eq!(got.status, LibraryStatus::Watching);
     assert_eq!(got.episodes_watched, 14);
     assert_eq!(got.notes.as_deref(), Some("Season 2"));
     assert_eq!(got.rating, Some(8));
 
-    let tv_movie = store.get_entry("ext:tt9990001").unwrap().unwrap();
+    let tv_movie = store.get_entry("ext:movie:tt9990001").unwrap().unwrap();
     assert_eq!(tv_movie.media_kind, MediaKind::Movie);
     assert_eq!(tv_movie.rating, None);
 
-    let watchlist = store.get_entry("ext:tt9990002").unwrap().unwrap();
+    let watchlist = store.get_entry("ext:tv:tt9990002").unwrap().unwrap();
     assert_eq!(watchlist.status, LibraryStatus::PlanToWatch);
     assert_eq!(watchlist.media_kind, MediaKind::Tv);
 
@@ -774,7 +1195,10 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     let lb_watchlist =
         "Date,Name,Year,Letterboxd URI\n2024-05-01,Arrival,2016,https://boxd.it/wl1\n";
     import_into_store(&store, ImportFormat::LetterboxdCsv, lb_watchlist).unwrap();
-    let arrival = store.get_entry("ext:https://boxd.it/wl1").unwrap().unwrap();
+    let arrival = store
+        .get_entry("ext:movie:https://boxd.it/wl1")
+        .unwrap()
+        .unwrap();
     assert_eq!(arrival.status, LibraryStatus::PlanToWatch);
     assert_eq!(arrival.episodes_watched, 0);
 
@@ -813,12 +1237,12 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
     let mal_res = import_into_store(&store, ImportFormat::MalXml, mal_xml).unwrap();
     assert_eq!(mal_res.imported, 2);
 
-    let your_name = store.get_entry("ext:mal:32281").unwrap().unwrap();
+    let your_name = store.get_entry("ext:movie:mal:32281").unwrap().unwrap();
     assert_eq!(your_name.media_kind, MediaKind::Movie);
     assert_eq!(your_name.runtime_mins, None);
     assert_eq!(your_name.title, "Your Name </series_title> &amp;lt;Test");
 
-    let escaped = store.get_entry("ext:mal:1").unwrap().unwrap();
+    let escaped = store.get_entry("ext:tv:mal:1").unwrap().unwrap();
     assert_eq!(escaped.title, "Escaped &lt;Title&gt; 'One'");
     assert_eq!(escaped.rating, None);
 
@@ -828,7 +1252,7 @@ fn test_importers_edge_cases_atomic_rollback_and_progress_preservation() {
         import_into_store(&store, ImportFormat::MalXml, bad_mal),
         Err(LibraryError::Import(_))
     ));
-    assert!(store.get_entry("ext:mal:777").unwrap().is_none());
+    assert!(store.get_entry("ext:tv:mal:777").unwrap().is_none());
 
     // Oversized import payload rejected.
     let huge = "a".repeat(16 * 1024 * 1024 + 1);
@@ -1125,7 +1549,7 @@ async fn test_oauth_redaction_probe_resilience_refresh_and_rate_limit() {
     .await
     .expect("anilist movie + 100pt score");
     assert_eq!(ani_ok.imported, 1);
-    let movie = store.get_entry("ext:anilist:100").unwrap().unwrap();
+    let movie = store.get_entry("ext:movie:anilist:100").unwrap().unwrap();
     assert_eq!(movie.media_kind, MediaKind::Movie);
     assert_eq!(movie.rating, Some(9));
 
@@ -1575,7 +1999,7 @@ async fn test_anilist_sync_queries_viewer_id_and_maps_repeating_status() {
     assert_eq!(res.imported, 1);
 
     let entry = store
-        .get_entry("ext:anilist:2001")
+        .get_entry("ext:tv:anilist:2001")
         .unwrap()
         .expect("synced entry should exist");
     assert_eq!(entry.status, LibraryStatus::Watching);
@@ -1875,7 +2299,7 @@ async fn test_sync_errors_when_client_id_missing_everywhere() {
 #[test]
 fn test_scrobble_settings_and_record_watch_completion_lifecycle() {
     let store = LibraryStore::open_in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
 
     // Default settings + threshold normalization.
     let defaults = store.get_scrobble_settings().unwrap();
@@ -2729,6 +3153,115 @@ async fn test_arc_sync_uses_rotated_refresh_token_on_401_retry_anilist() {
             .expose(),
         "ani-refresh-3"
     );
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let anilist = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist.account_name.as_deref(), Some("rotation_tester"));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sync_401_refresh_retry_records_account_name() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(ANILIST_TOKEN_KEY, "ani-access-1").unwrap();
+    secrets
+        .set(&format!("{ANILIST_TOKEN_KEY}_refresh"), "ani-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "expires_at": 4_102_444_800i64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-1\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-2",
+            "refresh_token": "ani-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 42, "name": "retry_tester" } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "MediaListCollection": {
+                    "hasNextChunk": false,
+                    "lists": [{
+                        "entries": [{
+                            "status": "CURRENT",
+                            "score": 8,
+                            "progress": 3,
+                            "media": {
+                                "id": 7002,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "genres": ["Drama"],
+                                "title": { "english": "Retry Show", "romaji": "Retry Show" }
+                            }
+                        }]
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let res = sync_provider_from_endpoints(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("anilist sync should retry after 401 refresh");
+    assert_eq!(res.imported, 1);
+    assert_eq!(
+        secrets.get(ANILIST_TOKEN_KEY).unwrap().unwrap().expose(),
+        "ani-access-2"
+    );
+    let statuses = get_sync_statuses(&store, &secrets).unwrap();
+    let anilist = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist.account_name.as_deref(), Some("retry_tester"));
     server.verify().await;
 }
 
@@ -3797,11 +4330,11 @@ fn test_mal_xml_numeric_status_codes_map_to_library_statuses() {
     assert_eq!(summary.imported, 5);
 
     for (id, expected) in [
-        ("ext:mal:101", LibraryStatus::Watching),
-        ("ext:mal:102", LibraryStatus::Completed),
-        ("ext:mal:103", LibraryStatus::OnHold),
-        ("ext:mal:104", LibraryStatus::Dropped),
-        ("ext:mal:105", LibraryStatus::PlanToWatch),
+        ("ext:tv:mal:101", LibraryStatus::Watching),
+        ("ext:tv:mal:102", LibraryStatus::Completed),
+        ("ext:tv:mal:103", LibraryStatus::OnHold),
+        ("ext:tv:mal:104", LibraryStatus::Dropped),
+        ("ext:tv:mal:105", LibraryStatus::PlanToWatch),
     ] {
         let entry = store
             .get_entry(id)
@@ -3837,13 +4370,13 @@ fn test_mal_xml_entity_decoding_handles_entities_and_long_ampersand_runs() {
     assert_eq!(summary.imported, 2);
 
     let entities = store
-        .get_entry("ext:mal:201")
+        .get_entry("ext:tv:mal:201")
         .expect("query entry")
         .expect("entries present");
     assert_eq!(entities.title, "Tom & Jerry AB &bogus; <3");
 
     let long = store
-        .get_entry("ext:mal:202")
+        .get_entry("ext:tv:mal:202")
         .expect("query entry")
         .expect("long entry present");
     assert_eq!(long.title, long_title);
