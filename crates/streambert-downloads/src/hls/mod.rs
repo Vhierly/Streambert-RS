@@ -907,7 +907,7 @@ async fn download_hls_segment_stream(
                             "HLS segment prefetch task failed"
                         );
                         join_set.abort_all();
-                        persist_hls_error_checkpoint_with_total(
+                        if let Err(checkpoint_err) = persist_hls_error_checkpoint_with_total(
                             file,
                             part_path,
                             store,
@@ -919,7 +919,14 @@ async fn download_hls_segment_stream(
                             u32::try_from(write_cursor).unwrap_or(total_segments),
                             false,
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::error!(
+                                job_id = %job.id,
+                                error = %checkpoint_err,
+                                "failed to persist HLS error checkpoint after prefetch task failure"
+                            );
+                        }
                         return Err(DownloadError::Http(format!(
                             "HLS segment prefetch task failed: {join_err}"
                         )));
@@ -960,7 +967,7 @@ async fn download_hls_segment_stream(
                         "HLS segment fetch failed"
                     );
                     join_set.abort_all();
-                    persist_hls_error_checkpoint_with_total(
+                    if let Err(checkpoint_err) = persist_hls_error_checkpoint_with_total(
                         file,
                         part_path,
                         store,
@@ -972,7 +979,14 @@ async fn download_hls_segment_stream(
                         u32::try_from(write_cursor).unwrap_or(total_segments),
                         matches!(err, DownloadError::QuotaExceeded { .. }),
                     )
-                    .await;
+                    .await
+                    {
+                        tracing::error!(
+                            job_id = %job.id,
+                            error = %checkpoint_err,
+                            "failed to persist HLS error checkpoint after segment fetch failure"
+                        );
+                    }
                     return Err(err);
                 }
             };
@@ -990,7 +1004,7 @@ async fn download_hls_segment_stream(
                     "HLS download paused due to disk quota"
                 );
                 join_set.abort_all();
-                persist_hls_error_checkpoint_with_total(
+                if let Err(checkpoint_err) = persist_hls_error_checkpoint_with_total(
                     file,
                     part_path,
                     store,
@@ -1002,7 +1016,14 @@ async fn download_hls_segment_stream(
                     u32::try_from(write_cursor).unwrap_or(total_segments),
                     true,
                 )
-                .await;
+                .await
+                {
+                    tracing::error!(
+                        job_id = %job.id,
+                        error = %checkpoint_err,
+                        "failed to persist HLS error checkpoint after quota pause"
+                    );
+                }
                 return Err(err);
             }
 
@@ -1025,7 +1046,7 @@ async fn download_hls_segment_stream(
                     "HLS atomic segment write failed; rolled back .part file"
                 );
                 join_set.abort_all();
-                persist_hls_error_checkpoint_with_total(
+                if let Err(checkpoint_err) = persist_hls_error_checkpoint_with_total(
                     file,
                     part_path,
                     store,
@@ -1037,7 +1058,14 @@ async fn download_hls_segment_stream(
                     u32::try_from(write_cursor).unwrap_or(total_segments),
                     false,
                 )
-                .await;
+                .await
+                {
+                    tracing::error!(
+                        job_id = %job.id,
+                        error = %checkpoint_err,
+                        "failed to persist HLS error checkpoint after segment write failure"
+                    );
+                }
                 return Err(err.into());
             }
 
@@ -1185,7 +1213,7 @@ async fn persist_hls_error_checkpoint(
     job: &mut DownloadJob,
     written: u64,
     remove_empty_part: bool,
-) {
+) -> Result<()> {
     persist_hls_error_checkpoint_with_total(
         file,
         part_path,
@@ -1198,7 +1226,7 @@ async fn persist_hls_error_checkpoint(
         job.segments_done,
         remove_empty_part,
     )
-    .await;
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1213,41 +1241,137 @@ async fn persist_hls_error_checkpoint_with_total(
     playlist_id: &str,
     stream_segments_done: u32,
     remove_empty_part: bool,
-) {
-    let _ = file.flush().await;
+) -> Result<()> {
+    let mut flush_error: Option<DownloadError> = None;
+    if let Err(err) = file.flush().await {
+        tracing::warn!(
+            job_id = %job.id,
+            error = %err,
+            "failed to flush HLS .part before error checkpoint"
+        );
+        flush_error = Some(DownloadError::Io(err));
+    }
     drop(file);
     if remove_empty_part && part_written == 0 {
-        let _ = fs::remove_file(part_path).await;
+        if let Err(err) = fs::remove_file(part_path).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    job_id = %job.id,
+                    path = %part_path.display(),
+                    error = %err,
+                    "failed to remove empty HLS .part during error checkpoint"
+                );
+            }
+        }
     }
     job.bytes_downloaded = total_written;
     job.speed_bps = 0;
     job.updated_at = Utc::now().timestamp();
-    if !matches!(
-        persist::update_job_progress_async(store, "hls_error_progress", job).await,
-        Ok(true)
-    ) {
-        if let Ok(Some(current)) = store.get_job_async(job.id.clone()).await {
-            if matches!(
-                current.status,
-                DownloadStatus::Downloading | DownloadStatus::Queued
-            ) {
-                job.status = current.status;
-                drop(persist::update_job_async(store, "hls_error_fallback_status", job).await);
+
+    let mut progress_error: Option<DownloadError> = None;
+    match persist::update_job_progress_async(store, "hls_error_progress", job).await {
+        Ok(true) => {}
+        Ok(false) => match store.get_job_async(job.id.clone()).await {
+            Ok(Some(current)) => {
+                if matches!(
+                    current.status,
+                    DownloadStatus::Downloading | DownloadStatus::Queued
+                ) {
+                    job.status = current.status;
+                    if let Err(err) =
+                        persist::update_job_async(store, "hls_error_fallback_status", job).await
+                    {
+                        tracing::error!(
+                            job_id = %job.id,
+                            error = %err,
+                            "HLS error fallback job persistence failed"
+                        );
+                        progress_error = Some(err);
+                    }
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    "job row missing during HLS error checkpoint fallback"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    job_id = %job.id,
+                    error = %err,
+                    "failed to read job during HLS error checkpoint fallback"
+                );
+                progress_error = Some(err);
+            }
+        },
+        Err(err) => {
+            tracing::error!(
+                job_id = %job.id,
+                error = %err,
+                "HLS error progress persistence failed"
+            );
+            progress_error = Some(err);
+            match store.get_job_async(job.id.clone()).await {
+                Ok(Some(current)) => {
+                    if matches!(
+                        current.status,
+                        DownloadStatus::Downloading | DownloadStatus::Queued
+                    ) {
+                        job.status = current.status;
+                        if let Err(fallback_err) =
+                            persist::update_job_async(store, "hls_error_fallback_status", job).await
+                        {
+                            tracing::error!(
+                                job_id = %job.id,
+                                error = %fallback_err,
+                                "HLS error fallback job persistence failed"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        job_id = %job.id,
+                        "job row missing during HLS error checkpoint fallback"
+                    );
+                }
+                Err(read_err) => {
+                    tracing::error!(
+                        job_id = %job.id,
+                        error = %read_err,
+                        "failed to read job during HLS error checkpoint fallback"
+                    );
+                }
             }
         }
     }
-    drop(
-        persist::save_hls_checkpoint_async(
-            store,
-            "hls_error_checkpoint",
-            &job.id,
-            checkpoint_slot,
-            stream_segments_done,
-            part_written,
-            playlist_id,
-        )
-        .await,
-    );
+    if let Some(err) = progress_error {
+        return Err(err);
+    }
+
+    if let Err(err) = persist::save_hls_checkpoint_async(
+        store,
+        "hls_error_checkpoint",
+        &job.id,
+        checkpoint_slot,
+        stream_segments_done,
+        part_written,
+        playlist_id,
+    )
+    .await
+    {
+        tracing::error!(
+            job_id = %job.id,
+            error = %err,
+            "failed to save HLS error checkpoint"
+        );
+        return Err(err);
+    }
+    if let Some(err) = flush_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

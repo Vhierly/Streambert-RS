@@ -26,6 +26,12 @@ pub struct DownloadStore {
     fail_next_job_writes: Arc<AtomicUsize>,
     #[cfg(test)]
     job_write_attempts: Arc<AtomicUsize>,
+    #[cfg(test)]
+    fail_next_job_reads: Arc<AtomicUsize>,
+    #[cfg(test)]
+    job_read_attempts: Arc<AtomicUsize>,
+    #[cfg(test)]
+    fail_next_checkpoint_writes: Arc<AtomicUsize>,
 }
 
 /// Which HLS `.part` stream a crash-recovery checkpoint belongs to.
@@ -201,6 +207,12 @@ impl DownloadStore {
             fail_next_job_writes: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             job_write_attempts: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            fail_next_job_reads: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            job_read_attempts: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            fail_next_checkpoint_writes: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -225,6 +237,54 @@ impl DownloadStore {
                 self.fail_next_job_writes.fetch_sub(1, Ordering::SeqCst);
                 return Err(DownloadError::Io(std::io::Error::other(
                     "injected persistence failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Arms the next `count` job reads to fail, for read-failure regression tests.
+    #[cfg(test)]
+    pub(crate) fn inject_job_read_failures(&self, count: usize) {
+        self.fail_next_job_reads.store(count, Ordering::SeqCst);
+        self.job_read_attempts.store(0, Ordering::SeqCst);
+    }
+
+    /// Number of job read attempts observed since the last injection.
+    #[cfg(test)]
+    pub(crate) fn job_read_attempts(&self) -> usize {
+        self.job_read_attempts.load(Ordering::SeqCst)
+    }
+
+    fn note_job_read_attempt(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.job_read_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_job_reads.load(Ordering::SeqCst) > 0 {
+                self.fail_next_job_reads.fetch_sub(1, Ordering::SeqCst);
+                return Err(DownloadError::Io(std::io::Error::other(
+                    "injected read failure",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Arms the next `count` HLS checkpoint writes to fail, for checkpoint error tests.
+    #[cfg(test)]
+    pub(crate) fn inject_hls_checkpoint_write_failures(&self, count: usize) {
+        self.fail_next_checkpoint_writes
+            .store(count, Ordering::SeqCst);
+    }
+
+    fn note_hls_checkpoint_write_attempt(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            if self.fail_next_checkpoint_writes.load(Ordering::SeqCst) > 0 {
+                self.fail_next_checkpoint_writes
+                    .fetch_sub(1, Ordering::SeqCst);
+                return Err(DownloadError::Io(std::io::Error::other(
+                    "injected checkpoint persistence failure",
                 )));
             }
         }
@@ -416,6 +476,50 @@ impl DownloadStore {
         Ok(())
     }
 
+    /// Restores every mutable column from a captured job snapshot, including a lower retry count.
+    /// Used to roll back a pre-schedule mutation after scheduling fails.
+    pub(crate) fn restore_job(&self, job: &DownloadJob) -> Result<()> {
+        self.note_job_write_attempt()?;
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE download_jobs SET
+                status = ?2,
+                bytes_downloaded = ?3,
+                total_bytes = ?4,
+                segments_done = ?5,
+                segments_total = ?6,
+                retries = ?7,
+                error_message = ?8,
+                updated_at = ?9,
+                output_path = ?10,
+                peers = ?11,
+                speed_bps = ?12,
+                etag = ?13,
+                last_modified = ?14
+             WHERE id = ?1",
+            params![
+                job.id,
+                job.status.as_str(),
+                u64_to_i64_saturating(job.bytes_downloaded),
+                job.total_bytes.map(u64_to_i64_saturating),
+                i64::from(job.segments_done),
+                job.segments_total.map(i64::from),
+                i64::from(job.retries),
+                job.error_message,
+                job.updated_at,
+                job.output_path,
+                i64::from(job.peers),
+                u64_to_i64_saturating(job.speed_bps),
+                job.etag,
+                job.last_modified,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(DownloadError::JobNotFound(job.id.clone()));
+        }
+        Ok(())
+    }
+
     /// Updates progress counters while keeping non-downloading status (`Paused`/`Cancelled`) intact.
     pub fn update_job_progress(&self, job: &DownloadJob) -> Result<bool> {
         self.note_job_write_attempt()?;
@@ -461,6 +565,7 @@ impl DownloadStore {
         bytes: u64,
         playlist_identity: &str,
     ) -> Result<()> {
+        self.note_hls_checkpoint_write_attempt()?;
         self.note_job_write_attempt()?;
         let conn = self.lock_conn()?;
         let sql = match slot {
@@ -608,6 +713,7 @@ impl DownloadStore {
 
     /// Retrieves a single job by ID.
     pub fn get_job(&self, id: &str) -> Result<Option<DownloadJob>> {
+        self.note_job_read_attempt()?;
         let conn = self.lock_conn()?;
         let sql = format!("SELECT {JOB_SELECT_COLUMNS} FROM download_jobs WHERE id = ?1");
         conn.query_row(&sql, params![id], row_to_job)

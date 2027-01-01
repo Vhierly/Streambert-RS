@@ -2322,6 +2322,233 @@ async fn test_schedule_next_rejects_tampered_download_dir_and_persists_canonical
     );
 }
 
+fn make_v1_audit_job(id: &str, status: DownloadStatus, dl_dir: &std::path::Path) -> DownloadJob {
+    DownloadJob {
+        id: id.to_owned(),
+        title: "V1 Audit Job".to_owned(),
+        url: "https://example.com/audit.mp4".to_owned(),
+        referer: None,
+        kind: DownloadKind::Http,
+        status,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: dl_dir
+            .join(format!("{id}.mp4"))
+            .to_string_lossy()
+            .into_owned(),
+        bytes_downloaded: 4096,
+        total_bytes: Some(8192),
+        segments_done: 0,
+        segments_total: None,
+        peers: 2,
+        speed_bps: 777,
+        retries: 2,
+        error_message: Some("upstream 404".to_owned()),
+        etag: Some("\"etag-1\"".to_owned()),
+        last_modified: None,
+        created_at: 10,
+        updated_at: 20,
+    }
+}
+
+#[tokio::test]
+async fn test_retry_rolls_back_full_job_when_scheduling_fails() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let job = make_v1_audit_job("retry-rollback", DownloadStatus::Failed, &dl_dir);
+    store.insert_job(&job).expect("insert failed job");
+
+    let manager = DownloadManager::new_with_policy(
+        store.clone(),
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let before = store.get_job(&job.id).expect("read").expect("job");
+
+    let forbidden = app_data_dir.join("tampered_retry");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: forbidden.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("save tampered settings");
+
+    let err = manager
+        .retry(&job.id)
+        .expect_err("retry must return the scheduling error");
+    assert!(matches!(err, DownloadError::InvalidInput(_)));
+    assert!(!forbidden.exists());
+    let after = store.get_job(&job.id).expect("read").expect("job");
+    assert_eq!(
+        after, before,
+        "failed retry scheduling must restore the full prior job state"
+    );
+}
+
+#[tokio::test]
+async fn test_resume_rolls_back_full_failed_job_when_scheduling_fails() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let job = make_v1_audit_job("resume-failed-rollback", DownloadStatus::Failed, &dl_dir);
+    store.insert_job(&job).expect("insert failed job");
+
+    let manager = DownloadManager::new_with_policy(
+        store.clone(),
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let before = store.get_job(&job.id).expect("read").expect("job");
+
+    let forbidden = app_data_dir.join("tampered_resume");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: forbidden.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("save tampered settings");
+
+    let err = manager
+        .resume(&job.id)
+        .expect_err("resume must return the scheduling error");
+    assert!(matches!(err, DownloadError::InvalidInput(_)));
+    assert!(!forbidden.exists());
+    let after = store.get_job(&job.id).expect("read").expect("job");
+    assert_eq!(
+        after, before,
+        "failed resume scheduling must restore Failed diagnostics and progress"
+    );
+}
+
+#[tokio::test]
+async fn test_cancel_succeeds_when_post_mutation_scheduling_fails() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).expect("dl dir");
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let job = make_v1_audit_job("cancel-schedule", DownloadStatus::Paused, &dl_dir);
+    store.insert_job(&job).expect("insert paused job");
+    let part_path = std::path::PathBuf::from(format!("{}.part", job.output_path));
+    std::fs::write(&part_path, b"PART").expect("seed part");
+
+    let manager = DownloadManager::new_with_policy(
+        store.clone(),
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let forbidden = app_data_dir.join("tampered_cancel");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: forbidden.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("save tampered settings");
+
+    let cancelled = manager
+        .cancel(&job.id)
+        .expect("cancel must succeed after its mutation commits");
+    assert_eq!(cancelled.status, DownloadStatus::Cancelled);
+    let after = store.get_job(&job.id).expect("read").expect("job");
+    assert_eq!(after.status, DownloadStatus::Cancelled);
+    assert!(!part_path.exists(), "cancel must clean partial files");
+}
+
+#[tokio::test]
+async fn test_remove_succeeds_when_post_mutation_scheduling_fails() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    std::fs::create_dir_all(&app_data_dir).expect("app_data");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let job = make_v1_audit_job("remove-schedule", DownloadStatus::Paused, &dl_dir);
+    store.insert_job(&job).expect("insert paused job");
+
+    let manager = DownloadManager::new_with_policy(
+        store.clone(),
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+    let forbidden = app_data_dir.join("tampered_remove");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: forbidden.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("save tampered settings");
+
+    manager
+        .remove(&job.id, false)
+        .expect("remove must succeed after deleting the job");
+    assert!(store.get_job(&job.id).expect("read").is_none());
+}
+
 #[tokio::test]
 async fn test_store_clone_and_async_spawn_blocking_concurrency() {
     let temp = tempdir().expect("tempdir");
