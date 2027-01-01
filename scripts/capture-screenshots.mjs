@@ -288,6 +288,97 @@ async function handleTmdbProxy(reqUrl, tmdbToken, res) {
   sendJson(res, upstreamRes.status, body);
 }
 
+function stripGraphQLCommentsAndStrings(query) {
+  let sanitized = "";
+  let index = 0;
+  while (index < query.length) {
+    const char = query[index];
+    if (char === "#") {
+      while (
+        index < query.length &&
+        query[index] !== "\n" &&
+        query[index] !== "\r"
+      ) {
+        index += 1;
+      }
+      sanitized += " ";
+      continue;
+    }
+    if (char === '"') {
+      if (query.startsWith('"""', index)) {
+        index += 3;
+        while (index < query.length && !query.startsWith('"""', index)) {
+          if (query.startsWith('\\"""', index)) {
+            index += 4;
+          } else {
+            index += 1;
+          }
+        }
+        index += 3;
+      } else {
+        index += 1;
+        while (index < query.length) {
+          if (query[index] === "\\") {
+            index += 2;
+            continue;
+          }
+          if (query[index] === '"') {
+            index += 1;
+            break;
+          }
+          index += 1;
+        }
+      }
+      sanitized += " ";
+      continue;
+    }
+    sanitized += char;
+    index += 1;
+  }
+  return sanitized;
+}
+
+export function isReadOnlyGraphQLQuery(query) {
+  const sanitized = stripGraphQLCommentsAndStrings(query);
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let atDefinitionStart = true;
+  for (const match of sanitized.matchAll(/[{}()]|[A-Za-z_][A-Za-z0-9_]*/g)) {
+    const token = match[0];
+    if (token === "{") {
+      braceDepth += 1;
+      atDefinitionStart = false;
+      continue;
+    }
+    if (token === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0) {
+        atDefinitionStart = true;
+      }
+      continue;
+    }
+    if (token === "(") {
+      parenDepth += 1;
+      continue;
+    }
+    if (token === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (braceDepth > 0 || parenDepth > 0 || !atDefinitionStart) {
+      continue;
+    }
+    const keyword = token.toLowerCase();
+    if (keyword === "mutation" || keyword === "subscription") {
+      return false;
+    }
+    if (keyword === "query" || keyword === "fragment") {
+      atDefinitionStart = false;
+    }
+  }
+  return true;
+}
+
 async function handleAnilistProxy(req, res) {
   const contentType = req.headers["content-type"] ?? "";
   if (contentType && !contentType.toLowerCase().includes("application/json")) {
@@ -310,7 +401,7 @@ async function handleAnilistProxy(req, res) {
     Array.isArray(parsedBody) ||
     typeof parsedBody.query !== "string" ||
     !parsedBody.query.trim() ||
-    /^\s*(mutation|subscription)\b/i.test(parsedBody.query)
+    !isReadOnlyGraphQLQuery(parsedBody.query)
   ) {
     sendJson(res, 400, { error: "Only read-only GraphQL queries are permitted" });
     return;
@@ -725,7 +816,11 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
+if (isMainModule) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

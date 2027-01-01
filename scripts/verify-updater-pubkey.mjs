@@ -108,6 +108,12 @@ function verifyRepoVariableParity(configKey) {
         `(variable key id ${variableKey.keyIdHex}, config key id ${configKey.keyIdHex})`,
     );
   }
+  if (Buffer.compare(variableKey.publicKey, configKey.publicKey) !== 0) {
+    fail(
+      "vars.TAURI_UPDATER_PUBKEY does not match tauri.conf.json plugins.updater.pubkey " +
+        `(public key bytes differ for key id ${configKey.keyIdHex})`,
+    );
+  }
   console.log(`vars.TAURI_UPDATER_PUBKEY matches tauri.conf.json (key id ${configKey.keyIdHex}).`);
 }
 

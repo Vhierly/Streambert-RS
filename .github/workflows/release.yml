@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-preflight:
     name: Release signing preflight
@@ -24,10 +28,16 @@ jobs:
         with:
           node-version: 20
 
+      - name: Verify release tag and manifest version parity
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: node scripts/verify-version-parity.mjs
+
       - name: Require TAURI_SIGNING_PRIVATE_KEY for tag releases
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           if [ "${IS_TAG_RELEASE}" = "true" ]; then
@@ -37,7 +47,7 @@ jobs:
             fi
             echo "TAURI_SIGNING_PRIVATE_KEY is configured for tag release ${GITHUB_REF}."
           else
-            echo "Manual dispatch build: signing key not required; unsigned fallback allowed."
+            echo "Non-tag build (manual dispatch): signing key not required; unsigned fallback allowed."
           fi
 
       - name: Verify updater public key parity
@@ -64,7 +74,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify tagged commit is reachable from origin/main
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-22.04'
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-22.04'
         shell: bash
         run: |
           set -euo pipefail
@@ -197,159 +207,10 @@ jobs:
           cache-dependency-path: apps/desktop/package-lock.json
 
       - name: Verify release tag and manifest version parity
-        shell: bash
         env:
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          node - <<'NODE'
-          const fs = require("node:fs");
-
-          const failures = [];
-          const formatActual = (value) => (value === undefined ? "<missing>" : JSON.stringify(value));
-          const check = (file, field, expected, actual) => {
-            if (actual !== expected) {
-              failures.push(
-                `${file}${field ? ` (${field})` : ""}: expected version ${expected}, got ${formatActual(actual)}`,
-              );
-            }
-          };
-          const readJson = (file) => {
-            try {
-              return JSON.parse(fs.readFileSync(file, "utf8"));
-            } catch (err) {
-              failures.push(`${file}: failed to read/parse JSON (${err.message})`);
-              return null;
-            }
-          };
-          const readCargoPackageVersion = (file) => {
-            let source;
-            try {
-              source = fs.readFileSync(file, "utf8");
-            } catch (err) {
-              failures.push(`${file}: failed to read file (${err.message})`);
-              return undefined;
-            }
-            const section = source.split(/\r?\n(?=\[)/).find((s) => s.startsWith("[package]")) || "";
-            const match = section.match(/^\s*version\s*=\s*"([^"]+)"/m);
-            return match ? match[1] : undefined;
-          };
-
-          const pkg = readJson("apps/desktop/package.json");
-          const expected = pkg && pkg.version;
-          if (typeof expected !== "string" || expected.length === 0) {
-            console.error(`apps/desktop/package.json (version): expected non-empty string, got ${formatActual(expected)}`);
-            process.exit(1);
-          }
-
-          const tauriConf = readJson("apps/desktop/src-tauri/tauri.conf.json");
-          if (tauriConf) {
-            check("apps/desktop/src-tauri/tauri.conf.json", "version", expected, tauriConf.version);
-          }
-
-          check(
-            "apps/desktop/src-tauri/Cargo.toml",
-            "[package].version",
-            expected,
-            readCargoPackageVersion("apps/desktop/src-tauri/Cargo.toml"),
-          );
-
-          const pkgLock = readJson("apps/desktop/package-lock.json");
-          if (pkgLock) {
-            check("apps/desktop/package-lock.json", "root version", expected, pkgLock.version);
-            const rootPackage = pkgLock.packages && pkgLock.packages[""];
-            check(
-              "apps/desktop/package-lock.json",
-              'packages[""].version',
-              expected,
-              rootPackage && rootPackage.version,
-            );
-          }
-
-          const workspaceCrates = [
-            { file: "crates/streambert-core/Cargo.toml", name: "streambert-core" },
-            { file: "crates/streambert-media/Cargo.toml", name: "streambert-media" },
-            { file: "crates/streambert-downloads/Cargo.toml", name: "streambert-downloads" },
-            { file: "crates/streambert-library/Cargo.toml", name: "streambert-library" },
-          ];
-          for (const crate of workspaceCrates) {
-            check(crate.file, "[package].version", expected, readCargoPackageVersion(crate.file));
-          }
-
-          let cargoLock = "";
-          try {
-            cargoLock = fs.readFileSync("Cargo.lock", "utf8");
-          } catch (err) {
-            failures.push(`Cargo.lock: failed to read file (${err.message})`);
-          }
-
-          const lockedPackages = [];
-          let currentPackage = null;
-          const flushPackage = () => {
-            if (currentPackage) {
-              lockedPackages.push(currentPackage);
-            }
-            currentPackage = null;
-          };
-          for (const line of cargoLock.split(/\r?\n/)) {
-            const trimmed = line.trim();
-            if (trimmed === "[[package]]") {
-              flushPackage();
-              currentPackage = { name: undefined, version: undefined };
-              continue;
-            }
-            if (!currentPackage) {
-              continue;
-            }
-            if (trimmed.startsWith("[")) {
-              flushPackage();
-              continue;
-            }
-            const match = trimmed.match(/^(name|version)\s*=\s*"([^"]*)"/);
-            if (match) {
-              currentPackage[match[1]] = match[2];
-            }
-          }
-          flushPackage();
-
-          // Release parity covers the streambert-* workspace packages. Non-streambert
-          // entries in Cargo.lock are external dependencies (or any future
-          // non-streambert workspace member) and are intentionally skipped by this gate.
-          const lockedStreambert = lockedPackages.filter(
-            (entry) => typeof entry.name === "string" && entry.name.startsWith("streambert-"),
-          );
-          if (lockedPackages.length === 0) {
-            failures.push("Cargo.lock: no [[package]] entries found");
-          } else if (lockedStreambert.length === 0) {
-            failures.push("Cargo.lock: no streambert-* package entries found");
-          }
-          for (const entry of lockedStreambert) {
-            check("Cargo.lock", `package ${entry.name}`, expected, entry.version);
-          }
-          const expectedWorkspaceNames = ["streambert-desktop", ...workspaceCrates.map((crate) => crate.name)];
-          for (const name of expectedWorkspaceNames) {
-            if (!lockedStreambert.some((entry) => entry.name === name)) {
-              failures.push(`Cargo.lock: missing expected workspace package entry ${name}`);
-            }
-          }
-
-          if (failures.length > 0) {
-            console.error("Version parity check failed:");
-            for (const failure of failures) {
-              console.error(`- ${failure}`);
-            }
-            process.exit(1);
-          }
-
-          const ref = process.env.GITHUB_REF || "";
-          const refName = process.env.GITHUB_REF_NAME || "";
-          if (ref.startsWith("refs/tags/v") && refName !== `v${expected}`) {
-            console.error(`Git tag '${refName}' does not match manifest version 'v${expected}'`);
-            process.exit(1);
-          }
-          console.log(`Verified version parity: ${expected} (ref: ${refName || "dispatch"})`);
-          NODE
+        run: node scripts/verify-version-parity.mjs
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -370,7 +231,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           node scripts/verify-updater-pubkey.mjs --check-signing-key
@@ -382,7 +243,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
@@ -402,7 +263,7 @@ jobs:
         shell: bash
         env:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          IS_TAG_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
           shopt -s nullglob

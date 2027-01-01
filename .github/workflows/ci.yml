@@ -69,6 +69,20 @@ jobs:
       - name: Verify screenshot script syntax
         run: node --check scripts/capture-screenshots.mjs
 
+      - name: Verify manifest version parity
+        run: node scripts/verify-version-parity.mjs
+
+      - name: Verify updater pubkey script syntax
+        run: node --check scripts/verify-updater-pubkey.mjs
+
+      - name: Verify updater pubkey parity
+        env:
+          REPO_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: node scripts/verify-updater-pubkey.mjs
+
+      - name: Run release script regression tests
+        run: node --test scripts/verify-updater-pubkey.test.mjs scripts/verify-version-parity.test.mjs scripts/capture-screenshots.test.mjs
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
