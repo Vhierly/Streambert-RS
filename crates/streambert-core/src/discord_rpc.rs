@@ -135,9 +135,15 @@ pub fn decode_ipc_frame(bytes: &[u8]) -> Result<(u32, serde_json::Value)> {
     }
     let opcode = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if len > MAX_IPC_FRAME_BYTES || bytes.len() < 8 + len {
+    if len > MAX_IPC_FRAME_BYTES {
         return Err(CoreError::Parse(
-            "Discord IPC frame payload truncated".to_owned(),
+            "Discord IPC frame payload exceeds maximum size".to_owned(),
+        ));
+    }
+    let expected_len = 8 + len;
+    if bytes.len() != expected_len {
+        return Err(CoreError::Parse(
+            "Discord IPC frame length does not match payload size".to_owned(),
         ));
     }
     let payload = serde_json::from_slice(&bytes[8..8 + len])?;
@@ -541,6 +547,12 @@ pub fn connect_system_ipc() -> std::io::Result<Box<dyn DiscordIpcTransport>> {
     }
 }
 
+#[cfg(test)]
+type PreIoTestHook = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(test)]
+static PRE_IO_TEST_HOOK: Mutex<Option<PreIoTestHook>> = Mutex::new(None);
+
 struct DiscordRpcState {
     settings: DiscordRpcSettings,
     connected: bool,
@@ -548,6 +560,7 @@ struct DiscordRpcState {
     last_error: Option<String>,
     nonce_counter: u64,
     generation: u64,
+    request_seq: u64,
 }
 
 /// Thread-safe Discord Rich Presence manager with non-fatal offline fallback.
@@ -573,6 +586,7 @@ impl DiscordRpcManager {
                 last_error: None,
                 nonce_counter: 0,
                 generation: 0,
+                request_seq: 0,
             }),
             io: Mutex::new(None),
         }
@@ -635,12 +649,13 @@ impl DiscordRpcManager {
     where
         F: FnOnce() -> std::io::Result<Box<dyn DiscordIpcTransport>>,
     {
-        let (enabled, client_id, show_timestamps, nonce, gen) = {
+        let (enabled, client_id, show_timestamps, nonce, gen, request_seq) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.settings.enabled {
                 return snapshot_state(&guard);
             }
             guard.nonce_counter = guard.nonce_counter.saturating_add(1);
+            guard.request_seq = guard.request_seq.saturating_add(1);
             let nonce = format!("streambert-{}", guard.nonce_counter);
             (
                 guard.settings.enabled,
@@ -648,10 +663,22 @@ impl DiscordRpcManager {
                 guard.settings.show_timestamps,
                 nonce,
                 guard.generation,
+                guard.request_seq,
             )
         };
         if !enabled {
             return self.status();
+        }
+
+        #[cfg(test)]
+        {
+            let hook = PRE_IO_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
 
         let payload = build_set_activity_payload(
@@ -662,6 +689,14 @@ impl DiscordRpcManager {
         );
 
         let mut io_guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        let superseded_before_io = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.request_seq != request_seq
+        };
+        if superseded_before_io {
+            drop(io_guard);
+            return self.status();
+        }
         let io_result: std::result::Result<(), String> = {
             if io_guard.is_none() {
                 match connect_and_handshake(connector, &client_id) {
@@ -704,6 +739,12 @@ impl DiscordRpcManager {
 
         let stale_action = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.request_seq != request_seq {
+                if io_result.is_err() {
+                    *io_guard = None;
+                }
+                return snapshot_state(&guard);
+            }
             if guard.generation != gen || !guard.settings.enabled {
                 guard.connected = false;
                 Some(guard.settings.show_timestamps)
@@ -950,5 +991,120 @@ mod windows_pipe_tests {
         assert_eq!(op, OP_FRAME);
         assert_eq!(payload["evt"], "READY");
         let _ = server_task.await;
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct RecordingTransport {
+        frames: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl DiscordIpcTransport for RecordingTransport {
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            let (op, payload) = decode_ipc_frame(buf).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            })?;
+            if op == OP_FRAME {
+                self.frames.lock().unwrap().push(payload);
+            }
+            Ok(())
+        }
+
+        fn read_frame(&mut self) -> std::io::Result<(u32, serde_json::Value)> {
+            Ok((1, json!({ "evt": "READY" })))
+        }
+    }
+
+    fn activity(details: &str) -> DiscordActivity {
+        DiscordActivity {
+            details: details.to_owned(),
+            state: None,
+            large_text: None,
+            large_image: None,
+            small_image: None,
+            small_text: None,
+            start_timestamp: None,
+            end_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn test_concurrent_update_activity_old_request_cannot_overwrite_newer() {
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *PRE_IO_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mgr = Arc::new(DiscordRpcManager::new(DiscordRpcSettings {
+            enabled: true,
+            client_id: "999888777".to_owned(),
+            show_timestamps: true,
+        }));
+
+        let frames_old = Arc::clone(&frames);
+        let mgr_old = Arc::clone(&mgr);
+        let old_handle = std::thread::spawn(move || {
+            mgr_old.update_activity_with_connector(activity("Old Show"), move || {
+                Ok(Box::new(RecordingTransport { frames: frames_old }))
+            })
+        });
+
+        paused_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old update should pause before IPC I/O");
+
+        let frames_new = Arc::clone(&frames);
+        let newer = mgr.update_activity_with_connector(activity("New Show"), move || {
+            Ok(Box::new(RecordingTransport { frames: frames_new }))
+        });
+        assert!(newer.connected);
+        assert_eq!(
+            newer.current_activity.as_ref().map(|a| a.details.as_str()),
+            Some("New Show")
+        );
+
+        let _ = release_tx.send(());
+        let old_status = old_handle.join().unwrap();
+
+        let sent_details: Vec<String> = frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| {
+                payload["args"]["activity"]["details"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            sent_details,
+            vec!["New Show".to_owned()],
+            "superseded request must not write stale activity to Discord"
+        );
+        assert_eq!(
+            mgr.status()
+                .current_activity
+                .as_ref()
+                .map(|a| a.details.as_str()),
+            Some("New Show")
+        );
+        assert_eq!(
+            old_status
+                .current_activity
+                .as_ref()
+                .map(|a| a.details.as_str()),
+            Some("New Show"),
+            "superseded call must report the newest committed activity"
+        );
     }
 }

@@ -462,13 +462,17 @@ impl AniListClient {
         let mut visited_ids: HashSet<u64> = HashSet::from([media.id]);
         let mut seen_sequel_ids: HashSet<u64> = HashSet::from([media.id]);
         let mut frontier: Vec<u64> = Vec::new();
+        let mut complete = true;
 
         for edge in &media.relations {
-            if is_tv_anime_sequel(edge)
-                && seen_sequel_ids.len() < MAX_TOTAL_SEQUELS
-                && seen_sequel_ids.insert(edge.node.id)
-            {
+            if !is_tv_anime_sequel(edge) || seen_sequel_ids.contains(&edge.node.id) {
+                continue;
+            }
+            if seen_sequel_ids.len() < MAX_TOTAL_SEQUELS {
+                seen_sequel_ids.insert(edge.node.id);
                 frontier.push(edge.node.id);
+            } else {
+                complete = false;
             }
         }
 
@@ -525,33 +529,46 @@ impl AniListClient {
                 return false;
             };
 
+            let batch_ids: HashSet<u64> = batch.iter().copied().collect();
+            let mut matched_ids: HashSet<u64> = HashSet::new();
             let mut next_frontier = Vec::new();
             for raw_item in items {
                 let Ok(item) = serde_json::from_value::<AniListSequelPageItem>(raw_item.clone())
                 else {
+                    complete = false;
                     continue;
                 };
-                if !visited_ids.contains(&item.id) {
+                if !batch_ids.contains(&item.id) {
                     continue;
                 }
+                matched_ids.insert(item.id);
                 for edge in item.relations {
-                    if is_tv_anime_sequel(&edge)
-                        && seen_sequel_ids.len() < MAX_TOTAL_SEQUELS
-                        && seen_sequel_ids.insert(edge.node.id)
-                    {
+                    if !is_tv_anime_sequel(&edge) || seen_sequel_ids.contains(&edge.node.id) {
+                        continue;
+                    }
+                    if seen_sequel_ids.len() < MAX_TOTAL_SEQUELS {
+                        seen_sequel_ids.insert(edge.node.id);
                         let next_id = edge.node.id;
                         media.relations.push(edge);
                         if !visited_ids.contains(&next_id) {
                             next_frontier.push(next_id);
                         }
+                    } else {
+                        complete = false;
                     }
                 }
+            }
+            if matched_ids.len() != batch_ids.len() {
+                complete = false;
             }
             frontier = carry_frontier;
             frontier.extend(next_frontier);
         }
 
-        true
+        if !frontier.is_empty() {
+            complete = false;
+        }
+        complete
     }
 
     /// Searches AniList for `title` and `media_type`, using SQLite cache with title-mismatch eviction.
@@ -688,6 +705,7 @@ impl AniListClient {
 
         let mut matched_media: Option<AniListMedia> = None;
         let mut saw_mismatch = false;
+        let mut parse_error: Option<CoreError> = None;
 
         for (attempt_idx, search_query) in search_attempts.iter().enumerate() {
             let payload = json!({
@@ -771,7 +789,38 @@ impl AniListClient {
                 }
             };
 
-            let media: AniListMedia = serde_json::from_value(media_val.clone())?;
+            let media: AniListMedia = match serde_json::from_value(media_val.clone()) {
+                Ok(media) => media,
+                Err(err) => {
+                    if let Some(stale) = stale_fallback {
+                        tracing::warn!(
+                            media_type = media_type,
+                            attempt = attempt_idx + 1,
+                            error = %err,
+                            "AniList Media response failed to parse; using stale cache fallback"
+                        );
+                        return Ok(Some(stale));
+                    }
+                    let error = CoreError::Parse(err.to_string());
+                    if attempt_idx + 1 < search_attempts.len() {
+                        tracing::warn!(
+                            media_type = media_type,
+                            attempt = attempt_idx + 1,
+                            error = %err,
+                            "AniList Media response failed to parse; trying next candidate"
+                        );
+                        parse_error = Some(error);
+                        continue;
+                    }
+                    tracing::warn!(
+                        media_type = media_type,
+                        attempt = attempt_idx + 1,
+                        error = %err,
+                        "AniList Media response failed to parse"
+                    );
+                    return Err(error);
+                }
+            };
             if has_title_mismatch_any(&media.title, &search_attempts) {
                 saw_mismatch = true;
                 continue;
@@ -781,6 +830,9 @@ impl AniListClient {
         }
 
         let Some(mut media) = matched_media else {
+            if let Some(err) = parse_error {
+                return Err(err);
+            }
             return Ok(if saw_mismatch { stale_fallback } else { None });
         };
 

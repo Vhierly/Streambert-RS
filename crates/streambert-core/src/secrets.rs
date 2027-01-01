@@ -24,6 +24,10 @@ const WINDOWS_DPAPI_KEY_ENTROPY: &[u8] = b"streambert-rs:file-secret-store:key:v
 /// Default OS keyring service identifier for `streambert-rs`.
 pub const DEFAULT_SERVICE_NAME: &str = "streambert-rs";
 
+/// Reserved fallback-store key prefix for per-key override markers. A marker means the fallback
+/// copy is authoritative and must win over a possibly stale primary value.
+const FALLBACK_OVERRIDE_MARKER_PREFIX: &str = "__streambert_fallback_override__:";
+
 /// Key under which the TMDB API read access token is stored.
 pub const TMDB_TOKEN_KEY: &str = "tmdb_read_token";
 
@@ -734,8 +738,23 @@ impl<P, F> FallbackSecretStore<P, F> {
     }
 }
 
-impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
-    fn get(&self, key: &str) -> Result<Option<SecretString>> {
+impl<P: SecretStore, F: SecretStore> FallbackSecretStore<P, F> {
+    fn override_marker_key(key: &str) -> String {
+        format!("{FALLBACK_OVERRIDE_MARKER_PREFIX}{key}")
+    }
+
+    fn clear_override_marker(&self, key: &str) {
+        let marker_key = Self::override_marker_key(key);
+        if let Err(err) = self.fallback.delete(&marker_key) {
+            tracing::warn!(
+                key = key,
+                error = %err,
+                "Fallback override marker delete failed"
+            );
+        }
+    }
+
+    fn get_primary_first(&self, key: &str) -> Result<Option<SecretString>> {
         match self.primary.get(key) {
             Ok(Some(secret)) => {
                 self.using_fallback.store(false, Ordering::Release);
@@ -750,15 +769,18 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                             "Primary secret store failed migrating fallback entry; keeping fallback active"
                         );
                         self.using_fallback.store(true, Ordering::Release);
-                    } else if let Err(fallback_err) = self.fallback.delete(key) {
-                        tracing::warn!(
-                            key = key,
-                            error = %fallback_err,
-                            "Fallback secret store delete failed after migrating entry to primary"
-                        );
-                        return Err(fallback_err);
                     } else {
-                        self.using_fallback.store(false, Ordering::Release);
+                        self.clear_override_marker(key);
+                        if let Err(fallback_err) = self.fallback.delete(key) {
+                            tracing::warn!(
+                                key = key,
+                                error = %fallback_err,
+                                "Fallback secret store delete failed after migrating entry to primary"
+                            );
+                            return Err(fallback_err);
+                        } else {
+                            self.using_fallback.store(false, Ordering::Release);
+                        }
                     }
                     Ok(Some(secret))
                 }
@@ -778,43 +800,143 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
             }
         }
     }
+}
+
+impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
+    fn get(&self, key: &str) -> Result<Option<SecretString>> {
+        let marker_key = Self::override_marker_key(key);
+        match self.fallback.get(&marker_key) {
+            Ok(Some(_)) => match self.fallback.get(key) {
+                Ok(Some(secret)) => {
+                    self.using_fallback.store(true, Ordering::Release);
+                    return Ok(Some(secret));
+                }
+                Ok(None) => {
+                    // A stale marker with no fallback value cannot authoritatively shadow primary.
+                    self.clear_override_marker(key);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        key = key,
+                        error = %err,
+                        "Fallback override active but fallback value read failed"
+                    );
+                    return Err(err);
+                }
+            },
+            Ok(None) => {}
+            Err(marker_err) => {
+                tracing::warn!(
+                    key = key,
+                    error = %marker_err,
+                    "Fallback override marker read failed; checking fallback copy before primary"
+                );
+                match self.fallback.get(key) {
+                    Ok(Some(secret)) => {
+                        self.using_fallback.store(true, Ordering::Release);
+                        return Ok(Some(secret));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            key = key,
+                            error = %err,
+                            "Fallback read failed after override marker read error; trying primary"
+                        );
+                    }
+                }
+            }
+        }
+        self.get_primary_first(key)
+    }
 
     fn set(&self, key: &str, value: &str) -> Result<()> {
         if value.trim().is_empty() {
             return self.delete(key);
         }
         match self.primary.set(key, value) {
-            Ok(()) => match self.fallback.delete(key) {
-                Ok(()) => {
-                    self.using_fallback.store(false, Ordering::Release);
-                    Ok(())
-                }
-                Err(fallback_err) => {
-                    // A fallback read error means presence cannot be ruled out, so treat it as present.
-                    let fallback_may_hold_key = !matches!(self.fallback.get(key), Ok(None));
-                    if fallback_may_hold_key {
-                        tracing::warn!(
-                            key = key,
-                            error = %fallback_err,
-                            "Fallback secret store delete failed after primary write"
-                        );
-                        Err(fallback_err)
-                    } else {
+            Ok(()) => {
+                // Primary now holds the newest value; a previous override marker must not make a
+                // stale fallback copy win.
+                self.clear_override_marker(key);
+                match self.fallback.delete(key) {
+                    Ok(()) => {
                         self.using_fallback.store(false, Ordering::Release);
                         Ok(())
                     }
+                    Err(fallback_err) => {
+                        // A fallback read error means presence cannot be ruled out, so treat it as present.
+                        let fallback_may_hold_key = !matches!(self.fallback.get(key), Ok(None));
+                        if fallback_may_hold_key {
+                            tracing::warn!(
+                                key = key,
+                                error = %fallback_err,
+                                "Fallback secret store delete failed after primary write"
+                            );
+                            Err(fallback_err)
+                        } else {
+                            self.using_fallback.store(false, Ordering::Release);
+                            Ok(())
+                        }
+                    }
                 }
-            },
+            }
             Err(primary_err) => match self.fallback.set(key, value) {
-                Ok(()) => {
-                    tracing::warn!(
-                        key = key,
-                        error = %primary_err,
-                        "Primary secret store write failed; stored secret in fallback store"
-                    );
-                    self.using_fallback.store(true, Ordering::Release);
-                    Ok(())
-                }
+                Ok(()) => match self.primary.delete(key) {
+                    Ok(()) => {
+                        self.clear_override_marker(key);
+                        tracing::warn!(
+                            key = key,
+                            error = %primary_err,
+                            "Primary secret store write failed; stored secret in fallback store after clearing stale primary entry"
+                        );
+                        self.using_fallback.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(delete_err) => {
+                        // Only a confirmed miss proves no primary entry can shadow the fallback
+                        // copy later. A read error means presence cannot be ruled out.
+                        let primary_get = self.primary.get(key);
+                        if matches!(&primary_get, Ok(None)) {
+                            self.clear_override_marker(key);
+                            tracing::warn!(
+                                key = key,
+                                primary_error = %primary_err,
+                                delete_error = %delete_err,
+                                "Primary secret store write and cleanup failed; primary confirmed no entry shadows fallback"
+                            );
+                            self.using_fallback.store(true, Ordering::Release);
+                            Ok(())
+                        } else {
+                            // Primary may still serve a stale value after it recovers. Persist an
+                            // override marker so get() keeps preferring the fallback copy.
+                            let marker_key = Self::override_marker_key(key);
+                            match self.fallback.set(&marker_key, "1") {
+                                Ok(()) => {
+                                    tracing::warn!(
+                                        key = key,
+                                        primary_error = %primary_err,
+                                        delete_error = %delete_err,
+                                        primary_read_failed = primary_get.is_err(),
+                                        "Primary secret store write and cleanup failed; stored fallback override marker"
+                                    );
+                                    self.using_fallback.store(true, Ordering::Release);
+                                    Ok(())
+                                }
+                                Err(marker_err) => {
+                                    tracing::error!(
+                                        key = key,
+                                        primary_error = %primary_err,
+                                        delete_error = %delete_err,
+                                        marker_error = %marker_err,
+                                        "Primary secret store may hold stale entry and fallback override marker could not be persisted"
+                                    );
+                                    Err(marker_err)
+                                }
+                            }
+                        }
+                    }
+                },
                 Err(fallback_err) => {
                     tracing::error!(
                         key = key,
@@ -833,6 +955,7 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
         let fallback_may_hold_key = !matches!(self.fallback.get(key), Ok(None));
         let primary_res = self.primary.delete(key);
         let fallback_res = self.fallback.delete(key);
+        self.clear_override_marker(key);
         match (primary_res, fallback_res) {
             (Ok(()), Ok(())) => {
                 self.using_fallback.store(false, Ordering::Release);

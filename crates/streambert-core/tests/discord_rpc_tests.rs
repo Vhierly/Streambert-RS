@@ -49,6 +49,19 @@ fn test_ipc_frame_roundtrip_and_truncation_rejection() {
 }
 
 #[test]
+fn test_decode_ipc_frame_rejects_trailing_bytes() {
+    let payload = json!({ "v": 1, "client_id": "12345" });
+    let mut frame = encode_ipc_frame(OP_HANDSHAKE, &payload).expect("encode");
+    frame.push(0);
+
+    let err = decode_ipc_frame(&frame).expect_err("trailing bytes must be rejected");
+    assert!(
+        matches!(err, streambert_core::error::CoreError::Parse(_)),
+        "unexpected decode error: {err}"
+    );
+}
+
+#[test]
 fn test_activity_payload_timestamps_and_clear() {
     let activity = DiscordActivity {
         details: "Frieren: Beyond Journey's End".to_owned(),
