@@ -450,6 +450,62 @@ async fn test_hls_resume_invalidates_mismatched_playlist_identity() {
 }
 
 #[tokio::test]
+async fn test_hls_finalize_failure_preserves_existing_output() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::download_hls_job_inner;
+    use crate::http_dl::part_path_for;
+    use crate::http_dl::ControlSignal;
+    use crate::store::DownloadStore;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/empty.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("#EXTM3U\n#EXT-X-ENDLIST\n"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let output_path = dl_dir.join("movie.ts");
+    // Existing complete output; the empty playlist leaves no .part, so finalization rename fails.
+    std::fs::write(&output_path, b"OLD").unwrap();
+    let job = make_test_hls_job(
+        "hls-finalize-failure",
+        format!("{}/empty.m3u8", server.uri()),
+        &output_path,
+    );
+    store.insert_job(&job).unwrap();
+
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let result = download_hls_job_inner::<super::mux::FfmpegMuxer>(
+        &reqwest::Client::new(),
+        &store,
+        job,
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(result.is_err(), "finalize must fail when .part is missing");
+    assert_eq!(std::fs::read(&output_path).unwrap(), b"OLD");
+    assert!(!part_path_for(&output_path).exists());
+    assert!(!std::path::PathBuf::from(format!("{}.twbak", output_path.display())).exists());
+}
+
+#[tokio::test]
 async fn test_fmp4_hls_playlist_aligns_ts_output_to_mp4_without_collision() {
     use std::path::PathBuf;
     use std::sync::Arc;

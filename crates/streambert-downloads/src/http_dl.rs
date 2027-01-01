@@ -784,6 +784,62 @@ pub(crate) async fn download_http_job_with_tracker(
     }
 }
 
+fn output_backup_path(output_path: &Path) -> PathBuf {
+    let mut os = output_path.as_os_str().to_os_string();
+    os.push(".twbak");
+    PathBuf::from(os)
+}
+
+/// Moves an existing output aside, promotes `part_path`, and restores the old output if the
+/// promotion fails so a locked/failed rename never destroys a prior complete file.
+pub(crate) async fn promote_part_preserving_output(
+    part_path: &Path,
+    output_path: &Path,
+    dir_usage: &TrackedDir,
+) -> Result<()> {
+    let backup_path = output_backup_path(output_path);
+    let existing_len = match fs::symlink_metadata(output_path).await {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => Some(meta.len()),
+        _ => None,
+    };
+    let mut backup_moved = false;
+    if existing_len.is_some() {
+        if fs::symlink_metadata(&backup_path).await.is_ok() {
+            let _ = fs::remove_file(&backup_path).await;
+        }
+        fs::rename(output_path, &backup_path).await?;
+        backup_moved = true;
+    }
+    match fs::rename(part_path, output_path).await {
+        Ok(()) => {
+            if let (Some(old_len), true) = (existing_len, backup_moved) {
+                if fs::remove_file(&backup_path).await.is_ok() {
+                    dir_usage.record_reclaimed(old_len);
+                } else {
+                    tracing::warn!(
+                        backup = %backup_path.display(),
+                        "failed to remove previous output backup after finalize"
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if backup_moved {
+                if let Err(restore_err) = fs::rename(&backup_path, output_path).await {
+                    tracing::error!(
+                        backup = %backup_path.display(),
+                        output = %output_path.display(),
+                        error = %restore_err,
+                        "failed to restore previous output after finalize rename failure"
+                    );
+                }
+            }
+            Err(err.into())
+        }
+    }
+}
+
 async fn finalize_completed(
     part_path: &Path,
     output_path: &Path,
@@ -792,16 +848,7 @@ async fn finalize_completed(
     written: u64,
     dir_usage: &TrackedDir,
 ) -> Result<DownloadStatus> {
-    if output_path.exists() {
-        let removed_len = fs::metadata(output_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if fs::remove_file(output_path).await.is_ok() {
-            dir_usage.record_reclaimed(removed_len);
-        }
-    }
-    fs::rename(part_path, output_path).await?;
+    promote_part_preserving_output(part_path, output_path, dir_usage).await?;
 
     job.status = DownloadStatus::Completed;
     job.bytes_downloaded = written;
@@ -932,7 +979,45 @@ pub(crate) fn parse_content_range(header_value: &str) -> Option<ParsedContentRan
 
 #[cfg(test)]
 mod tests {
-    use super::parse_content_range;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+
+    use super::{finalize_completed, parse_content_range};
+    use crate::quota::DirUsageTracker;
+    use crate::store::DownloadStore;
+    use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+    fn test_job(output_path: &std::path::Path) -> DownloadJob {
+        DownloadJob {
+            id: "http-finalize-test".to_owned(),
+            title: "Finalize Test".to_owned(),
+            url: "https://example.com/video.mp4".to_owned(),
+            referer: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Downloading,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: output_path.to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: None,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: None,
+            etag: None,
+            last_modified: None,
+            created_at: Utc::now().timestamp(),
+            updated_at: Utc::now().timestamp(),
+        }
+    }
 
     #[test]
     fn test_parse_content_range_rejects_u64_max_end_and_inconsistent_total() {
@@ -941,5 +1026,52 @@ mod tests {
         assert!(parse_content_range("bytes 0-10/5").is_none());
         assert!(parse_content_range("bytes 0-9/10").is_some());
         assert!(parse_content_range("bytes 4-9/*").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_http_finalize_failure_preserves_existing_output_and_success_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().join("downloads");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let output_path = dir_path.join("movie.mp4");
+        let part_path = dir_path.join("movie.mp4.part");
+        let store = Arc::new(DownloadStore::open_in_memory().unwrap());
+        let tracker = DirUsageTracker::default();
+        let dir_usage = tracker.track_dir(&dir_path);
+        let mut job = test_job(&output_path);
+        store.insert_job(&job).unwrap();
+
+        // Rename fails (part missing): existing output must survive.
+        std::fs::write(&output_path, b"OLD").unwrap();
+        let err = finalize_completed(
+            &part_path,
+            &output_path,
+            &store,
+            &mut job,
+            3,
+            &dir_usage,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::error::DownloadError::Io(_)), "got {err:?}");
+        assert_eq!(std::fs::read(&output_path).unwrap(), b"OLD");
+        assert!(!PathBuf::from(format!("{}.twbak", output_path.display())).exists());
+
+        // Successful finalization promotes the part file and removes the backup.
+        std::fs::write(&part_path, b"NEW").unwrap();
+        let status = finalize_completed(
+            &part_path,
+            &output_path,
+            &store,
+            &mut job,
+            3,
+            &dir_usage,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, DownloadStatus::Completed);
+        assert_eq!(std::fs::read(&output_path).unwrap(), b"NEW");
+        assert!(!part_path.exists());
+        assert!(!PathBuf::from(format!("{}.twbak", output_path.display())).exists());
     }
 }

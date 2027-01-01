@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::error::{DownloadError, Result};
-use crate::http_dl::{part_path_for, ControlSignal};
+use crate::http_dl::{part_path_for, promote_part_preserving_output, ControlSignal};
 use crate::magnet_dl::{align_output_for_job, OutputPathAligner};
 use crate::quota::{check_quota_allows, DirUsageTracker, TrackedDir};
 use crate::store::{DownloadStore, HlsCheckpointSlot, HlsStreamCheckpoint};
@@ -577,8 +577,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
             }
         }
 
-        remove_file_and_record(&output_path, &dir_usage).await;
-        fs::rename(&mux_part_path, &output_path).await?;
+        promote_part_preserving_output(&mux_part_path, &output_path, &dir_usage).await?;
         remove_file_and_record(&part_path, &dir_usage).await;
         remove_file_and_record(&audio_part_path, &dir_usage).await;
 
@@ -687,8 +686,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
         }
     }
 
-    remove_file_and_record(&output_path, &dir_usage).await;
-    fs::rename(&part_path, &output_path).await?;
+    promote_part_preserving_output(&part_path, &output_path, &dir_usage).await?;
 
     job.status = DownloadStatus::Completed;
     job.bytes_downloaded = written;
