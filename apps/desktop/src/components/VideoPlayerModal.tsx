@@ -136,6 +136,7 @@ export function VideoPlayerModal({
     hasNextEpisode,
     onNextEpisode,
     seekTo: stream.seekTo,
+    onUserInteraction: stream.markUserInteraction,
     autoSkipIntro,
   });
 
@@ -377,6 +378,11 @@ export function VideoPlayerModal({
             </h3>
             <p className="text-[14px] text-ink-muted">{stream.error}</p>
             <div className="flex flex-wrap gap-2">
+              {stream.isHlsStream ? (
+                <Button variant="secondary" size="sm" onClick={stream.retryStream}>
+                  Retry
+                </Button>
+              ) : null}
               {stream.useRemux ? (
                 <Button
                   variant="secondary"

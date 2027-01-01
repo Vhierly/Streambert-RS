@@ -658,4 +658,452 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
     });
     expect(convertSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps a streaming embedded subtitle alive when switching to an online subtitle whose fetch fails", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    vi.spyOn(api, "fetchSubtitleVtt").mockRejectedValue(new Error("Online fetch failed"));
+
+    let embeddedSignal: AbortSignal | undefined;
+    let resolvePendingRead: ((chunk: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    const encoder = new TextEncoder();
+    const readMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        done: false,
+        value: encoder.encode("WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nEmbedded live line\n"),
+      })
+      .mockImplementation(
+        () =>
+          new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            resolvePendingRead = resolve;
+          }),
+      );
+    const fetchMock = vi.fn().mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      embeddedSignal = init?.signal ?? undefined;
+      return {
+        ok: true,
+        status: 200,
+        body: { getReader: () => ({ read: readMock }) },
+        text: async () => "",
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({
+          remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+          remuxToken: "ep1",
+          embeddedSubs: [{ sub_idx: 2, lang: "eng", codec: "ass", label: "Embedded • ENG" }],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(dialog).findByRole("button", { name: /Embedded • ENG/i }));
+    const streamingBtn = await within(dialog).findByRole("button", {
+      name: /Embedded • ENG • Streaming/i,
+    });
+    expect(streamingBtn).toHaveClass("bg-brass");
+
+    fireEvent.click(await within(dialog).findByRole("button", { name: /English Online/i }));
+    expect(await within(dialog).findByText("Online fetch failed")).toBeInTheDocument();
+
+    expect(embeddedSignal?.aborted).toBe(false);
+    expect(
+      within(dialog).getByRole("button", { name: /Embedded • ENG • Streaming/i }),
+    ).toHaveClass("bg-brass");
+    expect(readMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      resolvePendingRead?.({ done: true });
+      await Promise.resolve();
+    });
+  });
+
+  it("keeps a streaming embedded subtitle alive when a local subtitle import fails to convert", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "convertSubtitleText").mockRejectedValue(new Error("Corrupt subtitle"));
+
+    let embeddedSignal: AbortSignal | undefined;
+    let resolvePendingRead: ((chunk: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    const encoder = new TextEncoder();
+    const readMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        done: false,
+        value: encoder.encode("WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nEmbedded live line\n"),
+      })
+      .mockImplementation(
+        () =>
+          new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            resolvePendingRead = resolve;
+          }),
+      );
+    const fetchMock = vi.fn().mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      embeddedSignal = init?.signal ?? undefined;
+      return {
+        ok: true,
+        status: 200,
+        body: { getReader: () => ({ read: readMock }) },
+        text: async () => "",
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({
+          remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+          remuxToken: "ep1",
+          embeddedSubs: [{ sub_idx: 2, lang: "eng", codec: "ass", label: "Embedded • ENG" }],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(dialog).findByRole("button", { name: /Embedded • ENG/i }));
+    const streamingBtn = await within(dialog).findByRole("button", {
+      name: /Embedded • ENG • Streaming/i,
+    });
+    expect(streamingBtn).toHaveClass("bg-brass");
+
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = makeSubtitleFile(
+      "broken.srt",
+      "1\n00:00:01,000 --> 00:00:02,000\nBroken line\n",
+    );
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    expect(await within(dialog).findByText("Corrupt subtitle")).toBeInTheDocument();
+
+    expect(embeddedSignal?.aborted).toBe(false);
+    expect(
+      within(dialog).getByRole("button", { name: /Embedded • ENG • Streaming/i }),
+    ).toHaveClass("bg-brass");
+    expect(readMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      resolvePendingRead?.({ done: true });
+      await Promise.resolve();
+    });
+  });
+
+  it("aborts the embedded subtitle stream and switches selection after a successful online switch", async () => {
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    vi.spyOn(api, "fetchSubtitleVtt").mockResolvedValue(
+      "WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nOnline success line\n",
+    );
+
+    let embeddedSignal: AbortSignal | undefined;
+    let resolvePendingRead: ((chunk: { done: boolean; value?: Uint8Array }) => void) | null = null;
+    const encoder = new TextEncoder();
+    const readMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        done: false,
+        value: encoder.encode("WEBVTT\n\n00:00:01.000 --> 00:00:05.000\nEmbedded live line\n"),
+      })
+      .mockImplementation(
+        () =>
+          new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+            resolvePendingRead = resolve;
+          }),
+      );
+    const fetchMock = vi.fn().mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      embeddedSignal = init?.signal ?? undefined;
+      return {
+        ok: true,
+        status: 200,
+        body: { getReader: () => ({ read: readMock }) },
+        text: async () => "",
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({
+          remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+          remuxToken: "ep1",
+          embeddedSubs: [{ sub_idx: 2, lang: "eng", codec: "ass", label: "Embedded • ENG" }],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(await within(dialog).findByRole("button", { name: /Embedded • ENG/i }));
+    await within(dialog).findByRole("button", { name: /Embedded • ENG • Streaming/i });
+
+    fireEvent.click(await within(dialog).findByRole("button", { name: /English Online/i }));
+    await waitFor(() => {
+      expect(
+        within(dialog).getByRole("button", { name: /^English Online \(OpenSubtitles\)$/ }),
+      ).toHaveClass("bg-brass");
+    });
+
+    expect(embeddedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolvePendingRead?.({ done: true });
+      await Promise.resolve();
+    });
+  });
+
+  it("retries failed online auto-selection and activates the subtitle once the fetch succeeds", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockRejectedValueOnce(new Error("Temporary online outage"))
+      .mockResolvedValue("WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nRetry Online Cue\n");
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    expect(await within(dialog).findByText("Retry Online Cue", undefined, { timeout: 3000 })).toBeInTheDocument();
+    expect(fetchSubSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/en.vtt");
+  });
+
+  it("bounds failed online auto-selection retries and surfaces the error", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockRejectedValue(new Error("Online permanently down"));
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+
+    await waitFor(
+      () => {
+        expect(fetchSubSpy).toHaveBeenCalledTimes(3);
+      },
+      { timeout: 4000 },
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    });
+    expect(fetchSubSpy).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    expect(await within(dialog).findByText("Online permanently down")).toBeInTheDocument();
+  });
+
+  it("stops pending online auto-select retries after the user overrides subtitles", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockRejectedValue(new Error("Temporary online outage"));
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    await waitFor(() => {
+      expect(fetchSubSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Off$/i }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    });
+    expect(fetchSubSpy).toHaveBeenCalledTimes(1);
+    expect(within(dialog).getByRole("button", { name: /^Off$/i })).toHaveClass("bg-brass");
+  });
+
+  it("re-runs subtitle auto-selection when the language filter changes after an auto-selected session", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+      {
+        id: "online-id",
+        lang: "id",
+        lang_label: "Indonesian Online",
+        url: "https://subs.example.invalid/id.vtt",
+        source: "SubDL",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockImplementation(async (url) =>
+        url.endsWith("/en.vtt")
+          ? "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nEnglish Auto Cue\n"
+          : "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nIndonesian Auto Cue\n",
+      );
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    expect(await within(dialog).findByText("English Auto Cue")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^ID$/ }));
+    expect(await within(dialog).findByText("Indonesian Auto Cue")).toBeInTheDocument();
+    expect(within(dialog).queryByText("English Auto Cue")).not.toBeInTheDocument();
+    expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/id.vtt");
+    expect(within(dialog).getByRole("button", { name: /^ID$/ })).toHaveClass("bg-brass");
+  });
+
+  it("does not stomp a manual subtitle override when the language filter changes", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+      {
+        id: "online-id",
+        lang: "id",
+        lang_label: "Indonesian Online",
+        url: "https://subs.example.invalid/id.vtt",
+        source: "SubDL",
+      },
+    ]);
+    const fetchSubSpy = vi.spyOn(api, "fetchSubtitleVtt").mockResolvedValue(
+      "WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nEnglish Auto Cue\n",
+    );
+
+    render(<VideoPlayerModal session={makeSession()} externalPlayers={[]} onClose={vi.fn()} />);
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+    expect(await within(dialog).findByText("English Auto Cue")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Subtitles/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Off$/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^ID$/ }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    });
+
+    expect(fetchSubSpy).toHaveBeenCalledTimes(1);
+    expect(within(dialog).queryByText("English Auto Cue")).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: /^Off$/i })).toHaveClass("bg-brass");
+  });
 });

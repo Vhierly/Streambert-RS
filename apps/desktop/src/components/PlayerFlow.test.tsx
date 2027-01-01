@@ -3,7 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DEMO_ANIME, DEMO_MOVIES } from "../lib/demoData";
 import { api, resetDemoState } from "../lib/ipc";
-import { resetPlayerPreferences } from "../lib/playerPrefs";
+import { resetPlayerPreferences, savePlayerPreferences } from "../lib/playerPrefs";
 import { DetailPage } from "../pages/DetailPage";
 import { HomePage } from "../pages/HomePage";
 import { SettingsPage } from "../pages/SettingsPage";
@@ -1619,6 +1619,255 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
 
     expect(videoEl.getAttribute("src")).toContain("start=10");
     expect(videoEl.getAttribute("src")).not.toContain("start=1500");
+  });
+
+  it("preserves a manual Skip Intro click made before pending watch-progress hydration resolves", async () => {
+    let resolveProgress!: (value: Awaited<ReturnType<typeof api.getWatchProgress>>) => void;
+    const deferredProgress = new Promise<Awaited<ReturnType<typeof api.getWatchProgress>>>(
+      (resolve) => {
+        resolveProgress = resolve;
+      },
+    );
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockReturnValue(deferredProgress);
+    vi.spyOn(api, "saveWatchProgress").mockResolvedValue({
+      key: "tv:55604",
+      media_kind: "Tv",
+      tmdb_id: 55604,
+      season: 1,
+      episode: 1,
+      position_secs: 640,
+      duration_secs: 1400,
+      updated_at: 1_700_000_001,
+      title: "Hydration Skip Episode",
+    });
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Hydration Skip Episode",
+          subtitleLabel: "S1 E1",
+          streamUrl: "http://127.0.0.1:4444/local/hydskip",
+          remuxUrl: "http://127.0.0.1:4444/remux/hydskip",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 55604,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1400,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Hydration Skip Episode/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 12, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    const skipBtn = await within(playerDialog).findByRole("button", { name: /Skip Intro/i });
+    fireEvent.click(skipBtn);
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=90");
+    });
+
+    await act(async () => {
+      resolveProgress({
+        key: "tv:55604",
+        media_kind: "Tv",
+        tmdb_id: 55604,
+        season: 1,
+        episode: 1,
+        position_secs: 640,
+        duration_secs: 1400,
+        updated_at: 1_700_000_000,
+        title: "Hydration Skip Episode",
+      });
+      await Promise.resolve();
+    });
+
+    expect(videoEl.getAttribute("src")).toContain("start=90");
+    expect(videoEl.getAttribute("src")).not.toContain("start=640");
+  });
+
+  it("preserves a manual Undo Intro Skip click made before pending watch-progress hydration resolves", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "all",
+      subSizePx: 21,
+      autoSelectSubtitles: false,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: true,
+    });
+    let resolveProgress!: (value: Awaited<ReturnType<typeof api.getWatchProgress>>) => void;
+    const deferredProgress = new Promise<Awaited<ReturnType<typeof api.getWatchProgress>>>(
+      (resolve) => {
+        resolveProgress = resolve;
+      },
+    );
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockReturnValue(deferredProgress);
+    vi.spyOn(api, "saveWatchProgress").mockResolvedValue({
+      key: "tv:55605",
+      media_kind: "Tv",
+      tmdb_id: 55605,
+      season: 1,
+      episode: 1,
+      position_secs: 640,
+      duration_secs: 1400,
+      updated_at: 1_700_000_001,
+      title: "Hydration Undo Episode",
+    });
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Hydration Undo Episode",
+          subtitleLabel: "S1 E1",
+          streamUrl: "http://127.0.0.1:4444/local/hydundo",
+          remuxUrl: "http://127.0.0.1:4444/remux/hydundo",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 55605,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1400,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Hydration Undo Episode/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 12, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=90");
+    });
+    const undoBtn = await within(playerDialog).findByRole("button", { name: /^Undo$/i });
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=5");
+    });
+
+    await act(async () => {
+      resolveProgress({
+        key: "tv:55605",
+        media_kind: "Tv",
+        tmdb_id: 55605,
+        season: 1,
+        episode: 1,
+        position_secs: 640,
+        duration_secs: 1400,
+        updated_at: 1_700_000_000,
+        title: "Hydration Undo Episode",
+      });
+      await Promise.resolve();
+    });
+
+    expect(videoEl.getAttribute("src")).toContain("start=5");
+    expect(videoEl.getAttribute("src")).not.toContain("start=640");
+  });
+
+  it("lets pending watch-progress hydration win over an automatic intro skip with no user click", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "all",
+      subSizePx: 21,
+      autoSelectSubtitles: false,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: true,
+    });
+    let resolveProgress!: (value: Awaited<ReturnType<typeof api.getWatchProgress>>) => void;
+    const deferredProgress = new Promise<Awaited<ReturnType<typeof api.getWatchProgress>>>(
+      (resolve) => {
+        resolveProgress = resolve;
+      },
+    );
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 5, end_secs: 90 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockReturnValue(deferredProgress);
+    vi.spyOn(api, "saveWatchProgress").mockResolvedValue({
+      key: "tv:55606",
+      media_kind: "Tv",
+      tmdb_id: 55606,
+      season: 1,
+      episode: 1,
+      position_secs: 640,
+      duration_secs: 1400,
+      updated_at: 1_700_000_001,
+      title: "Hydration Auto Skip Episode",
+    });
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Hydration Auto Skip Episode",
+          subtitleLabel: "S1 E1",
+          streamUrl: "http://127.0.0.1:4444/local/hydauto",
+          remuxUrl: "http://127.0.0.1:4444/remux/hydauto",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 55606,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1400,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", { name: /Playing Hydration Auto Skip Episode/i });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 12, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=90");
+    });
+
+    await act(async () => {
+      resolveProgress({
+        key: "tv:55606",
+        media_kind: "Tv",
+        tmdb_id: 55606,
+        season: 1,
+        episode: 1,
+        position_secs: 640,
+        duration_secs: 1400,
+        updated_at: 1_700_000_000,
+        title: "Hydration Auto Skip Episode",
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=640");
+    });
   });
 
   it("uses exact video.duration over TMDB durationHintSecs and avoids pre-clamping skip segments (#24)", async () => {

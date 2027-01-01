@@ -6,6 +6,9 @@ import { clampSeekTarget } from "@/lib/skipSafety";
 import type { MagnetStreamStatus, PlaybackSession } from "@/types/player";
 import type { AudioTrackOption, QualityLevelOption } from "./types";
 
+const MAX_HLS_NETWORK_RETRIES = 2;
+const MAX_HLS_MEDIA_RECOVERIES = 1;
+
 interface UseStreamLifecycleOptions {
   session: PlaybackSession;
   mountedRef: MutableRefObject<boolean>;
@@ -57,6 +60,7 @@ export function useStreamLifecycle({
   const [hoverTime, setHoverTime] = useState<number | null>(null);
   const [hoverPct, setHoverPct] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [streamRetryTick, setStreamRetryTick] = useState(0);
 
   const [levels, setLevels] = useState<QualityLevelOption[]>([]);
   const [currentLevel, setCurrentLevel] = useState(-1);
@@ -93,6 +97,18 @@ export function useStreamLifecycle({
   const effectiveDuration =
     Number.isFinite(duration) && duration > 0 ? duration : (session.durationHintSecs ?? 0);
   effectiveDurationRef.current = effectiveDuration;
+  const isHlsStream = useMemo(
+    () =>
+      !useRemux &&
+      (session.isHls || activeStreamUrl.toLowerCase().includes(".m3u8")),
+    [useRemux, session.isHls, activeStreamUrl],
+  );
+
+  const retryStream = useCallback(() => {
+    setError(null);
+    setBuffering(true);
+    setStreamRetryTick((tick) => tick + 1);
+  }, []);
 
   useEffect(() => {
     setDuration(0);
@@ -324,53 +340,84 @@ export function useStreamLifecycle({
     setCurrentHlsAudio(-1);
     setCurrentNativeAudio(0);
 
-    const wantsHls =
-      !useRemux && (session.isHls || activeStreamUrl.toLowerCase().includes(".m3u8"));
     let cancelled = false;
     let hls: HlsType | null = null;
 
-    if (wantsHls) {
+    if (isHlsStream) {
       void import("hls.js")
         .then(({ default: Hls }) => {
           if (cancelled) {
             return;
           }
           if (Hls.isSupported()) {
-            hls = new Hls({
+            const instance = new Hls({
               enableWorker: true,
               lowLatencyMode: false,
             });
-            hlsRef.current = hls;
-            hls.loadSource(activeStreamUrl);
-            hls.attachMedia(video);
+            hls = instance;
+            hlsRef.current = instance;
+            instance.loadSource(activeStreamUrl);
+            instance.attachMedia(video);
+            let networkRecoveryAttempts = 0;
+            let mediaRecoveryAttempts = 0;
+            let unrecoverable = false;
 
-            hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+            instance.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
               const parsedLevels: QualityLevelOption[] = (data.levels ?? []).map((lvl, idx) => ({
                 index: idx,
                 label: lvl.height ? `${lvl.height}p` : `Track ${idx + 1}`,
               }));
               setLevels(parsedLevels);
-              const tracks: AudioTrackOption[] = (hls?.audioTracks ?? []).map((tr, idx) => ({
+              const tracks: AudioTrackOption[] = (instance.audioTracks ?? []).map((tr, idx) => ({
                 index: idx,
                 label: tr.name || tr.lang || `Audio ${idx + 1}`,
               }));
               setHlsAudioTracks(tracks);
-              setCurrentHlsAudio(hls?.audioTrack ?? -1);
+              setCurrentHlsAudio(instance.audioTrack ?? -1);
               const playPromise = video.play?.();
               if (playPromise && typeof playPromise.catch === "function") {
                 playPromise.catch(() => {});
               }
             });
 
-            hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-              setCurrentLevel(hls?.autoLevelEnabled ? -1 : data.level);
+            instance.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+              setCurrentLevel(instance.autoLevelEnabled ? -1 : data.level);
             });
 
-            hls.on(Hls.Events.ERROR, (_event, data) => {
-              if (data.fatal) {
-                setBuffering(false);
-                setError(`Stream playback error (${data.details || data.type}).`);
+            instance.on(Hls.Events.ERROR, (_event, data) => {
+              if (cancelled || unrecoverable || !data.fatal) {
+                return;
               }
+              if (
+                data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+                networkRecoveryAttempts < MAX_HLS_NETWORK_RETRIES
+              ) {
+                networkRecoveryAttempts += 1;
+                setError(null);
+                setBuffering(true);
+                instance.startLoad();
+                return;
+              }
+              if (
+                data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+                mediaRecoveryAttempts < MAX_HLS_MEDIA_RECOVERIES
+              ) {
+                mediaRecoveryAttempts += 1;
+                setError(null);
+                setBuffering(true);
+                instance.recoverMediaError();
+                return;
+              }
+              unrecoverable = true;
+              if (hls === instance) {
+                hls = null;
+              }
+              if (hlsRef.current === instance) {
+                hlsRef.current = null;
+              }
+              instance.destroy();
+              setBuffering(false);
+              setError(`Stream playback error (${data.details || data.type}).`);
             });
           } else {
             video.src = activeStreamUrl;
@@ -418,7 +465,16 @@ export function useStreamLifecycle({
         video.load?.();
       }
     };
-  }, [activeStreamUrl, useRemux, session.isHls, session.durationHintSecs, remuxOffsetSecs, persistProgress]);
+  }, [
+    activeStreamUrl,
+    useRemux,
+    isHlsStream,
+    session.isHls,
+    session.durationHintSecs,
+    remuxOffsetSecs,
+    persistProgress,
+    streamRetryTick,
+  ]);
 
   const switchRemuxMode = useCallback(
     (nextEnabled: boolean) => {
@@ -631,6 +687,8 @@ export function useStreamLifecycle({
     currentNativeAudio,
     magnetStatus,
     persistProgress,
+    isHlsStream,
+    retryStream,
     switchRemuxMode,
     selectRemuxAudioTrack,
     toggleVideoTranscode,

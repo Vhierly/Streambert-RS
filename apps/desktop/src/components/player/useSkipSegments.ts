@@ -11,6 +11,7 @@ interface UseSkipSegmentsOptions {
   hasNextEpisode: boolean;
   onNextEpisode?: () => void;
   seekTo: (targetSecs: number) => void;
+  onUserInteraction?: () => void;
   autoSkipIntro: boolean;
 }
 
@@ -23,6 +24,7 @@ export function useSkipSegments({
   hasNextEpisode,
   onNextEpisode,
   seekTo,
+  onUserInteraction,
   autoSkipIntro,
 }: UseSkipSegmentsOptions) {
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
@@ -119,9 +121,10 @@ export function useSkipSegments({
       return;
     }
     lastAutoSkipKeyRef.current = `${pendingIntroSkip.start_secs}:${pendingIntroSkip.end_secs}`;
+    onUserInteraction?.();
     seekTo(pendingIntroSkip.start_secs);
     setPendingIntroSkip(null);
-  }, [pendingIntroSkip, seekTo]);
+  }, [pendingIntroSkip, seekTo, onUserInteraction]);
 
   const handleSkipActiveSegment = useCallback(() => {
     if (!activeSkipSegment) {
@@ -132,6 +135,7 @@ export function useSkipSegments({
       effectiveDuration,
       Boolean(hasNextEpisode && onNextEpisode),
     );
+    onUserInteraction?.();
     if (action.action === "next_episode" && onNextEpisode) {
       onNextEpisode();
       return;
@@ -139,7 +143,7 @@ export function useSkipSegments({
     if (action.action === "seek") {
       seekTo(action.targetSecs);
     }
-  }, [activeSkipSegment, effectiveDuration, hasNextEpisode, onNextEpisode, seekTo]);
+  }, [activeSkipSegment, effectiveDuration, hasNextEpisode, onNextEpisode, seekTo, onUserInteraction]);
 
   useEffect(() => {
     function onSkipHotkey(event: KeyboardEvent) {
