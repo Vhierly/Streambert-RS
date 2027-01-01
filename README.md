@@ -100,7 +100,7 @@ All screenshots below are captured automatically by `scripts/capture-screenshots
 
 ### Upgrading from v0.6.6
 
-- **Automatic SQLite migrations:** Existing data opens in place on first launch and migrates without manual SQL. `streambert-core` upgrades to schema v2 (adds and migrates the indexed `watch_progress` table); `streambert-library` upgrades through schema v5 (v4 rewrites kind-qualified canonical IDs, v5 hashes manual-title IDs and migrates legacy custom slugs); `streambert-downloads` keeps its job/settings/HLS-checkpoint tables idempotently. Back up your data directory before upgrading.
+- **Automatic SQLite migrations:** Existing data opens in place on first launch and migrates without manual SQL. `streambert-core` upgrades to schema v2 (adds and migrates the indexed `watch_progress` table); `streambert-library` upgrades through schema v5 (v4 rewrites kind-qualified canonical IDs, v5 hashes manual-title IDs and migrates legacy custom slugs); `streambert-downloads` keeps its `download_jobs`/`download_settings` tables and HLS checkpoint columns idempotently. Back up your data directory before upgrading.
 - **Backup & Restore envelopes:** App-level Backup & Restore writes v2 envelopes with canonical sorted-key SHA-256 checksums and still reads v1 envelopes (verifying their checksum when present); v2 envelopes without a valid `sha256` are rejected. Core scheduled local backups (`perform_backup` / `restore_backup`) keep the v1 scheduled-backup envelope.
 - **No credential reset:** Existing OS-keychain entries and fallback `.secrets.json`/`.key` files remain readable; on non-Windows systems the fallback key file is tightened to `0o600` on read/write.
 
