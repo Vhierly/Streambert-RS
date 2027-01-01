@@ -218,12 +218,6 @@ fn hand_off_or_reap(child: Child, sender: &mpsc::Sender<Child>) -> std::io::Resu
     }
 }
 
-#[cfg(unix)]
-fn reap_on_exit(child: Child) -> std::io::Result<()> {
-    let sender = player_reaper_sender()?;
-    hand_off_or_reap(child, &sender)
-}
-
 fn matches_allowed_local_origin(parsed: &Url, allowed_local_origin: &str) -> bool {
     let Ok(origin_url) = Url::parse(allowed_local_origin.trim()) else {
         return false;
@@ -545,7 +539,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reaps_exited_child_process() {
-        use super::reap_on_exit;
+        use super::{hand_off_or_reap, player_reaper_sender};
         use std::process::Command;
         use std::time::{Duration, Instant};
 
@@ -554,7 +548,8 @@ mod tests {
             .spawn()
             .expect("spawn sh");
         let pid = child.id();
-        reap_on_exit(child).expect("reaper handoff should succeed");
+        let sender = player_reaper_sender().expect("reaper sender should initialize");
+        hand_off_or_reap(child, &sender).expect("reaper handoff should succeed");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::path::Path::new(&format!("/proc/{pid}")).exists() {
