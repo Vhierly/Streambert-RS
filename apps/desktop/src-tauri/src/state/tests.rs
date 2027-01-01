@@ -639,6 +639,83 @@ async fn magnet_watcher_is_tracked_joined_on_shutdown_and_rejected_after_shutdow
     );
 }
 
+#[tokio::test]
+async fn emit_event_allows_pre_shutdown_and_suppresses_post_shutdown_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use streambert_core::secrets::MemorySecretStore;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let emitted_cb = Arc::clone(&emitted);
+    state.set_event_emitter(Arc::new(move |_, _| {
+        emitted_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    state.emit_event("test://before-shutdown", json!({"ok": true}));
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "emit_event must deliver events before shutdown"
+    );
+
+    state.shutdown().await;
+    state.emit_event("test://after-shutdown", json!({"ok": false}));
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "emit_event must suppress events after shutdown begins"
+    );
+}
+
+#[tokio::test]
+async fn downloads_snapshot_bridge_respects_shutdown_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use streambert_core::secrets::MemorySecretStore;
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let emitted_cb = Arc::clone(&emitted);
+    state.set_event_emitter(Arc::new(move |_, _| {
+        emitted_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    state.downloads.notify_snapshot();
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "download snapshot bridge must emit before shutdown"
+    );
+
+    state.shutdown().await;
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "download snapshot bridge must not emit while shutdown tears down"
+    );
+    state.downloads.notify_snapshot();
+    assert_eq!(
+        emitted.load(Ordering::SeqCst),
+        1,
+        "download snapshot bridge must suppress snapshots after shutdown"
+    );
+}
+
 #[test]
 fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
     use super::TMDB_TOKEN_KEY;

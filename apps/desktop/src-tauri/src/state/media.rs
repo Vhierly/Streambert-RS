@@ -39,7 +39,7 @@ use streambert_media::torrent::{
     MagnetStreamStatus,
 };
 
-use super::AppState;
+use super::{AppState, FfmpegLookup};
 
 /// Optional external identifiers and episode totals used for Library 2.0 auto-updates and cloud scrobbling.
 #[derive(Debug, Clone, Default)]
@@ -284,7 +284,7 @@ impl AppState {
         let server = self.ensure_media_server().await?;
         let mut ffmpeg_setup_error: Option<String> = None;
         if server.ffmpeg_bin().is_none() {
-            if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+            if let Some(ffmpeg_bin) = self.resolve_ffmpeg_bin() {
                 server.set_ffmpeg_bin(ffmpeg_bin);
             } else if !self.url_policy.allows_loopback() {
                 if let Err(err) = self.ensure_ffmpeg().await {
@@ -498,9 +498,32 @@ impl AppState {
         Ok(())
     }
 
+    fn resolve_ffmpeg_bin(&self) -> Option<PathBuf> {
+        match &*self.ffmpeg_lookup.read().unwrap_or_else(|e| e.into_inner()) {
+            FfmpegLookup::Default => resolve_ffmpeg_path(&self.data_dir),
+            FfmpegLookup::Fixed(path) => path.clone(),
+        }
+    }
+
+    fn ffmpeg_lookup_is_fixed(&self) -> bool {
+        matches!(
+            &*self.ffmpeg_lookup.read().unwrap_or_else(|e| e.into_inner()),
+            FfmpegLookup::Fixed(_)
+        )
+    }
+
+    /// Overrides FFmpeg executable lookup for deterministic tests.
+    #[doc(hidden)]
+    pub fn set_ffmpeg_resolver_for_tests(&self, path: Option<PathBuf>) {
+        *self
+            .ffmpeg_lookup
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = FfmpegLookup::Fixed(path);
+    }
+
     /// Checks whether FFmpeg is currently available on the host or inside app storage.
     pub fn get_ffmpeg_status(&self) -> FfmpegStatus {
-        let path = resolve_ffmpeg_path(&self.data_dir);
+        let path = self.resolve_ffmpeg_bin();
         FfmpegStatus {
             available: path.is_some(),
             executable_path: path.map(|p| p.to_string_lossy().into_owned()),
@@ -509,8 +532,16 @@ impl AppState {
 
     /// Resolves or downloads the standalone FFmpeg binary and attaches it to the media server.
     pub async fn ensure_ffmpeg(&self) -> std::result::Result<FfmpegStatus, MediaError> {
-        let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let bin = download_or_resolve_ffmpeg(&http, &self.data_dir).await?;
+        let bin = if let Some(path) = self.resolve_ffmpeg_bin() {
+            path
+        } else if self.ffmpeg_lookup_is_fixed() {
+            return Err(MediaError::Process(
+                "FFmpeg executable was not found on PATH or app storage".to_owned(),
+            ));
+        } else {
+            let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
+            download_or_resolve_ffmpeg(&http, &self.data_dir).await?
+        };
         if let Some(server) = self.media_server.get() {
             server.set_ffmpeg_bin(bin.clone());
         }
@@ -796,7 +827,7 @@ impl AppState {
         self.media_server
             .get_or_try_init(|| async {
                 let server = LocalMediaServer::start().await?;
-                if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
+                if let Some(ffmpeg_bin) = self.resolve_ffmpeg_bin() {
                     server.set_ffmpeg_bin(ffmpeg_bin);
                 }
                 Ok::<_, MediaError>(Arc::new(server))
