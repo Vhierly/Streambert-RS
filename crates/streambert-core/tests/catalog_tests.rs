@@ -2437,11 +2437,13 @@ async fn test_anilist_sequel_batch_empty_media_uses_partial_ttl() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Media(search:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
-            9200,
-            "Empty Batch Anime",
-            vec![anilist_sequel_edge_json(9201, "Empty Batch Anime 2")],
-        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+                9200,
+                "Empty Batch Anime",
+                vec![anilist_sequel_edge_json(9201, "Empty Batch Anime 2")],
+            )),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2485,11 +2487,13 @@ async fn test_anilist_sequel_batch_malformed_item_uses_partial_ttl() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Media(search:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
-            9210,
-            "Malformed Batch Anime",
-            vec![anilist_sequel_edge_json(9211, "Malformed Batch Anime 2")],
-        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+                9210,
+                "Malformed Batch Anime",
+                vec![anilist_sequel_edge_json(9211, "Malformed Batch Anime 2")],
+            )),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2560,11 +2564,13 @@ async fn test_anilist_sequel_chain_over_hop_limit_uses_partial_ttl() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Media(search:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
-            9300,
-            "Hop Limit Anime",
-            vec![anilist_sequel_edge_json(9301, "Hop Limit Anime 2")],
-        )))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+                9300,
+                "Hop Limit Anime",
+                vec![anilist_sequel_edge_json(9301, "Hop Limit Anime 2")],
+            )),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2610,9 +2616,13 @@ async fn test_anilist_sequel_chain_at_total_cap_uses_partial_ttl() {
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Media(search:"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            anilist_main_media_response(9400, "Total Cap Anime", edges),
-        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(anilist_main_media_response(
+                9400,
+                "Total Cap Anime",
+                edges,
+            )),
+        )
         .expect(1)
         .mount(&server)
         .await;

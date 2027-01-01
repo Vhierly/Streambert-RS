@@ -1038,9 +1038,7 @@ mod ordering_tests {
     fn test_concurrent_update_activity_old_request_cannot_overwrite_newer() {
         let (paused_tx, paused_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        *PRE_IO_TEST_HOOK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+        *PRE_IO_TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
             let _ = paused_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
         }));
@@ -1056,9 +1054,7 @@ mod ordering_tests {
         let mgr_old = Arc::clone(&mgr);
         let old_handle = std::thread::spawn(move || {
             mgr_old.update_activity_with_connector(activity("Old Show"), move || {
-                Ok(Box::new(RecordingTransport {
-                    frames: frames_old,
-                }))
+                Ok(Box::new(RecordingTransport { frames: frames_old }))
             })
         });
 
@@ -1068,16 +1064,11 @@ mod ordering_tests {
 
         let frames_new = Arc::clone(&frames);
         let newer = mgr.update_activity_with_connector(activity("New Show"), move || {
-            Ok(Box::new(RecordingTransport {
-                frames: frames_new,
-            }))
+            Ok(Box::new(RecordingTransport { frames: frames_new }))
         });
         assert!(newer.connected);
         assert_eq!(
-            newer
-                .current_activity
-                .as_ref()
-                .map(|a| a.details.as_str()),
+            newer.current_activity.as_ref().map(|a| a.details.as_str()),
             Some("New Show")
         );
 
