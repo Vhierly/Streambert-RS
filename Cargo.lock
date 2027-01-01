@@ -5188,7 +5188,6 @@ dependencies = [
 name = "streambert-media"
 version = "0.6.6"
 dependencies = [
- "chrono",
  "encoding_rs",
  "librqbit",
  "reqwest 0.12.28",

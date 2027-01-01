@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **#265 — Trakt watched shows now report Completed and total episodes when fully watched** (`crates/streambert-library/src/oauth/sync.rs`): Watched-show sync populates `total_episodes` from Trakt's `aired_episodes` and maps fully watched shows to `Completed` while leaving partially watched shows as `Watching`; added partially and fully watched fixture tests.
 - **#266 — Aligned `upsert_entry` documentation with preservation semantics** (`crates/streambert-library/src/store.rs`, `crates/streambert-library/src/types.rs`): Documented that `tmdb_id`, `external_id`, `poster_path`, `backdrop_path`, `total_episodes`, and `runtime_mins` preserve existing values on update when `None`, while nullable fields such as `rating`, `notes`, and `next_air_date` are cleared; expanded the upsert metadata test to assert the full contract.
 
+### Changed
+- **#309 — Removed unused `chrono` dependency from `streambert-media`** (`crates/streambert-media/Cargo.toml`, `Cargo.lock`): The crate had no source references to `chrono`, so the dependency was dropped and the lockfile updated while other workspace crates keep their `chrono` entries unchanged.
+
 ## [0.6.6] - 2026-12-31
 
 Hardening sweep across secret-store deletion/memory hygiene, DoH TTL and HLS quota accounting, download directory validation, backup/download integrity, IPC bounds and coordinated shutdown, updater/release parity, library sync/scrobble state, external player and playback fixes, and test/CI stability.
