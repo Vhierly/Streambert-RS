@@ -1916,19 +1916,22 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     });
   });
 
-  it("keeps the completion threshold slider enabled during in-flight updates and applies the latest value", async () => {
+  it("keeps the completion threshold slider enabled during in-flight updates and persists the latest value", async () => {
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
     const originalUpdate = api.updateScrobbleSettings.bind(api);
+    let gatedThreshold = false;
     const updateSpy = vi
       .spyOn(api, "updateScrobbleSettings")
-      .mockImplementationOnce(async (settings) => {
-        await firstGate;
+      .mockImplementation(async (settings) => {
+        if (!gatedThreshold && settings.completion_threshold_pct === 80) {
+          gatedThreshold = true;
+          await firstGate;
+        }
         return originalUpdate(settings);
-      })
-      .mockImplementation((settings) => originalUpdate(settings));
+      });
 
     render(
       <SettingsPage
@@ -1944,7 +1947,16 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       />,
     );
 
-    const slider = await screen.findByLabelText("Completion threshold percentage");
+    const autoToggle = await screen.findByRole("switch", {
+      name: /Auto-update Library 2\.0 when finishing titles/i,
+    });
+    expect(autoToggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoToggle);
+    await waitFor(async () => {
+      expect((await api.getScrobbleSettings()).auto_update_library).toBe(false);
+    });
+
+    const slider = screen.getByLabelText("Completion threshold percentage");
     await waitFor(() => expect(slider).toHaveValue("85"));
 
     fireEvent.change(slider, { target: { value: "80" } });
@@ -1955,6 +1967,9 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     fireEvent.change(slider, { target: { value: "95" } });
     expect(slider).toHaveValue("95");
     expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ completion_threshold_pct: 95 }),
+    );
 
     releaseFirst();
     await waitFor(() => {
@@ -1962,8 +1977,12 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
         expect.objectContaining({ completion_threshold_pct: 95 }),
       );
     });
-    await waitFor(() => expect(slider).toHaveValue("95"));
+    await waitFor(() => expect(slider).not.toBeDisabled());
+    expect(slider).toHaveValue("95");
     expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+    const persisted = await api.getScrobbleSettings();
+    expect(persisted.completion_threshold_pct).toBe(95);
+    expect(persisted.auto_update_library).toBe(false);
   });
 
   it("surfaces Rescan players failures and preserves the detected players list", async () => {

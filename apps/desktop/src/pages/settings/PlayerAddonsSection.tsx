@@ -39,10 +39,16 @@ export function PlayerAddonsSection({
   const [thresholdDraft, setThresholdDraft] = useState(
     scrobbleSettings.completion_threshold_pct,
   );
-  const scrobbleSeqRef = useRef(0);
+  const scrobbleSettingsRef = useRef(scrobbleSettings);
+  scrobbleSettingsRef.current = scrobbleSettings;
+  const scrobbleRunningRef = useRef(false);
+  const pendingScrobblePatchRef = useRef<Partial<ScrobbleSettings> | null>(null);
+  const pendingThresholdRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setThresholdDraft(scrobbleSettings.completion_threshold_pct);
+    if (!scrobbleRunningRef.current && pendingThresholdRef.current === null) {
+      setThresholdDraft(scrobbleSettings.completion_threshold_pct);
+    }
   }, [scrobbleSettings.completion_threshold_pct]);
 
   async function handleAddAddon(event: React.FormEvent) {
@@ -125,55 +131,64 @@ export function PlayerAddonsSection({
     }
   }
 
-  async function handleUpdateScrobble(patch: Partial<ScrobbleSettings>) {
-    const seq = ++scrobbleSeqRef.current;
+  async function drainScrobbleUpdates() {
+    if (scrobbleRunningRef.current) {
+      return;
+    }
+    scrobbleRunningRef.current = true;
     setScrobbleBusy(true);
     setAddonError(null);
     try {
-      const next = await api.updateScrobbleSettings({
-        ...scrobbleSettings,
-        ...patch,
-      });
-      if (seq !== scrobbleSeqRef.current) {
-        return;
-      }
-      setScrobbleSettings(next);
-    } catch (err) {
-      if (seq === scrobbleSeqRef.current) {
-        setAddonError(err instanceof Error ? err.message : String(err));
+      while (pendingThresholdRef.current !== null || pendingScrobblePatchRef.current !== null) {
+        const nextThreshold = pendingThresholdRef.current;
+        pendingThresholdRef.current = null;
+        const nextPatch = pendingScrobblePatchRef.current;
+        pendingScrobblePatchRef.current = null;
+        const payload: ScrobbleSettings = {
+          ...scrobbleSettingsRef.current,
+          ...(nextPatch ?? {}),
+          ...(nextThreshold !== null ? { completion_threshold_pct: nextThreshold } : {}),
+        };
+        try {
+          const next = await api.updateScrobbleSettings(payload);
+          scrobbleSettingsRef.current = next;
+          setScrobbleSettings(next);
+          if (pendingThresholdRef.current === null) {
+            setThresholdDraft(next.completion_threshold_pct);
+          }
+        } catch (err) {
+          if (
+            pendingThresholdRef.current === null &&
+            pendingScrobblePatchRef.current === null
+          ) {
+            const message = err instanceof Error ? err.message : String(err);
+            setAddonError(message);
+            if (nextThreshold !== null) {
+              setThresholdDraft(scrobbleSettingsRef.current.completion_threshold_pct);
+            }
+          }
+        }
       }
     } finally {
-      if (seq === scrobbleSeqRef.current) {
-        setScrobbleBusy(false);
-      }
+      scrobbleRunningRef.current = false;
+      setScrobbleBusy(false);
     }
   }
 
-  async function handleThresholdChange(value: number) {
+  function handleUpdateScrobble(patch: Partial<ScrobbleSettings>) {
+    setAddonError(null);
+    pendingScrobblePatchRef.current = {
+      ...(pendingScrobblePatchRef.current ?? {}),
+      ...patch,
+    };
+    void drainScrobbleUpdates();
+  }
+
+  function handleThresholdChange(value: number) {
     setThresholdDraft(value);
     setAddonError(null);
-    const seq = ++scrobbleSeqRef.current;
-    setScrobbleBusy(true);
-    try {
-      const next = await api.updateScrobbleSettings({
-        ...scrobbleSettings,
-        completion_threshold_pct: value,
-      });
-      if (seq !== scrobbleSeqRef.current) {
-        return;
-      }
-      setScrobbleSettings(next);
-      setThresholdDraft(next.completion_threshold_pct);
-    } catch (err) {
-      if (seq === scrobbleSeqRef.current) {
-        setAddonError(err instanceof Error ? err.message : String(err));
-        setThresholdDraft(scrobbleSettings.completion_threshold_pct);
-      }
-    } finally {
-      if (seq === scrobbleSeqRef.current) {
-        setScrobbleBusy(false);
-      }
-    }
+    pendingThresholdRef.current = value;
+    void drainScrobbleUpdates();
   }
 
   return (
