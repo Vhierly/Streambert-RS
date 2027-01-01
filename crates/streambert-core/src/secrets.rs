@@ -806,15 +806,41 @@ impl<P: SecretStore, F: SecretStore> SecretStore for FallbackSecretStore<P, F> {
                 }
             },
             Err(primary_err) => match self.fallback.set(key, value) {
-                Ok(()) => {
-                    tracing::warn!(
-                        key = key,
-                        error = %primary_err,
-                        "Primary secret store write failed; stored secret in fallback store"
-                    );
-                    self.using_fallback.store(true, Ordering::Release);
-                    Ok(())
-                }
+                Ok(()) => match self.primary.delete(key) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            key = key,
+                            error = %primary_err,
+                            "Primary secret store write failed; stored secret in fallback store after clearing stale primary entry"
+                        );
+                        self.using_fallback.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(delete_err) => {
+                        // If the primary still serves a value for this key, it would shadow the
+                        // new fallback copy on every read. Fail instead of reporting success.
+                        let stale_primary_is_readable =
+                            matches!(self.primary.get(key), Ok(Some(_)));
+                        if stale_primary_is_readable {
+                            tracing::error!(
+                                key = key,
+                                primary_error = %primary_err,
+                                delete_error = %delete_err,
+                                "Primary secret store write failed and stale primary entry could not be cleared"
+                            );
+                            Err(primary_err)
+                        } else {
+                            tracing::warn!(
+                                key = key,
+                                primary_error = %primary_err,
+                                delete_error = %delete_err,
+                                "Primary secret store write and cleanup failed; no readable primary entry shadows fallback"
+                            );
+                            self.using_fallback.store(true, Ordering::Release);
+                            Ok(())
+                        }
+                    }
+                },
                 Err(fallback_err) => {
                     tracing::error!(
                         key = key,
