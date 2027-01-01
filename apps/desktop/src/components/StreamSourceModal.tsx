@@ -71,12 +71,15 @@ export function StreamSourceModal({
   const [localFilePath, setLocalFilePath] = useState("");
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [busyLocal, setBusyLocal] = useState(false);
+  const [enqueuing, setEnqueuing] = useState(false);
   const [resolvingMagnetId, setResolvingMagnetId] = useState<string | null>(null);
   const [copiedMagnetId, setCopiedMagnetId] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const reqIdRef = useRef(0);
+  const enqueueRef = useRef(false);
+  const enqueueTokenRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -92,6 +95,9 @@ export function StreamSourceModal({
   useEffect(() => {
     if (!open) {
       reqIdRef.current += 1;
+      enqueueTokenRef.current += 1;
+      enqueueRef.current = false;
+      setEnqueuing(false);
       setLoadingStreams(false);
       setResolvingMagnetId(null);
       setBusyLocal(false);
@@ -325,6 +331,12 @@ export function StreamSourceModal({
     isAddon: boolean,
     fileIdx?: number | null,
   ) {
+    if (enqueueRef.current) {
+      return;
+    }
+    enqueueRef.current = true;
+    setEnqueuing(true);
+    const token = ++enqueueTokenRef.current;
     if (isAddon) {
       setAddonError(null);
     } else {
@@ -343,14 +355,23 @@ export function StreamSourceModal({
         file_idx: fileIdx ?? null,
         poster_path: posterPath,
       });
-      setQueuedNotice(`Queued in Downloads: ${streamTitle}`);
+      if (token === enqueueTokenRef.current) {
+        setQueuedNotice(`Queued in Downloads: ${streamTitle}`);
+      }
       onDownloadQueued?.();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (isAddon) {
-        setAddonError(msg);
-      } else {
-        setSourceError(msg);
+      if (token === enqueueTokenRef.current) {
+        if (isAddon) {
+          setAddonError(msg);
+        } else {
+          setSourceError(msg);
+        }
+      }
+    } finally {
+      if (token === enqueueTokenRef.current) {
+        enqueueRef.current = false;
+        setEnqueuing(false);
       }
     }
   }
@@ -619,6 +640,7 @@ export function StreamSourceModal({
                             variant="secondary"
                             size="sm"
                             aria-label={`Download ${stream.title}`}
+                            disabled={enqueuing}
                             onClick={() =>
                               void handleEnqueueStream(
                                 subtitleLabel ? `${title} - ${subtitleLabel}` : title,
@@ -663,6 +685,7 @@ export function StreamSourceModal({
                             variant="secondary"
                             size="sm"
                             aria-label={`Download ${stream.title}`}
+                            disabled={enqueuing}
                             onClick={() =>
                               void handleEnqueueStream(
                                 subtitleLabel ? `${title} - ${subtitleLabel}` : title,
@@ -785,6 +808,7 @@ export function StreamSourceModal({
                   type="button"
                   variant="secondary"
                   size="default"
+                  disabled={enqueuing}
                   onClick={() => void handleDownloadDirectUrl()}
                 >
                   <Download size={15} aria-hidden="true" />

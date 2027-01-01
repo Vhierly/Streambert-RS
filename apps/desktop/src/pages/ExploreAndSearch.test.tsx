@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { MediaCard } from "../components/MediaCard";
+import { SearchModal } from "../components/SearchModal";
 import { api, isDemoPreviewEnabled, resetDemoState } from "../lib/ipc";
 import type { MediaItem, SmartSearchResponse } from "../types/catalog";
 import { ExplorePage } from "./ExplorePage";
@@ -222,6 +223,46 @@ describe("App Shell, Onboarding, Home, Explore & Smart Search", () => {
         screen.queryByRole("dialog", { name: "Smart search" }),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("wires SearchModal combobox aria-activedescendant and scrolls the active option into view", async () => {
+    const scrollSpy = vi.fn();
+    const previousScroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      vi.spyOn(api, "smartSearch").mockResolvedValue({
+        page: 1,
+        total_pages: 1,
+        results: [
+          { id: 1, media_type: "movie", title: "First Result" },
+          { id: 2, media_type: "movie", title: "Second Result" },
+        ],
+      });
+
+      render(<SearchModal open={true} onClose={vi.fn()} onSelectItem={vi.fn()} />);
+
+      const input = await screen.findByPlaceholderText(
+        "Search movies, series, anime, people...",
+      );
+      expect(input).toHaveAttribute("role", "combobox");
+      fireEvent.change(input, { target: { value: "Result" } });
+
+      const firstOption = await screen.findByRole("option", { name: /First Result/i });
+      const secondOption = screen.getByRole("option", { name: /Second Result/i });
+      expect(firstOption.id).toBeTruthy();
+      expect(input).toHaveAttribute("aria-controls", screen.getByRole("listbox").id);
+      await waitFor(() => {
+        expect(input).toHaveAttribute("aria-activedescendant", firstOption.id);
+      });
+
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      await waitFor(() => {
+        expect(input).toHaveAttribute("aria-activedescendant", secondOption.id);
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      Element.prototype.scrollIntoView = previousScroll;
+    }
   });
 
   it("navigates to Explore via Ctrl+E, filters by Anime Series, and selects an item with Surprise Me", async () => {

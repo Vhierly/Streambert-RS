@@ -251,4 +251,85 @@ describe("demo backup v2 compatibility (#290)", () => {
       demoApi.restoreAppBackup(JSON.stringify(tampered), true),
     ).rejects.toThrow(/checksum/i);
   });
+
+  it("rejects malformed nested backup data before previewing or mutating state", async () => {
+    await demoApi.setTmdbLanguage("de-DE");
+    const backupsBefore = await demoApi.listLocalBackups();
+    const malformedEntries = {
+      ...NATIVE_DATA,
+      library: {
+        ...NATIVE_DATA.library,
+        entries: [null],
+      },
+    };
+    const entriesFixture = await nativeEnvelope(malformedEntries);
+    await expect(demoApi.previewAppBackup(entriesFixture)).rejects.toThrow(/entries/i);
+    await expect(demoApi.restoreAppBackup(entriesFixture, true)).rejects.toThrow(/entries/i);
+    expect((await demoApi.bootstrap()).tmdb_language).toBe("de-DE");
+    expect(await demoApi.listLibraryEntries()).toHaveLength(0);
+    expect(await demoApi.listLocalBackups()).toEqual(backupsBefore);
+
+    const malformedCollections = {
+      ...NATIVE_DATA,
+      library: {
+        ...NATIVE_DATA.library,
+        collections: [
+          {
+            ...NATIVE_DATA.library.collections[0],
+            entry_ids: "tmdb:movie:10",
+          },
+        ],
+      },
+    };
+    const collectionsFixture = await nativeEnvelope(malformedCollections);
+    await expect(demoApi.restoreAppBackup(collectionsFixture, true)).rejects.toThrow(
+      /entry_ids/i,
+    );
+    expect(await demoApi.listCustomCollections()).toHaveLength(0);
+
+    const malformedAddons = {
+      ...NATIVE_DATA,
+      settings: {
+        ...NATIVE_DATA.settings,
+        stremio_addons: [{ id: "broken" }],
+      },
+    };
+    await expect(
+      demoApi.restoreAppBackup(await nativeEnvelope(malformedAddons), true),
+    ).rejects.toThrow(/stremio_addons/i);
+    expect(await demoApi.listStremioAddons()).toHaveLength(0);
+
+    const malformedProgress = {
+      ...NATIVE_DATA,
+      settings: {
+        ...NATIVE_DATA.settings,
+        watch_progress_v1: [{ key: "movie:10", position_secs: "bad" }],
+      },
+    };
+    await expect(
+      demoApi.restoreAppBackup(await nativeEnvelope(malformedProgress), true),
+    ).rejects.toThrow(/watch_progress_v1/i);
+    expect(await demoApi.listWatchProgress()).toHaveLength(0);
+    expect((await demoApi.bootstrap()).tmdb_language).toBe("de-DE");
+    expect(await demoApi.listLocalBackups()).toEqual(backupsBefore);
+  });
+
+  it("reports backup size_bytes as UTF-8 byte length for non-ASCII content", async () => {
+    await demoApi.upsertLibraryEntry({
+      id: "custom:movie:unicode-title",
+      media_kind: "Movie",
+      tmdb_id: null,
+      external_id: null,
+      title: "Amélie 🎬",
+      status: "watching",
+      episodes_watched: 1,
+      total_episodes: 1,
+      genres: [],
+    });
+    const exported = await demoApi.exportAppBackup();
+    const backups = await demoApi.listLocalBackups();
+    const expectedBytes = new TextEncoder().encode(exported.backup_json).length;
+    expect(backups[0].size_bytes).toBe(expectedBytes);
+    expect(backups[0].size_bytes).toBeGreaterThan(exported.backup_json.length);
+  });
 });

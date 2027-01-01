@@ -910,4 +910,116 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     expect(screen.getByLabelText("Search downloads")).toHaveValue("");
     expect(rowOrder()).toEqual(["Frieren"]);
   });
+
+  it("disables Downloads settings fields while a Save is in flight so edits cannot be overwritten", async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const originalUpdate = api.updateDownloadSettings.bind(api);
+    vi.spyOn(api, "updateDownloadSettings").mockImplementation(async (settings) => {
+      await saveGate;
+      return originalUpdate(settings);
+    });
+
+    render(<DownloadsPage />);
+    await screen.findByText("Dune: Part Two");
+    fireEvent.click(screen.getByRole("button", { name: /Settings & Tools/i }));
+
+    const quotaInput = screen.getByLabelText("Disk quota MB");
+    const folderInput = screen.getByLabelText("Download folder");
+    fireEvent.change(quotaInput, { target: { value: "4096" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+
+    expect(quotaInput).toBeDisabled();
+    expect(folderInput).toBeDisabled();
+    fireEvent.change(quotaInput, { target: { value: "8192" } });
+    expect(quotaInput).toHaveValue(4096);
+
+    releaseSave();
+    await waitFor(() => expect(quotaInput).not.toBeDisabled());
+    expect(quotaInput).toHaveValue(4096);
+  });
+
+  it("guards Play Offline and per-job actions against duplicate in-flight clicks", async () => {
+    let releaseRegister!: (value: Awaited<ReturnType<typeof api.registerLocalMedia>>) => void;
+    const registerGate = new Promise<Awaited<ReturnType<typeof api.registerLocalMedia>>>(
+      (resolve) => {
+        releaseRegister = resolve;
+      },
+    );
+    const regSpy = vi.spyOn(api, "registerLocalMedia").mockReturnValue(registerGate);
+
+    render(<DownloadsPage />);
+    await screen.findByText("Dune: Part Two");
+    fireEvent.click(screen.getByRole("button", { name: "Completed" }));
+
+    const playButtons = await screen.findAllByRole("button", { name: /Play Offline/i });
+    const play = playButtons[0];
+    fireEvent.click(play);
+    fireEvent.click(play);
+    expect(play).toBeDisabled();
+    expect(regSpy).toHaveBeenCalledTimes(1);
+
+    releaseRegister({
+      token: "dup-guard",
+      url: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+      file_name: "dune.mp4",
+      mime_type: "video/mp4",
+      size_bytes: 1024,
+      duration_secs: 600,
+    });
+    await screen.findByRole("dialog", { name: /Playing/i });
+  });
+
+  it("guards Retry against duplicate in-flight clicks per job", async () => {
+    const snap = await api.getDownloadsSnapshot();
+    const failedJob: Awaited<ReturnType<typeof api.getDownloadsSnapshot>>["jobs"][number] = {
+      id: "failed-guard",
+      title: "Failed Guard Movie",
+      url: "https://cdn.example.invalid/failed-guard.mp4",
+      referer: null,
+      kind: "http",
+      status: "failed",
+      media_kind: "Movie",
+      tmdb_id: 42,
+      season: null,
+      episode: null,
+      file_idx: null,
+      poster_path: null,
+      output_path: "C:/Downloads/failed-guard.mp4",
+      bytes_downloaded: 0,
+      total_bytes: null,
+      segments_done: 0,
+      segments_total: null,
+      peers: 0,
+      speed_bps: 0,
+      retries: 1,
+      error_message: "timeout",
+      created_at: 1,
+      updated_at: 2,
+    };
+    vi.spyOn(api, "getDownloadsSnapshot").mockResolvedValue({ ...snap, jobs: [failedJob] });
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+    const retrySpy = vi.spyOn(api, "retryDownload").mockImplementation(async () => {
+      await retryGate;
+      return failedJob;
+    });
+
+    render(<DownloadsPage />);
+    const row = (await screen.findByText("Failed Guard Movie")).closest(
+      "[data-download-row]",
+    ) as HTMLElement;
+    const retryButton = within(row).getByRole("button", { name: /Retry/i });
+    fireEvent.click(retryButton);
+    fireEvent.click(retryButton);
+
+    expect(retryButton).toBeDisabled();
+    expect(retrySpy).toHaveBeenCalledTimes(1);
+    releaseRetry();
+    await waitFor(() => expect(retryButton).not.toBeDisabled());
+  });
 });

@@ -1898,6 +1898,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     const autoToggle = await screen.findByRole("switch", {
       name: /Auto-update Library 2\.0 when finishing titles/i,
     });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
     expect(autoToggle).toHaveAttribute("aria-checked", "true");
     fireEvent.click(autoToggle);
 
@@ -1914,6 +1915,204 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
         expect.objectContaining({ completion_threshold_pct: 92 }),
       );
     });
+  });
+
+  it("keeps the completion threshold slider enabled during in-flight updates and persists the latest value", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const originalUpdate = api.updateScrobbleSettings.bind(api);
+    let gatedThreshold = false;
+    const updateSpy = vi
+      .spyOn(api, "updateScrobbleSettings")
+      .mockImplementation(async (settings) => {
+        if (!gatedThreshold && settings.completion_threshold_pct === 80) {
+          gatedThreshold = true;
+          await firstGate;
+        }
+        return originalUpdate(settings);
+      });
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const autoToggle = await screen.findByRole("switch", {
+      name: /Auto-update Library 2\.0 when finishing titles/i,
+    });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
+    expect(autoToggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoToggle);
+    await waitFor(async () => {
+      expect((await api.getScrobbleSettings()).auto_update_library).toBe(false);
+    });
+
+    const slider = screen.getByLabelText("Completion threshold percentage");
+    await waitFor(() => expect(slider).not.toBeDisabled());
+    await waitFor(() => expect(slider).toHaveValue("85"));
+
+    fireEvent.change(slider, { target: { value: "80" } });
+    expect(slider).not.toBeDisabled();
+    expect(slider).toHaveValue("80");
+    expect(screen.getByText("Completion threshold (80%)")).toBeInTheDocument();
+
+    fireEvent.change(slider, { target: { value: "95" } });
+    expect(slider).toHaveValue("95");
+    expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+    expect(updateSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ completion_threshold_pct: 95 }),
+    );
+
+    releaseFirst();
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ completion_threshold_pct: 95 }),
+      );
+    });
+    await waitFor(() => expect(slider).not.toBeDisabled());
+    expect(slider).toHaveValue("95");
+    expect(screen.getByText("Completion threshold (95%)")).toBeInTheDocument();
+    const persisted = await api.getScrobbleSettings();
+    expect(persisted.completion_threshold_pct).toBe(95);
+    expect(persisted.auto_update_library).toBe(false);
+  });
+
+  it("requeues a failed scrobble patch with a newer threshold update instead of dropping it", async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const originalUpdate = api.updateScrobbleSettings.bind(api);
+    let calls = 0;
+    const updateSpy = vi
+      .spyOn(api, "updateScrobbleSettings")
+      .mockImplementation(async (settings) => {
+        calls += 1;
+        if (calls === 1) {
+          await firstGate;
+          throw new Error("transient scrobble failure");
+        }
+        return originalUpdate(settings);
+      });
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const autoToggle = await screen.findByRole("switch", {
+      name: /Auto-update Library 2\.0 when finishing titles/i,
+    });
+    await waitFor(() => expect(autoToggle).not.toBeDisabled());
+    fireEvent.click(autoToggle);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+
+    const slider = screen.getByLabelText("Completion threshold percentage");
+    await waitFor(() => expect(slider).not.toBeDisabled());
+    fireEvent.change(slider, { target: { value: "90" } });
+    expect(slider).toHaveValue("90");
+
+    releaseFirst();
+    await waitFor(async () => {
+      const persisted = await api.getScrobbleSettings();
+      expect(persisted.auto_update_library).toBe(false);
+      expect(persisted.completion_threshold_pct).toBe(90);
+    });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        auto_update_library: false,
+        completion_threshold_pct: 90,
+      }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("surfaces Rescan players failures and preserves the detected players list", async () => {
+    const detectSpy = vi
+      .spyOn(api, "detectExternalPlayers")
+      .mockResolvedValueOnce([
+        { kind: "mpv", name: "MPV", executable_path: "C:\\Players\\mpv.exe" },
+      ])
+      .mockRejectedValueOnce(new Error("player scan failed"));
+
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("MPV")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Rescan players/i }));
+
+    await waitFor(() => {
+      expect(detectSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("alert")).toHaveTextContent("player scan failed");
+    });
+    expect(screen.getByText("MPV")).toBeInTheDocument();
+    expect(screen.queryByText(/No MPV or VLC binary detected/i)).not.toBeInTheDocument();
+  });
+
+  it("supports arrow-key navigation and roving tabIndex in the Restore mode radiogroup", async () => {
+    render(
+      <SettingsPage
+        bootstrap={{
+          has_tmdb_token: true,
+          tmdb_language: "en-US",
+          doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+          app_version: "0.6.6",
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const merge = await screen.findByRole("radio", { name: "Merge (keep existing)" });
+    const replace = screen.getByRole("radio", { name: "Full Replace" });
+    expect(merge).toHaveAttribute("aria-checked", "true");
+    expect(merge).toHaveAttribute("tabindex", "0");
+    expect(replace).toHaveAttribute("tabindex", "-1");
+
+    merge.focus();
+    fireEvent.keyDown(merge, { key: "ArrowRight" });
+    expect(replace).toHaveAttribute("aria-checked", "true");
+    expect(replace).toHaveAttribute("tabindex", "0");
+    expect(merge).toHaveAttribute("tabindex", "-1");
+    expect(replace).toHaveFocus();
+
+    fireEvent.keyDown(replace, { key: "ArrowLeft" });
+    expect(merge).toHaveAttribute("aria-checked", "true");
+    expect(merge).toHaveAttribute("tabindex", "0");
+    expect(replace).toHaveAttribute("tabindex", "-1");
+    expect(merge).toHaveFocus();
   });
 
   it("formats long single-block actor biographies into collapsible paragraphs inside the filmography modal", async () => {

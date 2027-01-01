@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -16,6 +16,7 @@ interface PlayerAddonsSectionProps {
   setFfmpegStatus: Dispatch<SetStateAction<FfmpegStatus | null>>;
   scrobbleSettings: ScrobbleSettings;
   setScrobbleSettings: Dispatch<SetStateAction<ScrobbleSettings>>;
+  scrobbleLoaded: boolean;
 }
 
 export function PlayerAddonsSection({
@@ -28,13 +29,29 @@ export function PlayerAddonsSection({
   setFfmpegStatus,
   scrobbleSettings,
   setScrobbleSettings,
+  scrobbleLoaded,
 }: PlayerAddonsSectionProps) {
   const [addonInput, setAddonInput] = useState("");
   const [addonBusy, setAddonBusy] = useState(false);
   const [addonError, setAddonError] = useState<string | null>(null);
   const [addonPingStatus, setAddonPingStatus] = useState<Record<string, string>>({});
   const [ffmpegBusy, setFfmpegBusy] = useState(false);
+  const [playersBusy, setPlayersBusy] = useState(false);
   const [scrobbleBusy, setScrobbleBusy] = useState(false);
+  const [thresholdDraft, setThresholdDraft] = useState(
+    scrobbleSettings.completion_threshold_pct,
+  );
+  const scrobbleSettingsRef = useRef(scrobbleSettings);
+  scrobbleSettingsRef.current = scrobbleSettings;
+  const scrobbleRunningRef = useRef(false);
+  const pendingScrobblePatchRef = useRef<Partial<ScrobbleSettings> | null>(null);
+  const pendingThresholdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!scrobbleRunningRef.current && pendingThresholdRef.current === null) {
+      setThresholdDraft(scrobbleSettings.completion_threshold_pct);
+    }
+  }, [scrobbleSettings.completion_threshold_pct]);
 
   async function handleAddAddon(event: React.FormEvent) {
     event.preventDefault();
@@ -91,8 +108,16 @@ export function PlayerAddonsSection({
   }
 
   async function handleRefreshExternalPlayers() {
-    const players = await api.detectExternalPlayers().catch(() => []);
-    setExternalPlayers(players);
+    setPlayersBusy(true);
+    setAddonError(null);
+    try {
+      const players = await api.detectExternalPlayers();
+      setExternalPlayers(players);
+    } catch (err) {
+      setAddonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPlayersBusy(false);
+    }
   }
 
   async function handleEnsureFfmpeg() {
@@ -108,20 +133,80 @@ export function PlayerAddonsSection({
     }
   }
 
-  async function handleUpdateScrobble(patch: Partial<ScrobbleSettings>) {
+  async function drainScrobbleUpdates() {
+    if (scrobbleRunningRef.current) {
+      return;
+    }
+    scrobbleRunningRef.current = true;
     setScrobbleBusy(true);
     setAddonError(null);
+    let failures = 0;
     try {
-      const next = await api.updateScrobbleSettings({
-        ...scrobbleSettings,
-        ...patch,
-      });
-      setScrobbleSettings(next);
-    } catch (err) {
-      setAddonError(err instanceof Error ? err.message : String(err));
+      while (pendingThresholdRef.current !== null || pendingScrobblePatchRef.current !== null) {
+        const nextThreshold = pendingThresholdRef.current;
+        pendingThresholdRef.current = null;
+        const nextPatch = pendingScrobblePatchRef.current;
+        pendingScrobblePatchRef.current = null;
+        const payload: ScrobbleSettings = {
+          ...scrobbleSettingsRef.current,
+          ...(nextPatch ?? {}),
+          ...(nextThreshold !== null ? { completion_threshold_pct: nextThreshold } : {}),
+        };
+        try {
+          const next = await api.updateScrobbleSettings(payload);
+          failures = 0;
+          scrobbleSettingsRef.current = next;
+          setScrobbleSettings(next);
+          if (pendingThresholdRef.current === null) {
+            setThresholdDraft(next.completion_threshold_pct);
+          }
+        } catch (err) {
+          const newerPatch = pendingScrobblePatchRef.current;
+          const newerThreshold = pendingThresholdRef.current;
+          if (failures < 1 && (newerPatch !== null || newerThreshold !== null)) {
+            failures += 1;
+            // Preserve failed fields unless a newer edit superseded them, then retry once.
+            if (nextPatch !== null) {
+              pendingScrobblePatchRef.current = {
+                ...nextPatch,
+                ...(newerPatch ?? {}),
+              };
+            }
+            if (nextThreshold !== null && newerThreshold === null) {
+              pendingThresholdRef.current = nextThreshold;
+            }
+            continue;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          setAddonError(message);
+          pendingScrobblePatchRef.current = null;
+          pendingThresholdRef.current = null;
+          if (nextThreshold !== null || newerThreshold !== null) {
+            setThresholdDraft(scrobbleSettingsRef.current.completion_threshold_pct);
+          }
+          break;
+        }
+      }
     } finally {
+      scrobbleRunningRef.current = false;
       setScrobbleBusy(false);
     }
+  }
+
+  function handleUpdateScrobble(patch: Partial<ScrobbleSettings>) {
+    setAddonError(null);
+    pendingScrobblePatchRef.current = {
+      ...(pendingScrobblePatchRef.current ?? {}),
+      ...patch,
+    };
+    void drainScrobbleUpdates();
+  }
+
+  function handleThresholdChange(value: number) {
+    setThresholdDraft(value);
+    setAddonError(null);
+    pendingThresholdRef.current = value;
+    void drainScrobbleUpdates();
   }
 
   return (
@@ -246,6 +331,7 @@ export function PlayerAddonsSection({
         <Button
           variant="secondary"
           size="sm"
+          disabled={playersBusy}
           onClick={() => void handleRefreshExternalPlayers()}
         >
           <RefreshCw size={14} aria-hidden="true" />
@@ -266,7 +352,7 @@ export function PlayerAddonsSection({
           </div>
           <Switch
             aria-label="Auto-update Library 2.0 when finishing titles"
-            disabled={scrobbleBusy}
+            disabled={!scrobbleLoaded || scrobbleBusy}
             checked={scrobbleSettings.auto_update_library}
             onCheckedChange={(checked) =>
               void handleUpdateScrobble({ auto_update_library: checked })
@@ -279,7 +365,7 @@ export function PlayerAddonsSection({
             htmlFor="settings-completion-threshold"
             className="text-[14px] text-ink-muted tabular-nums"
           >
-            Completion threshold ({scrobbleSettings.completion_threshold_pct}%)
+            Completion threshold ({thresholdDraft}%)
           </label>
           <input
             id="settings-completion-threshold"
@@ -288,13 +374,9 @@ export function PlayerAddonsSection({
             max={99}
             step={1}
             aria-label="Completion threshold percentage"
-            disabled={scrobbleBusy}
-            value={scrobbleSettings.completion_threshold_pct}
-            onChange={(e) =>
-              void handleUpdateScrobble({
-                completion_threshold_pct: Number(e.target.value),
-              })
-            }
+            value={thresholdDraft}
+            disabled={!scrobbleLoaded}
+            onChange={(e) => void handleThresholdChange(Number(e.target.value))}
             className="w-40 accent-brass"
           />
         </div>

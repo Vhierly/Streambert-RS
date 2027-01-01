@@ -209,6 +209,42 @@ describe("StreamSourceModal regression guards (#72)", () => {
     });
   });
 
+  it("guards the Direct URL Download button against duplicate enqueue clicks", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([]);
+    const enqueueSpy = vi
+      .spyOn(api, "enqueueDownload")
+      .mockImplementation(
+        () => new Promise<Awaited<ReturnType<typeof api.enqueueDownload>>>(() => {}),
+      );
+
+    render(
+      <StreamSourceModal
+        open={true}
+        onOpenChange={vi.fn()}
+        title="Direct Movie"
+        mediaKind="Movie"
+        tmdbId={789}
+        externalPlayers={[]}
+        onPlayStream={vi.fn()}
+      />,
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    const directTab = within(dialog).getByRole("tab", { name: /Direct URL/i });
+    fireEvent.mouseDown(directTab);
+    fireEvent.click(directTab);
+
+    const urlInput = await within(dialog).findByLabelText(/Direct stream URL/i);
+    fireEvent.change(urlInput, { target: { value: "https://cdn.example.invalid/movie.mp4" } });
+
+    const downloadBtn = within(dialog).getByRole("button", { name: /^Download$/i });
+    fireEvent.click(downloadBtn);
+    fireEvent.click(downloadBtn);
+
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(downloadBtn).toBeDisabled();
+  });
+
   it("ignores superseded registerLocalMedia rejection without clobbering newer request", async () => {
     vi.spyOn(api, "listStremioAddons").mockResolvedValue([]);
     let rejectFirst!: (reason?: unknown) => void;
