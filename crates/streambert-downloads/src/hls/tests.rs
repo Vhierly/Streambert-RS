@@ -118,7 +118,9 @@ async fn test_persist_hls_error_checkpoint_flushes_progress_and_preserves_non_do
     file.write_all(b"SEG0SEG1SEG2").await.unwrap();
     job.segments_done = 3;
 
-    persist_hls_error_checkpoint(file, &part_path, &store, &mut job, 12, false).await;
+    persist_hls_error_checkpoint(file, &part_path, &store, &mut job, 12, false)
+        .await
+        .expect("checkpoint baseline");
 
     let saved = store.get_job(&job.id).unwrap().unwrap();
     assert_eq!(saved.status, DownloadStatus::Downloading);
@@ -133,7 +135,9 @@ async fn test_persist_hls_error_checkpoint_flushes_progress_and_preserves_non_do
         .unwrap();
     let empty_keep = tokio::fs::File::create(&part_path).await.unwrap();
     job.segments_done = 4;
-    persist_hls_error_checkpoint(empty_keep, &part_path, &store, &mut job, 0, false).await;
+    persist_hls_error_checkpoint(empty_keep, &part_path, &store, &mut job, 0, false)
+        .await
+        .expect("checkpoint paused fallback");
     let paused = store.get_job(&job.id).unwrap().unwrap();
     assert_eq!(paused.status, DownloadStatus::Paused);
     assert_eq!(paused.segments_done, 3);
@@ -141,8 +145,139 @@ async fn test_persist_hls_error_checkpoint_flushes_progress_and_preserves_non_do
 
     // Quota-style cleanup removes 0-byte .part when remove_empty_part is true.
     let empty_remove = tokio::fs::File::create(&part_path).await.unwrap();
-    persist_hls_error_checkpoint(empty_remove, &part_path, &store, &mut job, 0, true).await;
+    persist_hls_error_checkpoint(empty_remove, &part_path, &store, &mut job, 0, true)
+        .await
+        .expect("checkpoint empty remove");
     assert!(!part_path.exists());
+}
+
+#[tokio::test]
+async fn test_persist_hls_error_checkpoint_surfaces_checkpoint_write_failure() {
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    use super::persist_hls_error_checkpoint;
+    use crate::store::DownloadStore;
+    use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DownloadStore::open(dir.path().join("dl.db")).unwrap());
+    let part_path = dir.path().join("video.ts.part");
+    let output_path = dir.path().join("video.ts");
+    let mut job = DownloadJob {
+        id: "hls-checkpoint-write-failure".to_owned(),
+        title: "Checkpoint Write Failure".to_owned(),
+        url: "https://example.com/playlist.m3u8".to_owned(),
+        referer: None,
+        kind: DownloadKind::Hls,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: output_path.to_string_lossy().into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: Some(5),
+        peers: 0,
+        speed_bps: 1024,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    store.insert_job(&job).unwrap();
+
+    let mut file = tokio::fs::File::create(&part_path).await.unwrap();
+    file.write_all(b"SEG0SEG1SEG2").await.unwrap();
+    job.segments_done = 3;
+
+    store.inject_hls_checkpoint_write_failures(3);
+    let result = persist_hls_error_checkpoint(file, &part_path, &store, &mut job, 12, false).await;
+    assert!(
+        result.is_err(),
+        "checkpoint persistence failure must be surfaced"
+    );
+
+    let saved = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(saved.status, DownloadStatus::Downloading);
+    assert_eq!(saved.bytes_downloaded, 12);
+    assert_eq!(saved.segments_done, 3);
+    let checkpoint = store.get_hls_checkpoint(&job.id).unwrap();
+    assert!(
+        checkpoint.video.is_none(),
+        "failed checkpoint save must not fabricate checkpoint state"
+    );
+}
+
+#[tokio::test]
+async fn test_persist_hls_error_checkpoint_surfaces_progress_and_fallback_failure() {
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    use super::persist_hls_error_checkpoint;
+    use crate::store::DownloadStore;
+    use crate::types::{DownloadJob, DownloadKind, DownloadStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DownloadStore::open(dir.path().join("dl.db")).unwrap());
+    let part_path = dir.path().join("video.ts.part");
+    let output_path = dir.path().join("video.ts");
+    let mut job = DownloadJob {
+        id: "hls-checkpoint-fallback-failure".to_owned(),
+        title: "Checkpoint Fallback Failure".to_owned(),
+        url: "https://example.com/playlist.m3u8".to_owned(),
+        referer: None,
+        kind: DownloadKind::Hls,
+        status: DownloadStatus::Downloading,
+        media_kind: None,
+        tmdb_id: None,
+        season: None,
+        episode: None,
+        file_idx: None,
+        poster_path: None,
+        output_path: output_path.to_string_lossy().into_owned(),
+        bytes_downloaded: 0,
+        total_bytes: None,
+        segments_done: 0,
+        segments_total: Some(5),
+        peers: 0,
+        speed_bps: 1024,
+        retries: 0,
+        error_message: None,
+        etag: None,
+        last_modified: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    store.insert_job(&job).unwrap();
+
+    let mut file = tokio::fs::File::create(&part_path).await.unwrap();
+    file.write_all(b"SEG0SEG1SEG2").await.unwrap();
+    job.segments_done = 3;
+
+    // Three retries for progress plus three for the full-job fallback.
+    store.inject_job_write_failures(6);
+    let result = persist_hls_error_checkpoint(file, &part_path, &store, &mut job, 12, false).await;
+    assert!(
+        result.is_err(),
+        "progress and fallback persistence failures must be surfaced"
+    );
+
+    let saved = store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(saved.status, DownloadStatus::Downloading);
+    assert_eq!(saved.bytes_downloaded, 0);
+    assert_eq!(saved.segments_done, 0);
+    let checkpoint = store.get_hls_checkpoint(&job.id).unwrap();
+    assert!(
+        checkpoint.video.is_none(),
+        "checkpoint must not advance after progress persistence failed"
+    );
 }
 
 #[tokio::test]

@@ -204,6 +204,15 @@ pub(crate) fn update_job(
     retry_persist_sync(operation, &job_id, || store.update_job(job))
 }
 
+pub(crate) fn restore_job(
+    store: &DownloadStore,
+    operation: &'static str,
+    job: &DownloadJob,
+) -> Result<()> {
+    let job_id = job.id.clone();
+    retry_persist_sync(operation, &job_id, || store.restore_job(job))
+}
+
 pub(crate) fn update_job_status(
     store: &DownloadStore,
     operation: &'static str,
