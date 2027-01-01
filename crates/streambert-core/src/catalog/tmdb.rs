@@ -472,6 +472,19 @@ impl TmdbClient {
         storage: &Storage,
         now_unix_secs: i64,
     ) -> Result<serde_json::Value> {
+        // TMDB episode group ids are opaque slugs; restricting the charset keeps
+        // path separators and query delimiters out of both the URL and cache key.
+        let valid_group_id = !group_id.is_empty()
+            && group_id.len() <= 64
+            && group_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !valid_group_id {
+            return Err(CoreError::InvalidConfig(
+                "invalid TMDB episode group id".to_owned(),
+            ));
+        }
+
         let cache_key = format!(
             "tmdb:episode_group:{}",
             self.localized_path(&format!("/tv/episode_group/{group_id}"))
