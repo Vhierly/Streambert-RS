@@ -70,6 +70,12 @@ type NewEpisodesCache = Arc<RwLock<Option<(i64, Vec<NewEpisodeAlert>)>>>;
 /// Callback used to push backend state transitions to the Tauri event bus.
 pub type AppEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+#[derive(Clone)]
+enum FfmpegLookup {
+    Default,
+    Fixed(Option<PathBuf>),
+}
+
 /// Bootstrap configuration and capability flags returned to the frontend.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootstrapStatus {
@@ -136,6 +142,7 @@ pub struct AppState {
     backup_restore_lock: Arc<Mutex<()>>,
     url_policy: UrlPolicy,
     data_dir: PathBuf,
+    ffmpeg_lookup: Arc<RwLock<FfmpegLookup>>,
     tmdb_base_url: String,
     anilist_url: String,
     probe_url: String,
@@ -322,6 +329,7 @@ impl AppState {
             backup_restore_lock: Arc::new(Mutex::new(())),
             url_policy,
             data_dir,
+            ffmpeg_lookup: Arc::new(RwLock::new(FfmpegLookup::Default)),
             tmdb_base_url,
             anilist_url,
             probe_url,
@@ -359,10 +367,11 @@ impl AppState {
             .event_emitter
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&emitter));
+        let state = self.clone();
         self.downloads
             .set_snapshot_listener(Arc::new(move |snapshot| {
                 if let Ok(payload) = serde_json::to_value(snapshot) {
-                    emitter("downloads://snapshot", payload);
+                    state.emit_event("downloads://snapshot", payload);
                 }
             }));
     }

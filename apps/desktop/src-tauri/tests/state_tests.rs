@@ -2170,6 +2170,7 @@ async fn test_register_local_media_rejects_remux_file_when_ffmpeg_unavailable() 
         "http://127.0.0.1:9",
     )
     .unwrap();
+    state.set_ffmpeg_resolver_for_tests(None);
     assert!(
         !state.get_ffmpeg_status().available,
         "test requires no host/managed FFmpeg"
@@ -2194,6 +2195,52 @@ async fn test_register_local_media_rejects_remux_file_when_ffmpeg_unavailable() 
         .expect("plain MP4 should register without FFmpeg");
     assert!(!reg.needs_audio_remux);
     assert!(reg.remux_url.is_none());
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_register_local_media_accepts_remux_file_with_injected_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts_path = dir.path().join("needs_remux.ts");
+    let mut ts_bytes = vec![0u8; 376];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    std::fs::write(&ts_path, &ts_bytes).unwrap();
+
+    let ffmpeg_placeholder = dir.path().join(if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    });
+    std::fs::write(&ffmpeg_placeholder, b"not-executed-placeholder").unwrap();
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    state.set_ffmpeg_resolver_for_tests(Some(ffmpeg_placeholder.clone()));
+    let expected_path = ffmpeg_placeholder.to_string_lossy().into_owned();
+    let status = state.get_ffmpeg_status();
+    assert!(
+        status.available,
+        "injected FFmpeg must be reported available"
+    );
+    assert_eq!(
+        status.executable_path.as_deref(),
+        Some(expected_path.as_str())
+    );
+
+    let reg = state
+        .register_local_media(&ts_path.to_string_lossy())
+        .await
+        .expect("remux-required media should register when FFmpeg is available");
+    assert!(reg.needs_audio_remux);
+    assert!(reg.remux_url.is_some());
 
     state.shutdown().await;
 }
