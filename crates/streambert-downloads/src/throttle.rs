@@ -1,7 +1,8 @@
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::http_dl::ControlSignal;
 
@@ -151,17 +152,17 @@ impl BandwidthLimiter {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_unlimited_returns_immediately() {
         let limiter = BandwidthLimiter::unlimited();
         let (_tx, mut rx) = watch::channel(ControlSignal::Run);
         let start = Instant::now();
         let sig = limiter.acquire(1_000_000, &mut rx).await;
         assert_eq!(sig, None);
-        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limited_pacing_accuracy() {
         // 50 KiB/s; initial burst is min(5120, 32768) = 5120 bytes.
         // Acquiring 20480 bytes needs ~15360 bytes refilled -> ~0.30s.
@@ -176,9 +177,13 @@ mod tests {
             elapsed >= Duration::from_millis(180),
             "expected throttled duration >= 180ms, got {elapsed:?}"
         );
+        assert!(
+            elapsed <= Duration::from_secs(1),
+            "expected throttled duration <= 1s, got {elapsed:?}"
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_acquire_interrupts_promptly_on_pause_or_cancel() {
         let limiter = BandwidthLimiter::new(Some(1024)); // 1 KiB/s
         let (tx, mut rx) = watch::channel(ControlSignal::Run);
@@ -196,13 +201,10 @@ mod tests {
         sleeper.await.expect("signal task");
 
         assert_eq!(sig, Some(ControlSignal::Pause));
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "expected prompt interrupt under 500ms, got {elapsed:?}"
-        );
+        assert_eq!(elapsed, Duration::from_millis(40));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_acquire_wakes_when_limit_removed_dynamically() {
         let limiter = std::sync::Arc::new(BandwidthLimiter::new(Some(1024)));
         let (_tx, mut rx) = watch::channel(ControlSignal::Run);
@@ -220,9 +222,6 @@ mod tests {
         updater.await.expect("updater task");
 
         assert_eq!(sig, None);
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "expected prompt wakeup when limit removed, got {elapsed:?}"
-        );
+        assert_eq!(elapsed, Duration::from_millis(40));
     }
 }
