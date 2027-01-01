@@ -810,6 +810,22 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
             CoreError::Parse(format!("backup contains malformed stremio_addons: {err}"))
         })?;
     }
+    if let Some(raw_auto_backup) = settings_obj.get(AUTO_BACKUP_SETTINGS_KEY) {
+        if raw_auto_backup.is_null() {
+            return Err(CoreError::Parse(
+                "backup contains null auto_backup_settings".to_owned(),
+            ));
+        }
+        let auto_backup: AutoBackupSettings = serde_json::from_value(raw_auto_backup.clone())
+            .map_err(|err| {
+                CoreError::Parse(format!(
+                    "backup contains malformed auto_backup_settings: {err}"
+                ))
+            })?;
+        auto_backup.validate().map_err(|err| {
+            CoreError::Parse(format!("backup contains invalid auto_backup_settings: {err}"))
+        })?;
+    }
     if let Some(raw_progress) = settings_obj.get(WATCH_PROGRESS_KEY) {
         if raw_progress.is_null() {
             return Err(CoreError::Parse(

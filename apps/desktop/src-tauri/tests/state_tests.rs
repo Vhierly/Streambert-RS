@@ -1610,6 +1610,60 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
             "privacy_block_stats blocked_total null",
             json!({ "privacy_block_stats": { "blocked_total": null } }),
         ),
+        ("auto_backup_settings null", json!({ "auto_backup_settings": null })),
+        (
+            "auto_backup_settings garbage",
+            json!({ "auto_backup_settings": "garbage" }),
+        ),
+        (
+            "auto_backup_settings interval_hours zero",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 0,
+                    "max_retained": 5
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings interval_hours too large",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 721,
+                    "max_retained": 5
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings max_retained zero",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24,
+                    "max_retained": 0
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings max_retained too large",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24,
+                    "max_retained": 51
+                }
+            }),
+        ),
+        (
+            "auto_backup_settings missing field",
+            json!({
+                "auto_backup_settings": {
+                    "enabled": true,
+                    "interval_hours": 24
+                }
+            }),
+        ),
     ];
 
     for (label, settings_val) in invalid_settings_cases {
@@ -1648,6 +1702,29 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
     assert_eq!(
         restored_stats.recent_blocked[0].domain,
         "ads.doubleclick.net"
+    );
+
+    let valid_auto_backup = sign_v2(json!({
+        "settings": {
+            "auto_backup_settings": {
+                "enabled": true,
+                "interval_hours": 6,
+                "max_retained": 3
+            }
+        }
+    }));
+    assert!(state.preview_app_backup(&valid_auto_backup).await.is_ok());
+    state
+        .restore_app_backup(&valid_auto_backup, false)
+        .await
+        .expect("valid auto_backup_settings backup must restore cleanly");
+    assert_eq!(
+        state.get_auto_backup_settings().await.unwrap(),
+        AutoBackupSettings {
+            enabled: true,
+            interval_hours: 6,
+            max_retained: 3,
+        }
     );
 
     state.shutdown().await;
