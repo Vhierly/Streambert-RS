@@ -210,6 +210,72 @@ impl SecretStore for TransientGetWriteDeleteFailingStore {
     }
 }
 
+struct SharedMemoryStore {
+    inner: Arc<MemorySecretStore>,
+}
+
+impl SecretStore for SharedMemoryStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> streambert_core::error::Result<()> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> streambert_core::error::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+struct MarkerWriteFailingFallbackStore {
+    inner: MemorySecretStore,
+}
+
+impl SecretStore for MarkerWriteFailingFallbackStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> streambert_core::error::Result<()> {
+        if key == TMDB_TOKEN_KEY {
+            self.inner.set(key, value)
+        } else {
+            Err(CoreError::SecretStore(
+                "fallback marker write failed".to_owned(),
+            ))
+        }
+    }
+
+    fn delete(&self, key: &str) -> streambert_core::error::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+struct MarkerReadFailingFallbackStore {
+    inner: MemorySecretStore,
+}
+
+impl SecretStore for MarkerReadFailingFallbackStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        if key == TMDB_TOKEN_KEY {
+            self.inner.get(key)
+        } else {
+            Err(CoreError::SecretStore(
+                "fallback marker read failed".to_owned(),
+            ))
+        }
+    }
+
+    fn set(&self, key: &str, value: &str) -> streambert_core::error::Result<()> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> streambert_core::error::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
 #[test]
 fn test_file_secret_store_persists_across_restarts_and_redacts_debug() {
     let dir = TempDir::new().unwrap();
@@ -282,13 +348,7 @@ fn test_fallback_secret_store_survives_primary_keyring_failure() {
     let secrets_path = dir.path().join(".secrets.json");
 
     let store = FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
-    let set_err = store
-        .set(TMDB_TOKEN_KEY, "fallback-token")
-        .expect_err("indeterminate primary state must fail closed even after fallback write");
-    assert!(
-        matches!(&set_err, CoreError::SecretStore(message) if message == "keyring unavailable"),
-        "unexpected set error: {set_err}"
-    );
+    store.set(TMDB_TOKEN_KEY, "fallback-token").unwrap();
 
     // The fallback copy is still readable while the primary remains unavailable.
     let reopened =
@@ -601,13 +661,9 @@ fn test_fallback_secret_store_reports_active_storage_backend() {
 
     let fallback_active =
         FallbackSecretStore::new(FailingSecretStore, FileSecretStore::new(&secrets_path));
-    let set_err = fallback_active
+    fallback_active
         .set(TMDB_TOKEN_KEY, "fallback-token")
-        .expect_err("indeterminate primary state must fail closed");
-    assert!(
-        matches!(&set_err, CoreError::SecretStore(message) if message == "keyring unavailable"),
-        "unexpected set error: {set_err}"
-    );
+        .unwrap();
     assert_eq!(
         fallback_active.storage_backend(),
         SecretStorageBackend::EncryptedFileFallback
@@ -763,7 +819,7 @@ fn test_fallback_secret_store_set_primary_write_failure_clears_stale_primary() {
 }
 
 #[test]
-fn test_fallback_secret_store_set_primary_write_and_delete_failure_returns_err() {
+fn test_fallback_secret_store_set_primary_write_and_delete_failure_marks_override() {
     let primary_inner = Arc::new(MemorySecretStore::new());
     primary_inner
         .set(TMDB_TOKEN_KEY, "old-primary-token")
@@ -775,15 +831,20 @@ fn test_fallback_secret_store_set_primary_write_and_delete_failure_returns_err()
         MemorySecretStore::new(),
     );
 
-    let err = store
-        .set(TMDB_TOKEN_KEY, "new-fallback-token")
-        .expect_err("set must fail when the stale primary value cannot be cleared");
-    assert!(
-        matches!(&err, CoreError::SecretStore(message) if message == "primary write failed"),
-        "unexpected set error: {err}"
+    store.set(TMDB_TOKEN_KEY, "new-fallback-token").expect(
+        "fallback write must succeed and mark fallback authoritative when stale primary remains",
     );
     assert_eq!(
         store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("new-fallback-token"),
+        "fallback override must win over the stale readable primary value"
+    );
+    assert_eq!(
+        primary_inner
             .get(TMDB_TOKEN_KEY)
             .unwrap()
             .as_ref()
@@ -793,7 +854,7 @@ fn test_fallback_secret_store_set_primary_write_and_delete_failure_returns_err()
 }
 
 #[test]
-fn test_fallback_secret_store_set_primary_delete_and_get_failure_returns_err() {
+fn test_fallback_secret_store_set_primary_delete_and_get_failure_marks_override() {
     let primary_inner = Arc::new(MemorySecretStore::new());
     primary_inner
         .set(TMDB_TOKEN_KEY, "old-primary-token")
@@ -807,16 +868,12 @@ fn test_fallback_secret_store_set_primary_delete_and_get_failure_returns_err() {
         MemorySecretStore::new(),
     );
 
-    let err = store
+    store
         .set(TMDB_TOKEN_KEY, "new-fallback-token")
-        .expect_err("unverifiable primary state must fail closed");
-    assert!(
-        matches!(&err, CoreError::SecretStore(message) if message == "primary write failed"),
-        "unexpected set error: {err}"
-    );
+        .expect("fallback write must succeed even when primary cleanup state is unverifiable");
 
-    // Once the primary recovers it still serves the old value. The failed set must not
-    // have reported success for a fallback value the primary can shadow.
+    // Once the primary recovers it still holds the old value; the persisted override
+    // marker must keep serving the new fallback secret instead.
     fail_get.store(false, Ordering::SeqCst);
     assert_eq!(
         store
@@ -824,7 +881,118 @@ fn test_fallback_secret_store_set_primary_delete_and_get_failure_returns_err() {
             .unwrap()
             .as_ref()
             .map(SecretString::expose),
-        Some("old-primary-token")
+        Some("new-fallback-token")
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_override_marker_survives_reopen_and_clears_on_primary_set() {
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+    let primary_inner = Arc::new(MemorySecretStore::new());
+    primary_inner
+        .set(TMDB_TOKEN_KEY, "old-primary-token")
+        .unwrap();
+
+    {
+        let store = FallbackSecretStore::new(
+            WriteAndDeleteFailingReadableStore {
+                inner: Arc::clone(&primary_inner),
+            },
+            FileSecretStore::new(&secrets_path),
+        );
+        store
+            .set(TMDB_TOKEN_KEY, "new-fallback-token")
+            .expect("fallback write with override marker should succeed");
+    }
+
+    let reopened = FallbackSecretStore::new(
+        SharedMemoryStore {
+            inner: Arc::clone(&primary_inner),
+        },
+        FileSecretStore::new(&secrets_path),
+    );
+    assert_eq!(
+        reopened
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("new-fallback-token"),
+        "persisted override marker must prevent stale primary shadowing after restart"
+    );
+
+    // A successful primary write clears the override and fallback copy.
+    reopened
+        .set(TMDB_TOKEN_KEY, "recovered-primary-token")
+        .unwrap();
+    assert_eq!(
+        reopened
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("recovered-primary-token")
+    );
+    assert!(
+        FileSecretStore::new(&secrets_path)
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .is_none(),
+        "fallback copy should be removed after primary write succeeds"
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_override_marker_write_failure_fails_closed() {
+    let primary_inner = Arc::new(MemorySecretStore::new());
+    primary_inner
+        .set(TMDB_TOKEN_KEY, "old-primary-token")
+        .unwrap();
+    let store = FallbackSecretStore::new(
+        WriteAndDeleteFailingReadableStore {
+            inner: Arc::clone(&primary_inner),
+        },
+        MarkerWriteFailingFallbackStore {
+            inner: MemorySecretStore::new(),
+        },
+    );
+
+    let err = store
+        .set(TMDB_TOKEN_KEY, "new-fallback-token")
+        .expect_err("marker write failure must fail closed");
+    assert!(
+        matches!(&err, CoreError::SecretStore(message) if message == "fallback marker write failed"),
+        "unexpected set error: {err}"
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_override_marker_read_error_prefers_fallback_copy() {
+    let primary_inner = Arc::new(MemorySecretStore::new());
+    primary_inner
+        .set(TMDB_TOKEN_KEY, "old-primary-token")
+        .unwrap();
+    let store = FallbackSecretStore::new(
+        WriteAndDeleteFailingReadableStore {
+            inner: Arc::clone(&primary_inner),
+        },
+        MarkerReadFailingFallbackStore {
+            inner: MemorySecretStore::new(),
+        },
+    );
+
+    store
+        .set(TMDB_TOKEN_KEY, "new-fallback-token")
+        .expect("marker can be written even though marker reads fail");
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("new-fallback-token"),
+        "marker read error must still prefer the fallback copy over stale primary"
     );
 }
 
