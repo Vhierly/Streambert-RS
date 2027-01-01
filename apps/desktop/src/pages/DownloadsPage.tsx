@@ -117,6 +117,8 @@ export function DownloadsPage({
   const [speedUnit, setSpeedUnit] = useState<SpeedUnit>("kbps");
   const [autoResumeInput, setAutoResumeInput] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [concurrencyBusy, setConcurrencyBusy] = useState(false);
+  const settingsBusy = savingSettings || concurrencyBusy;
 
   const [titleInput, setTitleInput] = useState("");
   const [urlInput, setUrlInput] = useState("");
@@ -170,10 +172,11 @@ export function DownloadsPage({
   }, []);
 
   async function handleConcurrencyChange(cap: number) {
-    if (!snapshot) {
+    if (!snapshot || settingsBusy) {
       return;
     }
     setError(null);
+    setConcurrencyBusy(true);
     try {
       await api.updateDownloadSettings({
         ...snapshot.settings,
@@ -182,12 +185,14 @@ export function DownloadsPage({
       await loadSnapshot();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConcurrencyBusy(false);
     }
   }
 
   async function handleSaveSettings(event: React.FormEvent) {
     event.preventDefault();
-    if (!snapshot) {
+    if (!snapshot || settingsBusy) {
       return;
     }
     const parsedQuota = Number(quotaInput);
@@ -386,7 +391,7 @@ export function DownloadsPage({
                 <button
                   key={cap}
                   type="button"
-                  disabled={!snapshot}
+                  disabled={!snapshot || settingsBusy}
                   aria-label={`Concurrency ${cap}x`}
                   aria-pressed={selected}
                   onClick={() => void handleConcurrencyChange(cap)}
@@ -561,7 +566,7 @@ export function DownloadsPage({
                 </div>
               </div>
 
-              <Button type="submit" variant="primary" size="sm" disabled={savingSettings}>
+              <Button type="submit" variant="primary" size="sm" disabled={settingsBusy}>
                 {savingSettings ? "Saving..." : "Save Settings"}
               </Button>
             </div>
