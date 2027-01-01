@@ -1850,3 +1850,556 @@ async fn test_tmdb_cache_write_failure_returns_fetched_value() {
 
     server.verify().await;
 }
+
+#[tokio::test]
+async fn test_anilist_cache_read_failure_falls_back_to_network() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    // Remove the cache table out from under the open Storage so the read and write fail.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE cache_entries;").unwrap();
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 8001,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Cache Read Failure Anime",
+                        "english": "Cache Read Failure Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2024, "month": 1 },
+                    "seasonYear": 2024,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media(
+            "Cache Read Failure Anime",
+            "ANIME",
+            Some(8001),
+            &storage,
+            1_700_000_000,
+        )
+        .await
+        .expect("cache read/write failure must not abort a successful AniList lookup")
+        .expect("response should contain media");
+    assert_eq!(media.id, 8001);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_cache_write_failure_returns_fetched_media() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    // Reads succeed, but writes are rejected by SQLite.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_cache_insert BEFORE INSERT ON cache_entries
+             BEGIN SELECT RAISE(ABORT, 'cache read-only'); END;
+             CREATE TRIGGER block_cache_update BEFORE UPDATE ON cache_entries
+             BEGIN SELECT RAISE(ABORT, 'cache read-only'); END;",
+        )
+        .unwrap();
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 8002,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Cache Write Failure Anime",
+                        "english": "Cache Write Failure Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2024, "month": 4 },
+                    "seasonYear": 2024,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media(
+            "Cache Write Failure Anime",
+            "ANIME",
+            Some(8002),
+            &storage,
+            1_700_000_000,
+        )
+        .await
+        .expect("cache write failure must not fail a successful AniList lookup")
+        .expect("response should contain media");
+    assert_eq!(media.id, 8002);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_cache_delete_failure_falls_back_to_network() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+    let now = 1_700_000_000_i64;
+
+    // Seed a mismatched cached entry, then make eviction fail.
+    let wrong_media = json!({
+        "id": 999,
+        "status": "FINISHED",
+        "title": {
+            "romaji": "Wrong Cached Anime",
+            "english": "Wrong Cached Anime",
+            "native": null
+        },
+        "episodes": 12,
+        "startDate": { "year": 2020, "month": 1 },
+        "seasonYear": 2020,
+        "relations": []
+    });
+    storage
+        .set_cache(
+            "anilist_v2:ANIME:tmdb_42",
+            &wrong_media.to_string(),
+            now + ANILIST_CACHE_TTL_SECS,
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_cache_delete BEFORE DELETE ON cache_entries
+             BEGIN SELECT RAISE(ABORT, 'cache delete blocked'); END;",
+        )
+        .unwrap();
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 8003,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Delete Failure Anime",
+                        "english": "Delete Failure Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2024, "month": 7 },
+                    "seasonYear": 2024,
+                    "relations": { "edges": [] }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Delete Failure Anime", "ANIME", Some(42), &storage, now)
+        .await
+        .expect("cache eviction failure must not abort a successful AniList lookup")
+        .expect("response should contain media");
+    assert_eq!(media.id, 8003);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_batch_missing_data_uses_partial_ttl() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 9100,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Partial Expansion Anime",
+                        "english": "Partial Expansion Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2024, "month": 1 },
+                    "seasonYear": 2024,
+                    "relations": {
+                        "edges": [{
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 9101,
+                                "type": "ANIME",
+                                "format": "TV",
+                                "title": {
+                                    "romaji": "Partial Expansion Anime 2",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": 12,
+                                "startDate": { "year": 2025, "month": 1 },
+                                "seasonYear": 2025
+                            }
+                        }]
+                    }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Sequel batch returns GraphQL errors with data:null — expansion is incomplete.
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": null,
+            "errors": [{ "message": "Too many requests", "status": 500 }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Partial Expansion Anime", "ANIME", Some(77), &storage, now)
+        .await
+        .expect("sequel batch errors must not abort the main lookup")
+        .expect("response should contain media");
+    assert_eq!(media.id, 9100);
+    assert_eq!(media.relations.len(), 1);
+
+    let (_, expires_at) = storage
+        .get_cache_entry("anilist_v2:ANIME:tmdb_77")
+        .unwrap()
+        .expect("media should still be cached");
+    assert_eq!(
+        expires_at,
+        now + 300,
+        "incomplete sequel expansion must use the partial TTL"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sequel_frontier_over_batch_limit_is_not_lost() {
+    struct BatchRecorder {
+        batches: Arc<Mutex<Vec<Vec<u64>>>>,
+    }
+
+    impl Respond for BatchRecorder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let ids: Vec<u64> = body["variables"]["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            self.batches.lock().unwrap().push(ids.clone());
+
+            let media: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|&id| {
+                    let edges = if id == 2026 {
+                        json!([{
+                            "relationType": "SEQUEL",
+                            "node": {
+                                "id": 3001,
+                                "type": "ANIME",
+                                "format": "TV",
+                                "title": {
+                                    "romaji": "Frontier Overflow Sequel",
+                                    "english": null,
+                                    "native": null
+                                },
+                                "episodes": 12,
+                                "startDate": { "year": 2026, "month": 1 },
+                                "seasonYear": 2026
+                            }
+                        }])
+                    } else {
+                        json!([])
+                    };
+                    json!({ "id": id, "relations": { "edges": edges } })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": media } } }))
+        }
+    }
+
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    let initial_edges: Vec<serde_json::Value> = (2001_u64..=2026)
+        .map(|id| {
+            json!({
+                "relationType": "SEQUEL",
+                "node": {
+                    "id": id,
+                    "type": "ANIME",
+                    "format": "TV",
+                    "title": {
+                        "romaji": format!("Frontier Anime {id}"),
+                        "english": null,
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2020, "month": 1 },
+                    "seasonYear": 2020
+                }
+            })
+        })
+        .collect();
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "Media": {
+                    "id": 9100,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": "Frontier Overflow Anime",
+                        "english": "Frontier Overflow Anime",
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2019, "month": 1 },
+                    "seasonYear": 2019,
+                    "relations": { "edges": initial_edges }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("id_in"))
+        .respond_with(BatchRecorder {
+            batches: batches.clone(),
+        })
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Frontier Overflow Anime", "ANIME", Some(88), &storage, now)
+        .await
+        .unwrap()
+        .expect("media should be returned");
+
+    let recorded = batches.lock().unwrap().clone();
+    let expected_first: Vec<u64> = (2001_u64..=2025).collect();
+    assert_eq!(recorded.len(), 3, "recorded batches: {recorded:?}");
+    assert_eq!(recorded[0], expected_first);
+    assert_eq!(recorded[1], vec![2026]);
+    assert_eq!(recorded[2], vec![3001]);
+    assert!(
+        media.relations.iter().any(|edge| edge.node.id == 3001),
+        "sequel discovered via overflowed frontier entry must be present"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_transient_transport_retry_and_bounded_failure() {
+    let media_body = |id: u64, title: &str| {
+        json!({
+            "data": {
+                "Media": {
+                    "id": id,
+                    "status": "FINISHED",
+                    "title": {
+                        "romaji": title,
+                        "english": title,
+                        "native": null
+                    },
+                    "episodes": 12,
+                    "startDate": { "year": 2024, "month": 1 },
+                    "seasonYear": 2024,
+                    "relations": { "edges": [] }
+                }
+            }
+        })
+    };
+
+    let server = MockServer::start().await;
+
+    // First attempt times out; second attempt succeeds immediately.
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .and(body_string_contains("Transport Recover Anime"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(media_body(8201, "Transport Recover Anime"))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .and(body_string_contains("Transport Recover Anime"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(media_body(8201, "Transport Recover Anime")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Always times out -> bounded to 3 attempts (1 initial + 2 retries).
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .and(body_string_contains("Transport Fail Anime"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(media_body(8202, "Transport Fail Anime"))
+                .set_delay(Duration::from_millis(200)),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(75))
+        .build()
+        .unwrap();
+    let client = AniListClient::new(http, server.uri());
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    let recovered = client
+        .fetch_media("Transport Recover Anime", "ANIME", None, &storage, now)
+        .await
+        .expect("transient transport error should be retried")
+        .expect("retry should return media");
+    assert_eq!(recovered.id, 8201);
+
+    let failed = client
+        .fetch_media("Transport Fail Anime", "ANIME", None, &storage, now)
+        .await
+        .expect_err("persistent timeout must fail after bounded retries");
+    assert!(
+        matches!(failed, CoreError::Network(_)),
+        "unexpected: {failed}"
+    );
+
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_tmdb_fetch_episode_group_rejects_invalid_group_id_before_cache_or_http() {
+    struct CountingResponder {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Respond for CountingResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "unexpected" }))
+        }
+    }
+
+    let server = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .respond_with(CountingResponder {
+            hits: Arc::clone(&hits),
+        })
+        .mount(&server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    // Seed a cache entry under the key an unvalidated id would have produced.
+    storage
+        .set_cache(
+            "tmdb:episode_group:/tv/episode_group/evil?language=fr&language=en-US",
+            r#"{"id":"poisoned"}"#,
+            now + 3_600,
+        )
+        .unwrap();
+
+    let client = TmdbClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        SecretString::from("tmdb-token"),
+        "en-US",
+    );
+
+    let long_id = "a".repeat(65);
+    let invalid_ids = [
+        "",
+        " ",
+        "grp 1",
+        "../x",
+        "grp/1",
+        "grp?language=fr",
+        "evil?language=fr",
+        "grp#frag",
+        "grp%2F1",
+        long_id.as_str(),
+    ];
+    for group_id in invalid_ids {
+        let err = client
+            .fetch_episode_group(group_id, &storage, now)
+            .await
+            .expect_err("invalid group_id must be rejected");
+        assert!(
+            matches!(err, CoreError::InvalidConfig(_)),
+            "unexpected error for {group_id:?}: {err}"
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "invalid group_id must be rejected before any HTTP request"
+    );
+}

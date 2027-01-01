@@ -552,3 +552,131 @@ fn test_fallback_secret_store_reports_active_storage_backend() {
         SecretStorageBackend::EncryptedFileFallback
     );
 }
+
+struct DeleteFailingSharedStore {
+    inner: Arc<MemorySecretStore>,
+}
+
+impl SecretStore for DeleteFailingSharedStore {
+    fn get(&self, key: &str) -> streambert_core::error::Result<Option<SecretString>> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> streambert_core::error::Result<()> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, _key: &str) -> streambert_core::error::Result<()> {
+        Err(CoreError::SecretStore("fallback delete failed".to_owned()))
+    }
+}
+
+#[test]
+fn test_fallback_secret_store_set_propagates_fallback_delete_failure() {
+    let fallback_inner = Arc::new(MemorySecretStore::new());
+    fallback_inner
+        .set(TMDB_TOKEN_KEY, "stale-fallback-token")
+        .unwrap();
+    let store = FallbackSecretStore::new(
+        MemorySecretStore::new(),
+        DeleteFailingSharedStore {
+            inner: Arc::clone(&fallback_inner),
+        },
+    );
+
+    let err = store
+        .set(TMDB_TOKEN_KEY, "new-primary-token")
+        .expect_err("fallback delete failure must not be swallowed after primary write");
+    assert!(
+        matches!(&err, CoreError::SecretStore(message) if message == "fallback delete failed"),
+        "unexpected set error: {err}"
+    );
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("new-primary-token")
+    );
+    assert_eq!(
+        fallback_inner
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("stale-fallback-token"),
+        "stale fallback copy remains when its delete failed"
+    );
+}
+
+#[test]
+fn test_fallback_secret_store_migration_get_propagates_fallback_delete_failure() {
+    let fallback_inner = Arc::new(MemorySecretStore::new());
+    fallback_inner
+        .set(TMDB_TOKEN_KEY, "fallback-migrated-token")
+        .unwrap();
+    let store = FallbackSecretStore::new(
+        MemorySecretStore::new(),
+        DeleteFailingSharedStore {
+            inner: Arc::clone(&fallback_inner),
+        },
+    );
+
+    let err = store
+        .get(TMDB_TOKEN_KEY)
+        .expect_err("migration cleanup failure must not be reported as success");
+    assert!(
+        matches!(&err, CoreError::SecretStore(message) if message == "fallback delete failed"),
+        "unexpected get error: {err}"
+    );
+    assert_eq!(
+        fallback_inner
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("fallback-migrated-token"),
+        "fallback copy remains when its delete failed"
+    );
+    // The primary copy was written before cleanup failed, so a retry reads it.
+    assert_eq!(
+        store
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("fallback-migrated-token")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_file_secret_store_tightens_broad_permissions_on_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let secrets_path = dir.path().join(".secrets.json");
+    let key_path = dir.path().join(".secrets.json.key");
+    let store = FileSecretStore::new(&secrets_path);
+    store.set(TMDB_TOKEN_KEY, "perm-token").unwrap();
+
+    for path in [&secrets_path, &key_path] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    // Loading the encrypted map tightens both the envelope and key file back to 0600.
+    let loaded = store
+        .get(TMDB_TOKEN_KEY)
+        .unwrap()
+        .expect("token should load");
+    assert_eq!(loaded.expose(), "perm-token");
+    for path in [&secrets_path, &key_path] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600 permissions on {path:?}");
+    }
+}

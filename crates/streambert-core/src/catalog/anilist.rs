@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -414,6 +415,18 @@ impl AniListClient {
                 }
                 Err(err) => {
                     drop(permit);
+                    if (err.is_connect() || err.is_timeout()) && attempt < MAX_RETRY_ATTEMPTS {
+                        let delay = Duration::from_millis(250 * (attempt as u64 + 1));
+                        attempt += 1;
+                        tracing::warn!(
+                            attempt = attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "AniList transport error; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                     return Err(CoreError::Network(err.to_string()));
                 }
             };
@@ -463,12 +476,19 @@ impl AniListClient {
             if frontier.is_empty() || seen_sequel_ids.len() >= MAX_TOTAL_SEQUELS {
                 break;
             }
-            let batch: Vec<u64> = frontier
-                .iter()
-                .copied()
-                .filter(|id| visited_ids.insert(*id))
-                .take(MAX_SEQUEL_BATCH_IDS)
-                .collect();
+            let mut batch = Vec::new();
+            let mut carry_frontier = Vec::new();
+            for id in frontier.drain(..) {
+                if visited_ids.contains(&id) {
+                    continue;
+                }
+                if batch.len() < MAX_SEQUEL_BATCH_IDS {
+                    visited_ids.insert(id);
+                    batch.push(id);
+                } else {
+                    carry_frontier.push(id);
+                }
+            }
             if batch.is_empty() {
                 break;
             }
@@ -497,7 +517,12 @@ impl AniListClient {
                 .pointer("/data/Page/media")
                 .and_then(serde_json::Value::as_array)
             else {
-                break;
+                tracing::warn!(
+                    media_id = media.id,
+                    media_type = media_type,
+                    "AniList sequel batch response missing /data/Page/media; caching with partial TTL"
+                );
+                return false;
             };
 
             let mut next_frontier = Vec::new();
@@ -522,7 +547,8 @@ impl AniListClient {
                     }
                 }
             }
-            frontier = next_frontier;
+            frontier = carry_frontier;
+            frontier.extend(next_frontier);
         }
 
         true
@@ -600,28 +626,59 @@ impl AniListClient {
         let storage_read = storage.clone();
         let key_read = cache_key.clone();
         let validation_titles = search_attempts.clone();
-        let lookup = tokio::task::spawn_blocking(move || -> Result<CacheLookup> {
-            if let Some((raw, expires_at)) = storage_read.get_cache_entry(&key_read)? {
+        let media_type_read = media_type.to_owned();
+        let task = tokio::task::spawn_blocking(move || {
+            let entry = match storage_read.get_cache_entry(&key_read) {
+                Ok(entry) => entry,
+                Err(err) => {
+                    tracing::warn!(
+                        media_type = %media_type_read,
+                        cache_key = %key_read,
+                        error = %err,
+                        "AniList persistent cache read failed; fetching from upstream"
+                    );
+                    return CacheLookup::Miss;
+                }
+            };
+            if let Some((raw, expires_at)) = entry {
                 match serde_json::from_str::<AniListMedia>(&raw) {
                     Ok(cached) if !has_title_mismatch_any(&cached.title, &validation_titles) => {
                         if cached.status.is_some() && expires_at > now_unix_secs {
-                            return Ok(CacheLookup::Fresh(cached));
+                            return CacheLookup::Fresh(cached);
                         }
-                        return Ok(CacheLookup::Stale(cached));
+                        return CacheLookup::Stale(cached);
                     }
                     _ => {
                         tracing::debug!(
                             cache_key = %key_read,
                             "Evicting mismatched or invalid AniList cache entry"
                         );
-                        storage_read.delete_cache(&key_read)?;
+                        if let Err(err) = storage_read.delete_cache(&key_read) {
+                            tracing::warn!(
+                                media_type = %media_type_read,
+                                cache_key = %key_read,
+                                error = %err,
+                                "Failed to evict mismatched or invalid AniList cache entry"
+                            );
+                        }
                     }
                 }
             }
-            Ok(CacheLookup::Miss)
+            CacheLookup::Miss
         })
-        .await
-        .map_err(|err| CoreError::Storage(format!("storage cache read task failed: {err}")))??;
+        .await;
+        let lookup = match task {
+            Ok(lookup) => lookup,
+            Err(err) => {
+                tracing::warn!(
+                    media_type = media_type,
+                    cache_key = %cache_key,
+                    error = %err,
+                    "AniList persistent cache read task failed; fetching from upstream"
+                );
+                CacheLookup::Miss
+            }
+        };
 
         let stale_fallback = match lookup {
             CacheLookup::Fresh(cached) => return Ok(Some(cached)),
@@ -730,16 +787,35 @@ impl AniListClient {
         let expanded_ok = self.expand_sequel_chain(&mut media, media_type).await;
         let serialized = serde_json::to_string(&media)?;
         let storage_write = storage.clone();
+        let key_write = cache_key.clone();
         let mut expires_at = compute_anilist_cache_expires_at(&media, now_unix_secs);
         if !expanded_ok {
             expires_at =
                 expires_at.min(now_unix_secs.saturating_add(PARTIAL_EXPANSION_CACHE_TTL_SECS));
         }
-        tokio::task::spawn_blocking(move || {
-            storage_write.set_cache(&cache_key, &serialized, expires_at)
+        let write_task = tokio::task::spawn_blocking(move || {
+            storage_write.set_cache(&key_write, &serialized, expires_at)
         })
-        .await
-        .map_err(|err| CoreError::Storage(format!("storage cache write task failed: {err}")))??;
+        .await;
+        match write_task {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    media_type = media_type,
+                    cache_key = %cache_key,
+                    error = %err,
+                    "AniList persistent cache write failed; returning fetched response"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    media_type = media_type,
+                    cache_key = %cache_key,
+                    error = %err,
+                    "AniList persistent cache write task failed; returning fetched response"
+                );
+            }
+        }
         Ok(Some(media))
     }
 }
