@@ -11,7 +11,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 use streambert_core::url_guard::{validate_http_url, validate_tracker_url, UrlPolicy};
-use tokio::sync::{watch, OnceCell};
+use tokio::sync::{watch, Notify, OnceCell};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 
@@ -120,7 +120,22 @@ pub struct MagnetStreamer {
     start_lock: tokio::sync::Mutex<()>,
     cancel_tx: watch::Sender<u64>,
     shutting_down: AtomicBool,
+    start_in_progress: AtomicBool,
+    start_in_progress_notify: Notify,
     active: Mutex<HashMap<String, ActiveMagnetEntry>>,
+}
+
+struct StartInProgressGuard<'a> {
+    streamer: &'a MagnetStreamer,
+}
+
+impl Drop for StartInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.streamer
+            .start_in_progress
+            .store(false, Ordering::Release);
+        self.streamer.start_in_progress_notify.notify_waiters();
+    }
 }
 
 impl Drop for MagnetStreamer {
@@ -149,7 +164,22 @@ impl MagnetStreamer {
             start_lock: tokio::sync::Mutex::new(()),
             cancel_tx,
             shutting_down: AtomicBool::new(false),
+            start_in_progress: AtomicBool::new(false),
+            start_in_progress_notify: Notify::new(),
             active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Waits until an in-flight [`start_stream`](Self::start_stream) call has begun.
+    pub async fn wait_for_start_in_progress(&self) {
+        loop {
+            let notified = self.start_in_progress_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.start_in_progress.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -235,6 +265,9 @@ impl MagnetStreamer {
                 "Magnet streamer is shutting down".to_owned(),
             ));
         }
+        let _start_guard = StartInProgressGuard { streamer: self };
+        self.start_in_progress.store(true, Ordering::Release);
+        self.start_in_progress_notify.notify_waiters();
         let enriched = enrich_magnet_uri_with_filter(magnet_uri, allow_url)?;
         let req_gen = self.bump_cancel_gen();
         let _op_guard = self.start_lock.lock().await;

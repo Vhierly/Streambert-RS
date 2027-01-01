@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use librqbit::ManagedTorrent;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use uuid::Uuid;
 
@@ -65,6 +65,19 @@ impl Drop for ConnTrackGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.conn_id);
+        self.registry.active_conns_notify.notify_waiters();
+    }
+}
+
+async fn wait_for_registry_condition(notify: &Notify, mut condition: impl FnMut() -> bool) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if condition() {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -117,6 +130,8 @@ fn spawn_tracked_connection<F>(
         task_fut.await;
     });
     active.insert(conn_id, join.abort_handle());
+    drop(active);
+    registry.active_conns_notify.notify_waiters();
 }
 
 async fn run_accept_loop<S, HandleFn, HandleFut>(
@@ -313,6 +328,30 @@ impl LocalMediaServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Waits until every FFmpeg concurrency permit is available again.
+    pub async fn wait_for_all_ffmpeg_permits(&self) {
+        wait_for_registry_condition(&self.registry.ffmpeg_permits_notify, || {
+            self.available_ffmpeg_permits() == MAX_FFMPEG_PROCESSES
+        })
+        .await;
+    }
+
+    /// Waits until at least one FFmpeg concurrency permit is held in use.
+    pub async fn wait_for_ffmpeg_permit_in_use(&self) {
+        wait_for_registry_condition(&self.registry.ffmpeg_permits_notify, || {
+            self.available_ffmpeg_permits() < MAX_FFMPEG_PROCESSES
+        })
+        .await;
+    }
+
+    /// Waits until no tracked connection tasks remain active.
+    pub async fn wait_for_no_active_connections(&self) {
+        wait_for_registry_condition(&self.registry.active_conns_notify, || {
+            self.active_connection_count() == 0
+        })
+        .await;
     }
 
     /// Configures the host FFmpeg executable path used for live AAC audio remuxing.
