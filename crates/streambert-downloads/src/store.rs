@@ -29,21 +29,29 @@ pub(crate) enum HlsCheckpointSlot {
     Audio,
 }
 
-/// Persisted boundary of one HLS `.part` stream (segment index + byte offset).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Persisted boundary of one HLS `.part` stream (segment index, byte offset, playlist identity).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HlsStreamCheckpoint {
     pub(crate) segments_done: u32,
     pub(crate) bytes: u64,
+    pub(crate) playlist_identity: String,
 }
 
 /// Persisted HLS video/audio `.part` checkpoints for one job.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct HlsJobCheckpoint {
     pub(crate) video: Option<HlsStreamCheckpoint>,
     pub(crate) audio: Option<HlsStreamCheckpoint>,
 }
 
-type RawHlsCheckpointRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+type RawHlsCheckpointRow = (
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
 
 impl DownloadStore {
     /// Opens or creates a file-backed download queue database in WAL mode.
@@ -103,8 +111,10 @@ impl DownloadStore {
                 priority INTEGER NOT NULL DEFAULT 0,
                 hls_video_segments_done INTEGER,
                 hls_video_bytes INTEGER,
+                hls_video_identity TEXT,
                 hls_audio_segments_done INTEGER,
                 hls_audio_bytes INTEGER,
+                hls_audio_identity TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -164,6 +174,14 @@ impl DownloadStore {
             (
                 "hls_audio_bytes",
                 "ALTER TABLE download_jobs ADD COLUMN hls_audio_bytes INTEGER",
+            ),
+            (
+                "hls_video_identity",
+                "ALTER TABLE download_jobs ADD COLUMN hls_video_identity TEXT",
+            ),
+            (
+                "hls_audio_identity",
+                "ALTER TABLE download_jobs ADD COLUMN hls_audio_identity TEXT",
             ),
         ] {
             if !existing_cols.contains(col_name) {
@@ -395,24 +413,25 @@ impl DownloadStore {
         Ok(affected > 0)
     }
 
-    /// Persists both segment index and `.part` byte offset for one HLS stream in one statement.
+    /// Persists segment index, `.part` byte offset, and playlist identity for one HLS stream.
     pub(crate) fn save_hls_checkpoint(
         &self,
         job_id: &str,
         slot: HlsCheckpointSlot,
         segments_done: u32,
         bytes: u64,
+        playlist_identity: &str,
     ) -> Result<()> {
         let conn = self.lock_conn()?;
         let sql = match slot {
             HlsCheckpointSlot::Video => {
                 "UPDATE download_jobs
-                 SET hls_video_segments_done = ?2, hls_video_bytes = ?3
+                 SET hls_video_segments_done = ?2, hls_video_bytes = ?3, hls_video_identity = ?4
                  WHERE id = ?1"
             }
             HlsCheckpointSlot::Audio => {
                 "UPDATE download_jobs
-                 SET hls_audio_segments_done = ?2, hls_audio_bytes = ?3
+                 SET hls_audio_segments_done = ?2, hls_audio_bytes = ?3, hls_audio_identity = ?4
                  WHERE id = ?1"
             }
         };
@@ -421,7 +440,8 @@ impl DownloadStore {
             params![
                 job_id,
                 i64::from(segments_done),
-                u64_to_i64_saturating(bytes)
+                u64_to_i64_saturating(bytes),
+                playlist_identity
             ],
         )?;
         Ok(())
@@ -434,10 +454,17 @@ impl DownloadStore {
         slot: HlsCheckpointSlot,
         segments_done: u32,
         bytes: u64,
+        playlist_identity: String,
     ) -> Result<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.save_hls_checkpoint(&job_id, slot, segments_done, bytes)
+            store.save_hls_checkpoint(
+                &job_id,
+                slot,
+                segments_done,
+                bytes,
+                &playlist_identity,
+            )
         })
         .await
         .map_err(|e| DownloadError::InvalidInput(format!("blocking DB task failed: {e}")))?
@@ -448,27 +475,49 @@ impl DownloadStore {
         let conn = self.lock_conn()?;
         let row: Option<RawHlsCheckpointRow> = conn
             .query_row(
-                "SELECT hls_video_segments_done, hls_video_bytes,
-                        hls_audio_segments_done, hls_audio_bytes
+                "SELECT hls_video_segments_done, hls_video_bytes, hls_video_identity,
+                        hls_audio_segments_done, hls_audio_bytes, hls_audio_identity
                  FROM download_jobs WHERE id = ?1",
                 params![job_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((video_segments, video_bytes, audio_segments, audio_bytes)) = row else {
+        let Some((
+            video_segments,
+            video_bytes,
+            video_identity,
+            audio_segments,
+            audio_bytes,
+            audio_identity,
+        )) = row
+        else {
             return Ok(HlsJobCheckpoint::default());
         };
-        let parse = |segments: Option<i64>, bytes: Option<i64>| -> Option<HlsStreamCheckpoint> {
+        let parse = |segments: Option<i64>,
+                     bytes: Option<i64>,
+                     identity: Option<String>|
+         -> Option<HlsStreamCheckpoint> {
             let segments_done = u32::try_from(segments?).ok()?;
             let bytes = u64::try_from(bytes?).ok()?;
+            let playlist_identity = identity?;
             Some(HlsStreamCheckpoint {
                 segments_done,
                 bytes,
+                playlist_identity,
             })
         };
         Ok(HlsJobCheckpoint {
-            video: parse(video_segments, video_bytes),
-            audio: parse(audio_segments, audio_bytes),
+            video: parse(video_segments, video_bytes, video_identity),
+            audio: parse(audio_segments, audio_bytes, audio_identity),
         })
     }
 
@@ -490,7 +539,8 @@ impl DownloadStore {
             let conn = store.lock_conn()?;
             conn.execute(
                 "UPDATE download_jobs
-                 SET hls_audio_segments_done = NULL, hls_audio_bytes = NULL
+                 SET hls_audio_segments_done = NULL, hls_audio_bytes = NULL,
+                     hls_audio_identity = NULL
                  WHERE id = ?1",
                 params![job_id],
             )?;

@@ -39,7 +39,7 @@ use fetcher::{
 };
 use init_map::{segment_needs_init_map, InitMapCache};
 use mux::{FfmpegMuxer, HlsMuxer, MuxOutcome};
-use playlist::is_master_playlist;
+use playlist::{is_master_playlist, playlist_identity};
 
 pub(super) const MAX_HLS_ATTEMPTS: usize = 3;
 pub(super) const HLS_PROGRESS_FLUSH_BYTES: u64 = 256 * 1024;
@@ -374,6 +374,8 @@ async fn download_hls_job_inner<M: HlsMuxer>(
             &audio_media_text,
             url_policy,
         )?;
+        let video_identity = playlist_identity(&media_url, &video_segments);
+        let audio_identity = playlist_identity(&audio_media_url, &audio_segments);
 
         remove_file_and_record(&mux_part_path, &dir_usage).await;
 
@@ -387,6 +389,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                 &part_path,
                 checkpoint.video,
                 video_segments.len(),
+                &video_identity,
                 &dir_usage,
             )
             .await?;
@@ -403,6 +406,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                         &audio_part_path,
                         checkpoint.audio,
                         audio_segments.len(),
+                        &audio_identity,
                         &dir_usage,
                     )
                     .await?;
@@ -439,6 +443,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                 0,
                 0,
                 HlsCheckpointSlot::Video,
+                &video_identity,
                 total_segments,
                 referer.as_deref(),
                 quota_bytes,
@@ -469,6 +474,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
                 video_segments.len(),
                 video_written,
                 HlsCheckpointSlot::Audio,
+                &audio_identity,
                 total_segments,
                 referer.as_deref(),
                 quota_bytes,
@@ -595,6 +601,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
 
     let total_segments = u32::try_from(video_segments.len()).unwrap_or(u32::MAX);
     job.segments_total = Some(total_segments);
+    let video_identity = playlist_identity(&media_url, &video_segments);
 
     let checkpoint = store.get_hls_checkpoint_async(job.id.clone()).await?;
     store
@@ -608,6 +615,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
             &part_path,
             checkpoint.video,
             video_segments.len(),
+            &video_identity,
             &dir_usage,
         )
         .await?
@@ -629,6 +637,7 @@ async fn download_hls_job_inner<M: HlsMuxer>(
             0,
             0,
             HlsCheckpointSlot::Video,
+            &video_identity,
             total_segments,
             referer.as_deref(),
             quota_bytes,
@@ -704,6 +713,7 @@ async fn download_hls_segment_stream(
     segment_offset: usize,
     prior_bytes: u64,
     checkpoint_slot: HlsCheckpointSlot,
+    playlist_id: &str,
     total_segments: u32,
     referer: Option<&str>,
     quota_bytes: Option<u64>,
@@ -747,6 +757,7 @@ async fn download_hls_segment_stream(
             checkpoint_slot,
             stream_segments_done,
             written,
+            playlist_id.to_owned(),
         )
         .await;
 
@@ -784,6 +795,7 @@ async fn download_hls_segment_stream(
                 job,
                 prior_bytes.saturating_add(written),
                 checkpoint_slot,
+                playlist_id,
                 u32::try_from(write_cursor).unwrap_or(total_segments),
                 written,
                 dir_usage,
@@ -848,6 +860,7 @@ async fn download_hls_segment_stream(
                         job,
                         prior_bytes.saturating_add(written),
                         checkpoint_slot,
+                        playlist_id,
                         u32::try_from(write_cursor).unwrap_or(total_segments),
                         written,
                         dir_usage,
@@ -874,6 +887,7 @@ async fn download_hls_segment_stream(
                                     job,
                                     prior_bytes.saturating_add(written),
                                     checkpoint_slot,
+                                    playlist_id,
                                     u32::try_from(write_cursor).unwrap_or(total_segments),
                                     written,
                                     dir_usage,
@@ -901,6 +915,7 @@ async fn download_hls_segment_stream(
                             written,
                             prior_bytes.saturating_add(written),
                             checkpoint_slot,
+                            playlist_id,
                             u32::try_from(write_cursor).unwrap_or(total_segments),
                             false,
                         )
@@ -926,6 +941,7 @@ async fn download_hls_segment_stream(
                     job,
                     prior_bytes.saturating_add(written),
                     checkpoint_slot,
+                    playlist_id,
                     u32::try_from(write_cursor).unwrap_or(total_segments),
                     written,
                     dir_usage,
@@ -952,6 +968,7 @@ async fn download_hls_segment_stream(
                         written,
                         prior_bytes.saturating_add(written),
                         checkpoint_slot,
+                        playlist_id,
                         u32::try_from(write_cursor).unwrap_or(total_segments),
                         matches!(err, DownloadError::QuotaExceeded { .. }),
                     )
@@ -981,6 +998,7 @@ async fn download_hls_segment_stream(
                     written,
                     prior_bytes.saturating_add(written),
                     checkpoint_slot,
+                    playlist_id,
                     u32::try_from(write_cursor).unwrap_or(total_segments),
                     true,
                 )
@@ -1015,6 +1033,7 @@ async fn download_hls_segment_stream(
                     written,
                     prior_bytes.saturating_add(written),
                     checkpoint_slot,
+                    playlist_id,
                     u32::try_from(write_cursor).unwrap_or(total_segments),
                     false,
                 )
@@ -1054,6 +1073,7 @@ async fn download_hls_segment_stream(
                         checkpoint_slot,
                         u32::try_from(write_cursor + 1).unwrap_or(total_segments),
                         written,
+                        playlist_id.to_owned(),
                     )
                     .await;
                 bytes_since_flush = 0;
@@ -1104,6 +1124,7 @@ async fn align_stream_part_to_checkpoint(
     part_path: &Path,
     checkpoint: Option<HlsStreamCheckpoint>,
     stream_segments: usize,
+    expected_playlist_identity: &str,
     dir_usage: &TrackedDir,
 ) -> Result<Option<(usize, u64)>> {
     let existing_len = fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
@@ -1111,6 +1132,10 @@ async fn align_stream_part_to_checkpoint(
         remove_file_and_record(part_path, dir_usage).await;
         return Ok(None);
     };
+    if cp.playlist_identity != expected_playlist_identity {
+        remove_file_and_record(part_path, dir_usage).await;
+        return Ok(None);
+    }
     let idx = usize::try_from(cp.segments_done).unwrap_or(usize::MAX);
     if idx > stream_segments {
         remove_file_and_record(part_path, dir_usage).await;
@@ -1166,6 +1191,7 @@ async fn persist_hls_error_checkpoint(
         written,
         written,
         HlsCheckpointSlot::Video,
+        "test-playlist",
         job.segments_done,
         remove_empty_part,
     )
@@ -1181,6 +1207,7 @@ async fn persist_hls_error_checkpoint_with_total(
     part_written: u64,
     total_written: u64,
     checkpoint_slot: HlsCheckpointSlot,
+    playlist_id: &str,
     stream_segments_done: u32,
     remove_empty_part: bool,
 ) {
@@ -1209,6 +1236,7 @@ async fn persist_hls_error_checkpoint_with_total(
             checkpoint_slot,
             stream_segments_done,
             part_written,
+            playlist_id.to_owned(),
         )
         .await;
 }
@@ -1223,6 +1251,7 @@ async fn finish_signal(
     job: &mut DownloadJob,
     total_written: u64,
     checkpoint_slot: HlsCheckpointSlot,
+    playlist_id: &str,
     stream_segments_done: u32,
     stream_written: u64,
     dir_usage: &TrackedDir,
@@ -1243,6 +1272,7 @@ async fn finish_signal(
                     checkpoint_slot,
                     stream_segments_done,
                     stream_written,
+                    playlist_id.to_owned(),
                 )
                 .await?;
             Ok(DownloadStatus::Paused)

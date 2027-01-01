@@ -200,8 +200,17 @@ async fn test_hls_resume_truncates_unflushed_segment_write_before_append() {
     store.insert_job(&job).unwrap();
 
     // Persisted checkpoint covers S0 only; S1 was written to .part before the crash and never flushed.
+    let playlist_url = url::Url::parse(&format!("{}/playlist.m3u8", server.uri())).unwrap();
+    let playlist = "#EXTM3U\n#EXTINF:4,\n/seg0.ts\n#EXTINF:4,\n/seg1.ts\n#EXTINF:4,\n/seg2.ts\n#EXT-X-ENDLIST\n";
+    let segments = crate::hls::parse_media_playlist_segments_with_policy(
+        &playlist_url,
+        playlist,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let identity = super::playlist_identity(&playlist_url, &segments);
     store
-        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 1, 2)
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 1, 2, &identity)
         .unwrap();
     std::fs::create_dir_all(&dl_dir).unwrap();
     std::fs::write(part_path_for(&output_path), b"S0S1").unwrap();
@@ -294,11 +303,27 @@ async fn test_hls_demuxed_resume_truncates_unflushed_audio_segment_before_append
     store.insert_job(&job).unwrap();
 
     // Video is complete; audio checkpoint covers A0 only, while A0A1 sits in .part unflushed.
+    let video_url = url::Url::parse(&format!("{}/video.m3u8", server.uri())).unwrap();
+    let audio_url = url::Url::parse(&format!("{}/audio.m3u8", server.uri())).unwrap();
+    let video_segments = crate::hls::parse_media_playlist_segments_with_policy(
+        &video_url,
+        video_pl,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let audio_segments = crate::hls::parse_media_playlist_segments_with_policy(
+        &audio_url,
+        audio_pl,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let video_identity = super::playlist_identity(&video_url, &video_segments);
+    let audio_identity = super::playlist_identity(&audio_url, &audio_segments);
     store
-        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 2, 4)
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 2, 4, &video_identity)
         .unwrap();
     store
-        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Audio, 1, 2)
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Audio, 1, 2, &audio_identity)
         .unwrap();
     std::fs::create_dir_all(&dl_dir).unwrap();
     std::fs::write(part_path_for(&output_path), b"V0V1").unwrap();
@@ -333,6 +358,95 @@ async fn test_hls_demuxed_resume_truncates_unflushed_audio_segment_before_append
     assert!(!part_path_for(&output_path).exists());
     assert!(!hls_audio_part_path(&output_path).exists());
     assert!(!hls_mux_part_path(&output_path).exists());
+}
+
+#[tokio::test]
+async fn test_hls_resume_invalidates_mismatched_playlist_identity() {
+    use std::sync::Arc;
+    use streambert_core::url_guard::UrlPolicy;
+    use tokio::sync::watch;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::download_hls_job_inner;
+    use crate::http_dl::{part_path_for, ControlSignal};
+    use crate::store::{DownloadStore, HlsCheckpointSlot};
+    use crate::types::DownloadStatus;
+
+    let server = MockServer::start().await;
+    let new_playlist = "#EXTM3U\n#EXTINF:4,\n/segB0.ts\n#EXTINF:4,\n/segB1.ts\n#EXTINF:4,\n/segB2.ts\n#EXT-X-ENDLIST\n";
+    Mock::given(method("GET"))
+        .and(path("/playlist.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(new_playlist))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (route, body) in [
+        ("/segB0.ts", b"B0".as_slice()),
+        ("/segB1.ts", b"B1".as_slice()),
+        ("/segB2.ts", b"B2".as_slice()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dl_dir = temp.path().join("downloads");
+    let store = Arc::new(DownloadStore::open(temp.path().join("dl.db")).unwrap());
+    let output_path = dl_dir.join("movie.ts");
+    let playlist_url = format!("{}/playlist.m3u8", server.uri());
+    let mut job = make_test_hls_job("hls-playlist-mutation", playlist_url.clone(), &output_path);
+    job.segments_done = 2;
+    job.bytes_downloaded = 4;
+    store.insert_job(&job).unwrap();
+
+    // Checkpoint + .part were produced against an older playlist with different segment URIs.
+    let base = url::Url::parse(&playlist_url).unwrap();
+    let old_playlist = "#EXTM3U\n#EXTINF:4,\n/segA0.ts\n#EXTINF:4,\n/segA1.ts\n#EXTINF:4,\n/segA2.ts\n#EXT-X-ENDLIST\n";
+    let old_segments = crate::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        old_playlist,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let old_identity = super::playlist_identity(&base, &old_segments);
+    let new_segments = crate::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        new_playlist,
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .unwrap();
+    let new_identity = super::playlist_identity(&base, &new_segments);
+    assert_ne!(old_identity, new_identity);
+    store
+        .save_hls_checkpoint(&job.id, HlsCheckpointSlot::Video, 2, 4, &old_identity)
+        .unwrap();
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(part_path_for(&output_path), b"A0A1").unwrap();
+
+    let (_tx, rx) = watch::channel(ControlSignal::Run);
+    let status = download_hls_job_inner::<super::mux::FfmpegMuxer>(
+        &reqwest::Client::new(),
+        &store,
+        job.clone(),
+        &dl_dir,
+        None,
+        rx,
+        UrlPolicy::AllowLoopbackForTests,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(status, DownloadStatus::Completed);
+    assert_eq!(std::fs::read(&output_path).unwrap(), b"B0B1B2");
 }
 
 #[tokio::test]
