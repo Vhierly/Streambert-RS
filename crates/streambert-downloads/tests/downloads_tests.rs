@@ -1981,6 +1981,73 @@ async fn test_startup_rejects_tampered_persisted_download_dir() {
 }
 
 #[tokio::test]
+async fn test_download_dir_validation_rejects_link_into_protected_path_without_creating_directory() {
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    let downloads = app_data_dir.join("downloads");
+    let protected = app_data_dir.join("bin");
+    std::fs::create_dir_all(&downloads).expect("downloads");
+    std::fs::create_dir_all(&protected).expect("protected");
+    let link = downloads.join("escape");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&protected)
+            .status()
+            .expect("mklink");
+        assert!(status.success(), "junction creation failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&protected, &link).expect("symlink");
+    }
+
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: downloads.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let candidate = link.join("created_through_link");
+    let err = manager
+        .update_settings(DownloadSettings {
+            download_dir: candidate.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect_err("link escaping into a protected path must be rejected");
+    assert!(
+        matches!(err, DownloadError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+    assert!(
+        !protected.join("created_through_link").exists(),
+        "validation must not create directories under the resolved protected path"
+    );
+
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
+}
+
+#[tokio::test]
 async fn test_enqueue_batch_rejects_tampered_download_dir_without_inserting_jobs() {
     let temp = tempdir().expect("tempdir");
     let app_data_dir = temp.path().join("app_data");

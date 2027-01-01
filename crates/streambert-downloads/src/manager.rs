@@ -1678,6 +1678,17 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
             "download directory path points to an existing file".to_owned(),
         ));
     }
+    if let Some(resolved) = resolve_existing_path(candidate) {
+        if is_forbidden_system_path(&resolved)
+            || is_forbidden_data_dir_path(&resolved, data_dir)
+            || is_forbidden_data_dir_path(&resolved, &canonical_data_dir)
+        {
+            return Err(DownloadError::InvalidInput(
+                "download directory points to a protected system or internal app directory"
+                    .to_owned(),
+            ));
+        }
+    }
 
     std::fs::create_dir_all(candidate)?;
     let canonical = std::fs::canonicalize(candidate)?;
@@ -1699,6 +1710,27 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
     probe_dir_writable(&canonical)?;
 
     Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+/// Resolves symlinks/junctions in the existing portion of `candidate` without
+/// creating anything, so forbidden-path checks can run before `create_dir_all`.
+fn resolve_existing_path(candidate: &Path) -> Option<PathBuf> {
+    if candidate.exists() {
+        return std::fs::canonicalize(candidate).ok();
+    }
+    let mut ancestor = candidate.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        if dir.exists() {
+            let canonical_dir = std::fs::canonicalize(dir).ok()?;
+            let relative = candidate.strip_prefix(dir).ok()?;
+            return Some(canonical_dir.join(relative));
+        }
+        ancestor = dir.parent();
+    }
+    None
 }
 
 fn probe_dir_writable(dir: &Path) -> Result<()> {
