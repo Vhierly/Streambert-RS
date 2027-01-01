@@ -2643,6 +2643,23 @@ mod tests {
         )
         .expect("manager");
 
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let completed_tx = std::sync::Mutex::new(Some(completed_tx));
+        manager.set_snapshot_listener(Arc::new(move |snap| {
+            let mut guard = completed_tx.lock().expect("completed lock");
+            if let Some(tx) = guard.take() {
+                if let Some(job) = snap
+                    .jobs
+                    .into_iter()
+                    .find(|j| j.id == "failed-exiting-1" && j.status == DownloadStatus::Completed)
+                {
+                    let _ = tx.send(job);
+                } else {
+                    *guard = Some(tx);
+                }
+            }
+        }));
+
         let (signal_tx, _signal_rx) = watch::channel(ControlSignal::Run);
         let dummy = tokio::spawn(async {});
         let abort_handle = dummy.abort_handle();
@@ -2684,20 +2701,10 @@ mod tests {
             .await
             .expect("worker completion should persist");
 
-        let mut completed = None;
-        for _ in 0..200 {
-            let snap = manager.snapshot().expect("snapshot");
-            if let Some(found) = snap
-                .jobs
-                .into_iter()
-                .find(|j| j.id == "failed-exiting-1" && j.status == DownloadStatus::Completed)
-            {
-                completed = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let completed = completed.expect("job must complete after exiting worker finishes");
+        let completed = tokio::time::timeout(Duration::from_secs(10), completed_rx)
+            .await
+            .expect("job must complete after exiting worker finishes")
+            .expect("completion snapshot sender alive");
         assert_eq!(completed.retries, 1);
         assert_eq!(std::fs::read(&output_path).unwrap(), b"RECOVERED");
     }
@@ -2725,9 +2732,11 @@ mod tests {
             UrlPolicy::AllowLoopbackForTests,
         )
         .expect("manager");
-        manager
-            .dir_usage_tracker()
-            .set_ttl(Duration::from_millis(200));
+        let now = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let now_cb = Arc::clone(&now);
+        let tracker = manager.dir_usage_tracker();
+        tracker.set_ttl(Duration::from_millis(200));
+        tracker.set_clock(Arc::new(move || *now_cb.lock().expect("clock")));
 
         let snap1 = manager.snapshot().expect("snap1");
         assert_eq!(snap1.disk_used_bytes, 0);
@@ -2736,7 +2745,10 @@ mod tests {
         let snap2 = manager.snapshot().expect("snap2");
         assert_eq!(snap2.disk_used_bytes, 0);
 
-        std::thread::sleep(Duration::from_millis(250));
+        {
+            let mut clock = now.lock().expect("clock");
+            *clock += Duration::from_millis(201);
+        }
         let snap3 = manager.snapshot().expect("snap3");
         assert_eq!(snap3.disk_used_bytes, 777);
     }

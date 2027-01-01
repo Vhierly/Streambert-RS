@@ -1380,17 +1380,18 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
                 // Wait until audio segment 1 (segment 3 overall) has flushed to store.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while std::time::Instant::now() < deadline {
                     if let Ok(Some(j)) = self.store.get_job(&self.job_id) {
                         if j.segments_done >= 3 {
                             break;
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+                // The pause signal is sent before this response returns; the HLS loop
+                // checks the watch before writing any completed segment payload.
                 let _ = self.signal_tx.send(ControlSignal::Pause);
-                std::thread::sleep(std::time::Duration::from_millis(120));
             }
             ResponseTemplate::new(200).set_body_bytes(b"A2".to_vec())
         }
@@ -1561,7 +1562,6 @@ async fn test_hls_demuxed_pause_resume_cancel_and_failures() {
         .and(path("/a1.ts"))
         .respond_with(move |_req: &Request| {
             let _ = cancel_tx.send(ControlSignal::Cancel);
-            std::thread::sleep(std::time::Duration::from_millis(80));
             ResponseTemplate::new(200).set_body_bytes(b"A1".to_vec())
         })
         .mount(&cancel_server)
@@ -1851,7 +1851,7 @@ async fn test_quota_reservation_released_when_task_cancelled() {
         let mut reservation = QuotaReservation::new(Some(&task_pool));
         reservation.reserve(8).unwrap();
         let _ = tx.send(());
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        std::future::pending::<()>().await;
     });
 
     rx.await.unwrap();

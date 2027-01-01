@@ -116,6 +116,12 @@ fn run_refresh_scan_test_hook() {
 #[cfg(not(test))]
 fn run_refresh_scan_test_hook() {}
 
+pub(crate) type QuotaClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+fn system_clock() -> QuotaClock {
+    Arc::new(Instant::now)
+}
+
 /// Shared TTL-cached disk usage handle for a single download directory with atomic chunk deltas.
 pub struct TrackedDir {
     dir: PathBuf,
@@ -125,10 +131,16 @@ pub struct TrackedDir {
     total_removed: AtomicU64,
     state: Mutex<TrackedDirState>,
     refresh_notify: Notify,
+    clock: QuotaClock,
 }
 
 impl TrackedDir {
-    fn new(dir: PathBuf, ttl_millis: Arc<AtomicU64>, scan_count: Arc<AtomicU64>) -> Self {
+    fn new(
+        dir: PathBuf,
+        ttl_millis: Arc<AtomicU64>,
+        scan_count: Arc<AtomicU64>,
+        clock: QuotaClock,
+    ) -> Self {
         Self {
             dir,
             ttl_millis,
@@ -141,11 +153,20 @@ impl TrackedDir {
                 refresh_in_flight: false,
             }),
             refresh_notify: Notify::new(),
+            clock,
         }
     }
 
     fn ttl(&self) -> Duration {
         Duration::from_millis(self.ttl_millis.load(Ordering::Relaxed))
+    }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    fn is_fresh(&self, measured_at: Instant) -> bool {
+        self.now().saturating_duration_since(measured_at) < self.ttl()
     }
 
     fn estimate_from_snapshot(&self, snap: &DirSnapshot) -> u64 {
@@ -192,7 +213,7 @@ impl TrackedDir {
                     return calculate_dir_usage_async(self.dir.clone()).await;
                 };
                 if let Some(snap) = state.snapshot {
-                    if snap.measured_at.elapsed() < self.ttl() || state.refresh_in_flight {
+                    if self.is_fresh(snap.measured_at) || state.refresh_in_flight {
                         return self.estimate_from_snapshot(&snap);
                     }
                     state.refresh_in_flight = true;
@@ -213,7 +234,7 @@ impl TrackedDir {
                 let mut should_wait = false;
                 if let Ok(state) = self.state.lock() {
                     if let Some(snap) = state.snapshot {
-                        if snap.measured_at.elapsed() < self.ttl() || state.refresh_in_flight {
+                        if self.is_fresh(snap.measured_at) || state.refresh_in_flight {
                             return self.estimate_from_snapshot(&snap);
                         }
                     }
@@ -236,7 +257,7 @@ impl TrackedDir {
         let snap_removed = self.total_removed.load(Ordering::Acquire);
         let snap = DirSnapshot {
             baseline_bytes: measured,
-            measured_at: Instant::now(),
+            measured_at: self.now(),
             snapshot_added: snap_added,
             snapshot_removed: snap_removed,
         };
@@ -261,7 +282,7 @@ impl TrackedDir {
             if state.generation == gen {
                 state.snapshot = Some(DirSnapshot {
                     baseline_bytes: measured,
-                    measured_at: Instant::now(),
+                    measured_at: self.now(),
                     snapshot_added: snap_added,
                     snapshot_removed: snap_removed,
                 });
@@ -275,7 +296,7 @@ impl TrackedDir {
         let gen = match self.state.lock() {
             Ok(state) => {
                 if let Some(snap) = state.snapshot {
-                    if snap.measured_at.elapsed() < self.ttl() {
+                    if self.is_fresh(snap.measured_at) {
                         return self.estimate_from_snapshot(&snap);
                     }
                 }
@@ -291,7 +312,7 @@ impl TrackedDir {
             if state.generation == gen {
                 state.snapshot = Some(DirSnapshot {
                     baseline_bytes: measured,
-                    measured_at: Instant::now(),
+                    measured_at: self.now(),
                     snapshot_added: snap_added,
                     snapshot_removed: snap_removed,
                 });
@@ -311,7 +332,7 @@ impl TrackedDir {
             if state.generation == gen {
                 state.snapshot = Some(DirSnapshot {
                     baseline_bytes: measured,
-                    measured_at: Instant::now(),
+                    measured_at: self.now(),
                     snapshot_added: snap_added,
                     snapshot_removed: snap_removed,
                 });
@@ -326,6 +347,7 @@ pub struct DirUsageTracker {
     ttl_millis: Arc<AtomicU64>,
     scan_count: Arc<AtomicU64>,
     dirs: Mutex<HashMap<PathBuf, Arc<TrackedDir>>>,
+    clock: Mutex<QuotaClock>,
 }
 
 impl Default for DirUsageTracker {
@@ -342,6 +364,7 @@ impl DirUsageTracker {
             ttl_millis: Arc::new(AtomicU64::new(millis)),
             scan_count: Arc::new(AtomicU64::new(0)),
             dirs: Mutex::new(HashMap::new()),
+            clock: Mutex::new(system_clock()),
         }
     }
 
@@ -349,6 +372,20 @@ impl DirUsageTracker {
     pub fn set_ttl(&self, ttl: Duration) {
         let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         self.ttl_millis.store(millis, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, clock: QuotaClock) {
+        if let Ok(mut guard) = self.clock.lock() {
+            *guard = clock;
+        }
+    }
+
+    fn current_clock(&self) -> QuotaClock {
+        self.clock
+            .lock()
+            .map(|guard| Arc::clone(&*guard))
+            .unwrap_or_else(|_| system_clock())
     }
 
     /// Returns the total number of full recursive filesystem scans executed via this tracker.
@@ -360,6 +397,7 @@ impl DirUsageTracker {
     pub fn track_dir(&self, dir: &Path) -> Arc<TrackedDir> {
         let normalized: PathBuf = dir.components().collect();
         let key = crate::manager::normalize_for_prefix_cmp(&normalized);
+        let clock = self.current_clock();
         if let Ok(mut dirs) = self.dirs.lock() {
             if let Some(existing) = dirs.get(&key) {
                 return Arc::clone(existing);
@@ -368,6 +406,7 @@ impl DirUsageTracker {
                 key.clone(),
                 Arc::clone(&self.ttl_millis),
                 Arc::clone(&self.scan_count),
+                clock,
             ));
             dirs.insert(key, Arc::clone(&tracked));
             return tracked;
@@ -376,6 +415,7 @@ impl DirUsageTracker {
             key,
             Arc::clone(&self.ttl_millis),
             Arc::clone(&self.scan_count),
+            clock,
         ))
     }
 
@@ -418,7 +458,10 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         std::fs::write(temp.path().join("seed.bin"), vec![0u8; 1024]).expect("seed");
 
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let now_cb = Arc::clone(&now);
         let tracker = DirUsageTracker::new(Duration::from_millis(80));
+        tracker.set_clock(Arc::new(move || *now_cb.lock().expect("clock")));
         let tracked = tracker.track_dir(temp.path());
 
         assert_eq!(tracked.usage_async().await, 1024);
@@ -437,8 +480,11 @@ mod tests {
             "writes within TTL must not trigger additional recursive scans"
         );
 
-        // Wait past TTL and verify exactly one refresh runs.
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        // Advance past TTL and verify exactly one refresh runs.
+        {
+            let mut clock = now.lock().expect("clock");
+            *clock += Duration::from_millis(81);
+        }
         assert_eq!(tracked.usage_async().await, 1024);
         assert_eq!(tracker.scan_count(), 2);
     }

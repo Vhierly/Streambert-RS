@@ -34,12 +34,15 @@ fn make_client() -> reqwest::Client {
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn wait_until(description: &str, mut condition: impl FnMut() -> bool) {
+    const MAX_POLL: Duration = Duration::from_millis(50);
     tokio::time::timeout(WAIT_TIMEOUT, async {
+        let mut poll = Duration::from_millis(1);
         loop {
             if condition() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(MAX_POLL);
         }
     })
     .await
@@ -57,7 +60,9 @@ async fn wait_for_status(
     job_id: &str,
     expected: &[DownloadStatus],
 ) -> DownloadJob {
+    const MAX_POLL: Duration = Duration::from_millis(50);
     tokio::time::timeout(WAIT_TIMEOUT, async {
+        let mut poll = Duration::from_millis(1);
         loop {
             let snap = manager.snapshot().expect("snapshot");
             if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
@@ -65,7 +70,8 @@ async fn wait_for_status(
                     return job;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(MAX_POLL);
         }
     })
     .await
@@ -649,9 +655,12 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
     let addr = listener.local_addr().expect("addr");
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let (in_flight_tx, mut in_flight_rx) = tokio::sync::watch::channel(0usize);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
     let in_flight_srv = Arc::clone(&in_flight);
     let peak_srv = Arc::clone(&peak);
+    let in_flight_tx_srv = in_flight_tx.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -659,18 +668,28 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
             };
             let current = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
             peak_srv.fetch_max(current, Ordering::SeqCst);
+            let _ = in_flight_tx_srv.send(current);
             let in_flight_conn = Arc::clone(&in_flight_srv);
+            let in_flight_tx_conn = in_flight_tx_srv.clone();
+            let mut conn_release = release_rx.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                while !*conn_release.borrow() {
+                    if conn_release.changed().await.is_err() {
+                        break;
+                    }
+                }
+                let remaining = in_flight_conn
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
+                let _ = in_flight_tx_conn.send(remaining);
                 let _ = sock
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA",
                     )
                     .await;
                 let _ = sock.shutdown().await;
-                in_flight_conn.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
@@ -713,6 +732,19 @@ async fn test_concurrency_limit_respects_1x_to_4x_and_drains_queue() {
 
     let jobs = manager.enqueue_batch(reqs).expect("enqueue batch");
     assert_eq!(jobs.len(), 4);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if *in_flight_rx.borrow() >= 2 {
+                break;
+            }
+            in_flight_rx.changed().await.expect("in-flight watch open");
+        }
+    })
+    .await
+    .expect("two workers should start concurrently");
+    release_tx.send(true).expect("release server responses");
+    drop(in_flight_tx);
 
     for j in &jobs {
         let settled = wait_for_status(
@@ -1232,7 +1264,9 @@ async fn wait_for_terminal_status_long(
     job_id: &str,
     expected: &[DownloadStatus],
 ) -> DownloadJob {
+    const MAX_POLL: Duration = Duration::from_millis(50);
     tokio::time::timeout(Duration::from_secs(30), async {
+        let mut poll = Duration::from_millis(1);
         loop {
             let snap = manager.snapshot().expect("snapshot");
             if let Some(job) = snap.jobs.into_iter().find(|j| j.id == job_id) {
@@ -1240,7 +1274,8 @@ async fn wait_for_terminal_status_long(
                     return job;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(MAX_POLL);
         }
     })
     .await
@@ -1734,6 +1769,7 @@ async fn test_enqueue_batch_atomicity_duplicates_and_state_guards() {
     // Enqueue valid item, then reject duplicate while active/queued.
     let slow_server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let slow_addr = slow_server.local_addr().expect("addr");
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         if let Ok((mut sock, _)) = slow_server.accept().await {
             let mut buf = [0u8; 512];
@@ -1741,7 +1777,7 @@ async fn test_enqueue_batch_atomicity_duplicates_and_state_guards() {
             let _ = sock
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nAB")
                 .await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = release_rx.await;
             let _ = sock.write_all(b"CD").await;
         }
     });
@@ -1782,6 +1818,7 @@ async fn test_enqueue_batch_atomicity_duplicates_and_state_guards() {
     // Rapid pause + resume must not corrupt the output file.
     manager.pause(&job.id).expect("pause");
     manager.resume(&job.id).expect("resume");
+    let _ = release_tx.send(());
 
     let done = wait_for_status(
         &manager,
@@ -2806,8 +2843,8 @@ async fn test_shutdown_pauses_in_flight_slow_download_and_preserves_part() {
                 .await;
             let _ = sock.flush().await;
             let _ = sent_tx.send(());
-            // Hold connection open until client shuts down.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Hold connection open until the test runtime shuts down.
+            std::future::pending::<()>().await;
         }
     });
 
@@ -3174,8 +3211,8 @@ async fn test_hls_bounded_streaming_rejects_truncated_206_and_oversized_playlist
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n0123ABCD")
                     .await;
                 let _ = sock.flush().await;
-                // Keep socket open briefly to prove client stops once bytes 4..8 are received.
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                // Keep socket open to prove client stops once bytes 4..8 are received.
+                std::future::pending::<()>().await;
             });
         }
     });
@@ -3331,7 +3368,7 @@ async fn test_hls_init_map_not_duplicated_on_segment_failure_or_pause_resume() {
                 let _ = sock.read(&mut buf).await;
                 if let Some(tx) = tx_first {
                     let _ = tx.send(());
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::future::pending::<()>().await;
                 } else {
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nSEG1")
@@ -3706,7 +3743,7 @@ async fn test_remove_active_job_and_immediate_reenqueue_does_not_clobber_new_fil
 
     // Allow old worker to finish exiting and verify job2's output remains untouched.
     let _ = release_tx.send(());
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_until("removed worker cleanup", || !part1.exists()).await;
     assert_eq!(std::fs::read(&done2.output_path).unwrap(), b"NEW_DATA");
 }
 
@@ -3716,13 +3753,20 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
     let addr = listener.local_addr().expect("addr");
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_srv = Arc::clone(&call_count);
+    let (old_release_tx, old_release_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
+        let mut old_release_rx = Some(old_release_rx);
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
             let call = call_count_srv.fetch_add(1, Ordering::SeqCst);
+            let release = if call == 0 {
+                old_release_rx.take()
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
@@ -3731,7 +3775,9 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\nOLD_")
                         .await;
                     let _ = sock.flush().await;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Some(release_rx) = release {
+                        let _ = release_rx.await;
+                    }
                 } else {
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nRETRIED_OK")
@@ -3788,6 +3834,7 @@ async fn test_cancel_then_immediate_retry_active_worker_cleans_part_and_recovers
     manager
         .retry(&job.id)
         .expect("retry immediately after cancel");
+    let _ = old_release_tx.send(());
 
     let done = wait_for_status(
         &manager,
@@ -4338,7 +4385,7 @@ async fn test_shutdown_gives_multiple_slow_workers_concurrent_grace_window() {
                     .await;
                 let _ = sock.flush().await;
                 let _ = tx.send(()).await;
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                std::future::pending::<()>().await;
             });
         }
     });
@@ -4770,7 +4817,7 @@ async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_wri
                 let _ = sock.read(&mut buf).await;
                 if let Some(tx) = tx_first {
                     let _ = tx.send(());
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    std::future::pending::<()>().await;
                 } else {
                     let _ = sock
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nSEG1")
@@ -4917,7 +4964,7 @@ async fn test_hls_prefetch_pause_and_cancel_never_advance_segments_done_past_wri
                 if let Some(tx) = tx {
                     let _ = tx.send(());
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                std::future::pending::<()>().await;
             });
         }
     });
@@ -5549,7 +5596,11 @@ async fn test_throttled_http_download_respects_cap_and_pauses_promptly() {
             poster_path: None,
         })
         .expect("enqueue pause_job");
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let pause_part_path = dl_dir.join("slow-pause.mp4.part");
+    wait_until("throttled pause job started writing", || {
+        file_len_at_least(&pause_part_path, 1)
+    })
+    .await;
     let pause_start = std::time::Instant::now();
     manager.pause(&pause_job.id).expect("pause");
     let paused = wait_for_status(&manager, &pause_job.id, &[DownloadStatus::Paused]).await;
@@ -5641,11 +5692,7 @@ async fn test_bulk_pause_resume_retry_and_move_to_top_priority() {
     for p in ["/a.mp4", "/b.mp4", "/c.mp4"] {
         Mock::given(method("GET"))
             .and(path(p))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_bytes(body.clone())
-                    .set_delay(std::time::Duration::from_millis(80)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
             .mount(&server)
             .await;
     }
