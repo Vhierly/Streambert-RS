@@ -989,6 +989,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     const prevCreate = URL.createObjectURL;
     const prevRevoke = URL.revokeObjectURL;
+    const revokeMock = vi.fn();
     Object.defineProperty(URL, "createObjectURL", {
       configurable: true,
       writable: true,
@@ -997,7 +998,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     Object.defineProperty(URL, "revokeObjectURL", {
       configurable: true,
       writable: true,
-      value: vi.fn(),
+      value: revokeMock,
     });
 
     try {
@@ -1022,6 +1023,13 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       });
       const exported = await exportSpy.mock.results[0].value;
       expect(await screen.findByText(/SHA-256:/i)).toBeInTheDocument();
+      expect(revokeMock).not.toHaveBeenCalled();
+      await waitFor(
+        () => {
+          expect(revokeMock).toHaveBeenCalledWith("blob:http://localhost/backup");
+        },
+        { timeout: 1500 },
+      );
 
       // Upload JSON file for preview
       const fileInput = screen.getByLabelText(/Choose backup JSON file/i);
@@ -1776,25 +1784,58 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     };
 
     const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
-
-    render(
-      <SettingsPage
-        bootstrap={bootstrap}
-        onBootstrapUpdated={vi.fn()}
-        onDohUpdated={vi.fn()}
-        onOpenTokenModal={vi.fn()}
-      />,
-    );
-
-    const exportBtn = screen.getByRole("button", { name: /Export Diagnostic Logs/i });
-    fireEvent.click(exportBtn);
-
-    await waitFor(() => {
-      expect(exportLogsSpy).toHaveBeenCalledTimes(1);
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost/diag-logs"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: revokeMock,
     });
 
-    expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
-    expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
+    try {
+      render(
+        <SettingsPage
+          bootstrap={bootstrap}
+          onBootstrapUpdated={vi.fn()}
+          onDohUpdated={vi.fn()}
+          onOpenTokenModal={vi.fn()}
+        />,
+      );
+
+      const exportBtn = screen.getByRole("button", { name: /Export Diagnostic Logs/i });
+      fireEvent.click(exportBtn);
+
+      await waitFor(() => {
+        expect(exportLogsSpy).toHaveBeenCalledTimes(1);
+      });
+
+      expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
+      expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
+      expect(revokeMock).not.toHaveBeenCalled();
+      await waitFor(
+        () => {
+          expect(revokeMock).toHaveBeenCalledWith("blob:http://localhost/diag-logs");
+        },
+        { timeout: 1500 },
+      );
+    } finally {
+      if (prevCreate) {
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: prevCreate });
+      } else {
+        delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      }
+      if (prevRevoke) {
+        Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: prevRevoke });
+      } else {
+        delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+      }
+    }
   });
 
   it("shows fallback storage warning only when encrypted_file_fallback is active", async () => {

@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { AlertTriangle, FileText, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { downloadBlob } from "@/lib/downloadBlob";
 import { api } from "@/lib/ipc";
 
 export type ErrorBoundaryVariant = "root" | "route" | "modal";
@@ -219,17 +220,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     try {
       const exported = await api.exportDiagnosticLogs();
-      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-        const blob = new Blob([exported.logs_text], { type: "text/plain" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = exported.file_name;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        URL.revokeObjectURL(url);
-      }
+      downloadBlob(
+        new Blob([exported.logs_text], { type: "text/plain" }),
+        exported.file_name,
+      );
       if (this.isMounted) {
         this.setState({ exportSavedPath: exported.saved_path });
       }

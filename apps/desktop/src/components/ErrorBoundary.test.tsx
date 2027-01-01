@@ -235,7 +235,13 @@ describe("ErrorBoundary (#116)", () => {
       ).toBeInTheDocument();
       expect(exportSpy).toHaveBeenCalledTimes(1);
       expect(createObjectURLMock).toHaveBeenCalledTimes(1);
-      expect(revokeObjectURLMock).toHaveBeenCalledWith("blob:diag-log");
+      expect(revokeObjectURLMock).not.toHaveBeenCalled();
+      await waitFor(
+        () => {
+          expect(revokeObjectURLMock).toHaveBeenCalledWith("blob:diag-log");
+        },
+        { timeout: 1500 },
+      );
 
       fireEvent.click(screen.getByRole("button", { name: "Export Diagnostic Logs" }));
 
