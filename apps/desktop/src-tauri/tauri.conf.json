@@ -30,7 +30,7 @@
     "targets": "all",
     "category": "Entertainment",
     "shortDescription": "Cross-platform cinema, series, and anime desktop hub",
-    "license": "GPL-3.0",
+    "license": "GPL-3.0-only",
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",

@@ -1,5 +1,7 @@
 # Streambert-RS Plan 2 (Desktop Shell, Screenshot CLI & README) Implementation Plan
 
+> **Archived historical plan:** Superseded by the current implementation; kept for historical context only. Checkboxes, task steps, and path references are not maintained. See [`docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`](../../specs/2026-12-06-streambert-rust-spec.md) for the current architecture.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the Tauri v2 desktop backend (`apps/desktop/src-tauri`) and React TypeScript frontend (`apps/desktop/src`) on top of `streambert-core`, add an automated Playwright screenshot CLI (`scripts/capture-screenshots.mjs`), capture real UI screenshots into `docs/screenshots/`, and write a GitHub-ready `README.md` for **Streambert-RS** crediting `truelockmc/streambert` and `Vhierly/streambert`.
@@ -12,7 +14,7 @@
 
 ## Global Constraints
 
-1. Rust edition `2021`, MSRV `1.85+`, zero OpenSSL (`reqwest` uses `rustls-tls` only), bundled `rusqlite` with WAL mode.
+1. Rust edition `2021`, `rust-version = "1.89"`, zero OpenSSL (`reqwest` uses `rustls-tls` only), bundled `rusqlite` with WAL mode.
 2. Zero secret leakage (TMDB token never returned in `BootstrapStatus`, never printed in `Debug`/`Display`/errors/logs).
 3. All Rust and Vitest tests MUST run 100% offline (using `wiremock`, `MemorySecretStore`, and local `demoData.ts` with embedded SVG data URIs — no external image URLs that fail offline).
 4. Zero compiler warnings and zero clippy warnings: `cargo clippy --workspace --all-targets --offline -- -D warnings` must pass.
@@ -34,7 +36,7 @@
 
 **Files:**
 - Modify: `Cargo.toml`
-- Create: `apps/desktop/dist/index.html`
+- Generate (gitignored): `dist/index.html` under `apps/desktop` via `npm --prefix apps/desktop run build`
 - Create: `apps/desktop/src-tauri/Cargo.toml`
 - Create: `apps/desktop/src-tauri/build.rs`
 - Create: `apps/desktop/src-tauri/tauri.conf.json`
@@ -42,7 +44,7 @@
 - Create: `apps/desktop/src-tauri/icons/32x32.png`
 - Create: `apps/desktop/src-tauri/icons/128x128.png`
 - Create: `apps/desktop/src-tauri/icons/icon.ico`
-- Create: `apps/desktop/src-tauri/src/state.rs`
+- Create: `apps/desktop/src-tauri/src/state/mod.rs`
 - Create: `apps/desktop/src-tauri/src/commands.rs`
 - Create: `apps/desktop/src-tauri/src/lib.rs`
 - Create: `apps/desktop/src-tauri/src/main.rs`
@@ -69,7 +71,7 @@
   - `cargo clippy --workspace --all-targets --offline -- -D warnings`
   - `cargo test -p streambert-desktop --test state_tests --offline` (`BypassSandbox: true`)
 - [ ] **Step 5: Commit**
-  - `git add Cargo.toml Cargo.lock apps/desktop/dist/index.html apps/desktop/src-tauri/`
+  - `git add Cargo.toml Cargo.lock apps/desktop/src-tauri/` (dist is generated and gitignored)
   - `git commit -m "feat(desktop): add Tauri v2 backend AppState and IPC commands"`
 
 ---

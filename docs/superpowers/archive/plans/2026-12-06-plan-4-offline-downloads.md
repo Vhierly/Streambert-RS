@@ -1,5 +1,7 @@
 # Plan 4: Offline Download Manager Implementation Plan
 
+> **Archived historical plan:** Superseded by the current implementation; kept for historical context only. Checkboxes, task steps, and path references are not maintained. See [`docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`](../../specs/2026-12-06-streambert-rust-spec.md) for the current architecture.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and superpowers:test-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement a persistent, concurrent (`1x`–`4x`) offline download manager for HTTP and HLS streams in `crates/streambert-downloads`, wire it into Tauri IPC commands, and add the Downloads queue and Batch Season Download UI in `apps/desktop`.
@@ -12,7 +14,7 @@
 
 ## Global Constraints
 
-- Rust edition `2021`, `rust-version = "1.85"`.
+- Rust edition `2021`, `rust-version = "1.89"`.
 - Zero OpenSSL dependency on Windows: `reqwest` uses `default-features = false, features = ["rustls-tls", "json", "gzip"]`.
 - SQLite uses `rusqlite` with `features = ["bundled"]` and WAL mode enabled on file-backed DBs.
 - All tests are 100% offline and deterministic (`wiremock`, `tempfile`, `MemorySecretStore`, Vitest).
@@ -51,12 +53,12 @@
 **Files:**
 - Create: `crates/streambert-downloads/src/quota.rs`
 - Create: `crates/streambert-downloads/src/http_dl.rs`
-- Create: `crates/streambert-downloads/src/hls.rs`
+- Create: `crates/streambert-downloads/src/hls/mod.rs`
 - Test: `crates/streambert-downloads/tests/downloads_tests.rs`
 
 - [ ] **Step 1: Write failing `wiremock` + `tempfile` tests for HTTP download/Range resume/`200` fallback, quota exceeded, and HLS master/media `.m3u8` segment downloads**
 - [ ] **Step 2: Verify failing test run**
-- [ ] **Step 3: Implement `quota.rs`, `http_dl.rs`, and `hls.rs`**
+- [ ] **Step 3: Implement `quota.rs`, `http_dl.rs`, and `hls/mod.rs`**
 - [ ] **Step 4: Verify passing test run**
 
 ### Task 3: Concurrent Tokio `DownloadManager` (`1x`–`4x`), Pause/Resume/Retry/Cancel
@@ -75,7 +77,7 @@
 
 **Files:**
 - Modify: `apps/desktop/src-tauri/Cargo.toml`
-- Modify: `apps/desktop/src-tauri/src/state.rs`
+- Modify: `apps/desktop/src-tauri/src/state/mod.rs`
 - Modify: `apps/desktop/src-tauri/src/commands.rs`
 - Modify: `apps/desktop/src-tauri/src/lib.rs`
 - Test: `apps/desktop/src-tauri/tests/state_tests.rs`
@@ -109,4 +111,4 @@
 
 - [ ] **Step 1: Update `README.md` roadmap status and architecture tree for `crates/streambert-downloads`**
 - [ ] **Step 2: Run `typecheck`, Vitest, `npm run build`, `cargo test --workspace --offline`, and `cargo clippy --workspace --all-targets --offline -- -D warnings`**
-- [ ] **Step 3: Commit cleanly on `feat/plan-4-offline-downloads`**
+- [ ] **Step 3: Commit cleanly on a feature branch**

@@ -1,24 +1,26 @@
 # Streambert-RS Plan 1 (Core & Catalog) Implementation Plan
 
+> **Archived historical plan:** Superseded by the current implementation; kept for historical context only. Checkboxes, task steps, and path references are not maintained. See [`docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`](../../specs/2026-12-06-streambert-rust-spec.md) for the current architecture.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `streambert-core`, the pure-Rust foundation crate providing SQLite persistence, scheduled backups, OS keychain secret storage, RFC 8484 DNS-over-HTTPS resolution, Explore/Search query builders, and TMDB/AniList catalog clients.
 
 **Architecture:** Organize `streambert-core` as a Cargo workspace member with isolated, single-responsibility modules (`error`, `storage`, `secrets`, `doh`, `discover`, `catalog`). All network clients use `reqwest` with `rustls-tls` and pluggable `DohResolver`, while all tests run 100% offline against `wiremock`, `tempfile`, and `MemorySecretStore`.
 
-**Tech Stack:** Rust 2021 (`rustc 1.85+`), Tokio, `rusqlite` (bundled), `reqwest` (`rustls-tls`), `keyring`, `serde`/`serde_json`, `thiserror`, `chrono`, `url`, `wiremock`, `tempfile`.
+**Tech Stack:** Rust 2021 (`rust-version = "1.89"`), Tokio, `rusqlite` (bundled), `reqwest` (`rustls-tls`), `keyring`, `serde`/`serde_json`, `thiserror`, `chrono`, `url`, `wiremock`, `tempfile`.
 
 **Spec:** `docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`
 
 ## Global Constraints
 
-1. Rust edition `2021`, MSRV `1.85+` (verified on `rustc 1.100.0`, `x86_64-pc-windows-msvc`).
+1. Rust edition `2021`, `rust-version = "1.89"` (CI runs stable Rust; local verification uses `cargo +1.95.0`).
 2. Zero OpenSSL dependency on Windows: `reqwest` MUST use `default-features = false, features = ["rustls-tls", "json", "gzip"]`.
 3. SQLite MUST use `rusqlite` with `features = ["bundled"]` and WAL mode enabled on file-backed DBs.
 4. No secret values (TMDB token, OAuth tokens) may ever appear in `Debug`, `Display`, or error strings.
 5. All network-facing unit tests MUST be 100% offline and deterministic using `wiremock` and `MemorySecretStore` (zero real internet requests, zero mutations to Windows Credential Manager during `cargo test`).
 6. Zero compiler warnings and zero clippy warnings: `cargo clippy --workspace --all-targets -- -D warnings` must pass.
-7. Every task follows strict TDD (failing test -> verify fail -> minimal implementation -> verify pass -> commit) on feature branch `feat/plan-1-core-catalog`.
+7. Every task follows strict TDD (failing test -> verify fail -> minimal implementation -> verify pass -> commit) on a feature branch.
 
 ## Review Focus
 

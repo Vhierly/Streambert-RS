@@ -3,9 +3,9 @@ name = "streambert-media"
 version = "0.6.6"
 edition = "2021"
 rust-version = "1.89"
+license.workspace = true
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
 encoding_rs = "0.8"
 librqbit = { workspace = true }
 reqwest = { workspace = true }

@@ -1,10 +1,12 @@
 # Plan 5: Library 2.0 & Cloud Sync Implementation Plan
 
+> **Archived historical plan:** Superseded by the current implementation; kept for historical context only. Checkboxes, task steps, and path references are not maintained. See [`docs/superpowers/specs/2026-12-06-streambert-rust-spec.md`](../../specs/2026-12-06-streambert-rust-spec.md) for the current architecture.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and superpowers:test-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement Library 2.0 (`Watching`, `Plan to Watch`, `Completed`, `On Hold`, `Dropped`), custom collections, airing calendar, watch statistics, IMDb CSV / Letterboxd CSV / MyAnimeList XML importers, and local loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv in `crates/streambert-library`, wire it into Tauri IPC commands, and build the Library UI in `apps/desktop`.
 
-**Architecture:** `streambert-library` persists library entries, custom collections, and sync timestamps in SQLite WAL (`LibraryStore`), aggregates stats & airing schedules (`stats.rs`), parses RFC 4180 CSV & MAL XML cleanly in pure Rust (`importers.rs`), and executes RFC 7636 `S256` PKCE loopback auth storing tokens exclusively in `SecretStore` (`oauth.rs`). `apps/desktop/src-tauri` exposes 17 Tauri commands, and React (`LibraryPage`, `DetailPage`, `App`) renders shelf filters, collections, airing calendar, stats, file/text import, and cloud sync controls.
+**Architecture:** `streambert-library` persists library entries, custom collections, and sync timestamps in SQLite WAL (`LibraryStore`), aggregates stats & airing schedules (`stats.rs`), parses RFC 4180 CSV & MAL XML cleanly in pure Rust (`importers.rs`), and executes RFC 7636 `S256` PKCE loopback auth storing tokens exclusively in `SecretStore` (`oauth/mod.rs`). `apps/desktop/src-tauri` exposes 17 Tauri commands, and React (`LibraryPage`, `DetailPage`, `App`) renders shelf filters, collections, airing calendar, stats, file/text import, and cloud sync controls.
 
 **Tech Stack:** Rust 2021 (`tokio`, `reqwest` rustls-tls, `rusqlite` bundled WAL, `sha2`, `base64`, `url`, `chrono`, `uuid`), Tauri v2, React 18 TypeScript, Vitest, `wiremock`, `tempfile`.
 
@@ -12,11 +14,11 @@
 
 ## Global Constraints
 
-- Rust edition `2021`, `rust-version = "1.85"`.
+- Rust edition `2021`, `rust-version = "1.89"`.
 - Zero OpenSSL dependency on Windows: `reqwest` uses `default-features = false, features = ["rustls-tls", "json", "gzip"]`.
 - Offline dependencies only from `Cargo.lock`: `base64 = "0.22"`, `sha2 = "0.11"`, `rusqlite` bundled WAL, `chrono`, `reqwest`, `serde`, `serde_json`, `thiserror`, `tokio`, `url`, `uuid`.
 - Store AniList & Trakt OAuth tokens exclusively in `SecretStore` (`ANILIST_TOKEN_KEY` / `TRAKT_TOKEN_KEY`), never in SQLite or logs, and embed zero private client secrets.
-- Build `apps/desktop/dist` (`npm --prefix apps/desktop run build`) before `cargo test --workspace` / `cargo clippy --workspace --all-targets`.
+- Build the frontend bundle (`npm --prefix apps/desktop run build`, generated into the gitignored `apps/desktop/dist` directory) before `cargo test --workspace` / `cargo clippy --workspace --all-targets`.
 - `cargo clippy --workspace --all-targets -- -D warnings` must pass with zero warnings.
 
 ## Review Focus
@@ -60,20 +62,20 @@
 ### Task 3: Local Loopback OAuth 2.0 PKCE & AniList/Trakt Sync Clients (TDD)
 
 **Files:**
-- Create: `crates/streambert-library/src/oauth.rs`
+- Create: `crates/streambert-library/src/oauth/mod.rs`
 - Modify: `crates/streambert-library/src/lib.rs`
 - Test: `crates/streambert-library/tests/library_tests.rs`
 
 - [ ] **Step 1: Write failing `wiremock` + `MemorySecretStore` tests for `S256` PKCE, loopback CSRF `state` validation, token exchange, and AniList/Trakt sync**
 - [ ] **Step 2: Verify failing test run**
-- [ ] **Step 3: Implement `oauth.rs` with `sha2` + `base64` URL-safe `S256`, ephemeral `127.0.0.1:0` callback server, and AniList GraphQL / Trakt REST sync**
+- [ ] **Step 3: Implement `oauth/mod.rs` with `sha2` + `base64` URL-safe `S256`, ephemeral `127.0.0.1:0` callback server, and AniList GraphQL / Trakt REST sync**
 - [ ] **Step 4: Verify all `streambert-library` tests pass and commit crate**
 
 ### Task 4: Tauri `AppState` & IPC Commands Integration
 
 **Files:**
 - Modify: `apps/desktop/src-tauri/Cargo.toml`
-- Modify: `apps/desktop/src-tauri/src/state.rs`
+- Modify: `apps/desktop/src-tauri/src/state/mod.rs`
 - Modify: `apps/desktop/src-tauri/src/commands.rs`
 - Modify: `apps/desktop/src-tauri/src/lib.rs`
 - Test: `apps/desktop/src-tauri/tests/state_tests.rs`
@@ -105,4 +107,4 @@
 
 - [ ] **Step 1: Update `README.md` Roadmap (`Plan 5 -> Implemented`) and Architecture tree (`crates/streambert-library`)**
 - [ ] **Step 2: Run `typecheck`, Vitest, `npm run build`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, and `cargo test --workspace --offline`**
-- [ ] **Step 3: Commit cleanly on `feat/plan-5-library-sync` (do NOT push)**
+- [ ] **Step 3: Commit cleanly on a feature branch (do NOT push)**
