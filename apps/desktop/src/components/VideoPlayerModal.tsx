@@ -110,6 +110,7 @@ export function VideoPlayerModal({
     playbackRate,
     onSeekEmbeddedSubRef,
     onHudActivityRef,
+    onUserSeek: clearUpNext,
   });
 
   const subtitles = useSubtitles({
@@ -173,6 +174,10 @@ export function VideoPlayerModal({
     playbackRate,
     hasNextEpisode,
     onNextEpisode,
+    onUserPlay: () => {
+      clearUpNext();
+      stream.markUserInteraction();
+    },
   });
 
   advanceUpNextRef.current = controls.requestNextEpisode;
@@ -267,6 +272,9 @@ export function VideoPlayerModal({
         }}
         onWaiting={() => stream.setBuffering(true)}
         onPlaying={(e) => {
+          if (upNextDeadlineRef.current !== null) {
+            clearUpNext();
+          }
           stream.syncNativeAudioTracks(e.currentTarget, stream.currentNativeAudio);
           stream.setBuffering(false);
           stream.setPlaying(true);

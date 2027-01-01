@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/ipc";
 import { computeSafeSkipAction, sanitizeSkipSegments } from "@/lib/skipSafety";
 import type { PlaybackSession, SkipSegment } from "@/types/player";
-import { hasCommandModifier, isTextInputElement } from "./types";
+import { hasCommandModifier, isInteractiveControlElement } from "./types";
 
 interface UseSkipSegmentsOptions {
   session: PlaybackSession;
@@ -144,7 +144,7 @@ export function useSkipSegments({
   useEffect(() => {
     function onSkipHotkey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null;
-      if (hasCommandModifier(event) || isTextInputElement(target)) {
+      if (hasCommandModifier(event) || isInteractiveControlElement(target)) {
         return;
       }
       if (event.key.toLowerCase() === "s" && activeSkipSegment) {

@@ -149,6 +149,73 @@ describe("VideoPlayerModal subtitle ergonomics (#142)", () => {
     expect(fetchSubSpy).not.toHaveBeenCalled();
   });
 
+  it("falls back to matching online subtitle when embedded extraction fails (#300)", async () => {
+    savePlayerPreferences({
+      volume: 1,
+      muted: false,
+      playbackRate: 1,
+      subLangFilter: "en",
+      subSizePx: 21,
+      autoSelectSubtitles: true,
+      subColor: "white",
+      subBgOpacity: 0.75,
+      subBottomOffsetPx: 0,
+      autoPlayNext: true,
+      autoSkipIntro: false,
+    });
+
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([
+      {
+        id: "online-en",
+        lang: "en",
+        lang_label: "English Online",
+        url: "https://subs.example.invalid/en.vtt",
+        source: "OpenSubtitles",
+      },
+    ]);
+    const fetchSubSpy = vi
+      .spyOn(api, "fetchSubtitleVtt")
+      .mockResolvedValue("WEBVTT\n\n00:00:05.000 --> 00:00:15.000\nOnline Fallback Cue\n");
+
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      return new Response("extract failed", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <VideoPlayerModal
+        session={makeSession({
+          remuxUrl: "http://127.0.0.1:4444/remux/ep1",
+          remuxToken: "ep1",
+          embeddedSubs: [
+            { sub_idx: 2, lang: "eng", codec: "ass", label: "Embedded • ENG" },
+          ],
+        })}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Subtitle Ergonomics Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", { value: 10, writable: true, configurable: true });
+    fireEvent.timeUpdate(videoEl);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "http://127.0.0.1:4444/extract-sub/ep1/2.vtt?start=0",
+        expect.any(Object),
+      );
+    });
+    await waitFor(() => {
+      expect(fetchSubSpy).toHaveBeenCalledWith("https://subs.example.invalid/en.vtt");
+    });
+    expect(await within(dialog).findByText("Online Fallback Cue")).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter(([input]) => String(input).includes("/extract-sub/ep1/2.vtt")),
+    ).toHaveLength(1);
+  });
+
   it("auto-selects matching online subtitle and ignores previous episode results during transition", async () => {
     savePlayerPreferences({
       volume: 1,
