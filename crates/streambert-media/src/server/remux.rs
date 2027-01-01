@@ -396,6 +396,40 @@ pub(super) async fn serve_extracted_subtitle(
     .await
 }
 
+const FFMPEG_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const FFMPEG_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) async fn wait_for_ffmpeg_exit(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed waiting for FFmpeg child exit");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis(),
+                "FFmpeg child did not exit within timeout; killing and reaping"
+            );
+            let _ = child.start_kill();
+            match tokio::time::timeout(FFMPEG_KILL_REAP_TIMEOUT, child.wait()).await {
+                Ok(Ok(status)) => Some(status),
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "Failed reaping killed FFmpeg child");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("Timed out reaping killed FFmpeg child");
+                    None
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn terminate_ffmpeg_child(
     child: &mut tokio::process::Child,
     stderr_handle: Option<JoinHandle<String>>,
@@ -545,7 +579,7 @@ async fn wait_for_ffmpeg_first_chunk(
             first_len: n,
         }))),
         Ok(Ok(_)) => {
-            let status = child.wait().await.ok();
+            let status = wait_for_ffmpeg_exit(&mut child, FFMPEG_EXIT_WAIT_TIMEOUT).await;
             let stderr_msg = collect_stderr(stderr_handle).await;
             Ok(FfmpegStartup::ExitedWithoutOutput {
                 exit_code: status.and_then(|s| s.code()),
@@ -656,7 +690,7 @@ async fn stream_ready_ffmpeg_response(
     }
 
     let _ = write_stream_all(stream, b"0\r\n\r\n", shutdown_rx).await;
-    let exit_status = child.wait().await.ok();
+    let exit_status = wait_for_ffmpeg_exit(&mut child, FFMPEG_EXIT_WAIT_TIMEOUT).await;
     let stderr_msg = collect_stderr(stderr_handle).await;
     if let Some(status) = exit_status {
         if !status.success() {
