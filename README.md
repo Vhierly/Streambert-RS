@@ -108,6 +108,8 @@ cargo +1.95.0 build --release -p streambert-desktop --features custom-protocol
 npm --prefix apps/desktop run tauri build
 ```
 
+`tauri-build` regenerates `apps/desktop/src-tauri/gen/schemas/` (ACL manifests, `capabilities.json`, and desktop/windows JSON schemas referenced by `capabilities/default.json` for editor validation) on every Rust/Tauri build. The generated directory is gitignored and not tracked.
+
 To launch the desktop app in Tauri dev mode:
 
 ```bash

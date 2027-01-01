@@ -3,6 +3,7 @@
 /.opencode/
 node_modules/
 dist/
+apps/desktop/src-tauri/gen/schemas/
 coverage/
 *.db
 *.db-wal
