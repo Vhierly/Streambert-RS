@@ -504,14 +504,27 @@ pub fn parse_vtt_cues(vtt: &str) -> Vec<SubtitleCue> {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let mut cues = Vec::new();
-
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block.lines().collect();
-        if lines.is_empty() {
-            continue;
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
         }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    for lines in blocks {
         let first = lines[0].trim();
-        if first.starts_with("WEBVTT") || first.starts_with("NOTE") || first.starts_with("STYLE") {
+        if starts_with_vtt_keyword(first, "WEBVTT")
+            || starts_with_vtt_keyword(first, "NOTE")
+            || starts_with_vtt_keyword(first, "STYLE")
+        {
             continue;
         }
 
@@ -684,6 +697,13 @@ fn has_ass_drawing_start(tag_block: &str) -> bool {
     false
 }
 
+fn starts_with_vtt_keyword(line: &str, keyword: &str) -> bool {
+    line == keyword
+        || line
+            .strip_prefix(keyword)
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+}
+
 fn strip_basic_html_font_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut idx = 0;
@@ -695,6 +715,9 @@ fn strip_basic_html_font_tags(text: &str) -> String {
             if let Some(gt_rel) = after_lt.find('>') {
                 let inner = &after_lt[..gt_rel];
                 if is_subtitle_markup_tag(inner) {
+                    if is_subtitle_line_break_tag(inner) {
+                        result.push('\n');
+                    }
                     idx += lt_rel + 1 + gt_rel + 1;
                     continue;
                 }
@@ -710,19 +733,30 @@ fn strip_basic_html_font_tags(text: &str) -> String {
 }
 
 fn is_subtitle_markup_tag(inner: &str) -> bool {
+    subtitle_markup_tag_name(inner).is_some_and(|tag_name| {
+        matches!(
+            tag_name.as_str(),
+            "i" | "b" | "u" | "s" | "font" | "c" | "v" | "lang" | "ruby" | "rt" | "br"
+        )
+    })
+}
+
+fn is_subtitle_line_break_tag(inner: &str) -> bool {
+    !inner.trim().starts_with('/') && subtitle_markup_tag_name(inner).as_deref() == Some("br")
+}
+
+fn subtitle_markup_tag_name(inner: &str) -> Option<String> {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let name_part = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
-    let tag_name = name_part
-        .split(|c: char| c.is_whitespace() || c == '.' || c == '/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        tag_name.as_str(),
-        "i" | "b" | "u" | "s" | "font" | "c" | "v" | "lang" | "ruby" | "rt" | "br"
+    Some(
+        name_part
+            .split(|c: char| c.is_whitespace() || c == '.' || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase(),
     )
 }
 
