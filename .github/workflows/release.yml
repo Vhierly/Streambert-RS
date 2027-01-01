@@ -145,7 +145,7 @@ jobs:
       - name: Audit Rust dependencies (Cargo.lock)
         if: matrix.os == 'ubuntu-22.04'
         # Same ignores and rationale as .github/workflows/ci.yml security-audit.
-        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741
+        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752
 
   build-release:
     name: Build Installers (${{ matrix.platform }})

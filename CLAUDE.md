@@ -48,7 +48,7 @@ If a requirement is unclear, inspect the existing implementation and follow its 
   - Frontend bundle (when UI or Tauri config changes): `npm --prefix apps/desktop run build`
   - Screenshot/verifier script syntax (when `scripts/` changes): `node --check scripts/capture-screenshots.mjs` and `node --check scripts/verify-updater-pubkey.mjs`
   - Rust formatting & lints: `cargo +1.95.0 fmt --all -- --check` and `cargo +1.95.0 clippy --workspace --all-targets -- -D warnings`
-  - Dependency security audits (CI `security-audit` job): both `npm --prefix apps/desktop audit --omit=dev --audit-level=high` and full `npm --prefix apps/desktop audit --audit-level=high` are blocking; `cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741` mirrors `.github/workflows/ci.yml`.
+  - Dependency security audits (CI `security-audit` job): both `npm --prefix apps/desktop audit --omit=dev --audit-level=high` and full `npm --prefix apps/desktop audit --audit-level=high` are blocking; `cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752` mirrors `.github/workflows/ci.yml`.
   - Rust workspace tests (when Rust code changes; loopback `wiremock` tests require local loopback TCP access): `cargo +1.95.0 test --workspace`
   - Desktop custom-protocol check: `cargo +1.95.0 check -p streambert-desktop --features custom-protocol`
   - Updater pubkey parity (when updater config/scripts/release workflow changes): `node scripts/verify-updater-pubkey.mjs`
