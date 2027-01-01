@@ -177,7 +177,9 @@ pub fn validate_manifest(
         .get("logo")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| {
+            Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        })
         .map(ToOwned::to_owned);
     let types = obj
         .get("types")
@@ -768,5 +770,40 @@ mod tests {
         ));
         assert!(!is_hls_url("https://cdn.example/wrong.m3u8/video.mp4"));
         assert!(!is_hls_url("https://cdn.example/#fragment.m3u8"));
+    }
+
+    #[test]
+    fn validate_manifest_logo_accepts_case_insensitive_http_scheme_only() {
+        let manifest_with_logo = |logo: &str| {
+            let mut manifest = serde_json::json!({
+                "id": "org.example.logo",
+                "name": "Logo Test",
+                "resources": ["stream"]
+            });
+            manifest["logo"] = Value::String(logo.to_owned());
+            validate_manifest(
+                &manifest,
+                "https://addon.example/manifest.json",
+                "https://addon.example",
+            )
+            .unwrap()
+            .logo
+        };
+
+        assert_eq!(
+            manifest_with_logo("HTTPS://cdn.example/logo.png"),
+            Some("HTTPS://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(
+            manifest_with_logo("Http://cdn.example/logo.png"),
+            Some("Http://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(
+            manifest_with_logo("https://cdn.example/logo.png"),
+            Some("https://cdn.example/logo.png".to_owned())
+        );
+        assert_eq!(manifest_with_logo("javascript:alert(1)"), None);
+        assert_eq!(manifest_with_logo("ftp://cdn.example/logo.png"), None);
+        assert_eq!(manifest_with_logo("data:image/png;base64,AAAA"), None);
     }
 }
