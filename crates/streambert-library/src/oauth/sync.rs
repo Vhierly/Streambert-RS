@@ -276,7 +276,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
                 .await
                 .map(|items| (items, None)),
             };
-            let (items, _) = match retry_res {
+            let (items, retry_account_name) = match retry_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     if is_auth_failure(&err) {
@@ -285,7 +285,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
                     return Err(err);
                 }
             };
-            let account_name = if provider == SyncProvider::Trakt {
+            let account_name = if provider == SyncProvider::Trakt && retry_account_name.is_none() {
                 fetch_account_name_or_none(
                     provider,
                     validated_api_url.as_str(),
@@ -295,7 +295,7 @@ pub async fn sync_provider_from_endpoints_with_arc(
                 )
                 .await
             } else {
-                None
+                retry_account_name
             };
             (items, account_name)
         }
@@ -493,7 +493,7 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 .await
                 .map(|items| (items, None)),
             };
-            let (items, _) = match retry_res {
+            let (items, retry_account_name) = match retry_res {
                 Ok(pair) => pair,
                 Err(err) => {
                     if is_auth_failure(&err) {
@@ -502,7 +502,7 @@ pub async fn sync_provider_from_endpoints_with_policy(
                     return Err(err);
                 }
             };
-            let account_name = if provider == SyncProvider::Trakt {
+            let account_name = if provider == SyncProvider::Trakt && retry_account_name.is_none() {
                 fetch_account_name_or_none(
                     provider,
                     validated_api_url.as_str(),
@@ -512,7 +512,7 @@ pub async fn sync_provider_from_endpoints_with_policy(
                 )
                 .await
             } else {
-                None
+                retry_account_name
             };
             (items, account_name)
         }

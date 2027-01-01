@@ -3075,6 +3075,115 @@ async fn test_arc_sync_uses_rotated_refresh_token_on_401_retry_anilist() {
             .expose(),
         "ani-refresh-3"
     );
+    let statuses = get_sync_statuses(&store, secrets.as_ref()).unwrap();
+    let anilist = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist.account_name.as_deref(), Some("rotation_tester"));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_sync_401_refresh_retry_records_account_name() {
+    let server = MockServer::start().await;
+    let store = LibraryStore::open_in_memory().unwrap();
+    let secrets = MemorySecretStore::default();
+    secrets.set(ANILIST_TOKEN_KEY, "ani-access-1").unwrap();
+    secrets
+        .set(&format!("{ANILIST_TOKEN_KEY}_refresh"), "ani-refresh-1")
+        .unwrap();
+    secrets
+        .set(
+            &format!("{ANILIST_TOKEN_KEY}_meta"),
+            &serde_json::json!({
+                "client_id": "ani-cid",
+                "token_url": format!("{}/oauth/token", server.uri()),
+                "expires_at": 4_102_444_800i64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains("\"refresh_token\":\"ani-refresh-1\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ani-access-2",
+            "refresh_token": "ani-refresh-2",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains("Viewer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "Viewer": { "id": 42, "name": "retry_tester" } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(header("authorization", "Bearer ani-access-2"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "MediaListCollection": {
+                    "hasNextChunk": false,
+                    "lists": [{
+                        "entries": [{
+                            "status": "CURRENT",
+                            "score": 8,
+                            "progress": 3,
+                            "media": {
+                                "id": 7002,
+                                "format": "TV",
+                                "episodes": 12,
+                                "duration": 24,
+                                "genres": ["Drama"],
+                                "title": { "english": "Retry Show", "romaji": "Retry Show" }
+                            }
+                        }]
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let res = sync_provider_from_endpoints(
+        SyncProvider::AniList,
+        "ani-cid",
+        &format!("{}/graphql", server.uri()),
+        &store,
+        &secrets,
+        &make_client(),
+    )
+    .await
+    .expect("anilist sync should retry after 401 refresh");
+    assert_eq!(res.imported, 1);
+    assert_eq!(
+        secrets.get(ANILIST_TOKEN_KEY).unwrap().unwrap().expose(),
+        "ani-access-2"
+    );
+    let statuses = get_sync_statuses(&store, &secrets).unwrap();
+    let anilist = statuses
+        .iter()
+        .find(|s| s.provider == SyncProvider::AniList)
+        .unwrap();
+    assert_eq!(anilist.account_name.as_deref(), Some("retry_tester"));
     server.verify().await;
 }
 

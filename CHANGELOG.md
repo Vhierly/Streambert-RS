@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **#262 — Canonical library IDs now include media kind and no longer overwrite entries across Movie/TV kinds** (`crates/streambert-library/src/types.rs`, `crates/streambert-library/src/store.rs`): External-ID and manual-title canonical IDs now include `movie:`/`tv:` segments, upserts reject changing an existing row's media kind, and schema migration v4 rewrites legacy kindless IDs while preserving collection links; added cross-kind collision and migration regression tests.
 - **#263 — Trakt sync now fetches every page of watched, watchlist, and ratings data** (`crates/streambert-library/src/oauth/sync.rs`): Trakt list requests paginate with a bounded page cap, follow `X-Pagination-Page-Count` and `Link: rel="next"` headers, and deduplicate items while preserving order; added multi-page, malformed-header, and Link-pagination mock tests.
+- **#264 — AniList account name is preserved after a 401 refresh retry** (`crates/streambert-library/src/oauth/sync.rs`): Both sync paths now keep the account name returned by the retried AniList fetch instead of discarding it, so sync status metadata stays populated after token refresh; added refresh-retry regression tests for the standard and Arc paths.
 
 ## [0.6.6] - 2026-12-31
 
