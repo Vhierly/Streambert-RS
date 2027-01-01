@@ -2,6 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// Preload the lazy nav routes at module-eval time. First-time Vite transform
+// under parallel Vitest workers can outlast Testing Library's 1s findBy timeout.
+import "@/pages/ExplorePage";
+import "@/pages/LibraryPage";
+import "@/pages/DownloadsPage";
+import "@/pages/SettingsPage";
 import App from "./App";
 import { api, resetDemoState } from "./lib/ipc";
 import * as updaterModule from "./lib/updater";
