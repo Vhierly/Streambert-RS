@@ -522,8 +522,10 @@ impl AppState {
             .client_rebuild_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
+        // Clear cached TMDB responses before persisting the secret so a cache
+        // failure cannot leave a new token paired with stale cached data.
         self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
+        self.secrets.set(TMDB_TOKEN_KEY, trimmed)?;
         let http = self.http.read().unwrap_or_else(|e| e.into_inner()).clone();
         let language =
             read_tmdb_language(&self.storage).unwrap_or_else(|_| DEFAULT_TMDB_LANGUAGE.to_owned());
@@ -577,8 +579,10 @@ impl AppState {
             .client_rebuild_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.secrets.delete(TMDB_TOKEN_KEY)?;
+        // Clear cached TMDB responses first so a failed cache deletion leaves
+        // both the stored secret and the active client untouched.
         self.storage.delete_cache_prefix(TMDB_CACHE_KEY_PREFIX)?;
+        self.secrets.delete(TMDB_TOKEN_KEY)?;
         *self.tmdb.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.invalidate_new_episodes_cache();
         self.bootstrap()

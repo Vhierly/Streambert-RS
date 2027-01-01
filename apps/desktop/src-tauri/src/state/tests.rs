@@ -590,3 +590,103 @@ async fn oauth_completion_watcher_is_tracked_and_gated_by_shutdown_signal() {
         .expect("shutdown must join OAuth watcher promptly");
     assert!(state.background_tasks.lock().unwrap().is_empty());
 }
+
+#[test]
+fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
+    use super::TMDB_TOKEN_KEY;
+    use chrono::Utc;
+    use streambert_core::catalog::tmdb::TMDB_CACHE_KEY_PREFIX;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("streambert.db");
+    let storage = Storage::open(&db_path).unwrap();
+    let secrets: Arc<dyn SecretStore> =
+        Arc::new(streambert_core::secrets::MemorySecretStore::new());
+    let state = AppState::new(
+        storage.clone(),
+        Arc::clone(&secrets),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    state.set_tmdb_token("old-token-1234567890").unwrap();
+    let cache_key = format!("{TMDB_CACHE_KEY_PREFIX}trending");
+    storage
+        .set_cache(&cache_key, "{\"cached\":true}", Utc::now().timestamp() + 3600)
+        .unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_cache_delete
+         BEFORE DELETE ON cache_entries
+         BEGIN
+             SELECT RAISE(ABORT, 'cache delete blocked');
+         END;",
+    )
+    .unwrap();
+
+    assert!(
+        state.set_tmdb_token("new-token-abcdefghij").is_err(),
+        "cache deletion failure must fail the token update"
+    );
+    assert_eq!(
+        secrets
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(|s| s.expose().to_owned()),
+        Some("old-token-1234567890".to_owned()),
+        "stored token must remain unchanged when cache deletion fails"
+    );
+    assert!(
+        storage.get_cache_entry(&cache_key).unwrap().is_some(),
+        "cache entry must remain when deletion failed"
+    );
+    assert!(
+        state.require_tmdb().is_ok(),
+        "active TMDB client must remain usable after failed token update"
+    );
+
+    assert!(
+        state.clear_tmdb_token().is_err(),
+        "cache deletion failure must fail token clearing"
+    );
+    assert_eq!(
+        secrets
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(|s| s.expose().to_owned()),
+        Some("old-token-1234567890".to_owned()),
+        "stored token must not be deleted when cache deletion fails"
+    );
+    assert!(
+        state.bootstrap().unwrap().has_tmdb_token,
+        "bootstrap must still report the stored token"
+    );
+    assert!(
+        state.require_tmdb().is_ok(),
+        "active TMDB client must remain available after failed clear"
+    );
+
+    raw.execute_batch("DROP TRIGGER block_cache_delete;").unwrap();
+    state.set_tmdb_token("new-token-abcdefghij").unwrap();
+    assert!(
+        storage.get_cache_entry(&cache_key).unwrap().is_none(),
+        "successful token update must clear cached TMDB responses"
+    );
+    assert_eq!(
+        secrets
+            .get(TMDB_TOKEN_KEY)
+            .unwrap()
+            .as_ref()
+            .map(|s| s.expose().to_owned()),
+        Some("new-token-abcdefghij".to_owned())
+    );
+    state.clear_tmdb_token().unwrap();
+    assert!(secrets.get(TMDB_TOKEN_KEY).unwrap().is_none());
+    assert!(!state.bootstrap().unwrap().has_tmdb_token);
+    assert!(state.require_tmdb().is_err());
+}
