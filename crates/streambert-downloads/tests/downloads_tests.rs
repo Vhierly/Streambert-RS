@@ -159,6 +159,174 @@ fn test_store_persistence_and_crash_recovery() {
 }
 
 #[test]
+fn test_store_legacy_schema_migration_preserves_in_flight_row() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy-downloads.db");
+    let output_path = dir
+        .path()
+        .join("files")
+        .join("legacy.mp4")
+        .to_string_lossy()
+        .into_owned();
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create legacy db");
+        conn.execute_batch(
+            "CREATE TABLE download_jobs (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                referer TEXT,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                media_kind TEXT,
+                tmdb_id INTEGER,
+                season INTEGER,
+                episode INTEGER,
+                poster_path TEXT,
+                output_path TEXT NOT NULL,
+                bytes_downloaded INTEGER NOT NULL,
+                total_bytes INTEGER,
+                segments_done INTEGER NOT NULL,
+                segments_total INTEGER,
+                retries INTEGER NOT NULL,
+                error_message TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX idx_download_jobs_status_created
+                ON download_jobs(status, created_at);",
+        )
+        .expect("legacy schema");
+        conn.execute(
+            "INSERT INTO download_jobs (
+                id, title, url, referer, kind, status, media_kind, tmdb_id, season, episode,
+                poster_path, output_path, bytes_downloaded, total_bytes, segments_done,
+                segments_total, retries, error_message, created_at, updated_at
+             ) VALUES (
+                'legacy-in-flight', 'Legacy In Flight', 'https://example.com/legacy.mp4',
+                'https://example.com/', 'http', 'downloading', 'movie', 42, NULL, NULL,
+                NULL, ?1, 2048, 8192, 3, 10, 2, NULL, 100, 150
+             )",
+            rusqlite::params![output_path],
+        )
+        .expect("insert legacy row");
+    }
+
+    let expected_columns = [
+        "id",
+        "title",
+        "url",
+        "referer",
+        "kind",
+        "status",
+        "media_kind",
+        "tmdb_id",
+        "season",
+        "episode",
+        "file_idx",
+        "poster_path",
+        "output_path",
+        "bytes_downloaded",
+        "total_bytes",
+        "segments_done",
+        "segments_total",
+        "peers",
+        "speed_bps",
+        "retries",
+        "error_message",
+        "etag",
+        "last_modified",
+        "priority",
+        "hls_video_segments_done",
+        "hls_video_bytes",
+        "hls_video_identity",
+        "hls_audio_segments_done",
+        "hls_audio_bytes",
+        "hls_audio_identity",
+        "created_at",
+        "updated_at",
+    ];
+
+    let table_columns = |path: &std::path::Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).expect("open raw db");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(download_jobs)")
+            .expect("prepare table_info");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table_info");
+        rows.map(|row| row.expect("column name")).collect()
+    };
+
+    let store = DownloadStore::open(&db_path).expect("open legacy store");
+    let columns = table_columns(&db_path);
+    for column in expected_columns {
+        assert!(
+            columns.iter().any(|c| c == column),
+            "legacy migration missing column {column}; got {columns:?}"
+        );
+    }
+    assert_eq!(columns.len(), expected_columns.len());
+
+    let migrated = store
+        .get_job("legacy-in-flight")
+        .expect("read migrated row")
+        .expect("legacy row preserved");
+    assert_eq!(migrated.id, "legacy-in-flight");
+    assert_eq!(migrated.title, "Legacy In Flight");
+    assert_eq!(migrated.url, "https://example.com/legacy.mp4");
+    assert_eq!(migrated.referer.as_deref(), Some("https://example.com/"));
+    assert_eq!(migrated.kind, DownloadKind::Http);
+    assert_eq!(migrated.status, DownloadStatus::Downloading);
+    assert_eq!(migrated.media_kind, Some(MediaKind::Movie));
+    assert_eq!(migrated.tmdb_id, Some(42));
+    assert_eq!(migrated.output_path, output_path);
+    assert_eq!(migrated.bytes_downloaded, 2048);
+    assert_eq!(migrated.total_bytes, Some(8192));
+    assert_eq!(migrated.segments_done, 3);
+    assert_eq!(migrated.segments_total, Some(10));
+    assert_eq!(migrated.retries, 2);
+    assert_eq!(migrated.peers, 0);
+    assert_eq!(migrated.speed_bps, 0);
+    assert_eq!(migrated.created_at, 100);
+    assert_eq!(migrated.updated_at, 150);
+
+    let recovered = store
+        .reset_in_flight_to_paused()
+        .expect("reset legacy in-flight");
+    assert_eq!(recovered, 1);
+    let paused = store
+        .get_job("legacy-in-flight")
+        .expect("read paused row")
+        .expect("row exists");
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    assert_eq!(paused.bytes_downloaded, 2048);
+    assert_eq!(paused.total_bytes, Some(8192));
+    assert_eq!(paused.retries, 2);
+    assert_eq!(paused.peers, 0);
+    assert_eq!(paused.speed_bps, 0);
+    drop(store);
+
+    let reopened = DownloadStore::open(&db_path).expect("reopen migrated store");
+    let reopened_columns = table_columns(&db_path);
+    assert_eq!(reopened_columns.len(), expected_columns.len());
+    assert_eq!(
+        reopened
+            .reset_in_flight_to_paused()
+            .expect("idempotent reset"),
+        0
+    );
+    let after = reopened
+        .get_job("legacy-in-flight")
+        .expect("read after reopen")
+        .expect("row preserved after reopen");
+    assert_eq!(after.status, DownloadStatus::Paused);
+    assert_eq!(after.bytes_downloaded, 2048);
+    assert_eq!(after.retries, 2);
+}
+
+#[test]
 fn test_tool_detection_in_custom_dir() {
     let dir = tempdir().expect("tempdir");
     let bin_dir = dir.path().join("bin");
