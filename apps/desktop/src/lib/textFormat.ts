@@ -55,14 +55,54 @@ const ABBREVIATIONS = new Set([
   "dec",
 ]);
 
+const ENTITY_VALUES: Record<string, string> = {
+  nbsp: " ",
+  amp: "&",
+  quot: '"',
+  apos: "'",
+  lt: "<",
+  gt: ">",
+  "#39": "'",
+  "#x27": "'",
+};
+
 function decodeEntities(text: string): string {
-  return text
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">");
+  return text.replace(/&(nbsp|amp|quot|apos|lt|gt|#39|#x27);/gi, (match, name: string) => {
+    return ENTITY_VALUES[name.toLowerCase()] ?? match;
+  });
+}
+
+/**
+ * Removes HTML tags without regex replacement so malformed or nested delimiters
+ * cannot reconstruct a tag in the output. Unclosed tag starts are dropped.
+ */
+export function stripHtmlTags(text: string): string {
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const open = text.indexOf("<", index);
+    if (open === -1) {
+      out += text.slice(index);
+      break;
+    }
+    out += text.slice(index, open);
+    const next = text[open + 1] ?? "";
+    if (!/[A-Za-z/!?]/.test(next)) {
+      // Preserve literal comparisons like "a < b", but drop a bare "<" before
+      // another "<" so concatenation cannot rebuild a tag across removals.
+      if (next !== "<") {
+        out += "<";
+      }
+      index = open + 1;
+      continue;
+    }
+    const close = text.indexOf(">", open + 1);
+    if (close === -1) {
+      break;
+    }
+    index = close + 1;
+  }
+  return out;
 }
 
 /** Normalize catalog prose by converting simple HTML line breaks/tags and collapsing extra spaces. */
@@ -70,11 +110,12 @@ export function normalizeProseText(raw: string | null | undefined): string {
   if (!raw) {
     return "";
   }
-  const withBreaks = raw
-    .replace(/\r\n?/g, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/p>\s*<p[^>]*>/gi, "\n\n")
-    .replace(/<\/?(?:i|b|em|strong|p|span|div|u|small|sub|sup)\b[^>]*>/gi, "");
+  const withBreaks = stripHtmlTags(
+    raw
+      .replace(/\r\n?/g, "\n")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/p>\s*<p[^>]*>/gi, "\n\n"),
+  );
 
   const decoded = decodeEntities(withBreaks);
 

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
@@ -8,6 +9,15 @@ use streambert_core::discord_rpc::{
     OP_FRAME, OP_HANDSHAKE, OP_PING, OP_PONG,
 };
 use streambert_core::storage::Storage;
+
+fn test_nonce() -> String {
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}-{:x}", NONCE_SEQ.fetch_add(1, Ordering::Relaxed))
+}
 
 #[derive(Default)]
 struct MockState {
@@ -79,7 +89,7 @@ fn test_activity_payload_timestamps_and_clear() {
         "https://raw.githubusercontent.com/Vhierly/Streambert-RS/main/apps/desktop/src-tauri/icons/icon.png"
     );
 
-    let with_ts = build_set_activity_payload(42, Some(&activity), true, "nonce-1");
+    let with_ts = build_set_activity_payload(42, Some(&activity), true, &test_nonce());
     assert_eq!(with_ts["cmd"], "SET_ACTIVITY");
     assert_eq!(with_ts["args"]["activity"]["type"], 3);
     assert_eq!(
@@ -98,10 +108,10 @@ fn test_activity_payload_timestamps_and_clear() {
     };
     assert_eq!(legacy.normalize().client_id, "1522558650076627076");
 
-    let without_ts = build_set_activity_payload(42, Some(&activity), false, "nonce-2");
+    let without_ts = build_set_activity_payload(42, Some(&activity), false, &test_nonce());
     assert!(without_ts["args"]["activity"].get("timestamps").is_none());
 
-    let cleared = build_set_activity_payload(42, None, true, "nonce-3");
+    let cleared = build_set_activity_payload(42, None, true, &test_nonce());
     assert!(cleared["args"]["activity"].is_null());
 }
 
@@ -592,7 +602,7 @@ fn test_activity_payload_sanitizes_discord_length_limits() {
             end_timestamp: None,
         }),
         true,
-        "nonce-sanitize-1",
+        &test_nonce(),
     );
 
     let act = &sanitized["args"]["activity"];
@@ -622,7 +632,7 @@ fn test_activity_payload_sanitizes_discord_length_limits() {
             end_timestamp: None,
         }),
         true,
-        "nonce-sanitize-2",
+        &test_nonce(),
     );
     assert_eq!(short_required["args"]["activity"]["details"], "X ");
     assert!(short_required["args"]["activity"].get("state").is_none());
