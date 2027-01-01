@@ -39,7 +39,7 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const fallbackUpdater = useAppUpdater({ autoCheck: false });
   const activeUpdater = updater ?? fallbackUpdater;
-  const currentAppVersion = bootstrap?.app_version ?? "0.6.6";
+  const currentAppVersion = bootstrap?.app_version ?? "1.0.0";
 
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
   const lastBootstrapDohRef = useRef<string | null>(null);

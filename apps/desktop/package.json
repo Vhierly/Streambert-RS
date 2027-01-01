@@ -1,7 +1,7 @@
 {
   "name": "streambert-desktop-ui",
   "private": true,
-  "version": "0.6.6",
+  "version": "1.0.0",
   "license": "GPL-3.0-only",
   "engines": {
     "node": ">=24"
