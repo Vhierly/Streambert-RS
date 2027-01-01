@@ -103,7 +103,7 @@ test("reports tauri.conf.json version drift", () => {
     writeJson(root, "apps/desktop/src-tauri/tauri.conf.json", {
       version: "1.2.4",
     });
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.equal(failures.length, 1);
     assert.match(failures[0], /tauri\.conf\.json/);
     assert.match(failures[0], /expected version 1\.2\.3, got "1\.2\.4"/);
@@ -117,7 +117,7 @@ test("reports package-lock root version drift", () => {
       version: "1.2.3",
       packages: { "": { name: "streambert", version: "1.2.1" } },
     });
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.equal(failures.length, 1);
     assert.match(failures[0], /package-lock\.json .*packages\[""\]\.version/);
   });
@@ -130,7 +130,7 @@ test("reports workspace crate manifest drift", () => {
       "crates/streambert-core/Cargo.toml",
       '[package]\nname = "streambert-core"\nversion = "1.2.0"\n',
     );
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.equal(failures.length, 1);
     assert.match(failures[0], /crates\/streambert-core\/Cargo\.toml/);
   });
@@ -148,7 +148,7 @@ test("reports Cargo.lock drift and missing streambert entries", () => {
         '[[package]]\nname = "serde"\nversion = "9.9.9"\n',
       ].join("\n"),
     );
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.ok(
       failures.some((failure) =>
         failure.includes("missing expected workspace package entry streambert-core"),
@@ -171,7 +171,7 @@ test("reports README version badge drift", () => {
         "",
       ].join("\n"),
     );
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.equal(failures.length, 1);
     assert.match(failures[0], /README\.md/);
     assert.match(failures[0], /version badge/);
@@ -193,7 +193,7 @@ test("reports missing README What's New heading for the release version", () => 
         "",
       ].join("\n"),
     );
-    const { failures } = verifyVersionParity(root, {});
+    const { failures } = verifyVersionParity(root, { ref: "", refName: "" });
     assert.equal(failures.length, 1);
     assert.match(failures[0], /README\.md/);
     assert.match(failures[0], /What's New in v1\.2\.3/);

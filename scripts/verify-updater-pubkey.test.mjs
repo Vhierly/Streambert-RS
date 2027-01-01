@@ -42,6 +42,8 @@ function runVerifier(configPubkey, envPubkey, extraEnv = {}) {
       encoding: "utf8",
       env: {
         ...process.env,
+        GITHUB_REF: "",
+        GITHUB_REF_NAME: "",
         REPO_UPDATER_PUBKEY: envPubkey,
         IS_TAG_RELEASE: "false",
         ...extraEnv,
@@ -89,4 +91,24 @@ test("fails a tag release when repo variable is unset", () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /TAURI_UPDATER_PUBKEY is not set/i);
   assert.doesNotMatch(result.stdout, /sole authoritative pubkey/);
+});
+
+test("infers a tag release from GITHUB_REF when repo variable is unset", () => {
+  const configKey = buildMinisignPublicKey();
+  const result = runVerifier(configKey, "", {
+    GITHUB_REF: "refs/tags/v1.0.0",
+    GITHUB_REF_NAME: "v1.0.0",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /TAURI_UPDATER_PUBKEY is not set/i);
+});
+
+test("treats non-tag GITHUB_REF as a non-tag run when repo variable is unset", () => {
+  const configKey = buildMinisignPublicKey();
+  const result = runVerifier(configKey, "", {
+    GITHUB_REF: "refs/heads/main",
+    GITHUB_REF_NAME: "main",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /sole authoritative pubkey/);
 });
