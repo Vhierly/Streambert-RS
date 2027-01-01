@@ -410,17 +410,26 @@ pub fn parse_media_playlist_segments_with_policy(
             Some((length, maybe_offset)) => {
                 let offset = match maybe_offset {
                     Some(off) => off,
-                    None => last_byterange_end
+                    None => match last_byterange_end
                         .as_ref()
                         .filter(|(prev_url, _)| *prev_url == resolved)
-                        .map(|(_, end)| *end)
-                        .unwrap_or(0),
+                    {
+                        Some((_, end)) => *end,
+                        None => {
+                            return Err(DownloadError::Http(format!(
+                                "HLS EXT-X-BYTERANGE missing explicit offset for {resolved}"
+                            )));
+                        }
+                    },
                 };
                 let next_end = offset.saturating_add(length);
                 last_byterange_end = Some((resolved.clone(), next_end));
                 Some(HlsByteRange { offset, length })
             }
-            None => None,
+            None => {
+                last_byterange_end = None;
+                None
+            }
         };
 
         segments.push(HlsSegment {
@@ -478,7 +487,7 @@ fn resolve_http_url_with_policy(base_url: &Url, raw: &str, policy: UrlPolicy) ->
 
 fn parse_byterange_spec(raw: &str) -> Result<(u64, Option<u64>)> {
     let trimmed = raw.trim().trim_matches('"');
-    if let Some((len_s, off_s)) = trimmed.split_once('@') {
+    let parsed = if let Some((len_s, off_s)) = trimmed.split_once('@') {
         let len = len_s
             .trim()
             .parse::<u64>()
@@ -487,13 +496,19 @@ fn parse_byterange_spec(raw: &str) -> Result<(u64, Option<u64>)> {
             .trim()
             .parse::<u64>()
             .map_err(|e| DownloadError::Http(format!("invalid HLS BYTERANGE offset: {e}")))?;
-        Ok((len, Some(off)))
+        (len, Some(off))
     } else {
         let len = trimmed
             .parse::<u64>()
             .map_err(|e| DownloadError::Http(format!("invalid HLS BYTERANGE length: {e}")))?;
-        Ok((len, None))
+        (len, None)
+    };
+    if parsed.0 == 0 {
+        return Err(DownloadError::Http(
+            "HLS BYTERANGE length must be greater than zero".to_owned(),
+        ));
     }
+    Ok(parsed)
 }
 
 fn extract_attr(attrs: &str, key: &str) -> Option<String> {
