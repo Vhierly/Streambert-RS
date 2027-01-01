@@ -1114,10 +1114,20 @@ pub async fn start_oauth_pkce(
     state: State<'_, AppState>,
     provider: SyncProvider,
     client_id: String,
+    client_secret: Option<String>,
 ) -> Result<OAuthStartResult, String> {
     validate_non_empty_bounded(&client_id, "OAuth client ID", MAX_ID_LEN)?;
+    validate_optional_bounded(
+        client_secret.as_deref(),
+        "OAuth client secret",
+        MAX_TOKEN_LEN,
+    )?;
+    let client_secret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|secret| !secret.is_empty());
     state
-        .start_oauth_pkce(provider, &client_id)
+        .start_oauth_pkce(provider, &client_id, client_secret)
         .await
         .map_err(sanitize_ipc_error)
 }

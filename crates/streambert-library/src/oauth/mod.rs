@@ -3,7 +3,9 @@ mod scrobble;
 mod sync;
 mod token;
 
-pub use loopback::{start_loopback_oauth, start_loopback_oauth_with_policy};
+pub use loopback::{
+    start_loopback_oauth, start_loopback_oauth_on_port, start_loopback_oauth_with_policy,
+};
 pub use scrobble::{
     flush_scrobble_queue_for_provider_with_arc, flush_scrobble_queue_for_provider_with_policy,
     flush_scrobble_queue_from_endpoints,
@@ -15,7 +17,8 @@ pub use sync::{
 };
 pub use token::{
     exchange_authorization_code, exchange_authorization_code_with_arc,
-    exchange_authorization_code_with_policy, refresh_access_token,
+    exchange_authorization_code_with_arc_and_secret, exchange_authorization_code_with_policy,
+    refresh_access_token,
 };
 
 use std::fmt;
@@ -45,6 +48,12 @@ pub(super) const MAX_ERROR_BODY_CHARS: usize = 512;
 pub(super) const MAX_RATE_LIMIT_RETRIES: usize = 2;
 pub(super) const MAX_ANILIST_CHUNKS: usize = 50;
 pub(super) const TOKEN_EXPIRY_SKEW_SECS: i64 = 60;
+
+/// Fixed loopback port for production OAuth flows.
+///
+/// AniList validates `redirect_uri` against the application's registered Redirect URL,
+/// so the desktop flow must always bind the same address: `http://127.0.0.1:53682/callback`.
+pub const PRODUCTION_LOOPBACK_PORT: u16 = 53682;
 
 /// Configurable OAuth 2.0 + API endpoints per cloud sync provider.
 #[derive(Debug, Clone)]
@@ -104,6 +113,8 @@ impl StartedLoopbackOAuth {
 pub struct PendingOAuthSession {
     pub provider: SyncProvider,
     pub client_id: String,
+    /// Optional confidential-client secret supplied for the token exchange (never persisted).
+    pub client_secret: Option<SecretString>,
     pub verifier: SecretString,
     pub redirect_uri: String,
     pub state: String,
@@ -116,6 +127,10 @@ impl fmt::Debug for PendingOAuthSession {
         f.debug_struct("PendingOAuthSession")
             .field("provider", &self.provider)
             .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("verifier", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
             .field("state", &"[REDACTED]")

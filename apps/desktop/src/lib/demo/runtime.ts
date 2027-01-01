@@ -1271,7 +1271,11 @@ export const demoApi = {
     }));
   },
 
-  async startOAuthPkce(provider: SyncProvider, clientId: string): Promise<OAuthStartResult> {
+  async startOAuthPkce(
+    provider: SyncProvider,
+    clientId: string,
+    _clientSecret: string | null = null,
+  ): Promise<OAuthStartResult> {
     const found = getDemoState().syncStatuses.find((s) => s.provider === provider);
     if (found) {
       found.connected = true;

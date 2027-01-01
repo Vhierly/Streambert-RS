@@ -170,6 +170,7 @@ pub async fn exchange_authorization_code_with_policy(
 ) -> Result<()> {
     let (validated_token_url, parsed) = exchange_code_http(
         client_id,
+        None,
         code,
         verifier,
         redirect_uri,
@@ -200,8 +201,39 @@ pub async fn exchange_authorization_code_with_arc(
     secrets: Arc<dyn SecretStore>,
     policy: UrlPolicy,
 ) -> Result<()> {
+    exchange_authorization_code_with_arc_and_secret(
+        provider,
+        client_id,
+        None,
+        code,
+        verifier,
+        redirect_uri,
+        token_url,
+        http,
+        secrets,
+        policy,
+    )
+    .await
+}
+
+/// Exchanges an authorization code + PKCE verifier with owned `Arc<dyn SecretStore>`, sending an
+/// optional confidential-client `client_secret` to the token endpoint (e.g. AniList requires one).
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_authorization_code_with_arc_and_secret(
+    provider: SyncProvider,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    http: &reqwest::Client,
+    secrets: Arc<dyn SecretStore>,
+    policy: UrlPolicy,
+) -> Result<()> {
     let (validated_token_url, parsed) = exchange_code_http(
         client_id,
+        client_secret,
         code,
         verifier,
         redirect_uri,
@@ -224,8 +256,10 @@ pub async fn exchange_authorization_code_with_arc(
     .map_err(|e| LibraryError::OAuth(format!("secret persistence task failed: {e}")))?
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn exchange_code_http(
     client_id: &str,
+    client_secret: Option<&str>,
     code: &str,
     verifier: &str,
     redirect_uri: &str,
@@ -234,13 +268,21 @@ pub(super) async fn exchange_code_http(
     policy: UrlPolicy,
 ) -> Result<(Url, TokenResponse)> {
     let validated_token_url = validate_http_url(token_url, !policy.allows_loopback(), policy)?;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "grant_type": "authorization_code",
         "client_id": client_id,
         "code": code,
         "code_verifier": verifier,
         "redirect_uri": redirect_uri,
     });
+    if let Some(secret) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "client_secret".to_owned(),
+                serde_json::Value::String(secret.to_owned()),
+            );
+        }
+    }
     let (status, body) = send_json_post_with_retry(
         http,
         validated_token_url.as_str(),

@@ -2396,7 +2396,7 @@ async fn test_validate_local_media_path_ensure_ffmpeg_and_oauth_pkce_guards() {
     );
 
     let oauth_err = state
-        .start_oauth_pkce(SyncProvider::Trakt, "   ")
+        .start_oauth_pkce(SyncProvider::Trakt, "   ", None)
         .await
         .expect_err("empty OAuth client_id must be rejected cleanly");
     assert!(
@@ -2546,6 +2546,128 @@ fn test_updater_pubkey_has_single_authoritative_source() {
         verifier.contains("REPO_UPDATER_PUBKEY") && verifier.contains("TAURI_SIGNING_PRIVATE_KEY"),
         "verifier must compare repo variable and signing identity against the configured pubkey"
     );
+}
+
+#[tokio::test]
+async fn test_oauth_pkce_forwards_client_secret_for_loopback_and_manual_completion() {
+    use streambert_core::secrets::SecretStore;
+    use streambert_library::oauth::secret_key_for_provider;
+    use streambert_library::{OAuthEndpoints, SyncProvider};
+
+    let token_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"client_secret\":\"loopback-secret-42\"",
+        ))
+        .and(body_string_contains("\"client_id\":\"62623\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "loopback-secret-token",
+            "expires_in": 3600
+        })))
+        .mount(&token_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_string_contains(
+            "\"client_secret\":\"manual-secret-99\"",
+        ))
+        .and(body_string_contains("\"code\":\"manual-code\""))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "manual-secret-token",
+            "expires_in": 3600
+        })))
+        .mount(&token_server)
+        .await;
+
+    let storage = Storage::open_in_memory().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let state = AppState::new(
+        storage,
+        Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+
+    let endpoints = OAuthEndpoints {
+        authorize_url: format!("{}/oauth/authorize", token_server.uri()),
+        token_url: format!("{}/oauth/token", token_server.uri()),
+        api_url: token_server.uri(),
+    };
+    let client = reqwest::Client::new();
+
+    let started = state
+        .start_oauth_pkce_with_options(
+            SyncProvider::AniList,
+            "62623",
+            Some("loopback-secret-42"),
+            endpoints.clone(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(started.redirect_uri.starts_with("http://127.0.0.1:"));
+    assert!(started.redirect_uri.ends_with("/callback"));
+
+    let callback = client
+        .get(format!(
+            "{}?code=loopback-code&state={}",
+            started.redirect_uri, started.state
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status(), reqwest::StatusCode::OK);
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let stored = secrets
+                .get(secret_key_for_provider(SyncProvider::AniList))
+                .unwrap();
+            if stored.is_some() && !state.has_pending_oauth_session(SyncProvider::AniList) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("loopback OAuth with client secret must complete");
+    assert_eq!(
+        secrets
+            .get(secret_key_for_provider(SyncProvider::AniList))
+            .unwrap()
+            .expect("token stored")
+            .expose(),
+        "loopback-secret-token"
+    );
+
+    // Manual completion path reuses the secret held in the pending session.
+    state
+        .start_oauth_pkce_with_options(
+            SyncProvider::AniList,
+            "62623",
+            Some("manual-secret-99"),
+            endpoints,
+            0,
+        )
+        .await
+        .unwrap();
+    state
+        .complete_oauth_code(SyncProvider::AniList, "manual-code")
+        .await
+        .expect("manual completion with client secret");
+    assert_eq!(
+        secrets
+            .get(secret_key_for_provider(SyncProvider::AniList))
+            .unwrap()
+            .expect("manual token stored")
+            .expose(),
+        "manual-secret-token"
+    );
+
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -3476,7 +3598,7 @@ async fn test_event_emitter_emits_downloads_snapshot_and_oauth_completed() {
 
     // Failed loopback OAuth emits oauth://completed { ok: false, error: Some(...) }.
     let started_err = loopback_state
-        .start_oauth_pkce(SyncProvider::Trakt, "client-2")
+        .start_oauth_pkce(SyncProvider::Trakt, "client-2", None)
         .await
         .unwrap();
     let _ = http_client
