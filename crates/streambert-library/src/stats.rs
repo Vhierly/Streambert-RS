@@ -122,7 +122,9 @@ pub fn build_airing_calendar(
 
     let mut items: Vec<(NaiveDate, AiringCalendarItem)> = entries
         .iter()
-        .filter(|entry| entry.status != LibraryStatus::Dropped)
+        .filter(|entry| {
+            entry.status != LibraryStatus::Dropped && entry.status != LibraryStatus::Completed
+        })
         .filter_map(|entry| {
             let raw_date = entry.next_air_date.as_deref()?;
             let parsed_date = parse_air_date(raw_date)?;
