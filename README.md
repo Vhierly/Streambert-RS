@@ -4,7 +4,7 @@
 
 **Cross-platform Cinema, Series & Anime Desktop Hub rewritten in Rust with Tauri v2 + React TypeScript — Zero Ads, Zero Tracking**
 
-![Version](https://img.shields.io/badge/Version-0.6.6-c8a96e)
+![Version](https://img.shields.io/badge/Version-1.0.0-c8a96e)
 ![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange?logo=rust)
 ![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri)
 ![React + TypeScript](https://img.shields.io/badge/React-18%20%2B%20TypeScript-61DAFB?logo=react)
@@ -26,8 +26,18 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release history and tracked fixes.
 | **Plan 2** | Desktop Shell & Docs (`apps/desktop`, `scripts/`) | Implemented | Tauri v2 backend (modular `AppState`, 93 IPC commands with boundary validation including skip/subtitle coordinates, real-time push events, rotating secret-redacting diagnostic logs with unique 2 MiB-capped exports, tracked shutdown tasks) + React TypeScript UI with `ErrorBoundary` fault isolation, notification toasts, active-download close guard, Home, Explore, Smart Search (`Ctrl+F`), Media Detail + AniList seasons + Episodes + Cast filmography, sectioned Settings with live DoH probe and scheduled backups, and automated 7-view README screenshot CLI |
 | **Plan 3** | Streaming & Playback Pipeline (`crates/streambert-media`) | Implemented | Keep-alive loopback HTTP 206 Range media server with backpressure-safe streaming and peer-FIN disconnect detection, `librqbit` P2P magnet streaming with locked session directories, runtime-verified hardware H.264 encoder probing with `libx264` fallback + `-c:a copy` FFmpeg remuxing (`.mkv`, `.ts`, `.m2ts`, `.avi`) with bounded child waits, Stremio Addon v1 client (path-extension HLS detection, case-insensitive HTTP(S) logo schemes), OpenSubtitles v3 (UTF-8/UTF-16/legacy charset decoding) & embedded MKV WebVTT subtitles (VTT separators, NOTE/STYLE identifiers, `<br>` line breaks, auto-selection with online fallback, styling/timing shortcuts), SkipDB + AniSkip + TheIntroDB intro/outro skip, New Episodes checker, external MPV/VLC launcher (mixed-case scheme handling, Unix child reaping), and cinema `hls.js` desktop video player with persisted preferences, cancellable Up Next countdown, Tauri fullscreen sync, safe shortcut guards, protected watch-progress hydration, and playback shortcuts |
 | **Plan 4** | Offline Download Manager (`crates/streambert-downloads`) | Implemented | Concurrent `1x`–`4x` Tokio download queue with priority ordering, bulk queue controls, bandwidth throttling, startup auto-resume, SQLite job persistence with bounded write retries, HTTP Range resume, canonical media extension allowlist, symlink/junction-resolved `download_dir` validation, bounded parallel HLS `.m3u8` downloader with per-task quota reservations, BYTERANGE/206 Content-Range validation, playlist-identity crash-recovery checkpoints, safe `.twbak` finalize replacement and `#EXT-X-MEDIA:TYPE=AUDIO` FFmpeg muxing, permanent `librqbit` P2P magnet downloads, TTL-cached atomic disk quota tracker, `ffmpeg`/`yt-dlp` detection, Downloads page with live speed/ETA, batch season queue UI, and native desktop notifications |
-| **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, kind-qualified canonical library IDs (`ext:movie:`/`ext:tv:`, `custom:movie:`/`custom:tv:`) with schema migration v4, custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv with paginated Trakt sync, token-rotation/reauth handling, and two-way watch progress sync with offline auto-scrobble queue |
+| **Plan 5** | Library 2.0 & Cloud Sync (`crates/streambert-library`) | Implemented | Five-status Library 2.0 shelf, kind-qualified canonical library IDs (`ext:movie:`/`ext:tv:`, `custom:movie:`/`custom:tv:`) with schema migrations through v5 (v4 kind-qualified IDs; v5 hashed manual-title IDs with legacy custom slug migration), custom collections, airing calendar, watch statistics, IMDb/Letterboxd CSV & MyAnimeList XML importers, modular loopback OAuth 2.0 PKCE sync for AniList & Trakt.tv with paginated Trakt sync, token-rotation/reauth handling, and two-way watch progress sync with offline auto-scrobble queue |
 | **Plan 6** | Privacy, Auto-Updates & Release | Implemented | Request-level ad/tracker filter (`PrivacyFilter` + `UrlPolicy::PublicOnly` Stremio/magnet tracker validation) & persistent block counter, Picture-in-Picture (PiP) & always-on-top mini mode, spatial gamepad navigation, native Discord Rich Presence IPC, checksummed v2 Backup & Restore with download-directory availability/rollback checks, single-source signed Tauri v2 GitHub Releases auto-updater, and cross-platform Windows/macOS/Linux CI & signed Release packaging |
+
+### What's New in v1.0.0
+
+- **Core, Catalog & Secrets Reliability:** AniList cache failures are best-effort while transport errors retry with bounded backoff, sequel-batch frontier IDs carry forward with partial-expansion TTL, TMDB episode-group IDs are validated before URL/cache-key construction, `FallbackSecretStore` propagates fallback delete failures, and non-Windows `FileSecretStore` key files enforce `0o600` permissions while zeroizing encoded key buffers (`#255`–`#261`). Built zbus dependencies were bumped for `RUSTSEC-2026-0752`.
+- **Library 2.0 & Sync Integrity:** Canonical library IDs now include media kind (schema migration v4; manual-title hashes and legacy slug migration follow in schema v5), Trakt sync paginates all watched/watchlist/ratings pages, AniList account names survive 401 refresh retries, fully watched Trakt shows report `Completed`, and upsert preservation semantics are documented (`#262`, `#263`, `#264`, `#265`, `#266`).
+- **Downloads, Media & Playback Hardening:** HLS byte-range/Content-Range validation, playlist-identity checkpoints, `.twbak` finalize rollback, quota snapshot race safety, bounded persistence retries, verdict-safe resume rollback, and symlink/junction-resolved download directories (`#272`–`#278`, `#304`, `#307`); bounded FFmpeg waits, live P2P session locks, path-only Stremio HLS detection, VTT separator/NOTE/STYLE/`<br>` handling, and player Up Next/subtitle/fullscreen/shortcut/watch-progress fixes (`#267`–`#271`, `#299`–`#303`).
+- **Frontend & Release Gates:** Stale-response guards, serialized library episode increments, busy-locked downloads settings, v2 Demo backup parity, deferred blob URL revocation, preserved settings drafts (`#285`–`#292`); full Ed25519 updater pubkey parity, shared manifest/README version parity, release workflow serialization and tag-signing/main-reachability enforcement, screenshot GraphQL mutation guard (`#279`–`#284`).
+- **Docs, Metadata & Repo Hygiene:** Architecture spec refreshed and stale TDD plans archived, unused `chrono` dependency removed from `streambert-media`, generated Tauri schemas untracked, `.gitignore` extended for agent/local artifacts, and `GPL-3.0-only` license metadata aligned across Cargo, npm, and Tauri manifests (`#308`–`#312`).
+- **v1.0.0 Readiness Fixes (#325–#333):** Downloads hardening covers full-snapshot resume/retry rollback, retried shutdown requeue, committed cancel/remove scheduling and HLS checkpoint error preservation; media releases P2P session locks only after initialization, bounds torrent stream tokens with LRU eviction, requires executable Unix players and reaps children robustly; library adds Trakt `extended=progress`/`Completed` preservation, rating clearing/coalescing, import rating/genre preservation, cumulative multi-season AniList progress, and schema v5 hashed manual-title canonical IDs; core adds fallback secret override markers, stale-primary cleanup, Discord IPC/activity ordering, malformed AniList fallback and partial sequel expansion; desktop/player/widget hardening adds log-export byte caps, IPC metadata bounds, shutdown snapshot guards, bounded HLS error recovery/retry, subtitle auto-selection retries, serialized scrobble threshold writes, accessibility fixes and duplicate-submit guards.
+- **Release Gates & QA Harness (#328, #331, #334–#337):** Rust `1.95.0` and Node 24 are pinned with `--locked` Cargo builds, SPDX license allowlist and RustSec graph audits, README badge/heading plus tag version parity, and tag-release updater-pubkey enforcement; QA adds a legacy downloads schema migration fixture, condition-wait timing hardening, lazy-route preload to remove a Vitest flake, and machine-checked Rust/TypeScript IPC argument contracts.
 
 ### What's New in v0.6.6
 
@@ -86,6 +96,13 @@ All screenshots below are captured automatically by `scripts/capture-screenshots
   - **Windows:** Visual Studio Build Tools with the C++ / MSVC (`vcvars64`) toolchain
 - **Node.js `24+`** and `npm` (enforced by `engines.node` in `apps/desktop/package.json`)
 - **System WebView2** (built into Windows 11 and modern Windows 10; on Linux/macOS, standard Tauri v2 WebKit dependencies apply)
+- **FFmpeg** (required for remuxing, HLS audio muxing, and video downloads): Windows downloads a SHA-256-verified static `ffmpeg.exe` into app data `bin/` automatically when none is found. On **macOS and Linux**, install `ffmpeg` yourself and ensure it is executable on `PATH` (or place it in `<app_data_dir>/bin/ffmpeg`); automatic download is Windows-only.
+
+### Upgrading from v0.6.6
+
+- **Automatic SQLite migrations:** Existing data opens in place on first launch and migrates without manual SQL. `streambert-core` upgrades to schema v2 (adds and migrates the indexed `watch_progress` table); `streambert-library` upgrades through schema v5 (v4 rewrites kind-qualified canonical IDs, v5 hashes manual-title IDs and migrates legacy custom slugs); `streambert-downloads` keeps its `download_jobs`/`download_settings` tables and HLS checkpoint columns idempotently. Back up your data directory before upgrading.
+- **Backup & Restore envelopes:** App-level Backup & Restore writes v2 envelopes with canonical sorted-key SHA-256 checksums and still reads v1 envelopes (verifying their checksum when present); v2 envelopes without a valid `sha256` are rejected. Core scheduled local backups (`perform_backup` / `restore_backup`) keep the v1 scheduled-backup envelope.
+- **No credential reset:** Existing OS-keychain entries and fallback `.secrets.json`/`.key` files remain readable; on non-Windows systems the fallback key file is tightened to `0o600` on read/write.
 
 ### Fresh-Clone Build Order
 
@@ -167,8 +184,6 @@ cargo +1.95.0 test --workspace --locked
   - Both production (`npm --prefix apps/desktop audit --omit=dev --audit-level=high`) and full (`npm --prefix apps/desktop audit --audit-level=high`) npm dependency trees report `0` vulnerabilities after upgrading `vitest` to `^4.1.12` and `jsdom` to `^29.1.1` (resolving patched `parse5` `8.1.1`). Both audit commands are blocking in CI.
   - Rust workspace uses `rusqlite` `0.41` (`libsqlite3-sys >= 0.39.0`, SQLite `3.54+`), resolving `RUSTSEC-2026-0459`. `RUSTSEC-2026-0543` (`chrono`) is an informational unmaintained warning.
   - `scripts/audit-rust.mjs` derives every `cargo-audit --ignore` flag from `scripts/rustsec-ignores.json` (CI and release `verify` both invoke the script, so flags cannot drift) and asserts ignored optional crates `zbus 4.4.0` and `zvariant 4.2.0` are absent from the Linux `streambert-desktop` build graph. Five advisories are currently ignored:
-    - `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit 9.1.0 -> librqbit-utp 0.7.0`, latest stable): unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`), so the panic-on-drop double-free in `Consumer::skip/clear` cannot occur; remove once `librqbit-utp` updates `ringbuf >= 0.5.2`.
-    - `RUSTSEC-2026-0724` (`zbus 4.4.0` via `keyring 3.6 -> secret-service 4.0`): `keyring 3.x` pins `secret-service 4.x`; Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply; remove once `keyring`/`secret-service` allow `zbus >= 5.19.1` (`zbus 5/6` in `Cargo.lock` are 5.19.3/6.12.0, already patched).
     - `RUSTSEC-2026-0293` (`ringbuf 0.4.8` via `librqbit 9.1.0 -> librqbit-utp 0.7.0`, latest stable): unreachable because `librqbit-utp` only instantiates `SharedRb<Heap<u8>>` (`needs_drop::<u8>() == false`), so the panic-on-drop double-free in `Consumer::skip/clear` cannot occur; remove once `librqbit-utp` updates `ringbuf >= 0.5.2`.
     - `RUSTSEC-2026-0724` (`zbus 4.4.0` via `keyring 3.6 -> secret-service 4.0`): `keyring 3.x` pins `secret-service 4.x`; Streambert is a short-lived D-Bus client (not a bus service), so the peer-triggered DoS does not apply; remove once `keyring`/`secret-service` allow `zbus >= 5.19.1` (`zbus 5/6` in `Cargo.lock` are 5.19.3/6.12.0, already patched).
     - `RUSTSEC-2026-0740` (`zbus 4.4.0`) and `RUSTSEC-2026-0741` (`zvariant 4.2.0` via `zbus 4.4.0`): same unbuilt optional `keyring 3.x -> secret-service 4` path; Linux uses `sync-secret-service` (`dbus-secret-service 4.2.0`), not `zbus 4`.
@@ -293,7 +308,7 @@ streambert-rs/
 │   │   │   └── types.rs
 │   │   └── tests/
 │   │       └── downloads_tests.rs
-│   └── streambert-library/            # Library 2.0, importers & OAuth 2.0 PKCE sync
+│   └── streambert-library/            # Library 2.0 (schema v5), importers & OAuth 2.0 PKCE sync
 │       ├── Cargo.toml
 │       ├── src/
 │       │   ├── lib.rs
@@ -306,7 +321,7 @@ streambert-rs/
 │       │   │   ├── sync.rs
 │       │   │   └── scrobble.rs        # Offline scrobble queue + AniList/Trakt flushes
 │       │   ├── stats.rs               # Watch stats & chronological airing calendar
-│       │   ├── store.rs               # SQLite WAL entries, collections & scrobble state
+│       │   ├── store.rs               # SQLite WAL entries, collections & scrobble state (schema v5)
 │       │   └── types.rs
 │       └── tests/
 │           └── library_tests.rs

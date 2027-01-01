@@ -21,7 +21,7 @@ streambert-rs/
 │   └── archive/plans/                 # Historical 2026-12-06 TDD plans (archived, unmaintained)
 ├── crates/
 │   ├── streambert-core/               # Storage, secrets, DoH, URL guard, Discover, TMDB & AniList
-│   ├── streambert-media/              # Loopback HTTP 206 server, StreamProvider, Stremio v1, subtitles, IntroSkip, P2P
+│   ├── streambert-media/              # Loopback HTTP 206 server, librqbit P2P, FFmpeg remux, Stremio v1, subtitles, IntroSkip
 │   ├── streambert-downloads/          # Tokio download queue (1x-4x), HLS/HTTP/P2P downloads, yt-dlp/ffmpeg detection
 │   └── streambert-library/            # Library 2.0, collections, calendar, stats, CSV/XML import, OAuth PKCE + scrobble
 └── apps/
@@ -30,27 +30,27 @@ streambert-rs/
 
 ### Ethical & Scope Boundaries
 
-- **Included:** Metadata catalogs (TMDB, AniList), Explore/Discover filters, Smart Search, DNS-over-HTTPS (DoH), secure OS Keychain secret storage, SQLite persistence, scheduled backups, modular `StreamProvider` trait, Stremio Addon Protocol v1 client, local HTTP 206 Range media server, SRT-to-WebVTT conversion, AniSkip/TheIntroDB markers, concurrent download queue (user-supplied or addon-resolved streams, optional `yt-dlp`/`ffmpeg`), Library 2.0, OAuth 2.0 PKCE sync (AniList/Trakt), ad/tracker blocking, PiP, and Discord Rich Presence.
+- **Included:** Metadata catalogs (TMDB, AniList), Explore/Discover filters, Smart Search, DNS-over-HTTPS (DoH), secure OS Keychain secret storage with DPAPI/AES-256-GCM file fallback, SQLite persistence (schema v2 `watch_progress`), scheduled SHA-256-verified backups, Stremio Addon Protocol v1 client, custom loopback HTTP 206 Range media server, `librqbit` P2P magnet streaming, FFmpeg hardware-probe remuxing, OpenSubtitles v3 and embedded MKV WebVTT subtitles, AniSkip/TheIntroDB markers, concurrent download queue (user-supplied or addon-resolved streams, optional `yt-dlp`/`ffmpeg`), Library 2.0, OAuth 2.0 PKCE sync (AniList/Trakt), ad/tracker blocking, PiP, and Discord Rich Presence.
 - **Excluded:** Hardcoded piracy scrapers, unlicensed torrent indexers (no YTS, EZTV, AnimeTosho, HiAnime), or third-party piracy embed lists.
 
 ## 2. Six-Plan Roadmap
 
-1. **Plan 1 (`streambert-core`):** Cargo workspace, SQLite storage & migrations, scheduled backups, `SecretStore` (OS Keychain + in-memory test store), RFC 8484 DoH client & settings, Discover/Explore filter builder & Smart Search classifier, TMDB & AniList catalog clients.
-2. **Plan 2 (`apps/desktop` Shell & Catalog UI):** Tauri v2 app scaffold, IPC bindings to `streambert-core`, first-run TMDB token setup, Home, Explore, Smart Search (`Ctrl+F`), Detail pages, and DoH Settings UI.
-3. **Plan 3 (`streambert-media`):** Axum `127.0.0.1` HTTP 206 Range server, `StreamProvider` trait, Stremio Addon v1 client & stream ranker, SRT-to-WebVTT converter with time shift, AniSkip & TheIntroDB clients, source health ping, external MPV/VLC launcher.
-4. **Plan 4 (`streambert-downloads`):** Concurrent Tokio download queue (`1x-4x`), pause/resume/retry, SQLite job persistence, HTTP/HLS downloader, `yt-dlp`/`ffmpeg` detection, batch season queue UI.
-5. **Plan 5 (`streambert-library`):** Library statuses (`Watching`, `Plan to Watch`, `Completed`, `On Hold`, `Dropped`), custom collections, airing calendar, watch stats, IMDb CSV / Letterboxd CSV / MyAnimeList XML importers, local loopback OAuth 2.0 PKCE for AniList & Trakt.tv.
-6. **Plan 6 (Privacy, Polish & Release):** Request-level ad/tracker filter & block counter, PiP pop-out window, gamepad navigation, Discord Rich Presence, GitHub Actions CI & cross-platform installers.
+1. **Plan 1 (`streambert-core`):** Cargo workspace, SQLite WAL storage schema v2 with `watch_progress` migration and SHA-256-verified scheduled backups, `SecretStore` (OS Keychain, Windows DPAPI/AES-256-GCM file fallback, `ZeroizingString` memory store for tests, verified-delete `FallbackSecretStore`), RFC 8484 DoH client & settings, Discover/Explore filter builder & Smart Search classifier, TMDB & AniList catalog clients.
+2. **Plan 2 (`apps/desktop` Shell & Catalog UI):** Tauri v2 app scaffold with boundary-validated IPC commands and push events, first-run TMDB token setup, Home, Explore, Smart Search (`Ctrl+F`), Detail pages, sectioned Settings (DoH, playback/addons, privacy, v2 Backup & Restore, About), signed in-app auto-updates, and offline Demo Mode.
+3. **Plan 3 (`streambert-media`):** Custom keep-alive loopback `127.0.0.1` HTTP 206 Range media server (Host/CORS allowlist, peer-FIN detection), `librqbit` P2P magnet streaming with locked session directories, FFmpeg runtime H.264 probe and `-c:a copy`/HEVC `hvc1` remuxing with bounded child waits, Stremio Addon v1 client with tracker validation and path-extension HLS detection, OpenSubtitles v3 and embedded MKV WebVTT subtitles, AniSkip & TheIntroDB clients, watch-progress helpers, and external MPV/VLC launcher with Unix reaping.
+4. **Plan 4 (`streambert-downloads`):** Concurrent Tokio download queue (`1x-4x`), pause/resume/retry, SQLite job persistence with bounded write retries, HTTP Range/HLS/magnet downloaders with quota reservations and playlist-identity checkpoints, `yt-dlp`/`ffmpeg` detection, batch season queue UI.
+5. **Plan 5 (`streambert-library`):** Library statuses (`Watching`, `Plan to Watch`, `Completed`, `On Hold`, `Dropped`) with kind-qualified canonical IDs and schema migrations through v5 (v4 rewrites kindless IDs to `ext:movie:`/`ext:tv:`/`custom:movie:`/`custom:tv:` while preserving collection links; v5 hashes manual-title IDs with an 8-hex kind+lowercased-title digest and migrates legacy custom slugs), custom collections, airing calendar, watch stats, IMDb CSV / Letterboxd CSV / MyAnimeList XML importers, local loopback OAuth 2.0 PKCE for AniList & Trakt.tv with paginated sync and offline scrobble queue.
+6. **Plan 6 (Privacy, Polish & Release):** Request-level ad/tracker filter & block counter, PiP pop-out window, gamepad navigation, native Discord Rich Presence, checksummed v2 Backup & Restore, single-source Minisign-signed Tauri auto-updater, GitHub Actions CI & cross-platform signed releases.
 
 ## 3. Global Constraints
 
-1. Rust edition `2021`, `rust-version = "1.89"` aligned across all workspace manifests (CI runs stable Rust; local verification uses `cargo +1.95.0`).
+1. Rust edition `2021`, `rust-version = "1.95"` aligned across all workspace manifests; `rust-toolchain.toml` pins `1.95.0`, CI/release use pinned `1.95.0` with a separate MSRV `cargo check --workspace --locked` job, and local verification uses `cargo +1.95.0`.
 2. Zero OpenSSL dependency on Windows: `reqwest` MUST use `default-features = false, features = ["rustls-tls", "json", "gzip"]`.
 3. SQLite MUST use `rusqlite` with `features = ["bundled"]` and WAL mode enabled on file-backed DBs.
 4. No secret values (TMDB token, OAuth tokens) may ever appear in `Debug`, `Display`, or error strings.
 5. All network-facing unit tests MUST be 100% offline and deterministic using `wiremock` and `MemorySecretStore` (zero real internet requests, zero mutations to Windows Credential Manager during `cargo test`).
 6. Zero compiler warnings and zero clippy warnings: `cargo clippy --workspace --all-targets -- -D warnings` must pass.
-7. Every task follows strict TDD (failing test -> verify fail -> minimal implementation -> verify pass -> commit) on a feature branch.
+7. Changes must pass the checks in `CLAUDE.md` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, workspace tests, frontend typecheck/tests/build, and release script tests where touched); tests must not be weakened or deleted to make a check pass.
 
 ## 4. Plan 1 Detailed Specifications (`streambert-core`)
 
@@ -75,7 +75,7 @@ streambert-rs/
       "data": <payload>
     }
     ```
-  - `restore_backup(path)` rejects files larger than 16 MiB, requires integer `version == 1`, `data`, and a 64-character hex `sha256`, re-serializes `data` with `serde_json::to_vec`, and verifies the checksum with constant-time comparison before returning `data`.
+  - `restore_backup(path)` (the core scheduled-backup path) rejects files larger than 16 MiB, requires integer `version == 1`, `data`, and a 64-character hex `sha256`, re-serializes `data` with `serde_json::to_vec`, and verifies the checksum with constant-time comparison before returning `data`. This is separate from the desktop app-level Backup & Restore parser (`apps/desktop/src-tauri/src/state/backup.rs`), which accepts structured envelopes with `version` 1 or 2: v2 requires a valid `sha256`, while v1 checksum is optional but verified when present and legacy flat v1 settings payloads are accepted.
   - Prunes files matching `streambert-backup-*.json` sorted newest-first by filename, keeping `keep_count.max(1)` files and returning the number of pruned files.
 
 ### 4.2 Secret Storage (`secrets.rs`)
@@ -89,8 +89,8 @@ streambert-rs/
 - `SecretStore`: `get(&self, key: &str)`, `set(&self, key: &str, value: &str)`, `delete(&self, key: &str)`. Setting an empty or whitespace-only string deletes the key.
 - `KeyringSecretStore`: wraps `keyring::Entry::new(&self.service, key)`. Maps `keyring::Error::NoEntry` to `Ok(None)` on `get` and `Ok(())` on `delete`. Error messages never include the secret value.
 - `MemorySecretStore`: thread-safe `RwLock<HashMap<String, ZeroizingString>>` implementation for tests; `ZeroizingString` wraps the value, serializes transparently, and zeroizes its plaintext on overwrite, remove, or drop (`zeroize`). `Debug` is non-exhaustive and never prints secrets. `storage_backend()` reports `SecretStorageBackend::Memory`.
-- `FileSecretStore`: local AES-256-GCM encrypted JSON file fallback used when the OS keyring is unavailable, with secret map values also wrapped in `ZeroizingString`.
-- `FallbackSecretStore<P, F>`: combines a primary and fallback store; `delete` returns an error unless every store deletion (and required fallback cleanup) is confirmed.
+- `FileSecretStore`: local AES-256-GCM encrypted JSON file fallback (`.secrets.json`) used when the OS keyring is unavailable, with secret map values wrapped in `ZeroizingString`; on Windows the AES key file is wrapped with user-scoped Windows DPAPI (`dpapi:v1:`), and on non-Windows platforms the sibling `.secrets.json.key` is enforced to `0o600` permissions on read and write.
+- `FallbackSecretStore<P, F>`: combines a primary and fallback store. `delete` returns an error unless every store deletion (and required fallback cleanup) is confirmed; `set` and migration cleanup propagate fallback delete failures, and successful fallback writes persist a per-key override marker when the primary write or cleanup cannot be confirmed so stale primary entries cannot shadow the newer fallback value.
 
 ### 4.3 DNS-over-HTTPS (`doh/`)
 
