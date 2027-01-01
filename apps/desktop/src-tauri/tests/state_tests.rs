@@ -2155,6 +2155,51 @@ async fn test_register_local_media_forces_remux_and_enforces_ts_and_external_pla
 }
 
 #[tokio::test]
+async fn test_register_local_media_rejects_remux_file_when_ffmpeg_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ts_path = dir.path().join("needs_remux.ts");
+    let mut ts_bytes = vec![0u8; 376];
+    ts_bytes[0] = 0x47;
+    ts_bytes[188] = 0x47;
+    std::fs::write(&ts_path, &ts_bytes).unwrap();
+
+    let state = AppState::new(
+        Storage::open_in_memory().unwrap(),
+        Arc::new(MemorySecretStore::new()),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .unwrap();
+    assert!(
+        !state.get_ffmpeg_status().available,
+        "test requires no host/managed FFmpeg"
+    );
+
+    let err = state
+        .register_local_media(&ts_path.to_string_lossy())
+        .await
+        .expect_err("remux-required media must fail when FFmpeg setup is unavailable");
+    let text = err.to_string();
+    assert!(
+        text.contains("FFmpeg"),
+        "error must identify FFmpeg setup failure: {text}"
+    );
+
+    // Plain MP4 still registers offline without FFmpeg because no remux/subtitle work is promised.
+    let mp4_path = dir.path().join("plain.mp4");
+    std::fs::write(&mp4_path, b"plain-mp4").unwrap();
+    let reg = state
+        .register_local_media(&mp4_path.to_string_lossy())
+        .await
+        .expect("plain MP4 should register without FFmpeg");
+    assert!(!reg.needs_audio_remux);
+    assert!(reg.remux_url.is_none());
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_app_state_startup_prunes_expired_cache_entries() {
     let app_dir = tempfile::tempdir().unwrap();
     let db_path = app_dir.path().join("streambert.db");

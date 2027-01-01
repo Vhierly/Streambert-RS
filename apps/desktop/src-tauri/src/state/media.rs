@@ -282,12 +282,29 @@ impl AppState {
                     CoreError::Storage(format!("local media validation task failed: {err}"))
                 })??;
         let server = self.ensure_media_server().await?;
+        let mut ffmpeg_setup_error: Option<String> = None;
         if server.ffmpeg_bin().is_none() {
             if let Some(ffmpeg_bin) = resolve_ffmpeg_path(&self.data_dir) {
                 server.set_ffmpeg_bin(ffmpeg_bin);
             } else if !self.url_policy.allows_loopback() {
-                let _ = self.ensure_ffmpeg().await;
+                if let Err(err) = self.ensure_ffmpeg().await {
+                    ffmpeg_setup_error = Some(err.to_string());
+                }
             }
+        }
+        let file_name = validated_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let container_needs_remux = container_requires_remux(&file_name)
+            || filename_suggests_audio_remux(&file_name);
+        if container_needs_remux && server.ffmpeg_bin().is_none() {
+            let reason = ffmpeg_setup_error.unwrap_or_else(|| {
+                "FFmpeg executable was not found on PATH or app storage".to_owned()
+            });
+            return Err(MediaError::Process(format!(
+                "FFmpeg setup failed for remux of '{file_name}': {reason}"
+            )));
         }
         let server_reg = Arc::clone(server);
         let reg_path = validated_path.clone();
@@ -314,10 +331,11 @@ impl AppState {
             reg.needs_video_transcode = probe.needs_video_transcode;
             reg.audio_tracks = probe.audio_tracks;
             reg.embedded_subs = probe.embedded_subs;
-        } else if container_requires_remux(&reg.file_name)
-            || filename_suggests_audio_remux(&reg.file_name)
-        {
-            reg.needs_audio_remux = true;
+        } else {
+            if container_needs_remux {
+                reg.needs_audio_remux = true;
+            }
+            reg.remux_url = None;
         }
         Ok(reg)
     }
@@ -350,10 +368,13 @@ impl AppState {
         .map_err(|err| CoreError::Storage(format!("privacy check task failed: {err}")))??;
 
         let server = self.ensure_media_server().await?;
+        let mut ffmpeg_setup_error: Option<String> = None;
         if server.ffmpeg_bin().is_none() {
-            let _ = self.ensure_ffmpeg().await;
+            if let Err(err) = self.ensure_ffmpeg().await {
+                ffmpeg_setup_error = Some(err.to_string());
+            }
         }
-        let info = self
+        let mut info = self
             .magnet_streamer
             .start_stream_with_filter(magnet_uri, file_idx, server, |url| {
                 matches!(
@@ -362,6 +383,26 @@ impl AppState {
                 )
             })
             .await?;
+        let requires_ffmpeg = info.needs_audio_remux
+            || info.needs_video_transcode
+            || !info.embedded_subs.is_empty();
+        if requires_ffmpeg && server.ffmpeg_bin().is_none() {
+            let reason = ffmpeg_setup_error.unwrap_or_else(|| {
+                "FFmpeg executable was not found on PATH or app storage".to_owned()
+            });
+            if let Err(stop_err) = self.stop_magnet_stream(&info.token).await {
+                tracing::warn!(
+                    error = %stop_err,
+                    "failed to stop magnet stream after FFmpeg setup failure"
+                );
+            }
+            return Err(MediaError::Process(format!(
+                "FFmpeg setup failed for magnet stream remux/subtitles: {reason}"
+            )));
+        }
+        if server.ffmpeg_bin().is_none() {
+            info.remux_url = None;
+        }
         if let Ok(status) = self.magnet_streamer.get_status(&info.token) {
             if let Ok(payload) = serde_json::to_value(&status) {
                 self.emit_event("magnet://status", payload);
