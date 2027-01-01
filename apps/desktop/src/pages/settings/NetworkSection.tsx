@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/ipc";
@@ -19,6 +19,9 @@ export function NetworkSection({
   onDohUpdated,
 }: NetworkSectionProps) {
   const [customUrlInput, setCustomUrlInput] = useState(doh.custom_url);
+  const customUrlInputRef = useRef(doh.custom_url);
+  const savedCustomUrlRef = useRef(doh.custom_url);
+  const customUrlFocusedRef = useRef(false);
   const [activeServer, setActiveServer] = useState<string | null>(() =>
     resolveDisplayEndpoint(doh),
   );
@@ -27,10 +30,26 @@ export function NetworkSection({
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<DohProbeDto | null>(null);
 
+  function updateCustomUrlDraft(value: string) {
+    customUrlInputRef.current = value;
+    setCustomUrlInput(value);
+  }
+
   useEffect(() => {
-    setCustomUrlInput(doh.custom_url);
     setActiveServer(resolveDisplayEndpoint(doh));
-  }, [doh]);
+    if (dohBusy) {
+      return;
+    }
+    if (doh.custom_url === savedCustomUrlRef.current) {
+      return;
+    }
+    const wasDirty = customUrlInputRef.current !== savedCustomUrlRef.current;
+    savedCustomUrlRef.current = doh.custom_url;
+    if (customUrlFocusedRef.current || wasDirty) {
+      return;
+    }
+    updateCustomUrlDraft(doh.custom_url);
+  }, [doh, dohBusy]);
 
   async function applyDoh(next: DohSettings) {
     const previous = doh;
@@ -39,8 +58,9 @@ export function NetworkSection({
     setDohError(null);
     try {
       const result = await api.setDohSettings(next);
+      savedCustomUrlRef.current = result.settings.custom_url;
+      updateCustomUrlDraft(result.settings.custom_url);
       setDoh(result.settings);
-      setCustomUrlInput(result.settings.custom_url);
       setActiveServer(result.active_server);
       onDohUpdated(result.settings);
     } catch (err) {
@@ -162,7 +182,13 @@ export function NetworkSection({
               aria-label="Custom HTTPS DoH URL"
               placeholder="https://dns.example/dns-query"
               value={customUrlInput}
-              onChange={(e) => setCustomUrlInput(e.target.value)}
+              onChange={(e) => updateCustomUrlDraft(e.target.value)}
+              onFocus={() => {
+                customUrlFocusedRef.current = true;
+              }}
+              onBlur={() => {
+                customUrlFocusedRef.current = false;
+              }}
               disabled={dohBusy}
               className="h-10 rounded-[4px] border border-white/10 bg-surface px-3.5 text-[15px] text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
             />

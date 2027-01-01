@@ -42,6 +42,7 @@ export function SettingsPage({
   const currentAppVersion = bootstrap?.app_version ?? "0.6.6";
 
   const [doh, setDoh] = useState<DohSettings>(bootstrap?.doh ?? DEFAULT_DOH);
+  const lastBootstrapDohRef = useRef<string | null>(null);
   const [addons, setAddons] = useState<StremioAddon[]>([]);
   const [externalPlayers, setExternalPlayers] = useState<ExternalPlayerInfo[]>([]);
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
@@ -130,9 +131,16 @@ export function SettingsPage({
   }, []);
 
   useEffect(() => {
-    if (bootstrap?.doh) {
-      setDoh(bootstrap.doh);
+    const next = bootstrap?.doh;
+    if (!next) {
+      return;
     }
+    const key = JSON.stringify([next.enabled, next.provider, next.custom_url]);
+    if (lastBootstrapDohRef.current === key) {
+      return;
+    }
+    lastBootstrapDohRef.current = key;
+    setDoh(next);
   }, [bootstrap]);
 
   function jumpTo(target: HTMLElement | null) {

@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -47,6 +47,9 @@ export function PrivacyExperienceSection({
   const [privacyError, setPrivacyError] = useState<string | null>(null);
 
   const [discordClientIdInput, setDiscordClientIdInput] = useState(discordStatus.client_id);
+  const discordClientIdInputRef = useRef(discordStatus.client_id);
+  const savedDiscordClientIdRef = useRef(discordStatus.client_id);
+  const discordClientIdFocusedRef = useRef(false);
   const [discordTestNotice, setDiscordTestNotice] = useState<string | null>(null);
   const [discordBusy, setDiscordBusy] = useState(false);
 
@@ -61,8 +64,22 @@ export function PrivacyExperienceSection({
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyMessage, setHistoryMessage] = useState<string | null>(null);
 
+  function updateDiscordClientIdDraft(value: string) {
+    discordClientIdInputRef.current = value;
+    setDiscordClientIdInput(value);
+  }
+
   useEffect(() => {
-    setDiscordClientIdInput(discordStatus.client_id);
+    const persisted = discordStatus.client_id;
+    if (persisted === savedDiscordClientIdRef.current) {
+      return;
+    }
+    const wasDirty = discordClientIdInputRef.current !== savedDiscordClientIdRef.current;
+    savedDiscordClientIdRef.current = persisted;
+    if (discordClientIdFocusedRef.current || wasDirty) {
+      return;
+    }
+    updateDiscordClientIdDraft(persisted);
   }, [discordStatus.client_id]);
 
   useEffect(() => {
@@ -201,8 +218,9 @@ export function PrivacyExperienceSection({
     setDiscordTestNotice(null);
     try {
       const next = await api.setDiscordRpcSettings(nextSettings);
+      savedDiscordClientIdRef.current = next.client_id;
+      updateDiscordClientIdDraft(next.client_id);
       setDiscordStatus(next);
-      setDiscordClientIdInput(next.client_id);
     } catch (err) {
       setPrivacyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -244,11 +262,12 @@ export function PrivacyExperienceSection({
           client_id: tested?.client_id ?? discordClientIdInput,
           show_timestamps: discordStatus.show_timestamps,
         });
+        savedDiscordClientIdRef.current = restored.client_id;
+        updateDiscordClientIdDraft(restored.client_id);
         setDiscordStatus({
           ...restored,
           last_error: tested?.last_error ?? restored.last_error,
         });
-        setDiscordClientIdInput(restored.client_id);
       } catch (restoreErr) {
         const restoreMessage =
           restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
@@ -276,8 +295,9 @@ export function PrivacyExperienceSection({
 
     if (tested) {
       if (wasEnabled) {
+        savedDiscordClientIdRef.current = tested.client_id;
+        updateDiscordClientIdDraft(tested.client_id);
         setDiscordStatus(tested);
-        setDiscordClientIdInput(tested.client_id);
       }
       setDiscordTestNotice(
         tested.connected
@@ -498,7 +518,13 @@ export function PrivacyExperienceSection({
             type="text"
             aria-label="Discord Application ID"
             value={discordClientIdInput}
-            onChange={(e) => setDiscordClientIdInput(e.target.value)}
+            onChange={(e) => updateDiscordClientIdDraft(e.target.value)}
+            onFocus={() => {
+              discordClientIdFocusedRef.current = true;
+            }}
+            onBlur={() => {
+              discordClientIdFocusedRef.current = false;
+            }}
             placeholder="Discord Application Client ID"
             className={controlClass}
           />
