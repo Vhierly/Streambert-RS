@@ -135,9 +135,15 @@ pub fn decode_ipc_frame(bytes: &[u8]) -> Result<(u32, serde_json::Value)> {
     }
     let opcode = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if len > MAX_IPC_FRAME_BYTES || bytes.len() < 8 + len {
+    if len > MAX_IPC_FRAME_BYTES {
         return Err(CoreError::Parse(
-            "Discord IPC frame payload truncated".to_owned(),
+            "Discord IPC frame payload exceeds maximum size".to_owned(),
+        ));
+    }
+    let expected_len = 8 + len;
+    if bytes.len() != expected_len {
+        return Err(CoreError::Parse(
+            "Discord IPC frame length does not match payload size".to_owned(),
         ));
     }
     let payload = serde_json::from_slice(&bytes[8..8 + len])?;
