@@ -1180,6 +1180,194 @@ async fn test_backup_preview_flags_unavailable_download_dir_and_restore_rolls_ba
 }
 
 #[tokio::test]
+async fn test_backup_restore_rolls_back_settings_when_watch_progress_restore_fails() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-09T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+
+    let raw = rusqlite::Connection::open(dir.path().join("streambert.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_watch_progress
+         BEFORE INSERT ON watch_progress
+         BEGIN
+             SELECT RAISE(ABORT, 'watch progress blocked');
+         END;",
+    )
+    .unwrap();
+
+    let backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR",
+            "watch_progress_v1": [{
+                "key": "movie:999",
+                "media_kind": "Movie",
+                "tmdb_id": 999,
+                "season": null,
+                "episode": null,
+                "position_secs": 12.0,
+                "duration_secs": 120.0,
+                "updated_at": 1700000000
+            }]
+        }
+    }));
+
+    let err = state
+        .restore_app_backup(&backup, true)
+        .await
+        .expect_err("watch progress restore failure must fail the restore");
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("watch progress restore failed"),
+        "unexpected error: {err_text}"
+    );
+    assert_eq!(
+        state.bootstrap().unwrap().tmdb_language,
+        "en-US",
+        "settings must roll back when watch progress restore fails"
+    );
+    assert!(
+        err_text.contains("state rolled back"),
+        "rollback completed, so message should report it: {err_text}"
+    );
+    assert_eq!(
+        state.list_watch_progress().unwrap().len(),
+        0,
+        "failed watch progress restore must leave existing progress unchanged"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_backup_restore_reports_incomplete_rollback_instead_of_claiming_success() {
+    use streambert_core::storage::sha256_hex;
+
+    fn sign_v2(data: serde_json::Value) -> String {
+        let canonical = serde_json::to_vec(&data).unwrap();
+        let sha256 = sha256_hex(&canonical);
+        serde_json::to_string(&json!({
+            "version": 2,
+            "exportedAt": "2026-12-09T00:00:00Z",
+            "sha256": sha256,
+            "data": data,
+        }))
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_app_data_dir(dir.path()).unwrap();
+    state.set_tmdb_language("en-US").unwrap();
+    let before_dl_settings = state.get_downloads_snapshot().unwrap().settings;
+
+    let raw = rusqlite::Connection::open(dir.path().join("streambert.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_settings_rollback
+         BEFORE INSERT ON settings
+         WHEN NEW.value = '\"en-US\"'
+         BEGIN
+             SELECT RAISE(ABORT, 'settings rollback blocked');
+         END;",
+    )
+    .unwrap();
+
+    // Library failure occurs after settings are restored, forcing a rollback.
+    let broken_lib_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "fr-FR"
+        },
+        "library": {
+            "version": 1,
+            "exported_at": "2026-12-07T00:00:00Z",
+            "entries": [],
+            "collections": [{
+                "id": "col-broken",
+                "name": "Broken Collection",
+                "description": null,
+                "entry_ids": ["tmdb:movie:99999999"],
+                "created_at": 1700000000,
+                "updated_at": 1700000000
+            }],
+            "sync_states": []
+        }
+    }));
+    let err = state
+        .restore_app_backup(&broken_lib_backup, true)
+        .await
+        .expect_err("broken library must fail the restore");
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains("rollback incomplete"),
+        "rollback failure must be reported explicitly: {err_text}"
+    );
+    assert!(
+        !err_text.contains("state rolled back"),
+        "must not claim state rolled back when rollback failed: {err_text}"
+    );
+    assert_eq!(
+        state.bootstrap().unwrap().tmdb_language,
+        "fr-FR",
+        "blocked rollback leaves restored value, matching the incomplete-rollback report"
+    );
+
+    // Download failure also reports rollback errors rather than claiming success.
+    raw.execute_batch(
+        "CREATE TRIGGER block_settings_rollback_fr
+         BEFORE INSERT ON settings
+         WHEN NEW.value = '\"fr-FR\"'
+         BEGIN
+             SELECT RAISE(ABORT, 'settings rollback blocked');
+         END;",
+    )
+    .unwrap();
+    let blocker_file = dir.path().join("not-a-download-dir.txt");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let invalid_dir = blocker_file.to_string_lossy().into_owned();
+    let bad_dl_backup = sign_v2(json!({
+        "settings": {
+            "tmdb_language": "de-DE"
+        },
+        "download_settings": {
+            "download_dir": invalid_dir,
+            "max_concurrent": 3,
+            "disk_quota_mb": 500,
+            "speed_limit_kbps": 100,
+            "auto_resume_on_startup": true
+        }
+    }));
+    let dl_err = state
+        .restore_app_backup(&bad_dl_backup, true)
+        .await
+        .expect_err("unavailable download_dir must fail restore");
+    let dl_text = dl_err.to_string();
+    assert!(dl_text.contains("download settings restore failed"));
+    assert!(
+        dl_text.contains("rollback incomplete"),
+        "download rollback failure must be reported: {dl_text}"
+    );
+    assert!(
+        !dl_text.contains("state rolled back"),
+        "must not claim state rolled back when rollback failed: {dl_text}"
+    );
+    let _ = before_dl_settings;
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_backup_preview_blank_download_dir_matches_restore_normalization() {
     use streambert_core::storage::sha256_hex;
 
