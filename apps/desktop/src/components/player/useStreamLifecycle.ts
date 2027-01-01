@@ -14,6 +14,7 @@ interface UseStreamLifecycleOptions {
   playbackRate: number;
   onSeekEmbeddedSubRef: MutableRefObject<(clampedSecs: number) => void>;
   onHudActivityRef: MutableRefObject<() => void>;
+  onUserSeek?: () => void;
 }
 
 export function useStreamLifecycle({
@@ -24,6 +25,7 @@ export function useStreamLifecycle({
   playbackRate,
   onSeekEmbeddedSubRef,
   onHudActivityRef,
+  onUserSeek,
 }: UseStreamLifecycleOptions) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<HlsType | null>(null);
@@ -33,6 +35,7 @@ export function useStreamLifecycle({
   const keepMagnetAliveRef = useRef<boolean>(false);
   const effectiveDurationRef = useRef<number>(session.durationHintSecs ?? 0);
   const resumeHydratedRef = useRef<boolean>(session.tmdbId <= 0);
+  const userInteractedRef = useRef<boolean>(false);
   const pendingHydratedRemuxOffsetRef = useRef<number | null>(null);
   const useRemuxRef = useRef<boolean>(false);
   const remuxOffsetSecsRef = useRef<number>(0);
@@ -163,11 +166,16 @@ export function useStreamLifecycle({
     ],
   );
 
+  const markUserInteraction = useCallback(() => {
+    userInteractedRef.current = true;
+  }, []);
+
   // Hydrate saved watch progress
   useEffect(() => {
     let active = true;
     resumeTargetRef.current = null;
     pendingHydratedRemuxOffsetRef.current = null;
+    userInteractedRef.current = false;
 
     if (session.tmdbId > 0) {
       resumeHydratedRef.current = false;
@@ -175,6 +183,10 @@ export function useStreamLifecycle({
         .getWatchProgress(session.mediaKind, session.tmdbId, session.season, session.episode)
         .then((saved) => {
           if (!active) {
+            return;
+          }
+          if (userInteractedRef.current) {
+            resumeHydratedRef.current = true;
             return;
           }
           let awaitingRemuxRestart = false;
@@ -468,12 +480,21 @@ export function useStreamLifecycle({
       }
       onSeekEmbeddedSubRef.current(clamped);
       onHudActivityRef.current();
+      onUserSeek?.();
     },
-    [effectiveDuration, useRemux, remuxOffsetSecs, onSeekEmbeddedSubRef, onHudActivityRef],
+    [
+      effectiveDuration,
+      useRemux,
+      remuxOffsetSecs,
+      onSeekEmbeddedSubRef,
+      onHudActivityRef,
+      onUserSeek,
+    ],
   );
 
   const seekBy = useCallback(
     (deltaSecs: number) => {
+      userInteractedRef.current = true;
       seekTo(currentTime + deltaSecs);
     },
     [currentTime, seekTo],
@@ -485,6 +506,7 @@ export function useStreamLifecycle({
       if (!bar || !effectiveDuration) {
         return;
       }
+      userInteractedRef.current = true;
       const rect = bar.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
       seekTo(ratio * effectiveDuration);
@@ -612,6 +634,7 @@ export function useStreamLifecycle({
     switchRemuxMode,
     selectRemuxAudioTrack,
     toggleVideoTranscode,
+    markUserInteraction,
     seekTo,
     seekBy,
     handleScrubClick,

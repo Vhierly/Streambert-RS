@@ -6,8 +6,8 @@ import { clampSeekTarget } from "@/lib/skipSafety";
 import type { ExternalPlayerInfo, LoadedSubtitleTrack, PlaybackSession } from "@/types/player";
 import {
   hasCommandModifier,
+  isInteractiveControlElement,
   isRangeInputElement,
-  isTextInputElement,
   PLAYBACK_SPEEDS,
   SUB_OFFSET_STEP_KEYBOARD,
 } from "./types";
@@ -22,6 +22,7 @@ interface UsePlayerControlsOptions {
   playbackRate: number;
   hasNextEpisode: boolean;
   onNextEpisode?: () => void;
+  onUserPlay?: () => void;
   openMenu: "cc" | "settings" | null;
   setOpenMenu: React.Dispatch<React.SetStateAction<"cc" | "settings" | null>>;
   videoRef: MutableRefObject<HTMLVideoElement | null>;
@@ -57,6 +58,7 @@ export function usePlayerControls({
   playbackRate,
   hasNextEpisode,
   onNextEpisode,
+  onUserPlay,
   openMenu,
   setOpenMenu,
   videoRef,
@@ -242,18 +244,34 @@ export function usePlayerControls({
 
   useEffect(() => {
     if (isTauriRuntime()) {
+      const win = getCurrentWindow();
       let mounted = true;
-      void getCurrentWindow()
-        .isFullscreen()
-        .then((fs) => {
+      let unlisten: (() => void) | null = null;
+      const syncFullscreen = () => {
+        void win
+          .isFullscreen()
+          .then((fs) => {
+            if (mounted) {
+              isFullscreenRef.current = fs;
+              setIsFullscreen(fs);
+            }
+          })
+          .catch(() => {});
+      };
+      syncFullscreen();
+      void win
+        .onResized(() => syncFullscreen())
+        .then((fn) => {
           if (mounted) {
-            isFullscreenRef.current = fs;
-            setIsFullscreen(fs);
+            unlisten = fn;
+          } else {
+            fn?.();
           }
         })
         .catch(() => {});
       return () => {
         mounted = false;
+        unlisten?.();
       };
     }
 
@@ -271,6 +289,7 @@ export function usePlayerControls({
     if (!video) {
       return;
     }
+    onUserPlay?.();
     if (video.paused) {
       const p = video.play?.();
       if (p && typeof p.catch === "function") {
@@ -280,7 +299,7 @@ export function usePlayerControls({
       video.pause?.();
     }
     scheduleHideHud();
-  }, [scheduleHideHud, videoRef]);
+  }, [onUserPlay, scheduleHideHud, videoRef]);
 
   const toggleMute = useCallback(() => {
     const video = videoRef.current;
@@ -574,16 +593,19 @@ export function usePlayerControls({
         return;
       }
 
-      if (hasCommandModifier(event) || isTextInputElement(target)) {
+      if (hasCommandModifier(event)) {
         return;
       }
-      if (
-        isRangeInputElement(target) &&
-        (event.key === "ArrowLeft" ||
+      if (isRangeInputElement(target)) {
+        if (
+          event.key === "ArrowLeft" ||
           event.key === "ArrowRight" ||
           event.key === "ArrowUp" ||
-          event.key === "ArrowDown")
-      ) {
+          event.key === "ArrowDown"
+        ) {
+          return;
+        }
+      } else if (isInteractiveControlElement(target)) {
         return;
       }
       if (event.key === " " || event.key.toLowerCase() === "k") {

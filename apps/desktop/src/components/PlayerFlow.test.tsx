@@ -1555,6 +1555,72 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     });
   });
 
+  it("preserves a user seek made before pending watch-progress hydration resolves (#303)", async () => {
+    let resolveProgress!: (value: Awaited<ReturnType<typeof api.getWatchProgress>>) => void;
+    const deferredProgress = new Promise<Awaited<ReturnType<typeof api.getWatchProgress>>>(
+      (resolve) => {
+        resolveProgress = resolve;
+      },
+    );
+    vi.spyOn(api, "getWatchProgress").mockReturnValue(deferredProgress);
+    vi.spyOn(api, "saveWatchProgress").mockResolvedValue({
+      key: "movie:55603",
+      media_kind: "Movie",
+      tmdb_id: 55603,
+      season: null,
+      episode: null,
+      position_secs: 10,
+      duration_secs: 3600,
+      updated_at: 1_700_000_001,
+      title: "Hydration Seek Movie",
+    });
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Hydration Seek Movie",
+          streamUrl: "http://127.0.0.1:4444/local/hydseek",
+          remuxUrl: "http://127.0.0.1:4444/remux/hydseek",
+          isHls: false,
+          mediaKind: "Movie",
+          tmdbId: 55603,
+          needsAudioRemux: true,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerDialog = screen.getByRole("dialog", {
+      name: /Playing Hydration Seek Movie/i,
+    });
+    const videoEl = playerDialog.querySelector("video") as HTMLVideoElement;
+
+    // Immediate user seek while getWatchProgress is still in flight.
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    await waitFor(() => {
+      expect(videoEl.getAttribute("src")).toContain("start=10");
+    });
+
+    await act(async () => {
+      resolveProgress({
+        key: "movie:55603",
+        media_kind: "Movie",
+        tmdb_id: 55603,
+        season: null,
+        episode: null,
+        position_secs: 1500,
+        duration_secs: 3600,
+        updated_at: 1_700_000_000,
+        title: "Hydration Seek Movie",
+      });
+      await Promise.resolve();
+    });
+
+    expect(videoEl.getAttribute("src")).toContain("start=10");
+    expect(videoEl.getAttribute("src")).not.toContain("start=1500");
+  });
+
   it("uses exact video.duration over TMDB durationHintSecs and avoids pre-clamping skip segments (#24)", async () => {
     const fetchSkipSpy = vi
       .spyOn(api, "fetchSkipSegments")
@@ -1812,6 +1878,69 @@ describe("Cinema Video Player, Stream Source Picker & Addon Settings", () => {
     fireEvent.keyDown(volumeSlider, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
     rectSpy.mockRestore();
+  });
+
+  it("does not hijack Space on a focused button and ignores skip hotkey on interactive controls (#302)", async () => {
+    vi.spyOn(api, "fetchSkipSegments").mockResolvedValue([
+      { kind: "intro", start_secs: 0, end_secs: 90 },
+    ]);
+    vi.spyOn(api, "searchOnlineSubtitles").mockResolvedValue([]);
+    vi.spyOn(api, "getWatchProgress").mockResolvedValue(null);
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+
+    render(
+      <VideoPlayerModal
+        session={{
+          title: "Shortcut Focus Test",
+          subtitleLabel: "S1 E1",
+          streamUrl: "https://cdn.example.invalid/video.mp4",
+          isHls: false,
+          mediaKind: "Tv",
+          tmdbId: 302,
+          season: 1,
+          episode: 1,
+          durationHintSecs: 1400,
+        }}
+        externalPlayers={[]}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: /Playing Shortcut Focus Test/i });
+    const videoEl = dialog.querySelector("video") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "currentTime", {
+      value: 10,
+      writable: true,
+      configurable: true,
+    });
+    fireEvent.timeUpdate(videoEl);
+
+    const skipBtn = await within(dialog).findByRole("button", { name: /Skip intro/i });
+    skipBtn.focus();
+    playSpy.mockClear();
+
+    const spaceEvent = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      skipBtn.dispatchEvent(spaceEvent);
+    });
+    expect(spaceEvent.defaultPrevented).toBe(false);
+    expect(playSpy).not.toHaveBeenCalled();
+
+    const skipEvent = new KeyboardEvent("keydown", {
+      key: "s",
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      skipBtn.dispatchEvent(skipEvent);
+    });
+    expect(skipEvent.defaultPrevented).toBe(false);
+    expect(videoEl.currentTime).toBe(10);
+    expect(within(dialog).getByRole("button", { name: /Skip intro/i })).toBeInTheDocument();
   });
 
   it("updates Discord Rich Presence with Vhierly icon when launching external player from StreamSourceModal", async () => {

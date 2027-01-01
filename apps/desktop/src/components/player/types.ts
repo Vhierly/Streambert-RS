@@ -107,3 +107,38 @@ export function isRangeInputElement(target: HTMLElement | null): boolean {
     (target as HTMLInputElement).type?.toLowerCase() === "range"
   );
 }
+
+const INTERACTIVE_CONTROL_SELECTOR = [
+  "button",
+  "a[href]",
+  "select",
+  "summary",
+  "input",
+  "textarea",
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[role="button"]',
+  '[role="checkbox"]',
+  '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitemradio"]',
+  '[role="option"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="slider"]',
+  '[role="spinbutton"]',
+  '[role="tab"]',
+  '[role="textbox"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+].join(", ");
+
+export function isInteractiveControlElement(target: HTMLElement | null): boolean {
+  if (!target) {
+    return false;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  return Boolean(target.closest?.(INTERACTIVE_CONTROL_SELECTOR));
+}

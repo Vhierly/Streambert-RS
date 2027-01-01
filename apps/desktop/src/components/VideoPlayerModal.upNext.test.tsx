@@ -125,6 +125,56 @@ describe("VideoPlayerModal up-next and OSD (#143)", () => {
     expect(onNextEpisode).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels the Up Next countdown when the user replays with Space (#299)", async () => {
+    vi.useFakeTimers();
+    const onNextEpisode = vi.fn();
+    render(
+      <VideoPlayerModal
+        session={makeSession()}
+        externalPlayers={[]}
+        hasNextEpisode
+        onNextEpisode={onNextEpisode}
+        onClose={vi.fn()}
+      />,
+    );
+
+    endVideo();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: " " });
+
+    expect(screen.queryByText("Up next")).not.toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(onNextEpisode).not.toHaveBeenCalled();
+  });
+
+  it("cancels the Up Next countdown when the user seeks (#299)", async () => {
+    vi.useFakeTimers();
+    const onNextEpisode = vi.fn();
+    render(
+      <VideoPlayerModal
+        session={makeSession()}
+        externalPlayers={[]}
+        hasNextEpisode
+        onNextEpisode={onNextEpisode}
+        onClose={vi.fn()}
+      />,
+    );
+
+    endVideo();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+
+    expect(screen.queryByText("Up next")).not.toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(onNextEpisode).not.toHaveBeenCalled();
+  });
+
   it("stays on the finished screen when auto-play next is disabled", () => {
     savePlayerPreferences({ ...DEFAULT_PLAYER_PREFERENCES, autoPlayNext: false });
     const onNextEpisode = vi.fn();

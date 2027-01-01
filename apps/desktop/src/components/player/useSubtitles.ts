@@ -70,6 +70,8 @@ export function useSubtitles({
   const sessionStartPendingRef = useRef(false);
   const userOverrodeSubRef = useRef(false);
   const autoSelectedSessionRef = useRef<string | null>(null);
+  const autoEmbeddedPendingSessionRef = useRef<string | null>(null);
+  const embeddedAutoFailedSessionRef = useRef<string | null>(null);
 
   const sessionKey = `${session.streamUrl}|${session.remuxToken ?? ""}|${session.magnetToken ?? ""}`;
   const sessionKeyRef = useRef(sessionKey);
@@ -90,6 +92,9 @@ export function useSubtitles({
   const [embeddedStreaming, setEmbeddedStreaming] = useState<boolean>(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [selectedSubId, setSelectedSubId] = useState<string>("off");
+  const selectedSubIdRef = useRef(selectedSubId);
+  selectedSubIdRef.current = selectedSubId;
+  const [autoSelectRetryTick, setAutoSelectRetryTick] = useState(0);
   const [subOffsetSecs, setSubOffsetSecs] = useState(0);
   const [subSizePx, setSubSizePx] = useState(initialSubSizePx);
   const [subColor, setSubColor] = useState<SubtitleColor>(initialSubColor);
@@ -123,6 +128,8 @@ export function useSubtitles({
     sessionStartPendingRef.current = true;
     userOverrodeSubRef.current = false;
     autoSelectedSessionRef.current = null;
+    autoEmbeddedPendingSessionRef.current = null;
+    embeddedAutoFailedSessionRef.current = null;
     setEmbeddedStreaming(false);
     setLoadingSubId(null);
     setSubError(null);
@@ -197,13 +204,14 @@ export function useSubtitles({
   }, [session.mediaKind, session.imdbId, session.season, session.episode, onlineSearchKey]);
 
   const startEmbeddedSubStream = useCallback(
-    async (subIdx: number, label: string, startSecs: number) => {
+    async (subIdx: number, label: string, startSecs: number): Promise<boolean> => {
       const token = session.remuxToken ?? session.magnetToken;
       if (!token) {
-        return;
+        return false;
       }
       const trackId = `emb-${subIdx}`;
       const startParam = Math.max(0, Math.floor(startSecs));
+      const priorSelectedId = selectedSubIdRef.current;
       onlineSubReqRef.current += 1;
       embeddedSubAbortRef.current?.abort();
       const controller = new AbortController();
@@ -213,6 +221,15 @@ export function useSubtitles({
       setSubError(null);
       setLoadingSubId(trackId);
       setSelectedSubId(trackId);
+
+      const revertFailedSelection = () => {
+        setSelectedSubId((prev) =>
+          prev === trackId ? (priorSelectedId !== trackId ? priorSelectedId : "off") : prev,
+        );
+        if (embeddedSubAbortRef.current === controller) {
+          activeEmbeddedRef.current = null;
+        }
+      };
 
       const priorTrack = subTracksRef.current.find((t) => t.id === trackId);
       const baseVtt =
@@ -233,7 +250,7 @@ export function useSubtitles({
         try {
           const vtt = await api.extractEmbeddedSubtitle(token, subIdx);
           if (controller.signal.aborted) {
-            return;
+            return false;
           }
           setSubTracks((prev) => {
             const others = prev.filter((t) => t.id !== trackId);
@@ -250,18 +267,21 @@ export function useSubtitles({
               },
             ],
           });
+          return true;
         } catch (err) {
           if (!controller.signal.aborted) {
             setSubError(err instanceof Error ? err.message : String(err));
+            revertFailedSelection();
           }
+          return false;
         } finally {
           if (!controller.signal.aborted) {
             setLoadingSubId(null);
           }
         }
-        return;
       }
 
+      const placeholderInserted = !subTracksRef.current.some((t) => t.id === trackId);
       setSubTracks((prev) => {
         if (prev.some((t) => t.id === trackId)) {
           return prev;
@@ -317,7 +337,7 @@ export function useSubtitles({
               return [...others, { id: trackId, label, vtt: merged }];
             });
           }
-          return;
+          return !controller.signal.aborted;
         }
 
         const decoder = new TextDecoder();
@@ -351,10 +371,16 @@ export function useSubtitles({
             break;
           }
         }
+        return !controller.signal.aborted;
       } catch (err) {
-        if ((err as Error)?.name !== "AbortError") {
+        if (!controller.signal.aborted) {
           setSubError(err instanceof Error ? err.message : String(err));
+          revertFailedSelection();
+          if (placeholderInserted) {
+            setSubTracks((prev) => prev.filter((t) => t.id !== trackId));
+          }
         }
+        return false;
       } finally {
         if (embeddedSubAbortRef.current === controller) {
           setLoadingSubId(null);
@@ -367,7 +393,7 @@ export function useSubtitles({
   );
 
   const activateEmbeddedSub = useCallback(
-    async (subIdx: number, label: string, targetTimeSecs: number) => {
+    async (subIdx: number, label: string, targetTimeSecs: number): Promise<boolean> => {
       onlineSubReqRef.current += 1;
       const trackId = `emb-${subIdx}`;
       const meta = embeddedMetaRef.current.get(trackId);
@@ -389,7 +415,7 @@ export function useSubtitles({
       setSelectedSubId(trackId);
 
       if (meta?.completed) {
-        return;
+        return true;
       }
 
       const activeStart = activeEmbeddedRef.current?.startSecs ?? 0;
@@ -403,8 +429,9 @@ export function useSubtitles({
           meta?.completed,
         );
       if (needsRestart) {
-        await startEmbeddedSubStream(subIdx, label, Math.max(0, targetTimeSecs - 5));
+        return await startEmbeddedSubStream(subIdx, label, Math.max(0, targetTimeSecs - 5));
       }
+      return true;
     },
     [startEmbeddedSubStream, subOffsetSecs],
   );
@@ -541,7 +568,7 @@ export function useSubtitles({
   );
 
   const selectOnlineSubInternal = useCallback(
-    async (sub: OnlineSubtitleItem) => {
+    async (sub: OnlineSubtitleItem): Promise<boolean> => {
       const reqId = ++onlineSubReqRef.current;
       embeddedSubAbortRef.current?.abort();
       activeEmbeddedRef.current = null;
@@ -553,25 +580,27 @@ export function useSubtitles({
         setLoadingSubId(null);
         setSubError(null);
         setSelectedSubId(existing.id);
-        return;
+        return true;
       }
       setLoadingSubId(sub.id);
       setSubError(null);
       try {
         const vtt = await api.fetchSubtitleVtt(sub.url);
         if (!mountedRef.current || reqId !== onlineSubReqRef.current) {
-          return;
+          return false;
         }
         setSubTracks((prev) => [
           ...prev.filter((t) => t.id !== trackId),
           { id: trackId, label: `${sub.lang_label} (${sub.source})`, vtt },
         ]);
         setSelectedSubId(trackId);
+        return true;
       } catch (err) {
         if (!mountedRef.current || reqId !== onlineSubReqRef.current) {
-          return;
+          return false;
         }
         setSubError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         if (mountedRef.current && reqId === onlineSubReqRef.current) {
           setLoadingSubId(null);
@@ -602,18 +631,42 @@ export function useSubtitles({
       !autoSelectSubtitles ||
       subLangFilter === "all" ||
       userOverrodeSubRef.current ||
-      autoSelectedSessionRef.current === sessionKey
+      autoSelectedSessionRef.current === sessionKey ||
+      autoEmbeddedPendingSessionRef.current === sessionKey
     ) {
       return;
     }
 
-    if (session.remuxToken ?? session.magnetToken) {
+    const targetSession = sessionKey;
+    if (
+      (session.remuxToken ?? session.magnetToken) &&
+      embeddedAutoFailedSessionRef.current !== sessionKey
+    ) {
       const bestEmbedded = findBestEmbeddedSubtitle(session.embeddedSubs ?? [], subLangFilter);
       if (bestEmbedded) {
         const startSecs = sessionStartPendingRef.current ? 0 : currentTimeRef.current;
         sessionStartPendingRef.current = false;
-        autoSelectedSessionRef.current = sessionKey;
-        void activateEmbeddedSub(bestEmbedded.sub_idx, bestEmbedded.label, startSecs);
+        autoEmbeddedPendingSessionRef.current = sessionKey;
+        void activateEmbeddedSub(bestEmbedded.sub_idx, bestEmbedded.label, startSecs).then(
+          (ok) => {
+            if (autoEmbeddedPendingSessionRef.current === targetSession) {
+              autoEmbeddedPendingSessionRef.current = null;
+            }
+            if (
+              !mountedRef.current ||
+              sessionKeyRef.current !== targetSession ||
+              userOverrodeSubRef.current
+            ) {
+              return;
+            }
+            if (ok) {
+              autoSelectedSessionRef.current = targetSession;
+            } else {
+              embeddedAutoFailedSessionRef.current = targetSession;
+              setAutoSelectRetryTick((tick) => tick + 1);
+            }
+          },
+        );
         return;
       }
     }
@@ -621,8 +674,11 @@ export function useSubtitles({
     const bestOnline = findBestOnlineSubtitle(onlineSubs, subLangFilter);
     if (bestOnline) {
       sessionStartPendingRef.current = false;
-      autoSelectedSessionRef.current = sessionKey;
-      void selectOnlineSubInternal(bestOnline);
+      void selectOnlineSubInternal(bestOnline).then((ok) => {
+        if (mountedRef.current && sessionKeyRef.current === targetSession && ok) {
+          autoSelectedSessionRef.current = targetSession;
+        }
+      });
     }
   }, [
     autoSelectSubtitles,
@@ -632,6 +688,8 @@ export function useSubtitles({
     session.magnetToken,
     session.embeddedSubs,
     onlineSubs,
+    autoSelectRetryTick,
+    mountedRef,
     activateEmbeddedSub,
     selectOnlineSubInternal,
   ]);
