@@ -2,6 +2,7 @@
   "name": "streambert-desktop-ui",
   "private": true,
   "version": "0.6.6",
+  "license": "GPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
