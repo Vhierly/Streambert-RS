@@ -74,6 +74,47 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     expect(await screen.findByText(/Estimated Watch Hours/i)).toBeInTheDocument();
   });
 
+  it("serializes +1 Ep double-clicks to +2 and disables row updates while pending (#285)", async () => {
+    let releaseFirst: (() => void) | null = null;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const originalUpsert = api.upsertLibraryEntry.bind(api);
+    const upsertSpy = vi
+      .spyOn(api, "upsertLibraryEntry")
+      .mockImplementationOnce(async (req) => {
+        await firstGate;
+        return originalUpsert(req);
+      })
+      .mockImplementation((req) => originalUpsert(req));
+
+    render(<LibraryPage />);
+
+    const frierenRow = (await screen.findByText(/Frieren: Beyond Journey's End/i)).closest(
+      "[data-library-row]",
+    ) as HTMLElement;
+    const incrementBtn = within(frierenRow).getByRole("button", { name: "+1 Ep" });
+    fireEvent.click(incrementBtn);
+    fireEvent.click(incrementBtn);
+
+    expect(within(frierenRow).getByLabelText(/Status for Frieren/i)).toBeDisabled();
+    expect(within(frierenRow).getByLabelText(/Rating for Frieren/i)).toBeDisabled();
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(1);
+    });
+
+    (releaseFirst as (() => void) | null)?.();
+
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(upsertSpy.mock.calls.map(([req]) => req.episodes_watched)).toEqual([13, 14]);
+    await waitFor(() => {
+      expect(within(frierenRow).getByText("Episodes: 14 / 28")).toBeInTheDocument();
+      expect(within(frierenRow).getByLabelText(/Status for Frieren/i)).not.toBeDisabled();
+    });
+  });
+
   it("creates custom collections, adds entries, and deletes collections", async () => {
     const createColSpy = vi.spyOn(api, "createCustomCollection");
     const addColSpy = vi.spyOn(api, "addEntryToCollection");
@@ -187,6 +228,60 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
         }),
       );
     });
+  });
+
+  it("keeps the latest DetailPage library status when an older status request fails (#289)", async () => {
+    await api.upsertLibraryEntry({
+      id: `tmdb:movie:${DEMO_MOVIES[0].id}`,
+      media_kind: "Movie",
+      tmdb_id: DEMO_MOVIES[0].id,
+      title: DEMO_MOVIES[0].title!,
+      status: "watching",
+      rating: 9,
+      notes: "Rewatching in 4K",
+    });
+    let rejectFirst: ((err: Error) => void) | null = null;
+    const firstRequest = new Promise<never>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const originalUpsert = api.upsertLibraryEntry.bind(api);
+    const upsertSpy = vi
+      .spyOn(api, "upsertLibraryEntry")
+      .mockImplementationOnce(() => firstRequest)
+      .mockImplementation((req) => originalUpsert(req));
+
+    render(
+      <DetailPage
+        item={DEMO_MOVIES[0]}
+        onBack={vi.fn()}
+        onSelectMedia={vi.fn()}
+      />,
+    );
+
+    const statusSelect = await screen.findByLabelText("Library status");
+    await waitFor(() => {
+      expect(statusSelect).toHaveValue("watching");
+    });
+
+    fireEvent.change(statusSelect, { target: { value: "completed" } });
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.change(statusSelect, { target: { value: "dropped" } });
+    await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(statusSelect).toHaveValue("dropped");
+
+    await act(async () => {
+      rejectFirst?.(new Error("older request failed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(statusSelect).toHaveValue("dropped");
+    expect(upsertSpy.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({ status: "dropped", rating: 9, notes: "Rewatching in 4K" }),
+    );
   });
 
   it("caps +1 Ep at total_episodes and supports manual OAuth code completion fallback", async () => {

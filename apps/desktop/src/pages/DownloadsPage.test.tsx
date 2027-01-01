@@ -363,6 +363,60 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     expect(saveProgressSpy).not.toHaveBeenCalled();
   });
 
+  it("serializes concurrency changes and Save Settings so stale max_concurrent cannot overwrite (#286)", async () => {
+    let releaseUpdate: (() => void) | null = null;
+    const updateGate = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    const originalUpdate = api.updateDownloadSettings.bind(api);
+    const updateSpy = vi
+      .spyOn(api, "updateDownloadSettings")
+      .mockImplementationOnce(async (settings) => {
+        await updateGate;
+        return originalUpdate(settings);
+      })
+      .mockImplementation((settings) => originalUpdate(settings));
+
+    render(<DownloadsPage />);
+    await screen.findByRole("heading", { level: 1, name: "Downloads" });
+
+    const btn4x = screen.getByRole("button", { name: "Concurrency 4x" });
+    await waitFor(() => {
+      expect(btn4x).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Settings & Tools/i }));
+    const saveButton = screen.getByRole("button", { name: "Save Settings" });
+    fireEvent.click(btn4x);
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(btn4x).toBeDisabled();
+    expect(saveButton).toBeDisabled();
+    fireEvent.click(saveButton);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ max_concurrent: 4 }),
+    );
+
+    (releaseUpdate as (() => void) | null)?.();
+    await waitFor(() => {
+      expect(btn4x).not.toBeDisabled();
+    });
+    expect(btn4x).toHaveAttribute("aria-pressed", "true");
+    expect(saveButton).not.toBeDisabled();
+
+    fireEvent.click(saveButton);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(updateSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ max_concurrent: 4 }),
+    );
+  });
+
   it("disables concurrency buttons until initial snapshot loads so early clicks are never dropped (#39)", async () => {
     let resolveSnapshot!: (value: Awaited<ReturnType<typeof api.getDownloadsSnapshot>>) => void;
     const pendingSnapshot = new Promise<Awaited<ReturnType<typeof api.getDownloadsSnapshot>>>(

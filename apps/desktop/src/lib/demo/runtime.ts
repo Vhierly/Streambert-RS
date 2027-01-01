@@ -66,7 +66,12 @@ import { DEMO_ALL_MEDIA, DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE, DEMO_TV_SEASONS, 
 import type { DiagnosticLogExport } from "../ipc";
 import { hasDemoQueryFlag, isLiveProxyMode } from "../runtimeEnv";
 import { srtToVttClient } from "../subtitles";
-import { buildDemoBackupRecord, computeSha256Hex, parseDemoBackup } from "./backup";
+import {
+  buildDemoBackupRecord,
+  computeSha256Hex,
+  parseDemoBackup,
+  verifyDemoBackupChecksum,
+} from "./backup";
 import {
   annotateMediaItem,
   buildLiveDiscoverPath,
@@ -95,6 +100,44 @@ function isDemoDownloadDirAvailable(downloadDir: string | undefined): boolean {
     return true;
   }
   return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
+async function canonicalDemoLibraryId(req: UpsertLibraryEntryRequest): Promise<string> {
+  const explicit = req.id?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
+  if (req.tmdb_id !== undefined && req.tmdb_id !== null) {
+    return `tmdb:${kindStr}:${req.tmdb_id}`;
+  }
+  const externalId = req.external_id?.trim();
+  if (externalId) {
+    return `ext:${kindStr}:${externalId.toLowerCase()}`;
+  }
+  const trimmedTitle = req.title.trim();
+  const lower = trimmedTitle.toLowerCase();
+  const hasNonAscii = /[^\x00-\x7F]/.test(trimmedTitle);
+  let slug = "";
+  let lastDash = false;
+  for (const c of lower) {
+    if ((c >= "a" && c <= "z") || (c >= "0" && c <= "9")) {
+      slug += c;
+      lastDash = false;
+    } else if (!lastDash && slug.length > 0) {
+      slug += "-";
+      lastDash = true;
+    }
+  }
+  slug = slug.replace(/^-+|-+$/g, "");
+  if (slug.length === 0 || hasNonAscii) {
+    const digest = await computeSha256Hex(`${kindStr}:${lower}`);
+    const hashHex = digest.slice(0, 16);
+    return slug.length === 0
+      ? `custom:${kindStr}:h-${hashHex}`
+      : `custom:${kindStr}:${slug}-${hashHex}`;
+  }
+  return `custom:${kindStr}:${slug}`;
 }
 
 export const demoApi = {
@@ -997,14 +1040,7 @@ export const demoApi = {
 
   async upsertLibraryEntry(req: UpsertLibraryEntryRequest): Promise<LibraryEntry> {
     const demoState = getDemoState();
-    const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
-    const id =
-      req.id?.trim() ||
-      (req.tmdb_id
-        ? `tmdb:${kindStr}:${req.tmdb_id}`
-        : req.external_id
-          ? `ext:${req.external_id.toLowerCase()}`
-          : `custom:${req.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+    const id = await canonicalDemoLibraryId(req);
     const now = Math.floor(Date.now() / 1000);
     const existingIdx = demoState.libraryEntries.findIndex((e) => e.id === id);
     const existing = existingIdx >= 0 ? demoState.libraryEntries[existingIdx] : null;
@@ -1467,23 +1503,27 @@ export const demoApi = {
 
   async previewAppBackup(backupJson: string): Promise<AppBackupPreview> {
     const parsed = parseDemoBackup(backupJson);
-    const { sha256, ...withoutHash } = parsed;
-    const expectedHash = await computeSha256Hex(JSON.stringify(withoutHash));
-    const settingsCount = Object.keys(parsed.settings ?? {}).length;
+    const settings = parsed.data.settings ?? {};
+    const library = parsed.data.library ?? {};
+    const entries = Array.isArray(library.entries) ? library.entries : [];
+    const collections = Array.isArray(library.collections) ? library.collections : [];
+    const watchProgress = Array.isArray(settings.watch_progress_v1)
+      ? settings.watch_progress_v1
+      : [];
+    const downloadSettings = parsed.data.download_settings;
     return {
       version: parsed.version,
-      exported_at: parsed.exported_at,
-      sha256_verified: typeof sha256 === "string" && sha256.length > 0 && sha256 === expectedHash,
-      settings_count: settingsCount,
-      library_entries_count: parsed.library_entries.length,
-      collections_count: parsed.collections.length,
-      watch_progress_count: Array.isArray(
-        (parsed.settings as Record<string, unknown> | undefined)?.watch_progress_v1,
-      )
-        ? ((parsed.settings as Record<string, unknown>).watch_progress_v1 as unknown[]).length
-        : 0,
-      has_download_settings: Boolean(parsed.download_settings),
-      download_dir_available: isDemoDownloadDirAvailable(parsed.download_settings?.download_dir),
+      exported_at: parsed.exportedAt,
+      sha256_verified:
+        typeof parsed.sha256 === "string" &&
+        parsed.sha256.length > 0 &&
+        (await verifyDemoBackupChecksum(parsed)),
+      settings_count: Object.keys(settings).length,
+      library_entries_count: entries.length,
+      collections_count: collections.length,
+      watch_progress_count: watchProgress.length,
+      has_download_settings: Boolean(downloadSettings),
+      download_dir_available: isDemoDownloadDirAvailable(downloadSettings?.download_dir),
     };
   },
 
@@ -1494,66 +1534,161 @@ export const demoApi = {
     const demoState = getDemoState();
     const parsed = parseDemoBackup(backupJson);
     if (
-      parsed.download_settings &&
-      !isDemoDownloadDirAvailable(parsed.download_settings.download_dir)
+      parsed.sha256 !== undefined &&
+      !(await verifyDemoBackupChecksum(parsed))
+    ) {
+      throw new Error("backup SHA-256 checksum mismatch");
+    }
+    const downloadSettings = parsed.data.download_settings;
+    if (
+      downloadSettings &&
+      !isDemoDownloadDirAvailable(downloadSettings.download_dir)
     ) {
       throw new Error(
-        `download settings restore failed (state rolled back): download directory '${parsed.download_settings.download_dir}' is unavailable`,
+        `download settings restore failed (state rolled back): download directory '${downloadSettings.download_dir}' is unavailable`,
       );
     }
+    const settings = parsed.data.settings ?? {};
+    const library = parsed.data.library ?? {};
+    const parsedEntries = Array.isArray(library.entries) ? library.entries : [];
+    const parsedCollections = Array.isArray(library.collections)
+      ? library.collections
+      : [];
     const safety = await buildDemoBackupRecord(demoState, "safety-backup");
     demoState.localBackups = [safety.record, ...demoState.localBackups].slice(0, 20);
 
     let settingsRestored = 0;
-    if (parsed.settings?.tmdb_language) {
-      demoState.tmdbLanguage = parsed.settings.tmdb_language;
+    if (typeof settings.tmdb_language === "string" && settings.tmdb_language.trim()) {
+      demoState.tmdbLanguage = settings.tmdb_language;
       settingsRestored += 1;
     }
-    if (parsed.settings?.doh) {
-      demoState.doh = { ...parsed.settings.doh };
-      settingsRestored += 1;
+    if (settings.doh_settings && typeof settings.doh_settings === "object") {
+      const doh = settings.doh_settings;
+      const allowedProviders = ["cloudflare", "google", "quad9", "adguard", "custom"];
+      if (allowedProviders.includes(doh.provider)) {
+        demoState.doh = {
+          enabled: Boolean(doh.enabled),
+          provider: doh.provider,
+          custom_url: typeof doh.custom_url === "string" ? doh.custom_url : "",
+        };
+        settingsRestored += 1;
+      }
     }
-    if (parsed.settings?.privacy) {
+    if (
+      settings.privacy_filter_settings &&
+      typeof settings.privacy_filter_settings === "object"
+    ) {
+      const privacy = settings.privacy_filter_settings;
       demoState.privacyStats = {
         ...demoState.privacyStats,
-        enabled: Boolean(parsed.settings.privacy.enabled),
-        custom_domains: Array.isArray(parsed.settings.privacy.custom_domains)
-          ? [...parsed.settings.privacy.custom_domains]
+        enabled: Boolean(privacy.enabled),
+        custom_domains: Array.isArray(privacy.custom_blocked_domains)
+          ? privacy.custom_blocked_domains.filter((d): d is string => typeof d === "string")
           : [],
       };
       settingsRestored += 1;
     }
-    if (parsed.settings?.discord) {
-      demoState.discordStatus = {
-        ...demoState.discordStatus,
-        enabled: Boolean(parsed.settings.discord.enabled),
-        client_id: parsed.settings.discord.client_id || "1522558650076627076",
-        show_timestamps: Boolean(parsed.settings.discord.show_timestamps),
+    if (settings.privacy_block_stats && typeof settings.privacy_block_stats === "object") {
+      const stats = settings.privacy_block_stats;
+      demoState.privacyStats = {
+        ...demoState.privacyStats,
+        blocked_total:
+          typeof stats.blocked_total === "number" && Number.isFinite(stats.blocked_total)
+            ? Math.max(0, Math.floor(stats.blocked_total))
+            : demoState.privacyStats.blocked_total,
+        recent_blocked: Array.isArray(stats.recent_blocked)
+          ? stats.recent_blocked
+              .filter(
+                (entry): entry is { domain: string; reason: string; blocked_at: number } =>
+                  Boolean(entry) &&
+                  typeof entry === "object" &&
+                  typeof entry.domain === "string" &&
+                  typeof entry.reason === "string" &&
+                  typeof entry.blocked_at === "number",
+              )
+              .map((entry) => ({ ...entry }))
+          : [],
       };
       settingsRestored += 1;
     }
-    if (parsed.download_settings) {
-      demoState.downloadSettings = { ...parsed.download_settings };
+    if (
+      settings.discord_rpc_settings &&
+      typeof settings.discord_rpc_settings === "object"
+    ) {
+      const discord = settings.discord_rpc_settings;
+      demoState.discordStatus = {
+        ...demoState.discordStatus,
+        enabled: Boolean(discord.enabled),
+        client_id: discord.client_id || "1522558650076627076",
+        show_timestamps: Boolean(discord.show_timestamps),
+      };
+      settingsRestored += 1;
+    }
+    if (Array.isArray(settings.stremio_addons)) {
+      const restoredAddons = settings.stremio_addons.map((addon) => ({
+        ...addon,
+        types: Array.isArray(addon.types) ? [...addon.types] : [],
+      }));
+      if (replaceExisting) {
+        demoState.addons = restoredAddons;
+      } else {
+        const addonMap = new Map(demoState.addons.map((addon) => [addon.id, addon]));
+        for (const addon of restoredAddons) {
+          addonMap.set(addon.id, addon);
+        }
+        demoState.addons = Array.from(addonMap.values());
+      }
+      settingsRestored += 1;
+    } else if (replaceExisting) {
+      demoState.addons = [];
+    }
+    if (Array.isArray(settings.watch_progress_v1)) {
+      const restoredProgress = settings.watch_progress_v1.map((entry) => ({
+        ...entry,
+        poster_path: entry.poster_path ?? null,
+        backdrop_path: entry.backdrop_path ?? null,
+        episode_name: entry.episode_name ?? null,
+      }));
+      if (replaceExisting) {
+        demoState.watchProgress = Object.fromEntries(
+          restoredProgress.map((entry) => [entry.key, entry]),
+        );
+      } else {
+        const nextProgress = { ...demoState.watchProgress };
+        for (const entry of restoredProgress) {
+          const existing = nextProgress[entry.key];
+          if (!existing || entry.updated_at >= existing.updated_at) {
+            nextProgress[entry.key] = entry;
+          }
+        }
+        demoState.watchProgress = nextProgress;
+      }
+      settingsRestored += 1;
+    } else if (replaceExisting) {
+      demoState.watchProgress = {};
+    }
+    if (downloadSettings) {
+      demoState.downloadSettings = { ...downloadSettings };
     }
 
     if (replaceExisting) {
-      demoState.libraryEntries = parsed.library_entries.map((e) => ({
+      demoState.libraryEntries = parsedEntries.map((e) => ({
         ...e,
         genres: [...(e.genres ?? [])],
       }));
-      demoState.collections = parsed.collections.map((c) => ({
+      demoState.collections = parsedCollections.map((c) => ({
         ...c,
         entry_ids: [...(c.entry_ids ?? [])],
       }));
     } else {
       const entryMap = new Map(demoState.libraryEntries.map((e) => [e.id, e]));
-      for (const e of parsed.library_entries) {
+      for (const e of parsedEntries) {
         entryMap.set(e.id, { ...e, genres: [...(e.genres ?? [])] });
       }
       demoState.libraryEntries = Array.from(entryMap.values());
 
       const colMap = new Map(demoState.collections.map((c) => [c.id, c]));
-      for (const c of parsed.collections) {
+      for (const c of parsedCollections) {
         const existing = colMap.get(c.id);
         if (existing) {
           const mergedIds = Array.from(new Set([...existing.entry_ids, ...(c.entry_ids ?? [])]));
@@ -1564,11 +1699,38 @@ export const demoApi = {
       }
       demoState.collections = Array.from(colMap.values());
     }
+    if (library.scrobble_settings && typeof library.scrobble_settings === "object") {
+      const scrobble = library.scrobble_settings;
+      demoState.scrobbleSettings = {
+        completion_threshold_pct:
+          typeof scrobble.completion_threshold_pct === "number"
+            ? Math.min(99, Math.max(50, Math.round(scrobble.completion_threshold_pct)))
+            : demoState.scrobbleSettings.completion_threshold_pct,
+        auto_update_library: Boolean(scrobble.auto_update_library),
+        auto_scrobble_anilist: Boolean(scrobble.auto_scrobble_anilist),
+        auto_scrobble_trakt: Boolean(scrobble.auto_scrobble_trakt),
+      };
+      for (const status of demoState.syncStatuses) {
+        status.auto_scrobble =
+          status.provider === "anilist"
+            ? demoState.scrobbleSettings.auto_scrobble_anilist
+            : demoState.scrobbleSettings.auto_scrobble_trakt;
+      }
+    }
+    if (Array.isArray(library.sync_states)) {
+      for (const sync of library.sync_states) {
+        const status = demoState.syncStatuses.find((s) => s.provider === sync.provider);
+        if (status) {
+          status.last_synced_at = sync.last_synced_at;
+          status.last_summary = sync.last_summary;
+        }
+      }
+    }
 
     return {
       settings_restored: settingsRestored,
-      library_entries_restored: parsed.library_entries.length,
-      collections_restored: parsed.collections.length,
+      library_entries_restored: parsedEntries.length,
+      collections_restored: parsedCollections.length,
       safety_backup_path: safety.exportResult.saved_path,
     };
   },

@@ -2,6 +2,7 @@ import { useEffect, useState, type RefObject } from "react";
 import { Download, Eye, RotateCcw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { downloadBlob } from "@/lib/downloadBlob";
 import { api } from "@/lib/ipc";
 import type {
   AppBackupExport,
@@ -134,17 +135,10 @@ export function BackupRestoreSection({
     try {
       const exported = await api.exportAppBackup();
       setExportResult(exported);
-      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-        const blob = new Blob([exported.backup_json], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = exported.file_name;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        URL.revokeObjectURL(url);
-      }
+      downloadBlob(
+        new Blob([exported.backup_json], { type: "application/json" }),
+        exported.file_name,
+      );
       await onReloadLocalBackups();
     } catch (err) {
       setBackupError(err instanceof Error ? err.message : String(err));

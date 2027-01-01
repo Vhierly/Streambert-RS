@@ -785,6 +785,196 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     expect(discordToggle).toHaveAttribute("aria-checked", "false");
   });
 
+  it("keeps unsaved custom DoH URL draft across bootstrap refreshes and focused resyncs (#291)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "custom", custom_url: "https://saved.example/dns-query" },
+      app_version: "0.6.6",
+    };
+    const { rerender } = render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const input = await screen.findByLabelText(/Custom HTTPS DoH URL/i);
+    expect(input).toHaveValue("https://saved.example/dns-query");
+
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "https://draft.example/dns-query" } });
+
+    rerender(
+      <SettingsPage
+        bootstrap={{
+          ...bootstrap,
+          has_tmdb_token: false,
+          tmdb_language: "fr-FR",
+          doh: { ...bootstrap.doh },
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+    expect(input).toHaveValue("https://draft.example/dns-query");
+
+    rerender(
+      <SettingsPage
+        bootstrap={{
+          ...bootstrap,
+          doh: {
+            enabled: true,
+            provider: "custom",
+            custom_url: "https://remote.example/dns-query",
+          },
+        }}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+    expect(input).toHaveValue("https://draft.example/dns-query");
+  });
+
+  it("applies saved custom DoH URL on first load and normalized value after successful save (#291)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: true, provider: "custom", custom_url: "https://saved.example/dns-query" },
+      app_version: "0.6.6",
+    };
+    const applySpy = vi.spyOn(api, "setDohSettings").mockResolvedValue({
+      ok: true,
+      active_server: "https://normalized.example/dns-query",
+      settings: {
+        enabled: true,
+        provider: "custom",
+        custom_url: "https://normalized.example/dns-query",
+      },
+    });
+    const onDohUpdated = vi.fn();
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={onDohUpdated}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const input = await screen.findByLabelText(/Custom HTTPS DoH URL/i);
+    expect(input).toHaveValue("https://saved.example/dns-query");
+    fireEvent.change(input, {
+      target: { value: "  https://normalized.example/dns-query  " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save Custom URL/i }));
+
+    await waitFor(() => {
+      expect(applySpy).toHaveBeenCalledWith({
+        enabled: true,
+        provider: "custom",
+        custom_url: "https://normalized.example/dns-query",
+      });
+      expect(onDohUpdated).toHaveBeenCalledWith(
+        expect.objectContaining({ custom_url: "https://normalized.example/dns-query" }),
+      );
+      expect(input).toHaveValue("https://normalized.example/dns-query");
+    });
+  });
+
+  it("keeps typed Discord Application ID when deferred status load resolves and saves typed ID (#291)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.6",
+    };
+    let resolveStatus:
+      | ((status: Awaited<ReturnType<typeof api.getDiscordRpcStatus>>) => void)
+      | undefined;
+    const statusPromise = new Promise<Awaited<ReturnType<typeof api.getDiscordRpcStatus>>>(
+      (resolve) => {
+        resolveStatus = resolve;
+      },
+    );
+    const getStatusSpy = vi
+      .spyOn(api, "getDiscordRpcStatus")
+      .mockReturnValue(statusPromise);
+    const setDiscordSpy = vi.spyOn(api, "setDiscordRpcSettings");
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const input = await screen.findByLabelText(/Discord Application ID/i);
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "123456789012345678" } });
+
+    (resolveStatus as (status: Awaited<ReturnType<typeof api.getDiscordRpcStatus>>) => void)({
+      enabled: false,
+      connected: false,
+      client_id: "999999999999999999",
+      show_timestamps: false,
+      current_activity: null,
+      last_error: null,
+    });
+
+    await waitFor(() => {
+      expect(getStatusSpy).toHaveBeenCalled();
+      expect(screen.getByLabelText(/Show Discord elapsed timestamps/i)).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+    });
+    expect(input).toHaveValue("123456789012345678");
+
+    fireEvent.click(screen.getByRole("button", { name: /Save Client ID/i }));
+    await waitFor(() => {
+      expect(setDiscordSpy).toHaveBeenCalledWith(expect.objectContaining({ client_id: "123456789012345678" }));
+    });
+  });
+
+  it("shows saved Discord Application ID when status load completes without a dirty draft (#291)", async () => {
+    const bootstrap: BootstrapStatus = {
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.6",
+    };
+    vi.spyOn(api, "getDiscordRpcStatus").mockResolvedValue({
+      enabled: false,
+      connected: false,
+      client_id: "555555555555555555",
+      show_timestamps: true,
+      current_activity: null,
+      last_error: null,
+    });
+
+    render(
+      <SettingsPage
+        bootstrap={bootstrap}
+        onBootstrapUpdated={vi.fn()}
+        onDohUpdated={vi.fn()}
+        onOpenTokenModal={vi.fn()}
+      />,
+    );
+
+    const input = await screen.findByLabelText(/Discord Application ID/i);
+    await waitFor(() => {
+      expect(input).toHaveValue("555555555555555555");
+    });
+  });
+
   it("renders DNS-over-HTTPS Scope transparency panel and supports Backup & Restore flow", async () => {
     const bootstrap: BootstrapStatus = {
       has_tmdb_token: true,
@@ -799,6 +989,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     const prevCreate = URL.createObjectURL;
     const prevRevoke = URL.revokeObjectURL;
+    const revokeMock = vi.fn();
     Object.defineProperty(URL, "createObjectURL", {
       configurable: true,
       writable: true,
@@ -807,7 +998,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     Object.defineProperty(URL, "revokeObjectURL", {
       configurable: true,
       writable: true,
-      value: vi.fn(),
+      value: revokeMock,
     });
 
     try {
@@ -832,6 +1023,13 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       });
       const exported = await exportSpy.mock.results[0].value;
       expect(await screen.findByText(/SHA-256:/i)).toBeInTheDocument();
+      expect(revokeMock).not.toHaveBeenCalled();
+      await waitFor(
+        () => {
+          expect(revokeMock).toHaveBeenCalledWith("blob:http://localhost/backup");
+        },
+        { timeout: 1500 },
+      );
 
       // Upload JSON file for preview
       const fileInput = screen.getByLabelText(/Choose backup JSON file/i);
@@ -1586,25 +1784,58 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
     };
 
     const exportLogsSpy = vi.spyOn(api, "exportDiagnosticLogs");
-
-    render(
-      <SettingsPage
-        bootstrap={bootstrap}
-        onBootstrapUpdated={vi.fn()}
-        onDohUpdated={vi.fn()}
-        onOpenTokenModal={vi.fn()}
-      />,
-    );
-
-    const exportBtn = screen.getByRole("button", { name: /Export Diagnostic Logs/i });
-    fireEvent.click(exportBtn);
-
-    await waitFor(() => {
-      expect(exportLogsSpy).toHaveBeenCalledTimes(1);
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost/diag-logs"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: revokeMock,
     });
 
-    expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
-    expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
+    try {
+      render(
+        <SettingsPage
+          bootstrap={bootstrap}
+          onBootstrapUpdated={vi.fn()}
+          onDohUpdated={vi.fn()}
+          onOpenTokenModal={vi.fn()}
+        />,
+      );
+
+      const exportBtn = screen.getByRole("button", { name: /Export Diagnostic Logs/i });
+      fireEvent.click(exportBtn);
+
+      await waitFor(() => {
+        expect(exportLogsSpy).toHaveBeenCalledTimes(1);
+      });
+
+      expect(await screen.findByText(/Logs folder:/i)).toBeInTheDocument();
+      expect(screen.getByText(/Streambert-RS Diagnostic Logs/i)).toBeInTheDocument();
+      expect(revokeMock).not.toHaveBeenCalled();
+      await waitFor(
+        () => {
+          expect(revokeMock).toHaveBeenCalledWith("blob:http://localhost/diag-logs");
+        },
+        { timeout: 1500 },
+      );
+    } finally {
+      if (prevCreate) {
+        Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: prevCreate });
+      } else {
+        delete (URL as unknown as { createObjectURL?: unknown }).createObjectURL;
+      }
+      if (prevRevoke) {
+        Object.defineProperty(URL, "revokeObjectURL", { configurable: true, writable: true, value: prevRevoke });
+      } else {
+        delete (URL as unknown as { revokeObjectURL?: unknown }).revokeObjectURL;
+      }
+    }
   });
 
   it("shows fallback storage warning only when encrypted_file_fallback is active", async () => {

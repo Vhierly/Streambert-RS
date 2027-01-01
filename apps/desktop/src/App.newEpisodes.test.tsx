@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
 import { api, resetDemoState } from "./lib/ipc";
 import * as updaterModule from "./lib/updater";
@@ -119,6 +119,101 @@ describe("App newEpisodes state invalidation (#76)", () => {
     await waitFor(() => {
       expect(screen.queryByText("New episodes")).not.toBeInTheDocument();
       expect(screen.queryByText("セヴェランス")).not.toBeInTheDocument();
+    });
+  });
+
+  it("ignores stale out-of-order new-episode responses from earlier checks (#287)", async () => {
+    mockAppStartup({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.6",
+    });
+    let resolveInitial!: (alerts: NewEpisodeAlert[]) => void;
+    let resolveUpdated!: (alerts: NewEpisodeAlert[]) => void;
+    const initialCheck = new Promise<NewEpisodeAlert[]>((resolve) => {
+      resolveInitial = resolve;
+    });
+    const updatedCheck = new Promise<NewEpisodeAlert[]>((resolve) => {
+      resolveUpdated = resolve;
+    });
+    const checkSpy = vi
+      .spyOn(api, "checkNewEpisodes")
+      .mockImplementationOnce(() => initialCheck)
+      .mockImplementationOnce(() => updatedCheck);
+    vi.spyOn(api, "setTmdbLanguage").mockResolvedValue("ja-JP");
+
+    render(<App />);
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.change(await screen.findByLabelText("Metadata language"), {
+      target: { value: "ja-JP" },
+    });
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledTimes(2);
+    });
+
+    // Latest request resolves first.
+    resolveUpdated([UPDATED_ALERT]);
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
+    expect(await screen.findByText("セヴェランス")).toBeInTheDocument();
+
+    // Earlier request resolving later must not overwrite the newer alerts.
+    resolveInitial([INITIAL_ALERT]);
+    await waitFor(() => {
+      expect(screen.queryByText("Severance")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("セヴェランス")).toBeInTheDocument();
+  });
+
+  it("keeps the checking indicator while the newest new-episode request is pending (#287)", async () => {
+    mockAppStartup({
+      has_tmdb_token: true,
+      tmdb_language: "en-US",
+      doh: { enabled: false, provider: "cloudflare", custom_url: "" },
+      app_version: "0.6.6",
+    });
+    let resolveInitial!: (alerts: NewEpisodeAlert[]) => void;
+    let resolveUpdated!: (alerts: NewEpisodeAlert[]) => void;
+    const initialCheck = new Promise<NewEpisodeAlert[]>((resolve) => {
+      resolveInitial = resolve;
+    });
+    const updatedCheck = new Promise<NewEpisodeAlert[]>((resolve) => {
+      resolveUpdated = resolve;
+    });
+    const checkSpy = vi
+      .spyOn(api, "checkNewEpisodes")
+      .mockImplementationOnce(() => initialCheck)
+      .mockImplementationOnce(() => updatedCheck);
+    vi.spyOn(api, "setTmdbLanguage").mockResolvedValue("ja-JP");
+
+    render(<App />);
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.change(await screen.findByLabelText("Metadata language"), {
+      target: { value: "ja-JP" },
+    });
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledTimes(2);
+    });
+
+    resolveInitial([INITIAL_ALERT]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
+    expect(await screen.findByText("Checking for new episodes…")).toBeInTheDocument();
+    expect(screen.queryByText("Severance")).not.toBeInTheDocument();
+
+    resolveUpdated([UPDATED_ALERT]);
+    expect(await screen.findByText("セヴェランス")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText("Checking for new episodes…")).not.toBeInTheDocument();
     });
   });
 

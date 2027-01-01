@@ -1,6 +1,7 @@
 import { useState, type RefObject } from "react";
 import { Download, ExternalLink, RefreshCw, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { downloadBlob } from "@/lib/downloadBlob";
 import { api, type DiagnosticLogExport } from "@/lib/ipc";
 import { GITHUB_RELEASES_URL } from "@/lib/updater";
 import type { UseAppUpdaterResult } from "@/lib/useAppUpdater";
@@ -27,17 +28,10 @@ export function AboutSection({
     try {
       const exported = await api.exportDiagnosticLogs();
       setDiagResult(exported);
-      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-        const blob = new Blob([exported.logs_text], { type: "text/plain" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = exported.file_name;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        URL.revokeObjectURL(url);
-      }
+      downloadBlob(
+        new Blob([exported.logs_text], { type: "text/plain" }),
+        exported.file_name,
+      );
     } catch (err) {
       setDiagError(err instanceof Error ? err.message : String(err));
     } finally {

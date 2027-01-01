@@ -87,6 +87,8 @@ export function App() {
   const [newEpisodes, setNewEpisodes] = useState<NewEpisodeAlert[]>([]);
   const [dismissedNewEpisodeIds, setDismissedNewEpisodeIds] = useState<number[]>([]);
   const notifiedEpisodeKeysRef = useRef<Set<string>>(new Set());
+  const newEpisodesRequestSeqRef = useRef(0);
+  const continueWatchingSeqRef = useRef(0);
   const updater = useAppUpdater({ autoCheck: true });
 
   const dismissToast = useCallback((id: string) => {
@@ -158,9 +160,13 @@ export function App() {
   const activeDownloadCount = downloadsMonitor.activeDownloadCount;
 
   const runCheckNewEpisodes = useCallback(async (force = false) => {
+    const requestSeq = ++newEpisodesRequestSeqRef.current;
     setCheckingNewEpisodes(true);
     try {
       const alerts = await api.checkNewEpisodes(force);
+      if (requestSeq !== newEpisodesRequestSeqRef.current) {
+        return;
+      }
       setNewEpisodes(alerts);
       if (force) {
         setDismissedNewEpisodeIds([]);
@@ -184,7 +190,9 @@ export function App() {
     } catch {
       // Keep episode checks non-blocking on transient network issues.
     } finally {
-      setCheckingNewEpisodes(false);
+      if (requestSeq === newEpisodesRequestSeqRef.current) {
+        setCheckingNewEpisodes(false);
+      }
     }
   }, []);
 
@@ -228,6 +236,7 @@ export function App() {
         const shouldSurfaceTrendingError = boot.has_tmdb_token || isDemoMode();
         let trendingError: string | null = null;
 
+        const historySeq = ++continueWatchingSeqRef.current;
         const [trending, history] = await Promise.all([
           api.fetchHomeTrending().catch((err) => {
             if (shouldSurfaceTrendingError) {
@@ -245,7 +254,9 @@ export function App() {
         } else if (trendingError) {
           setAppError(trendingError);
         }
-        setContinueWatching(history);
+        if (historySeq === continueWatchingSeqRef.current) {
+          setContinueWatching(history);
+        }
         if (!boot.has_tmdb_token) {
           setShowTokenModal(true);
         } else {
@@ -312,9 +323,14 @@ export function App() {
   }
 
   const refreshContinueWatching = useCallback(() => {
+    const requestSeq = ++continueWatchingSeqRef.current;
     void api
       .listWatchProgress()
-      .then((list) => setContinueWatching(list))
+      .then((list) => {
+        if (requestSeq === continueWatchingSeqRef.current) {
+          setContinueWatching(list);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -412,9 +428,14 @@ export function App() {
   });
 
   function handleRemoveContinueWatching(key: string) {
+    const requestSeq = ++continueWatchingSeqRef.current;
     void api
       .removeWatchProgress(key)
-      .then((list) => setContinueWatching(list))
+      .then((list) => {
+        if (requestSeq === continueWatchingSeqRef.current) {
+          setContinueWatching(list);
+        }
+      })
       .catch(() => {});
   }
 
