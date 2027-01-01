@@ -1208,6 +1208,123 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
     assert_eq!(permits.available_permits(), 1);
 }
 
+async fn test_torrent_stream_handle() -> (
+    tempfile::TempDir,
+    Arc<librqbit::Session>,
+    Arc<ManagedTorrent>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("episode.mkv");
+    std::fs::write(&source, b"episode-bytes").unwrap();
+    let torrent = librqbit::create_torrent(
+        &source,
+        librqbit::CreateTorrentOptions::default(),
+        &librqbit::spawn_utils::BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap();
+    let bytes = torrent.as_bytes().unwrap();
+    let output = dir.path().join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    let session = librqbit::Session::new_with_opts(
+        output,
+        librqbit::SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            listen: None,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let handle = session
+        .add_torrent(
+            librqbit::AddTorrent::from_bytes(bytes),
+            Some(librqbit::AddTorrentOptions {
+                paused: true,
+                overwrite: true,
+                disable_trackers: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    (dir, session, handle)
+}
+
+#[tokio::test]
+async fn test_torrent_stream_registry_enforces_lru_cap_and_clears_evicted_hints() {
+    let (_dir, _session, handle) = test_torrent_stream_handle().await;
+    let server = LocalMediaServer::start().await.unwrap();
+    let mut tokens = Vec::with_capacity(MAX_REGISTERED_TORRENT_STREAMS);
+    for i in 0..MAX_REGISTERED_TORRENT_STREAMS {
+        let registered = server.register_torrent_stream(
+            Arc::clone(&handle),
+            0,
+            format!("episode-{i}.mkv"),
+            "video/x-matroska".to_owned(),
+            13,
+        );
+        tokens.push(registered.token);
+    }
+
+    assert!(
+        server
+            .registry
+            .torrent_streams
+            .write()
+            .unwrap()
+            .get_cloned(&tokens[0])
+            .is_some(),
+        "touching first token keeps it recent"
+    );
+    server.set_token_video_codec(&tokens[1], "hevc");
+    server.set_token_audio_tracks(&tokens[1], &[]);
+
+    let newest = server.register_torrent_stream(
+        Arc::clone(&handle),
+        0,
+        "newest.mkv".to_owned(),
+        "video/x-matroska".to_owned(),
+        13,
+    );
+
+    assert!(
+        server.resolve_token_loopback_url(&tokens[0]).is_some(),
+        "recently accessed token must be retained"
+    );
+    assert!(
+        server.resolve_token_loopback_url(&tokens[1]).is_none(),
+        "least recently used torrent token must be evicted at cap"
+    );
+    assert!(server.resolve_token_loopback_url(&newest.token).is_some());
+    assert!(
+        server
+            .registry
+            .video_codecs
+            .read()
+            .unwrap()
+            .peek_cloned(&tokens[1])
+            .is_none(),
+        "evicted torrent token video codec hint must be removed"
+    );
+    assert!(
+        server
+            .registry
+            .audio_tracks
+            .read()
+            .unwrap()
+            .peek_cloned(&tokens[1])
+            .is_none(),
+        "evicted torrent token audio tracks hint must be removed"
+    );
+    server.shutdown().await;
+}
+
 #[test]
 fn test_parse_byte_ranges_rejects_non_ascii_and_malformed_headers_without_panicking() {
     assert_eq!(parse_byte_ranges("bytes=0-3", 100), Some(vec![(0, 3)]));

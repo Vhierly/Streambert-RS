@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Child;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use streambert_core::url_guard::{validate_http_url, UrlPolicy};
@@ -156,13 +158,15 @@ pub fn launch_external_player_with_allowed_origin(
 }
 
 /// Spawns the child without blocking the caller. On Unix the returned `Child`
-/// is handed to a detached reaper thread so the exited player cannot linger as
-/// a zombie; on Windows closing the process handle is sufficient.
+/// is handed to a persistent reaper thread so the exited player cannot linger
+/// as a zombie; on Windows closing the process handle is sufficient.
 fn spawn_and_reap(mut command: Command) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let reaper = player_reaper_sender()?;
     let child = command.spawn()?;
     #[cfg(unix)]
     {
-        reap_on_exit(child);
+        hand_off_or_reap(child, &reaper)?;
     }
     #[cfg(not(unix))]
     {
@@ -172,12 +176,52 @@ fn spawn_and_reap(mut command: Command) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn reap_on_exit(mut child: Child) {
+fn player_reaper_sender() -> std::io::Result<mpsc::Sender<Child>> {
+    static REAPER_TX: OnceLock<Mutex<Option<mpsc::Sender<Child>>>> = OnceLock::new();
+    let mut slot = REAPER_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = slot.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Child>();
     let _ = std::thread::Builder::new()
         .name("streambert-player-reaper".to_owned())
         .spawn(move || {
+            for mut child in rx {
+                let _ = child.wait();
+            }
+        })
+        .map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                format!("failed to start external player reaper thread: {err}"),
+            )
+        })?;
+    *slot = Some(tx.clone());
+    Ok(tx)
+}
+
+#[cfg(unix)]
+fn hand_off_or_reap(child: Child, sender: &mpsc::Sender<Child>) -> std::io::Result<()> {
+    match sender.send(child) {
+        Ok(()) => Ok(()),
+        Err(mpsc::SendError(mut child)) => {
+            let _ = child.kill();
             let _ = child.wait();
-        });
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "external player reaper thread is unavailable",
+            ))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reap_on_exit(child: Child) -> std::io::Result<()> {
+    let sender = player_reaper_sender()?;
+    hand_off_or_reap(child, &sender)
 }
 
 fn matches_allowed_local_origin(parsed: &Url, allowed_local_origin: &str) -> bool {
@@ -300,19 +344,43 @@ fn find_executable(kind: ExternalPlayerKind) -> Option<PathBuf> {
     };
 
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+        if let Some(found) = find_executable_in_paths(std::env::split_paths(&path_var), names) {
+            return Some(found);
         }
     }
 
     platform_fallback_paths(kind)
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn find_executable_in_paths<I>(dirs: I, names: &[&str]) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn platform_fallback_paths(kind: ExternalPlayerKind) -> Vec<PathBuf> {
@@ -441,6 +509,39 @@ mod tests {
         assert!(matches!(missing, MediaError::NotFound(_)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn find_executable_in_paths_skips_non_executable_candidates() {
+        use super::find_executable_in_paths;
+        use std::os::unix::fs::PermissionsExt;
+
+        let non_exec_dir = tempfile::tempdir().unwrap();
+        let non_exec = non_exec_dir.path().join("mpv");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_dir = tempfile::tempdir().unwrap();
+        let executable = exec_dir.path().join("mpv");
+        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            find_executable_in_paths(
+                vec![
+                    non_exec_dir.path().to_path_buf(),
+                    exec_dir.path().to_path_buf(),
+                ],
+                &["mpv"],
+            )
+            .as_deref(),
+            Some(executable.as_path())
+        );
+        assert_eq!(
+            find_executable_in_paths(vec![non_exec_dir.path().to_path_buf()], &["mpv"]),
+            None
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn reaps_exited_child_process() {
@@ -453,13 +554,43 @@ mod tests {
             .spawn()
             .expect("spawn sh");
         let pid = child.id();
-        reap_on_exit(child);
+        reap_on_exit(child).expect("reaper handoff should succeed");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::path::Path::new(&format!("/proc/{pid}")).exists() {
             assert!(
                 Instant::now() < deadline,
                 "child {pid} still present in /proc after exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kills_and_reaps_child_when_reaper_channel_is_unavailable() {
+        use super::hand_off_or_reap;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let child = Command::new("sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+
+        let err =
+            hand_off_or_reap(child, &tx).expect_err("closed reaper channel must fail the handoff");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child {pid} still present in /proc after failed reaper handoff"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

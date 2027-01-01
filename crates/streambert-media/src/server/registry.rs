@@ -10,7 +10,7 @@ use tokio::task::AbortHandle;
 
 use super::{
     MAX_FFMPEG_PROCESSES, MAX_REGISTERED_MEDIA_FILES, MAX_REGISTERED_SUBTITLES,
-    MAX_REGISTERED_VIDEO_CODECS,
+    MAX_REGISTERED_TORRENT_STREAMS, MAX_REGISTERED_VIDEO_CODECS,
 };
 use crate::ffmpeg::{AudioTrackInfo, EmbeddedSubtitleInfo};
 
@@ -150,7 +150,7 @@ pub(super) struct ServerRegistry {
     pub(super) port: RwLock<u16>,
     pub(super) media_files: RwLock<BoundedLruMap<PathBuf>>,
     pub(super) subtitles: RwLock<BoundedLruMap<String>>,
-    pub(super) torrent_streams: RwLock<HashMap<String, RegisteredTorrentStream>>,
+    pub(super) torrent_streams: RwLock<BoundedLruMap<RegisteredTorrentStream>>,
     pub(super) video_codecs: RwLock<BoundedLruMap<String>>,
     pub(super) audio_tracks: RwLock<BoundedLruMap<Vec<AudioTrackInfo>>>,
     pub(super) ffmpeg_bin: RwLock<Option<PathBuf>>,
@@ -165,7 +165,7 @@ impl Default for ServerRegistry {
             port: RwLock::new(0),
             media_files: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_MEDIA_FILES)),
             subtitles: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_SUBTITLES)),
-            torrent_streams: RwLock::new(HashMap::new()),
+            torrent_streams: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_TORRENT_STREAMS)),
             video_codecs: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
             audio_tracks: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
             ffmpeg_bin: RwLock::new(None),

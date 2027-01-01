@@ -437,10 +437,9 @@ async fn serve_torrent(
 ) -> Result<bool> {
     let entry_opt = registry
         .torrent_streams
-        .read()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
-        .get(token)
-        .cloned();
+        .get_cloned(token);
 
     let Some(entry) = entry_opt else {
         write_simple_response(stream, 404, "Not Found", b"Not Found", allowed_origin).await?;
