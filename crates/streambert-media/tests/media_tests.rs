@@ -1534,17 +1534,17 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
     assert_eq!(server.available_ffmpeg_permits(), 6);
 
     async fn wait_permits_restored(server: &LocalMediaServer) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if server.available_ffmpeg_permits() == 6 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!(
-            "FFmpeg semaphore permit leaked; remaining permits: {}",
-            server.available_ffmpeg_permits()
-        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            server.wait_for_all_ffmpeg_permits(),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "FFmpeg semaphore permit leaked; remaining permits: {}",
+                server.available_ffmpeg_permits()
+            )
+        });
     }
 
     // 1. 8 consecutive stalled remux client disconnects (>6 permit limit) never exhaust permits.
@@ -1612,10 +1612,12 @@ async fn test_ffmpeg_semaphore_permits_release_promptly_on_stalled_client_discon
             media.token
         );
         raw.write_all(req.as_bytes()).await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server.available_ffmpeg_permits() == 6 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server.wait_for_ffmpeg_permit_in_use(),
+        )
+        .await
+        .expect("stalled startup request must acquire an ffmpeg permit before disconnect");
         assert!(
             server.available_ffmpeg_permits() < 6,
             "stalled startup request must hold an ffmpeg permit before disconnect"
@@ -1677,7 +1679,12 @@ async fn test_magnet_streamer_shutdown_cancels_in_flight_start_promptly() {
             .await
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        streamer.wait_for_start_in_progress(),
+    )
+    .await
+    .expect("start_stream must enter its in-flight phase before shutdown");
     tokio::time::timeout(Duration::from_secs(5), streamer.shutdown())
         .await
         .expect("MagnetStreamer::shutdown must cancel in-flight start_stream promptly");
@@ -1985,11 +1992,10 @@ async fn test_local_media_server_reaps_active_conns_after_rapid_requests() {
         res.unwrap();
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while server.active_connection_count() > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        server.wait_for_no_active_connections(),
+    )
     .await
     .expect("active_conns must drain to zero after rapid requests complete");
     assert_eq!(server.active_connection_count(), 0);

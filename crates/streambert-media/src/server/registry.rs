@@ -2,10 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use librqbit::ManagedTorrent;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use super::{
@@ -146,6 +147,17 @@ impl<V> BoundedLruMap<V> {
     }
 }
 
+pub(super) struct FfmpegPermit {
+    _permit: OwnedSemaphorePermit,
+    notify: Arc<Notify>,
+}
+
+impl Drop for FfmpegPermit {
+    fn drop(&mut self) {
+        self.notify.notify_waiters();
+    }
+}
+
 pub(super) struct ServerRegistry {
     pub(super) port: RwLock<u16>,
     pub(super) media_files: RwLock<BoundedLruMap<PathBuf>>,
@@ -155,8 +167,10 @@ pub(super) struct ServerRegistry {
     pub(super) audio_tracks: RwLock<BoundedLruMap<Vec<AudioTrackInfo>>>,
     pub(super) ffmpeg_bin: RwLock<Option<PathBuf>>,
     pub(super) ffmpeg_sem: Arc<Semaphore>,
+    pub(super) ffmpeg_permits_notify: Arc<Notify>,
     pub(super) next_conn_id: AtomicU64,
     pub(super) active_conns: Mutex<HashMap<u64, AbortHandle>>,
+    pub(super) active_conns_notify: Arc<Notify>,
 }
 
 impl Default for ServerRegistry {
@@ -170,9 +184,25 @@ impl Default for ServerRegistry {
             audio_tracks: RwLock::new(BoundedLruMap::new(MAX_REGISTERED_VIDEO_CODECS)),
             ffmpeg_bin: RwLock::new(None),
             ffmpeg_sem: Arc::new(Semaphore::new(MAX_FFMPEG_PROCESSES)),
+            ffmpeg_permits_notify: Arc::new(Notify::new()),
             next_conn_id: AtomicU64::new(1),
             active_conns: Mutex::new(HashMap::new()),
+            active_conns_notify: Arc::new(Notify::new()),
         }
+    }
+}
+
+impl ServerRegistry {
+    pub(super) async fn acquire_ffmpeg_permit(&self, timeout: Duration) -> Option<FfmpegPermit> {
+        let permit = tokio::time::timeout(timeout, Arc::clone(&self.ffmpeg_sem).acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        self.ffmpeg_permits_notify.notify_waiters();
+        Some(FfmpegPermit {
+            _permit: permit,
+            notify: Arc::clone(&self.ffmpeg_permits_notify),
+        })
     }
 }
 

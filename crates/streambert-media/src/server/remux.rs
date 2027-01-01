@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
@@ -69,12 +68,7 @@ pub(super) async fn serve_remux(
         return Ok(());
     }
 
-    let Ok(Ok(_ffmpeg_permit)) = tokio::time::timeout(
-        Duration::from_secs(2),
-        Arc::clone(&registry.ffmpeg_sem).acquire_owned(),
-    )
-    .await
-    else {
+    let Some(_ffmpeg_permit) = registry.acquire_ffmpeg_permit(Duration::from_secs(2)).await else {
         tracing::warn!("Timed out waiting for FFmpeg remux concurrency permit");
         write_simple_response(
             stream,
@@ -315,12 +309,7 @@ pub(super) async fn serve_extracted_subtitle(
         return Ok(());
     }
 
-    let Ok(Ok(_ffmpeg_permit)) = tokio::time::timeout(
-        Duration::from_secs(2),
-        Arc::clone(&registry.ffmpeg_sem).acquire_owned(),
-    )
-    .await
-    else {
+    let Some(_ffmpeg_permit) = registry.acquire_ffmpeg_permit(Duration::from_secs(2)).await else {
         tracing::warn!(
             sub_idx = sub_idx,
             "Timed out waiting for FFmpeg subtitle extraction concurrency permit"

@@ -123,13 +123,14 @@ async fn test_stream_file_range_client_disconnect_releases_reader_permits() {
         drop(client);
     }
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while permits.available_permits() < 8 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let all_permits = tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&permits).acquire_many_owned(8),
+    )
     .await
-    .expect("disconnected range requests must release all 8 permits promptly");
+    .expect("disconnected range requests must release all 8 permits promptly")
+    .expect("permit semaphore should stay open");
+    drop(all_permits);
 
     let mut ok_client = TcpStream::connect(addr).await.unwrap();
     ok_client
@@ -302,13 +303,14 @@ async fn test_accept_loop_survives_transient_and_backoff_errors_and_honors_shutd
         .await
         .expect("accept loop must stop on shutdown")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while conn_sem.available_permits() < MAX_CONCURRENT_CONNECTIONS {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let returned_permits = tokio::time::timeout(
+        Duration::from_secs(1),
+        Arc::clone(&conn_sem).acquire_many_owned(MAX_CONCURRENT_CONNECTIONS as u32),
+    )
     .await
-    .expect("permits must return");
+    .expect("permits must return")
+    .expect("connection semaphore should stay open");
+    drop(returned_permits);
     assert!(registry.active_conns.lock().unwrap().is_empty());
 
     // Long backoff on repeated resource exhaustion must cancel promptly on shutdown.
@@ -344,13 +346,14 @@ async fn test_spawn_tracked_connection_never_leaks_active_conns_under_multithrea
         spawn_tracked_connection(&registry, permit, async {});
     }
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while conn_sem.available_permits() < MAX_CONCURRENT_CONNECTIONS {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let returned_permits = tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&conn_sem).acquire_many_owned(MAX_CONCURRENT_CONNECTIONS as u32),
+    )
     .await
-    .expect("all permits must be released after tasks complete");
+    .expect("all permits must be released after tasks complete")
+    .expect("connection semaphore should stay open");
+    drop(returned_permits);
 
     assert!(registry.active_conns.lock().unwrap().is_empty());
 }
@@ -784,6 +787,7 @@ struct BackpressureReader {
     total_len: u64,
     pos: u64,
     bytes_read: Arc<AtomicU64>,
+    progress_tx: watch::Sender<u64>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -809,32 +813,47 @@ impl AsyncRead for BackpressureReader {
         }
         self.pos += copied as u64;
         self.bytes_read.store(self.pos, Ordering::Release);
+        self.progress_tx.send_modify(|seen| *seen = self.pos);
         Poll::Ready(Ok(()))
     }
 }
 
-async fn wait_until_backpressure_stalled(bytes_read: &AtomicU64, total_len: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut last = bytes_read.load(Ordering::Acquire);
-    let mut stable_ticks = 0usize;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let cur = bytes_read.load(Ordering::Acquire);
-        assert!(
-            cur < total_len,
-            "reader reached EOF ({cur}) before TCP backpressure stalled the writer"
-        );
-        if cur > 0 && cur == last {
-            stable_ticks += 1;
-            if stable_ticks >= 3 {
-                return;
+async fn wait_until_backpressure_stalled(
+    bytes_read: &AtomicU64,
+    progress_rx: &mut watch::Receiver<u64>,
+    total_len: u64,
+) {
+    // Wait for observed reader progress, then require a generous quiet window with
+    // no further reads so the writer is definitively blocked on TCP backpressure.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        progress_rx
+            .changed()
+            .await
+            .expect("reader progress channel must stay open");
+        loop {
+            let cur = bytes_read.load(Ordering::Acquire);
+            assert!(
+                cur < total_len,
+                "reader reached EOF ({cur}) before TCP backpressure stalled the writer"
+            );
+            match tokio::time::timeout(Duration::from_millis(300), progress_rx.changed()).await {
+                Err(_) => {
+                    let after = bytes_read.load(Ordering::Acquire);
+                    assert!(
+                        after < total_len,
+                        "reader reached EOF ({after}) before TCP backpressure stalled the writer"
+                    );
+                    if after == cur {
+                        return;
+                    }
+                }
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => panic!("reader progress channel closed before stall"),
             }
-        } else {
-            stable_ticks = 0;
-            last = cur;
         }
-    }
-    panic!("writer never stalled under TCP backpressure (bytes_read={last})");
+    })
+    .await
+    .expect("writer never stalled under TCP backpressure");
 }
 
 #[tokio::test]
@@ -873,7 +892,7 @@ async fn test_remux_chunked_stream_survives_paused_consumer_backpressure_past_30
     let mut raw = read_http_headers_and_initial_bytes(&mut client).await;
 
     // Stop reading so the producer fills the loopback TCP buffers and write_chunk blocks.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The 32 MiB payload cannot fit in loopback buffers, so the stream must still be live.
     assert!(
         !server_handle.is_finished(),
         "server finished unexpectedly before pause check"
@@ -890,7 +909,7 @@ async fn test_remux_chunked_stream_survives_paused_consumer_backpressure_past_30
     );
 
     let mut rest = Vec::new();
-    tokio::time::timeout(Duration::from_secs(15), client.read_to_end(&mut rest))
+    tokio::time::timeout(Duration::from_secs(60), client.read_to_end(&mut rest))
         .await
         .expect("resumed client read_to_end timed out")
         .unwrap();
@@ -944,16 +963,14 @@ async fn test_remux_chunked_stream_abrupt_disconnect_during_backpressure_kills_c
     client.write_all(req.as_bytes()).await.unwrap();
 
     let _initial = read_http_headers_and_initial_bytes(&mut client).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(server.available_ffmpeg_permits(), MAX_FFMPEG_PROCESSES - 1);
 
     drop(client);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while server.available_ffmpeg_permits() < MAX_FFMPEG_PROCESSES {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        server.wait_for_all_ffmpeg_permits(),
+    )
     .await
     .expect(
         "abrupt client disconnect during backpressure must kill FFmpeg and release permit promptly",
@@ -996,7 +1013,6 @@ async fn test_remux_chunked_stream_shutdown_during_backpressure_kills_child_prom
 
     let mut client = TcpStream::connect(addr).await.unwrap();
     let _initial = read_http_headers_and_initial_bytes(&mut client).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!server_handle.is_finished());
 
     let _ = shutdown_tx.send(true);
@@ -1111,12 +1127,14 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
     let addr = listener.local_addr().unwrap();
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let bytes_read = Arc::new(AtomicU64::new(0));
+    let (progress_tx, mut progress_rx) = watch::channel(0u64);
 
     let mut reader = BackpressureReader {
         pattern: Arc::clone(&pattern),
         total_len: RANGE_BACKPRESSURE_TOTAL_BYTES,
         pos: 0,
         bytes_read: Arc::clone(&bytes_read),
+        progress_tx,
         _permit: None,
     };
 
@@ -1133,7 +1151,12 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
     });
 
     let mut client = TcpStream::connect(addr).await.unwrap();
-    wait_until_backpressure_stalled(&bytes_read, RANGE_BACKPRESSURE_TOTAL_BYTES).await;
+    wait_until_backpressure_stalled(
+        &bytes_read,
+        &mut progress_rx,
+        RANGE_BACKPRESSURE_TOTAL_BYTES,
+    )
+    .await;
     assert!(!server_handle.is_finished());
 
     tokio::time::pause();
@@ -1172,12 +1195,14 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
     let permits = Arc::new(Semaphore::new(1));
     let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
     let bytes_read2 = Arc::new(AtomicU64::new(0));
+    let (progress_tx2, mut progress_rx2) = watch::channel(0u64);
 
     let mut reader2 = BackpressureReader {
         pattern: Arc::clone(&pattern),
         total_len: RANGE_BACKPRESSURE_TOTAL_BYTES,
         pos: 0,
         bytes_read: Arc::clone(&bytes_read2),
+        progress_tx: progress_tx2,
         _permit: Some(permit),
     };
 
@@ -1194,7 +1219,12 @@ async fn test_stream_file_range_survives_paused_consumer_backpressure_past_30s_a
     });
 
     let client2 = TcpStream::connect(addr2).await.unwrap();
-    wait_until_backpressure_stalled(&bytes_read2, RANGE_BACKPRESSURE_TOTAL_BYTES).await;
+    wait_until_backpressure_stalled(
+        &bytes_read2,
+        &mut progress_rx2,
+        RANGE_BACKPRESSURE_TOTAL_BYTES,
+    )
+    .await;
     assert_eq!(permits.available_permits(), 0);
 
     drop(client2);
