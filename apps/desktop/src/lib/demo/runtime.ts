@@ -68,6 +68,7 @@ import { hasDemoQueryFlag, isLiveProxyMode } from "../runtimeEnv";
 import { srtToVttClient } from "../subtitles";
 import {
   buildDemoBackupRecord,
+  computeSha256Hex,
   parseDemoBackup,
   verifyDemoBackupChecksum,
 } from "./backup";
@@ -99,6 +100,44 @@ function isDemoDownloadDirAvailable(downloadDir: string | undefined): boolean {
     return true;
   }
   return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+}
+
+async function canonicalDemoLibraryId(req: UpsertLibraryEntryRequest): Promise<string> {
+  const explicit = req.id?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
+  if (req.tmdb_id !== undefined && req.tmdb_id !== null) {
+    return `tmdb:${kindStr}:${req.tmdb_id}`;
+  }
+  const externalId = req.external_id?.trim();
+  if (externalId) {
+    return `ext:${kindStr}:${externalId.toLowerCase()}`;
+  }
+  const trimmedTitle = req.title.trim();
+  const lower = trimmedTitle.toLowerCase();
+  const hasNonAscii = /[^\x00-\x7F]/.test(trimmedTitle);
+  let slug = "";
+  let lastDash = false;
+  for (const c of lower) {
+    if ((c >= "a" && c <= "z") || (c >= "0" && c <= "9")) {
+      slug += c;
+      lastDash = false;
+    } else if (!lastDash && slug.length > 0) {
+      slug += "-";
+      lastDash = true;
+    }
+  }
+  slug = slug.replace(/^-+|-+$/g, "");
+  if (slug.length === 0 || hasNonAscii) {
+    const digest = await computeSha256Hex(`${kindStr}:${lower}`);
+    const hashHex = digest.slice(0, 16);
+    return slug.length === 0
+      ? `custom:${kindStr}:h-${hashHex}`
+      : `custom:${kindStr}:${slug}-${hashHex}`;
+  }
+  return `custom:${kindStr}:${slug}`;
 }
 
 export const demoApi = {
@@ -1001,14 +1040,7 @@ export const demoApi = {
 
   async upsertLibraryEntry(req: UpsertLibraryEntryRequest): Promise<LibraryEntry> {
     const demoState = getDemoState();
-    const kindStr = req.media_kind === "Tv" ? "tv" : "movie";
-    const id =
-      req.id?.trim() ||
-      (req.tmdb_id
-        ? `tmdb:${kindStr}:${req.tmdb_id}`
-        : req.external_id
-          ? `ext:${req.external_id.toLowerCase()}`
-          : `custom:${req.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+    const id = await canonicalDemoLibraryId(req);
     const now = Math.floor(Date.now() / 1000);
     const existingIdx = demoState.libraryEntries.findIndex((e) => e.id === id);
     const existing = existingIdx >= 0 ? demoState.libraryEntries[existingIdx] : null;
