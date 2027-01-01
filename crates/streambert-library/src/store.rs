@@ -120,7 +120,15 @@ impl LibraryStore {
         Ok(status.eq_ignore_ascii_case("ok"))
     }
 
-    /// Inserts or updates a library entry keyed by its canonical ID (allowing optional fields to be cleared).
+    /// Inserts or updates a library entry keyed by its canonical ID.
+    ///
+    /// On update, `title`, `status`, `episodes_watched`, `rating`, `genres`,
+    /// `next_air_date`, `notes`, and `source` are replaced from the request, so
+    /// `None`/empty clears nullable fields. Optional metadata (`tmdb_id`,
+    /// `external_id`, `poster_path`, `backdrop_path`, `total_episodes`,
+    /// `runtime_mins`) use `COALESCE`: passing `None` preserves the existing
+    /// value instead of clearing it. Changing `media_kind` on an existing row is
+    /// rejected.
     pub fn upsert_entry(&self, req: UpsertLibraryEntryRequest) -> Result<LibraryEntry> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1580,8 +1588,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 fn migrate_canonical_ids(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     let rows: Vec<(String, String, Option<String>)> = {
-        let mut stmt =
-            tx.prepare("SELECT id, media_kind, external_id FROM library_entries")?;
+        let mut stmt = tx.prepare("SELECT id, media_kind, external_id FROM library_entries")?;
         let mapped = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,

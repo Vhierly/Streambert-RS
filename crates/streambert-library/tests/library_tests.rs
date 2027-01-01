@@ -656,13 +656,15 @@ async fn test_trakt_sync_follows_link_next_header_pagination() {
     Mock::given(method("GET"))
         .and(path("/sync/watched/movies"))
         .and(query_param("page", "2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
-            "plays": 1,
-            "movie": {
-                "title": "Link Page Two",
-                "ids": { "tmdb": 302, "imdb": "tt0000302" }
-            }
-        }])))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "plays": 1,
+                "movie": {
+                    "title": "Link Page Two",
+                    "ids": { "tmdb": 302, "imdb": "tt0000302" }
+                }
+            }])),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -814,17 +816,17 @@ fn test_sqlite_pragmas_migrations_upgrade_and_strict_row_decoding() {
 }
 
 #[test]
-fn test_upsert_clears_optional_fields_and_collections_atomic() {
+fn test_upsert_clears_nullable_fields_and_preserves_existing_metadata() {
     let store = LibraryStore::open_in_memory().expect("mem");
     let created = store
         .upsert_entry(UpsertLibraryEntryRequest {
             id: None,
             media_kind: MediaKind::Tv,
             tmdb_id: Some(99),
-            external_id: None,
+            external_id: Some("tt0000099".to_owned()),
             title: "Show X".to_owned(),
             poster_path: Some("/p.jpg".to_owned()),
-            backdrop_path: None,
+            backdrop_path: Some("/b.jpg".to_owned()),
             status: LibraryStatus::Watching,
             rating: Some(9),
             episodes_watched: 5,
@@ -838,18 +840,30 @@ fn test_upsert_clears_optional_fields_and_collections_atomic() {
         .unwrap();
 
     let mut cleared_req = UpsertLibraryEntryRequest::from_entry(&created);
+    cleared_req.tmdb_id = None;
+    cleared_req.external_id = None;
+    cleared_req.poster_path = None;
+    cleared_req.backdrop_path = None;
+    cleared_req.total_episodes = None;
+    cleared_req.runtime_mins = None;
     cleared_req.rating = None;
     cleared_req.notes = None;
     cleared_req.next_air_date = None;
     cleared_req.genres = Vec::new();
     let cleared = store.upsert_entry(cleared_req).unwrap();
 
+    // Nullable fields are replaced, so None/empty clears them.
     assert_eq!(cleared.rating, None);
     assert_eq!(cleared.notes, None);
     assert_eq!(cleared.next_air_date, None);
     assert!(cleared.genres.is_empty());
-    // Metadata not explicitly cleared stays intact.
+    // Optional metadata fields use COALESCE, so None preserves existing values.
+    assert_eq!(cleared.tmdb_id, Some(99));
+    assert_eq!(cleared.external_id.as_deref(), Some("tt0000099"));
     assert_eq!(cleared.poster_path.as_deref(), Some("/p.jpg"));
+    assert_eq!(cleared.backdrop_path.as_deref(), Some("/b.jpg"));
+    assert_eq!(cleared.total_episodes, Some(12));
+    assert_eq!(cleared.runtime_mins, Some(24));
 
     assert!(matches!(
         store.remove_from_collection("missing-col", &created.id),

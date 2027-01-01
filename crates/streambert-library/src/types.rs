@@ -64,6 +64,11 @@ pub struct LibraryEntry {
 }
 
 /// Request payload to create or update a [`LibraryEntry`].
+///
+/// On update, optional metadata fields (`tmdb_id`, `external_id`, `poster_path`,
+/// `backdrop_path`, `total_episodes`, `runtime_mins`) preserve existing values
+/// when passed as `None`; nullable fields such as `rating`, `notes`, and
+/// `next_air_date` are replaced and cleared by `None`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpsertLibraryEntryRequest {
     #[serde(default)]
