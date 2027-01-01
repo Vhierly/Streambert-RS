@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.0] - 2027-01-01
+
+First stable release: closes the v1.0.0 readiness audit sweep (#255–#312), bumps the built zbus dependency for RUSTSEC-2026-0752, and ships the refreshed docs, license/version metadata, and release gates.
+
 ### Security
 - **RUSTSEC-2026-0752 — Bump zbus 5/6 to patched releases and ignore the unbuilt zbus 4.4.0 advisory** (`Cargo.lock`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `CLAUDE.md`, `README.md`): Updated `zbus 5.19.2 -> 5.19.3` (with `zbus_macros 5.19.3`) and `zbus 6.10.0 -> 6.12.0` (with `zbus_macros 6.12.0`, `zbus_utils 6.3.0`, `zocket 0.3.0`, `zruntime 0.3.1`), covering the built `tauri-plugin-notification` paths. `keyring 3.6.3 -> secret-service 4.0.0` still pins `zbus 4.4.0` on an unbuilt optional Linux path with no zbus 4 fix, so CI/release `cargo-audit` now also ignores `RUSTSEC-2026-0752` with the same documented rationale; docs updated to match.
 - **#261 — Non-Windows FileSecretStore key files now enforce strict permissions and zeroize encoded key buffers** (`crates/streambert-core/src/secrets.rs`, `crates/streambert-core/tests/secrets_tests.rs`, `README.md`, `CLAUDE.md`): Key encoding now returns zeroizing strings so base64 key material is wiped once written or formatted, and Unix reads of `.secrets.json` and `.secrets.json.key` tighten both files back to `0o600`; documented that non-Windows key files rely on file permissions and the data directory must be treated as sensitive, while Windows DPAPI wrapping and legacy key upgrade behavior are unchanged; added a Unix permission-tightening regression test.
@@ -367,7 +371,8 @@ Plans 1–3 — Initial Release.
 - **Desktop Shell & Cinema UI** (`apps/desktop`): Tauri v2 backend + React/TypeScript cinema UI (Home with Continue Watching grids, Explore, Smart Search `Ctrl+F`, Netflix-inspired Media Detail + AniList seasons + Episodes + Cast filmography, Settings with live DoH latency probe), offline Demo Mode (`?demo=1`), and Playwright screenshot CLI (`scripts/capture-screenshots.mjs`).
 - **Streaming & Playback Pipeline** (`crates/streambert-media`): Loopback HTTP 206 Range media server, sequential `librqbit` P2P magnet streaming, FFmpeg AAC & HEVC `hvc1` remuxing, Stremio Addon v1 client, OpenSubtitles v3 & progressive embedded MKV WebVTT subtitle extraction, intro skip support, external MPV/VLC launcher, YouTube trailer modal, and `hls.js` desktop video player.
 
-[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.6...HEAD
+[Unreleased]: https://github.com/Vhierly/Streambert-RS/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.6...v1.0.0
 [0.6.6]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Vhierly/Streambert-RS/compare/v0.6.3...v0.6.4
