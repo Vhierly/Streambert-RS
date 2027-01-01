@@ -141,12 +141,31 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                 .get(&refresh_key_for_provider(provider))?
                 .is_some_and(|s| !s.expose().trim().is_empty());
             if !has_refresh {
-                let _ = mark_needs_reauth(secrets, provider);
+                if let Err(err) = mark_needs_reauth(secrets, provider) {
+                    tracing::error!(
+                        provider = provider.as_str(),
+                        error = %err,
+                        "Failed to mark provider as needing reauth"
+                    );
+                }
                 let auth_err = LibraryError::AuthRequired(provider.as_str().to_owned());
                 let msg = sanitize_single_line(&auth_err.to_string(), 240);
-                let _ = store.record_scrobble_attempt_failure(&item.id, &msg);
+                if let Err(err) = store.record_scrobble_attempt_failure(&item.id, &msg) {
+                    tracing::error!(
+                        provider = provider.as_str(),
+                        item_id = %item.id,
+                        error = %err,
+                        "Failed to record scrobble attempt failure"
+                    );
+                }
                 let (prev_ts, _) = store.get_scrobble_provider_state(provider)?;
-                let _ = store.set_scrobble_provider_state(provider, prev_ts, Some(&msg));
+                if let Err(err) = store.set_scrobble_provider_state(provider, prev_ts, Some(&msg)) {
+                    tracing::error!(
+                        provider = provider.as_str(),
+                        error = %err,
+                        "Failed to persist scrobble provider auth error state"
+                    );
+                }
                 return Err(auth_err);
             }
             match refresh_access_token_with_policy(
@@ -173,12 +192,33 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                 }
                 Err(refresh_err) => {
                     if is_auth_failure(&refresh_err) {
-                        let _ = mark_needs_reauth(secrets, provider);
+                        if let Err(err) = mark_needs_reauth(secrets, provider) {
+                            tracing::error!(
+                                provider = provider.as_str(),
+                                error = %err,
+                                "Failed to mark provider as needing reauth"
+                            );
+                        }
                     }
                     let msg = sanitize_single_line(&refresh_err.to_string(), 240);
-                    let _ = store.record_scrobble_attempt_failure(&item.id, &msg);
+                    if let Err(err) = store.record_scrobble_attempt_failure(&item.id, &msg) {
+                        tracing::error!(
+                            provider = provider.as_str(),
+                            item_id = %item.id,
+                            error = %err,
+                            "Failed to record scrobble attempt failure"
+                        );
+                    }
                     let (prev_ts, _) = store.get_scrobble_provider_state(provider)?;
-                    let _ = store.set_scrobble_provider_state(provider, prev_ts, Some(&msg));
+                    if let Err(err) =
+                        store.set_scrobble_provider_state(provider, prev_ts, Some(&msg))
+                    {
+                        tracing::error!(
+                            provider = provider.as_str(),
+                            error = %err,
+                            "Failed to persist scrobble provider auth error state"
+                        );
+                    }
                     return Err(refresh_err);
                 }
             }
@@ -206,7 +246,13 @@ pub async fn flush_scrobble_queue_for_provider_with_policy(
                 failed += 1;
                 last_err = Some(msg);
                 if is_auth_failure(&err) {
-                    let _ = mark_needs_reauth(secrets, provider);
+                    if let Err(reauth_err) = mark_needs_reauth(secrets, provider) {
+                        tracing::error!(
+                            provider = provider.as_str(),
+                            error = %reauth_err,
+                            "Failed to mark provider as needing reauth"
+                        );
+                    }
                 }
                 if matches!(
                     err,
@@ -297,7 +343,7 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                 mark_needs_reauth_arc(&secrets, provider).await;
                 let auth_err = LibraryError::AuthRequired(provider.as_str().to_owned());
                 let msg = sanitize_single_line(&auth_err.to_string(), 240);
-                record_item_failure_arc(store, provider, item.id.clone(), msg).await;
+                record_item_failure_arc(store, provider, item.id.clone(), msg).await?;
                 return Err(auth_err);
             }
             match refresh_token_with_arc(
@@ -329,7 +375,7 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
                         mark_needs_reauth_arc(&secrets, provider).await;
                     }
                     let msg = sanitize_single_line(&refresh_err.to_string(), 240);
-                    record_item_failure_arc(store, provider, item.id.clone(), msg).await;
+                    record_item_failure_arc(store, provider, item.id.clone(), msg).await?;
                     return Err(refresh_err);
                 }
             }
@@ -422,9 +468,26 @@ pub async fn flush_scrobble_queue_for_provider_with_arc(
 
 async fn mark_needs_reauth_arc(secrets: &Arc<dyn SecretStore>, provider: SyncProvider) {
     let secrets_owned = Arc::clone(secrets);
-    let _ =
+    let result =
         tokio::task::spawn_blocking(move || mark_needs_reauth(secrets_owned.as_ref(), provider))
             .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::error!(
+                provider = provider.as_str(),
+                error = %err,
+                "Failed to mark provider as needing reauth"
+            );
+        }
+        Err(err) => {
+            tracing::error!(
+                provider = provider.as_str(),
+                error = %err,
+                "Failed to run reauth marking task"
+            );
+        }
+    }
 }
 
 async fn record_item_failure_arc(
@@ -432,15 +495,44 @@ async fn record_item_failure_arc(
     provider: SyncProvider,
     item_id: String,
     msg: String,
-) {
+) -> Result<()> {
     let store_owned = store.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = store_owned.record_scrobble_attempt_failure(&item_id, &msg);
-        if let Ok((prev_ts, _)) = store_owned.get_scrobble_provider_state(provider) {
-            let _ = store_owned.set_scrobble_provider_state(provider, prev_ts, Some(&msg));
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Err(err) = store_owned.record_scrobble_attempt_failure(&item_id, &msg) {
+            tracing::error!(
+                provider = provider.as_str(),
+                item_id = %item_id,
+                error = %err,
+                "Failed to record scrobble attempt failure"
+            );
+            return Err(err);
+        }
+        match store_owned.get_scrobble_provider_state(provider) {
+            Ok((prev_ts, _)) => {
+                if let Err(err) =
+                    store_owned.set_scrobble_provider_state(provider, prev_ts, Some(&msg))
+                {
+                    tracing::error!(
+                        provider = provider.as_str(),
+                        error = %err,
+                        "Failed to persist scrobble provider error state"
+                    );
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                tracing::error!(
+                    provider = provider.as_str(),
+                    error = %err,
+                    "Failed to read scrobble provider state"
+                );
+                Err(err)
+            }
         }
     })
-    .await;
+    .await
+    .map_err(|e| LibraryError::OAuth(format!("scrobble failure update task failed: {e}")))?
 }
 
 async fn resolve_token_with_arc(

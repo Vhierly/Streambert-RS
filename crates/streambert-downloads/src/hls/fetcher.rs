@@ -364,22 +364,28 @@ pub(super) async fn fetch_bytes_with_retry(
 
         match byte_range {
             Some(br) if status == StatusCode::PARTIAL_CONTENT => {
-                if let Some(cr) = content_range {
-                    if cr.start != Some(br.offset) {
-                        return Err(DownloadError::Http(format!(
-                            "HLS byte-range Content-Range start {:?} does not match requested offset {} for {url}",
-                            cr.start, br.offset
-                        )));
-                    }
-                    if let Some(end) = cr.end {
-                        let cr_len = end.saturating_sub(br.offset).saturating_add(1);
-                        if cr_len != br.length {
-                            return Err(DownloadError::Http(format!(
-                                "HLS byte-range Content-Range length {cr_len} does not match requested {} for {url}",
-                                br.length
-                            )));
-                        }
-                    }
+                let cr = content_range.ok_or_else(|| {
+                    DownloadError::Http(format!(
+                        "HLS byte-range 206 missing or invalid Content-Range header for {url}"
+                    ))
+                })?;
+                if cr.start != Some(br.offset) {
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range Content-Range start {:?} does not match requested offset {} for {url}",
+                        cr.start, br.offset
+                    )));
+                }
+                let Some(end) = cr.end else {
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range Content-Range missing end offset for {url}"
+                    )));
+                };
+                let cr_len = end.saturating_sub(br.offset).saturating_add(1);
+                if cr_len != br.length {
+                    return Err(DownloadError::Http(format!(
+                        "HLS byte-range Content-Range length {cr_len} does not match requested {} for {url}",
+                        br.length
+                    )));
                 }
                 if let Some(cl) = resp_content_length {
                     if cl > br.length {

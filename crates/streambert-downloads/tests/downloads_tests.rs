@@ -786,6 +786,69 @@ fn test_sanitize_filename_dotted_titles_slashes_and_windows_reserved() {
 }
 
 #[tokio::test]
+async fn test_enqueue_preserves_audio_and_subtitle_url_extensions() {
+    let server = MockServer::start().await;
+    let cases = [
+        ("/audio.mp3", "mp3"),
+        ("/audio.flac", "flac"),
+        ("/audio.unknown", "mp4"),
+        ("/episode.mkv", "mkv"),
+        ("/subtitles.srt", "srt"),
+        ("/subtitles.vtt", "vtt"),
+    ];
+    for (url_path, _) in cases {
+        Mock::given(method("GET"))
+            .and(path(url_path))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"DATA".to_vec()))
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 4,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    for (url_path, ext) in cases {
+        let job = manager
+            .enqueue(EnqueueDownloadRequest {
+                title: format!("Song {}", ext),
+                url: format!("{}{}", server.uri(), url_path),
+                referer: None,
+                filename: None,
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            })
+            .expect("enqueue");
+        assert!(
+            job.output_path.ends_with(&format!(".{ext}")),
+            "expected .{ext} for {url_path}, got {}",
+            job.output_path
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_http_truncated_eof_never_completes_and_retries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -1278,13 +1341,21 @@ async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
     Mock::given(method("GET"))
         .and(path("/cdn/seg.m4s"))
         .and(header("range", "bytes=0-3"))
-        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"AAA1".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-3/8")
+                .set_body_bytes(b"AAA1".to_vec()),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/cdn/seg.m4s"))
         .and(header("range", "bytes=4-7"))
-        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"BBB2".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 4-7/8")
+                .set_body_bytes(b"BBB2".to_vec()),
+        )
         .mount(&server)
         .await;
 
@@ -1344,6 +1415,90 @@ async fn test_hls_map_byterange_discontinuity_redirect_and_retry() {
         std::fs::read(&done.output_path).unwrap(),
         b"INITAAA1INITBBB2"
     );
+}
+
+#[tokio::test]
+async fn test_hls_byte_range_206_requires_matching_content_range() {
+    let server = MockServer::start().await;
+    let cases: [(&str, Option<&str>); 3] = [
+        ("missing", None),
+        ("wrong-start", Some("bytes 8-11/100")),
+        ("wrong-span", Some("bytes 0-5/100")),
+    ];
+    for (name, content_range) in cases {
+        let playlist_path = format!("/{name}.m3u8");
+        let seg_path = format!("/{name}-seg.m4s");
+        Mock::given(method("GET"))
+            .and(path(playlist_path))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "#EXTM3U\n#EXT-X-BYTERANGE:4@0\n{name}-seg.m4s\n#EXT-X-ENDLIST\n"
+            )))
+            .mount(&server)
+            .await;
+        let mut response = ResponseTemplate::new(206).set_body_bytes(b"AAAA".to_vec());
+        if let Some(cr) = content_range {
+            response = response.insert_header("content-range", cr);
+        }
+        Mock::given(method("GET"))
+            .and(path(seg_path))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let dl_dir = temp.path().join("downloads");
+    let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: dl_dir.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        temp.path().to_path_buf(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    for (name, _) in cases {
+        let job = manager
+            .enqueue(EnqueueDownloadRequest {
+                title: format!("Bad Range {name}"),
+                url: format!("{}/{name}.m3u8", server.uri()),
+                referer: None,
+                filename: Some(format!("{name}.ts")),
+                media_kind: None,
+                tmdb_id: None,
+                season: None,
+                episode: None,
+                file_idx: None,
+                poster_path: None,
+            })
+            .expect("enqueue");
+        let settled = wait_for_status(
+            &manager,
+            &job.id,
+            &[DownloadStatus::Failed, DownloadStatus::Completed],
+        )
+        .await;
+        assert_eq!(
+            settled.status,
+            DownloadStatus::Failed,
+            "case {name} must fail; error={:?}",
+            settled.error_message
+        );
+        let message = settled.error_message.unwrap_or_default();
+        assert!(
+            message.contains("Content-Range"),
+            "case {name} error should mention Content-Range, got {message:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1918,6 +2073,74 @@ async fn test_startup_rejects_tampered_persisted_download_dir() {
 }
 
 #[tokio::test]
+async fn test_download_dir_validation_rejects_link_into_protected_path_without_creating_directory()
+{
+    let temp = tempdir().expect("tempdir");
+    let app_data_dir = temp.path().join("app_data");
+    let downloads = app_data_dir.join("downloads");
+    let protected = app_data_dir.join("bin");
+    std::fs::create_dir_all(&downloads).expect("downloads");
+    std::fs::create_dir_all(&protected).expect("protected");
+    let link = downloads.join("escape");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&protected)
+            .status()
+            .expect("mklink");
+        assert!(status.success(), "junction creation failed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&protected, &link).expect("symlink");
+    }
+
+    let store = DownloadStore::open(app_data_dir.join("dl.db")).expect("store");
+    store
+        .save_settings(&DownloadSettings {
+            download_dir: downloads.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect("settings");
+    let manager = DownloadManager::new_with_policy(
+        store,
+        make_client(),
+        app_data_dir.clone(),
+        UrlPolicy::AllowLoopbackForTests,
+    )
+    .expect("manager");
+
+    let candidate = link.join("created_through_link");
+    let err = manager
+        .update_settings(DownloadSettings {
+            download_dir: candidate.to_string_lossy().into_owned(),
+            max_concurrent: 1,
+            disk_quota_mb: 0,
+            speed_limit_kbps: 0,
+            auto_resume_on_startup: false,
+        })
+        .expect_err("link escaping into a protected path must be rejected");
+    assert!(
+        matches!(err, DownloadError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+    assert!(
+        !protected.join("created_through_link").exists(),
+        "validation must not create directories under the resolved protected path"
+    );
+
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&link);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&link);
+}
+
+#[tokio::test]
 async fn test_enqueue_batch_rejects_tampered_download_dir_without_inserting_jobs() {
     let temp = tempdir().expect("tempdir");
     let app_data_dir = temp.path().join("app_data");
@@ -2079,6 +2302,24 @@ async fn test_schedule_next_rejects_tampered_download_dir_and_persists_canonical
         !forbidden.exists(),
         "forbidden schedule path must not be created"
     );
+    let after_failed_resume = tamper_store
+        .get_job("tampered-paused-1")
+        .expect("get job")
+        .expect("job present");
+    assert_eq!(
+        after_failed_resume.status,
+        DownloadStatus::Paused,
+        "failed resume must not strand the job in Queued"
+    );
+    let snap = manager.snapshot().expect("snapshot");
+    assert_eq!(
+        snap.jobs
+            .iter()
+            .find(|j| j.id == "tampered-paused-1")
+            .expect("job in snapshot")
+            .status,
+        DownloadStatus::Paused
+    );
 }
 
 #[tokio::test]
@@ -2235,14 +2476,14 @@ async fn test_shutdown_pauses_in_flight_slow_download_and_preserves_part() {
 }
 
 #[test]
-fn test_hls_byterange_resets_offset_across_distinct_uris() {
+fn test_hls_byterange_implicit_offset_requires_same_uri() {
     let base = url::Url::parse("https://cdn.example.com/playlist.m3u8").unwrap();
     let playlist = "#EXTM3U\n\
         #EXT-X-BYTERANGE:100@50\n\
         a.m4s\n\
         #EXT-X-BYTERANGE:200\n\
         a.m4s\n\
-        #EXT-X-BYTERANGE:80\n\
+        #EXT-X-BYTERANGE:80@10\n\
         b.m4s\n";
     let segs = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
         &base,
@@ -2255,9 +2496,48 @@ fn test_hls_byterange_resets_offset_across_distinct_uris() {
     assert_eq!(segs[0].byte_range.unwrap().length, 100);
     assert_eq!(segs[1].byte_range.unwrap().offset, 150);
     assert_eq!(segs[1].byte_range.unwrap().length, 200);
-    // Changing URI without @offset resets offset to 0.
-    assert_eq!(segs[2].byte_range.unwrap().offset, 0);
+    assert_eq!(segs[2].byte_range.unwrap().offset, 10);
     assert_eq!(segs[2].byte_range.unwrap().length, 80);
+
+    let cross_uri = "#EXTM3U\n#EXT-X-BYTERANGE:100@50\na.m4s\n#EXT-X-BYTERANGE:80\nb.m4s\n";
+    let err = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        cross_uri,
+        UrlPolicy::PublicOnly,
+    )
+    .expect_err("implicit offset after a different URI must be rejected");
+    assert!(
+        matches!(err, DownloadError::Http(_)),
+        "expected Http parse error, got {err:?}"
+    );
+}
+
+#[test]
+fn test_hls_byterange_rejects_zero_length_and_resets_after_full_segment() {
+    let base = url::Url::parse("https://cdn.example.com/playlist.m3u8").unwrap();
+    let zero_len = "#EXTM3U\n#EXT-X-BYTERANGE:0@0\nseg.m4s\n#EXT-X-ENDLIST\n";
+    let err = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        zero_len,
+        UrlPolicy::PublicOnly,
+    )
+    .expect_err("zero-length BYTERANGE must be rejected");
+    assert!(
+        matches!(err, DownloadError::Http(_)),
+        "expected Http parse error, got {err:?}"
+    );
+
+    let after_full = "#EXTM3U\n#EXT-X-BYTERANGE:4@0\na.m4s\na.m4s\n#EXT-X-BYTERANGE:4\na.m4s\n";
+    let err = streambert_downloads::hls::parse_media_playlist_segments_with_policy(
+        &base,
+        after_full,
+        UrlPolicy::PublicOnly,
+    )
+    .expect_err("implicit offset must not reuse a range before a full segment");
+    assert!(
+        matches!(err, DownloadError::Http(_)),
+        "expected Http parse error, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -2403,7 +2683,11 @@ async fn test_hls_bounded_streaming_rejects_truncated_206_and_oversized_playlist
         .await;
     Mock::given(method("GET"))
         .and(path("/seg.m4s"))
-        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"PART".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-7/8")
+                .set_body_bytes(b"PART".to_vec()),
+        )
         .mount(&server)
         .await;
 

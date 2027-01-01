@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::error::{DownloadError, Result};
 
-const KNOWN_MEDIA_EXTENSIONS: &[&str] = &[
+pub(crate) const KNOWN_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "mpg", "mpeg", "flv", "wmv", "ogg",
     "ogv", "mp3", "aac", "flac", "wav", "m4a", "opus", "srt", "vtt", "ass", "ssa",
 ];

@@ -19,6 +19,7 @@ use crate::magnet_dl::{
     download_magnet_job_with_aligner, magnet_work_dir, resolve_unique_aligned_output_with_reserved,
     OutputPathAligner,
 };
+use crate::persist;
 use crate::quota::{check_quota_allows, DirUsageTracker};
 use crate::store::DownloadStore;
 use crate::throttle::BandwidthLimiter;
@@ -26,10 +27,9 @@ use crate::tools::detect_download_tools;
 use crate::types::{
     default_download_dir, sanitize_filename, validate_download_source_with_policy_and_filter,
     DownloadJob, DownloadKind, DownloadQueueSnapshot, DownloadSettings, DownloadStatus,
-    DownloadToolsStatus, EnqueueDownloadRequest,
+    DownloadToolsStatus, EnqueueDownloadRequest, KNOWN_MEDIA_EXTENSIONS,
 };
 
-const KNOWN_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts"];
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const DIR_USAGE_CACHE_TTL: Duration = Duration::from_secs(5);
 const PROGRESS_EMIT_THROTTLE: Duration = Duration::from_millis(400);
@@ -131,9 +131,9 @@ impl DownloadManager {
     ) -> Result<Arc<Self>> {
         let settings = load_validated_settings(&store, &data_dir)?;
         if settings.auto_resume_on_startup {
-            let _ = store.reset_in_flight_to_queued()?;
+            store.reset_in_flight_to_queued()?;
         } else {
-            let _ = store.reset_in_flight_to_paused()?;
+            store.reset_in_flight_to_paused()?;
         }
         let rate_limiter = Arc::new(BandwidthLimiter::new(settings.speed_limit_bps()));
         let manager = Arc::new(Self {
@@ -276,19 +276,31 @@ impl DownloadManager {
             .map(|s| s.auto_resume_on_startup)
             .unwrap_or(false);
         if auto_resume {
-            let _ = self.store.reset_in_flight_to_queued_async().await;
+            drop(
+                persist::reset_in_flight_to_queued_async(&self.store, "shutdown_reset_queued")
+                    .await,
+            );
             for id in was_running_ids {
                 if let Ok(Some(job)) = self.store.get_job_async(id.clone()).await {
                     if job.status == DownloadStatus::Paused {
-                        let _ = self
-                            .store
-                            .update_job_status_async(id, DownloadStatus::Queued, None)
-                            .await;
+                        drop(
+                            persist::update_job_status_async(
+                                &self.store,
+                                "shutdown_requeue_running",
+                                &id,
+                                DownloadStatus::Queued,
+                                None,
+                            )
+                            .await,
+                        );
                     }
                 }
             }
         } else {
-            let _ = self.store.reset_in_flight_to_paused_async().await;
+            drop(
+                persist::reset_in_flight_to_paused_async(&self.store, "shutdown_reset_paused")
+                    .await,
+            );
         }
     }
 
@@ -630,7 +642,7 @@ impl DownloadManager {
 
     /// Re-queues a paused or failed download job and triggers scheduling.
     pub fn resume(self: &Arc<Self>, id: &str) -> Result<DownloadJob> {
-        let should_schedule = {
+        let (should_schedule, previous_status) = {
             let mut coord = self.coordinator.lock().map_err(|_| {
                 DownloadError::InvalidInput("coordinator mutex poisoned".to_owned())
             })?;
@@ -642,14 +654,15 @@ impl DownloadManager {
 
             match job.status {
                 DownloadStatus::Paused | DownloadStatus::Failed => {
+                    let previous_status = job.status;
                     self.store
                         .update_job_status(id, DownloadStatus::Queued, None)?;
                     if let Some(worker) = coord.active.get_mut(id) {
                         // Old worker is still flushing/exiting from pause; let it requeue when it exits.
                         worker.intent = WorkerIntent::Requeue;
-                        false
+                        (false, previous_status)
                     } else {
-                        true
+                        (true, previous_status)
                     }
                 }
                 DownloadStatus::Queued | DownloadStatus::Downloading => return Ok(job),
@@ -663,7 +676,16 @@ impl DownloadManager {
         };
 
         if should_schedule {
-            self.schedule_next()?;
+            if let Err(err) = self.schedule_next() {
+                if let Err(rollback_err) = self.store.update_job_status(id, previous_status, None) {
+                    tracing::error!(
+                        job_id = %id,
+                        error = %rollback_err,
+                        "failed to restore job status after resume scheduling error"
+                    );
+                }
+                return Err(err);
+            }
         }
 
         let job = self
@@ -710,7 +732,7 @@ impl DownloadManager {
             job.speed_bps = 0;
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
-            self.store.update_job(&job)?;
+            persist::update_job(&self.store, "retry_mark_queued", &job)?;
 
             if let Some(worker) = coord.active.get_mut(id) {
                 worker.intent = if prev_status == DownloadStatus::Cancelled
@@ -883,7 +905,7 @@ impl DownloadManager {
         )?;
         job.output_path = aligned.to_string_lossy().into_owned();
         job.updated_at = Utc::now().timestamp();
-        self.store.update_job(&job)?;
+        persist::update_job(&self.store, "align_output_path", &job)?;
 
         if let Some(worker) = coord.active.get_mut(job_id) {
             if expected_generation.is_none_or(|g| worker.generation == g) {
@@ -1055,7 +1077,7 @@ impl DownloadManager {
             job.speed_bps = 0;
             job.peers = 0;
             job.updated_at = Utc::now().timestamp();
-            self.store.update_job(&job)?;
+            persist::update_job(&self.store, "schedule_next_mark_downloading", &job)?;
 
             let job_output_path = PathBuf::from(&job.output_path);
             let dir_for_job = job_output_path
@@ -1218,8 +1240,9 @@ impl DownloadManager {
         job_id: &str,
         generation: u64,
         outcome: Option<Result<DownloadStatus>>,
-    ) {
+    ) -> Result<()> {
         let completed_ok = matches!(outcome, Some(Ok(DownloadStatus::Completed)));
+        let mut persist_error: Option<DownloadError> = None;
         let mut err_msg = match outcome {
             Some(Err(err)) => {
                 tracing::warn!(job_id = job_id, error = %err, "Download worker failed");
@@ -1235,13 +1258,13 @@ impl DownloadManager {
         loop {
             let snapshot = {
                 let Ok(coord) = self.coordinator.lock() else {
-                    return;
+                    return Ok(());
                 };
                 let Some(worker) = coord.active.get(job_id) else {
-                    return;
+                    return Ok(());
                 };
                 if worker.generation != generation {
-                    return;
+                    return Ok(());
                 }
                 (
                     worker.intent,
@@ -1267,7 +1290,15 @@ impl DownloadManager {
                                 current.speed_bps = 0;
                                 current.peers = 0;
                                 current.updated_at = Utc::now().timestamp();
-                                let _ = self.store.update_job_async(current).await;
+                                record_persist_error(
+                                    &mut persist_error,
+                                    persist::update_job_async(
+                                        &self.store,
+                                        "complete_worker_mark_failed",
+                                        &current,
+                                    )
+                                    .await,
+                                );
                             }
                         }
                     }
@@ -1278,29 +1309,57 @@ impl DownloadManager {
                     } else {
                         DownloadStatus::Paused
                     };
-                    let _ = self
-                        .store
-                        .update_job_status_async(job_id.to_owned(), target_status, None)
-                        .await;
+                    record_persist_error(
+                        &mut persist_error,
+                        persist::update_job_status_async(
+                            &self.store,
+                            "complete_worker_pause_intent",
+                            job_id,
+                            target_status,
+                            None,
+                        )
+                        .await,
+                    );
                 }
                 WorkerIntent::Requeue => {
-                    let _ = self
-                        .store
-                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Queued, None)
-                        .await;
+                    record_persist_error(
+                        &mut persist_error,
+                        persist::update_job_status_async(
+                            &self.store,
+                            "complete_worker_requeue",
+                            job_id,
+                            DownloadStatus::Queued,
+                            None,
+                        )
+                        .await,
+                    );
                 }
                 WorkerIntent::CancelAndRequeue => {
                     cleanup_partial_files_async(&output_path, p2p_dir.as_deref()).await;
-                    let _ = self
-                        .store
-                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Queued, None)
-                        .await;
+                    record_persist_error(
+                        &mut persist_error,
+                        persist::update_job_status_async(
+                            &self.store,
+                            "complete_worker_cancel_requeue",
+                            job_id,
+                            DownloadStatus::Queued,
+                            None,
+                        )
+                        .await,
+                    );
                 }
                 WorkerIntent::Cancel => {
-                    let _ = self
-                        .store
-                        .update_job_status_async(job_id.to_owned(), DownloadStatus::Cancelled, None)
-                        .await;
+                    record_persist_error(
+                        &mut persist_error,
+                        persist::update_job_status_async(
+                            &self.store,
+                            "complete_worker_cancel",
+                            job_id,
+                            DownloadStatus::Cancelled,
+                            None,
+                        )
+                        .await,
+                    );
                     cleanup_partial_files_async(&output_path, p2p_dir.as_deref()).await;
                 }
                 WorkerIntent::Remove { delete_file } => {
@@ -1313,13 +1372,22 @@ impl DownloadManager {
 
             let finalized = {
                 let Ok(mut coord) = self.coordinator.lock() else {
-                    return;
+                    return match persist_error {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
                 };
                 let Some(worker) = coord.active.get(job_id) else {
-                    return;
+                    return match persist_error {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
                 };
                 if worker.generation != generation {
-                    return;
+                    return match persist_error {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
                 }
                 if worker.intent != observed_intent {
                     // Intent changed (e.g., Pause -> Requeue) while awaiting DB/fs; loop once more.
@@ -1332,13 +1400,27 @@ impl DownloadManager {
             self.invalidate_dir_usage_cache();
             if finalized {
                 let mgr = Arc::clone(self);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = mgr.schedule_next();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = mgr.schedule_next() {
+                        tracing::error!(
+                            error = %err,
+                            "schedule_next failed after worker completion"
+                        );
+                    }
                     mgr.emit_snapshot_immediate();
                 })
-                .await;
+                .await
+                {
+                    tracing::error!(
+                        error = %err,
+                        "worker completion reschedule task failed"
+                    );
+                }
             }
-            return;
+            return match persist_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
     }
 
@@ -1380,7 +1462,11 @@ impl DownloadManager {
                                     current.speed_bps = 0;
                                     current.peers = 0;
                                     current.updated_at = Utc::now().timestamp();
-                                    let _ = self.store.update_job(&current);
+                                    drop(persist::update_job(
+                                        &self.store,
+                                        "complete_worker_sync_mark_failed",
+                                        &current,
+                                    ));
                                 }
                             }
                         }
@@ -1390,43 +1476,60 @@ impl DownloadManager {
                                 "Download worker terminated unexpectedly"
                             );
                             // Task panicked or was aborted unexpectedly.
-                            let _ = self.store.update_job_status(
+                            drop(persist::update_job_status(
+                                &self.store,
+                                "complete_worker_sync_unexpected_exit",
                                 job_id,
                                 DownloadStatus::Failed,
                                 Some("download worker terminated unexpectedly"),
-                            );
+                            ));
                         }
                         Some(Ok(_)) => {}
                     }
                 }
                 WorkerIntent::Pause => {
-                    if matches!(outcome, Some(Ok(DownloadStatus::Completed))) {
-                        let _ =
-                            self.store
-                                .update_job_status(job_id, DownloadStatus::Completed, None);
+                    let status = if matches!(outcome, Some(Ok(DownloadStatus::Completed))) {
+                        DownloadStatus::Completed
                     } else {
-                        let _ = self
-                            .store
-                            .update_job_status(job_id, DownloadStatus::Paused, None);
-                    }
+                        DownloadStatus::Paused
+                    };
+                    drop(persist::update_job_status(
+                        &self.store,
+                        "complete_worker_sync_pause_intent",
+                        job_id,
+                        status,
+                        None,
+                    ));
                 }
                 WorkerIntent::Requeue => {
-                    let _ = self
-                        .store
-                        .update_job_status(job_id, DownloadStatus::Queued, None);
+                    drop(persist::update_job_status(
+                        &self.store,
+                        "complete_worker_sync_requeue",
+                        job_id,
+                        DownloadStatus::Queued,
+                        None,
+                    ));
                 }
                 WorkerIntent::CancelAndRequeue => {
-                    let _ = self
-                        .store
-                        .update_job_status(job_id, DownloadStatus::Queued, None);
+                    drop(persist::update_job_status(
+                        &self.store,
+                        "complete_worker_sync_cancel_requeue",
+                        job_id,
+                        DownloadStatus::Queued,
+                        None,
+                    ));
                     let cleaning_key = mark_cleaning(&mut coord, &worker.output_path);
                     cleanup_target =
                         Some((worker.output_path, worker.p2p_dir, false, cleaning_key));
                 }
                 WorkerIntent::Cancel => {
-                    let _ = self
-                        .store
-                        .update_job_status(job_id, DownloadStatus::Cancelled, None);
+                    drop(persist::update_job_status(
+                        &self.store,
+                        "complete_worker_sync_cancel",
+                        job_id,
+                        DownloadStatus::Cancelled,
+                        None,
+                    ));
                     let cleaning_key = mark_cleaning(&mut coord, &worker.output_path);
                     cleanup_target =
                         Some((worker.output_path, worker.p2p_dir, false, cleaning_key));
@@ -1456,8 +1559,21 @@ impl DownloadManager {
 
         self.invalidate_dir_usage_cache();
         if should_reschedule {
-            let _ = self.schedule_next();
+            if let Err(err) = self.schedule_next() {
+                tracing::error!(
+                    error = %err,
+                    "schedule_next failed after worker completion"
+                );
+            }
             self.emit_snapshot_immediate();
+        }
+    }
+}
+
+fn record_persist_error(slot: &mut Option<DownloadError>, result: Result<()>) {
+    if let Err(err) = result {
+        if slot.is_none() {
+            *slot = Some(err);
         }
     }
 }
@@ -1544,9 +1660,17 @@ struct WorkerCleanupGuard {
 impl WorkerCleanupGuard {
     async fn finish_async(&mut self, outcome: Option<Result<DownloadStatus>>) {
         self.finished = true;
-        self.manager
+        if let Err(err) = self
+            .manager
             .complete_worker_async(&self.job_id, self.generation, outcome)
-            .await;
+            .await
+        {
+            tracing::error!(
+                job_id = %self.job_id,
+                error = %err,
+                "failed to persist terminal worker status"
+            );
+        }
     }
 }
 
@@ -1666,6 +1790,17 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
             "download directory path points to an existing file".to_owned(),
         ));
     }
+    if let Some(resolved) = resolve_existing_path(candidate) {
+        if is_forbidden_system_path(&resolved)
+            || is_forbidden_data_dir_path(&resolved, data_dir)
+            || is_forbidden_data_dir_path(&resolved, &canonical_data_dir)
+        {
+            return Err(DownloadError::InvalidInput(
+                "download directory points to a protected system or internal app directory"
+                    .to_owned(),
+            ));
+        }
+    }
 
     std::fs::create_dir_all(candidate)?;
     let canonical = std::fs::canonicalize(candidate)?;
@@ -1687,6 +1822,27 @@ fn validate_and_prepare_download_dir(raw: &str, data_dir: &Path) -> Result<PathB
     probe_dir_writable(&canonical)?;
 
     Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+/// Resolves symlinks/junctions in the existing portion of `candidate` without
+/// creating anything, so forbidden-path checks can run before `create_dir_all`.
+fn resolve_existing_path(candidate: &Path) -> Option<PathBuf> {
+    if candidate.exists() {
+        return std::fs::canonicalize(candidate).ok();
+    }
+    let mut ancestor = candidate.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        if dir.exists() {
+            let canonical_dir = std::fs::canonicalize(dir).ok()?;
+            let relative = candidate.strip_prefix(dir).ok()?;
+            return Some(canonical_dir.join(relative));
+        }
+        ancestor = dir.parent();
+    }
+    None
 }
 
 fn probe_dir_writable(dir: &Path) -> Result<()> {
@@ -1969,6 +2125,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_complete_worker_retries_transient_terminal_status_write() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dl_dir = temp.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).expect("mkdir");
+        let store = DownloadStore::open(temp.path().join("dl.db")).expect("store");
+        store
+            .save_settings(&DownloadSettings {
+                download_dir: dl_dir.to_string_lossy().into_owned(),
+                max_concurrent: 1,
+                disk_quota_mb: 0,
+                speed_limit_kbps: 0,
+                auto_resume_on_startup: false,
+            })
+            .expect("settings");
+
+        let output_path = dl_dir.join("completed.mp4");
+        let job = DownloadJob {
+            id: "terminal-status-retry".to_owned(),
+            title: "Terminal Status Retry".to_owned(),
+            url: "https://example.com/completed.mp4".to_owned(),
+            referer: None,
+            kind: DownloadKind::Http,
+            status: DownloadStatus::Downloading,
+            media_kind: None,
+            tmdb_id: None,
+            season: None,
+            episode: None,
+            file_idx: None,
+            poster_path: None,
+            output_path: output_path.to_string_lossy().into_owned(),
+            bytes_downloaded: 0,
+            total_bytes: None,
+            segments_done: 0,
+            segments_total: None,
+            peers: 0,
+            speed_bps: 0,
+            retries: 0,
+            error_message: None,
+            etag: None,
+            last_modified: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.insert_job(&job).expect("insert job");
+
+        let manager = DownloadManager::new_with_policy(
+            store,
+            reqwest::Client::new(),
+            temp.path().to_path_buf(),
+            UrlPolicy::AllowLoopbackForTests,
+        )
+        .expect("manager");
+
+        let (signal_tx, _signal_rx) = watch::channel(ControlSignal::Run);
+        let dummy = tokio::spawn(async {});
+        {
+            let mut coord = manager.coordinator.lock().expect("coord lock");
+            coord.active.insert(
+                "terminal-status-retry".to_owned(),
+                ActiveWorker {
+                    generation: 1,
+                    signal_tx,
+                    abort_handle: dummy.abort_handle(),
+                    join_handle: None,
+                    intent: WorkerIntent::Pause,
+                    output_path,
+                    p2p_dir: None,
+                },
+            );
+        }
+
+        manager.store.inject_job_write_failures(1);
+        manager
+            .complete_worker_async(
+                "terminal-status-retry",
+                1,
+                Some(Ok(DownloadStatus::Completed)),
+            )
+            .await
+            .expect("terminal status should persist after one retry");
+
+        let persisted = manager
+            .store
+            .get_job("terminal-status-retry")
+            .expect("read job")
+            .expect("job exists");
+        assert_eq!(persisted.status, DownloadStatus::Completed);
+        assert!(
+            manager.store.job_write_attempts() >= 2,
+            "terminal status write must be retried"
+        );
+    }
+
+    #[tokio::test]
     async fn test_retry_succeeds_while_failed_worker_still_exiting() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2076,7 +2326,8 @@ mod tests {
                 1,
                 Some(Err(DownloadError::Http("stale".to_owned()))),
             )
-            .await;
+            .await
+            .expect("worker completion should persist");
 
         let mut completed = None;
         for _ in 0..200 {

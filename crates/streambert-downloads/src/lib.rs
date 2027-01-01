@@ -3,6 +3,7 @@ pub mod hls;
 pub mod http_dl;
 pub mod magnet_dl;
 pub mod manager;
+pub(crate) mod persist;
 pub mod quota;
 pub mod store;
 pub mod throttle;
