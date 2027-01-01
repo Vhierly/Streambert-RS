@@ -900,7 +900,10 @@ mod tests {
         let huge = format!("prefix-{}-suffix", "a".repeat(4096));
         let body = cap_tail_lines(&[huge], 512);
         assert!(body.len() <= 512, "body len {} exceeded budget", body.len());
-        assert!(body.contains("truncated"), "missing truncation marker: {body}");
+        assert!(
+            body.contains("truncated"),
+            "missing truncation marker: {body}"
+        );
         assert!(body.starts_with("prefix-"));
     }
 

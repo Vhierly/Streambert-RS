@@ -1457,24 +1457,14 @@ mod tests {
         assert!(validate_skip_segment_request(1, 0, 0, None, None, None).is_ok());
 
         assert!(validate_skip_segment_request(0, 1, 1, None, None, None).is_err());
-        assert!(validate_skip_segment_request(
-            1,
-            MAX_TV_SEASON_NUMBER + 1,
-            1,
-            None,
-            None,
-            None
-        )
-        .is_err());
-        assert!(validate_skip_segment_request(
-            1,
-            1,
-            MAX_TV_EPISODE_NUMBER + 1,
-            None,
-            None,
-            None
-        )
-        .is_err());
+        assert!(
+            validate_skip_segment_request(1, MAX_TV_SEASON_NUMBER + 1, 1, None, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_skip_segment_request(1, 1, MAX_TV_EPISODE_NUMBER + 1, None, None, None)
+                .is_err()
+        );
         assert!(validate_skip_segment_request(1, 1, 1, Some(0), None, None).is_err());
         assert!(validate_skip_segment_request(
             1,
@@ -1557,15 +1547,10 @@ mod tests {
         .expect_err("invalid subtitle episode must be rejected");
         assert!(err.contains("episode_number"));
 
-        let err = search_online_subtitles(
-            state,
-            MediaKind::Movie,
-            "bad-imdb".to_owned(),
-            None,
-            None,
-        )
-        .await
-        .expect_err("invalid subtitle IMDb ID must be rejected");
+        let err =
+            search_online_subtitles(state, MediaKind::Movie, "bad-imdb".to_owned(), None, None)
+                .await
+                .expect_err("invalid subtitle IMDb ID must be rejected");
         assert!(err.contains("IMDb ID"));
     }
 

@@ -662,7 +662,11 @@ fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
     state.set_tmdb_token("old-token-1234567890").unwrap();
     let cache_key = format!("{TMDB_CACHE_KEY_PREFIX}trending");
     storage
-        .set_cache(&cache_key, "{\"cached\":true}", Utc::now().timestamp() + 3600)
+        .set_cache(
+            &cache_key,
+            "{\"cached\":true}",
+            Utc::now().timestamp() + 3600,
+        )
         .unwrap();
 
     let raw = rusqlite::Connection::open(&db_path).unwrap();
@@ -719,7 +723,8 @@ fn tmdb_token_mutations_preserve_secret_and_cache_when_cache_delete_fails() {
         "active TMDB client must remain available after failed clear"
     );
 
-    raw.execute_batch("DROP TRIGGER block_cache_delete;").unwrap();
+    raw.execute_batch("DROP TRIGGER block_cache_delete;")
+        .unwrap();
     state.set_tmdb_token("new-token-abcdefghij").unwrap();
     assert!(
         storage.get_cache_entry(&cache_key).unwrap().is_none(),

@@ -1794,7 +1794,10 @@ async fn test_backup_rejects_null_and_wrong_typed_settings_and_startup_recovers(
             "privacy_block_stats blocked_total null",
             json!({ "privacy_block_stats": { "blocked_total": null } }),
         ),
-        ("auto_backup_settings null", json!({ "auto_backup_settings": null })),
+        (
+            "auto_backup_settings null",
+            json!({ "auto_backup_settings": null }),
+        ),
         (
             "auto_backup_settings garbage",
             json!({ "auto_backup_settings": "garbage" }),

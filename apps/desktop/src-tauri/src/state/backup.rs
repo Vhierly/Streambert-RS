@@ -864,7 +864,9 @@ fn parse_and_validate_app_backup(raw_json: &str) -> Result<ParsedAppBackup> {
                 ))
             })?;
         auto_backup.validate().map_err(|err| {
-            CoreError::Parse(format!("backup contains invalid auto_backup_settings: {err}"))
+            CoreError::Parse(format!(
+                "backup contains invalid auto_backup_settings: {err}"
+            ))
         })?;
     }
     if let Some(raw_progress) = settings_obj.get(WATCH_PROGRESS_KEY) {

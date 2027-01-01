@@ -296,8 +296,8 @@ impl AppState {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let container_needs_remux = container_requires_remux(&file_name)
-            || filename_suggests_audio_remux(&file_name);
+        let container_needs_remux =
+            container_requires_remux(&file_name) || filename_suggests_audio_remux(&file_name);
         if container_needs_remux && server.ffmpeg_bin().is_none() {
             let reason = ffmpeg_setup_error.unwrap_or_else(|| {
                 "FFmpeg executable was not found on PATH or app storage".to_owned()
@@ -383,9 +383,8 @@ impl AppState {
                 )
             })
             .await?;
-        let requires_ffmpeg = info.needs_audio_remux
-            || info.needs_video_transcode
-            || !info.embedded_subs.is_empty();
+        let requires_ffmpeg =
+            info.needs_audio_remux || info.needs_video_transcode || !info.embedded_subs.is_empty();
         if requires_ffmpeg && server.ffmpeg_bin().is_none() {
             let reason = ffmpeg_setup_error.unwrap_or_else(|| {
                 "FFmpeg executable was not found on PATH or app storage".to_owned()
@@ -441,8 +440,7 @@ impl AppState {
                 if *shutdown_rx.borrow() || state_for_task.is_shutting_down() {
                     break;
                 }
-                let Ok(status) = state_for_task.magnet_streamer.get_status(&token_for_task)
-                else {
+                let Ok(status) = state_for_task.magnet_streamer.get_status(&token_for_task) else {
                     break;
                 };
                 let changed = last_sent.as_ref().is_none_or(|prev| prev != &status);
