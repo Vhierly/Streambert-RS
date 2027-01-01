@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use crate::stremio::is_valid_info_hash;
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 const STALE_SESSION_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+const SESSION_LOCK_FILE: &str = ".session.lock";
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts"];
 
 /// Reliable public fallback trackers appended when a magnet URI lacks trackers.
@@ -114,6 +116,7 @@ struct ActiveMagnetEntry {
 pub struct MagnetStreamer {
     session: OnceCell<Arc<Session>>,
     session_dir: PathBuf,
+    session_lock: Mutex<Option<File>>,
     start_lock: tokio::sync::Mutex<()>,
     cancel_tx: watch::Sender<u64>,
     shutting_down: AtomicBool,
@@ -122,6 +125,7 @@ pub struct MagnetStreamer {
 
 impl Drop for MagnetStreamer {
     fn drop(&mut self) {
+        release_session_lock(&self.session_lock);
         let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 }
@@ -141,6 +145,7 @@ impl MagnetStreamer {
         Self {
             session: OnceCell::new(),
             session_dir,
+            session_lock: Mutex::new(None),
             start_lock: tokio::sync::Mutex::new(()),
             cancel_tx,
             shutting_down: AtomicBool::new(false),
@@ -165,21 +170,28 @@ impl MagnetStreamer {
         self.session
             .get_or_try_init(|| async {
                 let session_dir = self.session_dir.clone();
-                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    let root = std::env::temp_dir().join("streambert-rs-p2p");
-                    let _ = std::fs::create_dir_all(&root);
-                    cleanup_stale_p2p_dirs(&root, &session_dir);
-                    std::fs::create_dir_all(&session_dir)?;
-                    Ok(())
-                })
+                let session_lock = tokio::task::spawn_blocking(
+                    move || -> std::io::Result<std::fs::File> {
+                        let root = std::env::temp_dir().join("streambert-rs-p2p");
+                        let _ = std::fs::create_dir_all(&root);
+                        cleanup_stale_p2p_dirs(&root, &session_dir);
+                        std::fs::create_dir_all(&session_dir)?;
+                        acquire_session_dir_lock(&session_dir)
+                    },
+                )
                 .await
                 .map_err(|err| {
                     MediaError::Network(format!("P2P session setup task failed: {err}"))
                 })??;
+                *self
+                    .session_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(session_lock);
                 let opts = default_p2p_session_options();
                 Session::new_with_opts(self.session_dir.clone(), opts)
                     .await
                     .map_err(|err| {
+                        release_session_lock(&self.session_lock);
                         tracing::error!(error = %err, "Failed to initialize P2P magnet session");
                         MediaError::Network(err.to_string())
                     })
@@ -471,6 +483,7 @@ impl MagnetStreamer {
         if let Some(session) = self.session.get() {
             session.stop().await;
         }
+        release_session_lock(&self.session_lock);
         let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 
@@ -503,7 +516,34 @@ async fn wait_for_generation_change(rx: &mut watch::Receiver<u64>, expected_gen:
     }
 }
 
+fn release_session_lock(slot: &Mutex<Option<File>>) {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+}
+
+fn acquire_session_dir_lock(dir: &Path) -> std::io::Result<File> {
+    let lock_path = dir.join(SESSION_LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "P2P session directory is locked by another instance",
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 fn cleanup_stale_p2p_dirs(root: &Path, current_dir: &Path) {
+    cleanup_stale_p2p_dirs_older_than(root, current_dir, STALE_SESSION_AGE);
+}
+
+fn cleanup_stale_p2p_dirs_older_than(root: &Path, current_dir: &Path, stale_after: Duration) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -525,9 +565,33 @@ fn cleanup_stale_p2p_dirs(root: &Path, current_dir: &Path) {
             }
             continue;
         }
+        let lock_path = path.join(SESSION_LOCK_FILE);
+        if lock_path.is_file() {
+            let Ok(lock_file) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                continue;
+            };
+            if lock_file.try_lock().is_err() {
+                continue;
+            }
+            let stale = std::fs::metadata(&lock_path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .is_some_and(|modified| {
+                    now.duration_since(modified).unwrap_or_default() >= stale_after
+                });
+            drop(lock_file);
+            if stale {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
         if let Ok(meta) = entry.metadata() {
             if let Ok(modified) = meta.modified() {
-                if now.duration_since(modified).unwrap_or_default() >= STALE_SESSION_AGE {
+                if now.duration_since(modified).unwrap_or_default() >= stale_after {
                     let _ = std::fs::remove_dir_all(&path);
                 }
             }
@@ -856,4 +920,55 @@ fn is_video_name(name: &str) -> bool {
 fn is_sample_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("sample") || lower.contains("trailer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stale_p2p_dirs_preserves_locked_session_and_reclaims_stale_unlocked_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("session-current");
+        std::fs::create_dir_all(&current).unwrap();
+
+        let live = root.join("session-live");
+        std::fs::create_dir_all(&live).unwrap();
+        let live_data = live.join("piece.bin");
+        std::fs::write(&live_data, b"live").unwrap();
+        let live_lock_path = live.join(SESSION_LOCK_FILE);
+        let live_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&live_lock_path)
+            .unwrap();
+        live_lock.try_lock().unwrap();
+
+        let stale = root.join("session-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("piece.bin"), b"stale").unwrap();
+        let stale_lock_path = stale.join(SESSION_LOCK_FILE);
+        let stale_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&stale_lock_path)
+            .unwrap();
+        drop(stale_lock);
+
+        cleanup_stale_p2p_dirs_older_than(root, &current, Duration::ZERO);
+
+        assert!(live.exists(), "locked live session dir must be preserved");
+        assert!(
+            live_data.exists(),
+            "live session data must not be removed by another instance"
+        );
+        assert!(
+            !stale.exists(),
+            "unlocked stale session dir must be reclaimed"
+        );
+        drop(live_lock);
+    }
 }
