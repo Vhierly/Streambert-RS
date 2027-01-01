@@ -705,6 +705,7 @@ impl AniListClient {
 
         let mut matched_media: Option<AniListMedia> = None;
         let mut saw_mismatch = false;
+        let mut parse_error: Option<CoreError> = None;
 
         for (attempt_idx, search_query) in search_attempts.iter().enumerate() {
             let payload = json!({
@@ -788,7 +789,38 @@ impl AniListClient {
                 }
             };
 
-            let media: AniListMedia = serde_json::from_value(media_val.clone())?;
+            let media: AniListMedia = match serde_json::from_value(media_val.clone()) {
+                Ok(media) => media,
+                Err(err) => {
+                    if let Some(stale) = stale_fallback {
+                        tracing::warn!(
+                            media_type = media_type,
+                            attempt = attempt_idx + 1,
+                            error = %err,
+                            "AniList Media response failed to parse; using stale cache fallback"
+                        );
+                        return Ok(Some(stale));
+                    }
+                    let error = CoreError::Parse(err.to_string());
+                    if attempt_idx + 1 < search_attempts.len() {
+                        tracing::warn!(
+                            media_type = media_type,
+                            attempt = attempt_idx + 1,
+                            error = %err,
+                            "AniList Media response failed to parse; trying next candidate"
+                        );
+                        parse_error = Some(error);
+                        continue;
+                    }
+                    tracing::warn!(
+                        media_type = media_type,
+                        attempt = attempt_idx + 1,
+                        error = %err,
+                        "AniList Media response failed to parse"
+                    );
+                    return Err(error);
+                }
+            };
             if has_title_mismatch_any(&media.title, &search_attempts) {
                 saw_mismatch = true;
                 continue;
@@ -798,6 +830,9 @@ impl AniListClient {
         }
 
         let Some(mut media) = matched_media else {
+            if let Some(err) = parse_error {
+                return Err(err);
+            }
             return Ok(if saw_mismatch { stale_fallback } else { None });
         };
 

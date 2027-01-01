@@ -634,6 +634,146 @@ async fn test_anilist_stale_cache_fallback_and_mismatch_rejection_on_network_err
 }
 
 #[tokio::test]
+async fn test_anilist_malformed_live_media_falls_back_to_stale_cache() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    let stale_media = AniListMedia {
+        id: 4002,
+        id_mal: None,
+        status: Some("FINISHED".to_owned()),
+        next_airing_episode: None,
+        title: AniListTitle {
+            romaji: Some("Fallback Show".to_owned()),
+            english: Some("Fallback Show".to_owned()),
+            native: None,
+        },
+        episodes: Some(12),
+        start_date: Some(AniListDate {
+            year: Some(2022),
+            month: Some(4),
+        }),
+        season_year: Some(2022),
+        relations: Vec::new(),
+    };
+    storage
+        .set_cache(
+            "anilist_v2:ANIME:tmdb_4002",
+            &serde_json::to_string(&stale_media).unwrap(),
+            now - 60,
+        )
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": { "id": 4002 } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media("Fallback Show", "ANIME", Some(4002), &storage, now)
+        .await
+        .expect("malformed live Media should fall back to stale cache")
+        .expect("stale cached media should be returned");
+    assert_eq!(media, stale_media);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_malformed_live_media_without_cache_returns_parse_error() {
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(search:"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "Media": { "id": 4010 } }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let err = client
+        .fetch_media("No Cache Show", "ANIME", Some(4010), &storage, now)
+        .await
+        .expect_err("malformed live Media without stale cache must fail");
+    assert!(matches!(err, CoreError::Parse(_)), "unexpected: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn test_anilist_malformed_first_candidate_tries_fallback_title() {
+    struct MalformedFirstResponder;
+
+    impl Respond for MalformedFirstResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let search = body["variables"]["search"].as_str().unwrap_or_default();
+            if search == "Bad Title" {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "data": { "Media": { "id": "bad" } } }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "Media": {
+                            "id": 4500,
+                            "status": "FINISHED",
+                            "title": {
+                                "romaji": "Good Title",
+                                "english": "Good Title",
+                                "native": null
+                            },
+                            "episodes": 12,
+                            "startDate": { "year": 2021, "month": 1 },
+                            "seasonYear": 2021,
+                            "relations": { "edges": [] }
+                        }
+                    }
+                }))
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let storage = Storage::open_in_memory().unwrap();
+    let now = 1_700_000_000_i64;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(MalformedFirstResponder)
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let client = AniListClient::new(reqwest::Client::new(), server.uri());
+    let media = client
+        .fetch_media_for_kind(
+            "Bad Title",
+            &["Good Title"],
+            "ANIME",
+            None,
+            None,
+            &storage,
+            now,
+        )
+        .await
+        .expect("malformed first candidate should try fallback title")
+        .expect("fallback title should match");
+    assert_eq!(media.id, 4500);
+    assert_eq!(media.title.romaji.as_deref(), Some("Good Title"));
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn test_anilist_releasing_schedule_ttl_and_legacy_cache_refresh() {
     let storage = Storage::open_in_memory().unwrap();
     let now = 1_796_620_000_i64;
