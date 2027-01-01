@@ -145,33 +145,43 @@ impl UpsertLibraryEntryRequest {
         {
             return format!("ext:{kind}:{}", ext.to_ascii_lowercase());
         }
-        let trimmed = self.title.trim();
-        let lower = trimmed.to_lowercase();
-        let has_non_ascii = !trimmed.is_ascii();
-        let mut slug = String::new();
-        let mut last_dash = false;
-        for c in lower.chars() {
-            if c.is_ascii_alphanumeric() {
-                slug.push(c);
-                last_dash = false;
-            } else if !last_dash && !slug.is_empty() {
-                slug.push('-');
-                last_dash = true;
-            }
-        }
-        let slug = slug.trim_matches('-');
-        if slug.is_empty() || has_non_ascii {
-            let digest = Sha256::digest(format!("{kind}:{lower}").as_bytes());
-            let hash_hex = hex_prefix(&digest, 8);
-            if slug.is_empty() {
-                format!("custom:{kind}:h-{hash_hex}")
-            } else {
-                format!("custom:{kind}:{slug}-{hash_hex}")
-            }
-        } else {
-            format!("custom:{kind}:{slug}")
+        manual_canonical_id(kind, self.title.trim())
+    }
+}
+
+/// Derives the collision-resistant manual title ID. Every title (ASCII or not) carries an
+/// 8-hex digest of its kind and lowercased full title so punctuation cannot collapse entries.
+pub(crate) fn manual_canonical_id(kind: &str, title: &str) -> String {
+    let lower = title.trim().to_lowercase();
+    let slug = manual_slug(&lower);
+    let digest = Sha256::digest(format!("{kind}:{lower}").as_bytes());
+    let hash_hex = hex_prefix(&digest, 8);
+    if slug.is_empty() {
+        format!("custom:{kind}:h-{hash_hex}")
+    } else {
+        format!("custom:{kind}:{slug}-{hash_hex}")
+    }
+}
+
+/// Pre-v5 manual ID shape without the digest suffix; used only to locate legacy rows.
+pub(crate) fn legacy_manual_canonical_id(kind: &str, title: &str) -> String {
+    let slug = manual_slug(&title.trim().to_lowercase());
+    format!("custom:{kind}:{slug}")
+}
+
+fn manual_slug(lower: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for c in lower.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
         }
     }
+    slug.trim_matches('-').to_owned()
 }
 
 fn hex_prefix(bytes: &[u8], count: usize) -> String {

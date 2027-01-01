@@ -9,23 +9,26 @@ use uuid::Uuid;
 
 use crate::error::{LibraryError, Result};
 use crate::types::{
-    CustomCollection, EnqueueScrobbleRequest, LibraryBackupSnapshot, LibraryEntry,
-    LibraryRestoreStats, LibraryStatus, ScrobbleQueueItem, ScrobbleSettings, ScrobbleSyncKind,
-    SyncMetadataRecord, SyncProvider, UpsertLibraryEntryRequest, WatchCompletionInput,
-    WatchCompletionOutcome, MAX_COMPLETION_THRESHOLD_PCT, MIN_COMPLETION_THRESHOLD_PCT,
+    legacy_manual_canonical_id, manual_canonical_id, CustomCollection, EnqueueScrobbleRequest,
+    LibraryBackupSnapshot, LibraryEntry, LibraryRestoreStats, LibraryStatus, ScrobbleQueueItem,
+    ScrobbleSettings, ScrobbleSyncKind, SyncMetadataRecord, SyncProvider,
+    UpsertLibraryEntryRequest, WatchCompletionInput, WatchCompletionOutcome,
+    MAX_COMPLETION_THRESHOLD_PCT, MIN_COMPLETION_THRESHOLD_PCT,
 };
 
 const SCHEMA_VERSION_V1: i64 = 1;
 const SCHEMA_VERSION_V2: i64 = 2;
 const SCHEMA_VERSION_V3: i64 = 3;
 const SCHEMA_VERSION_V4: i64 = 4;
+const SCHEMA_VERSION_V5: i64 = 5;
 const MAX_SNAPSHOT_ENTRIES: usize = 50_000;
 const MAX_SNAPSHOT_COLLECTIONS: usize = 10_000;
 
 /// Conflict resolution strategy when batch-importing or syncing entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportMergePolicy {
-    /// Preserve existing user watch status, episode progress, notes, ratings, and genres.
+    /// Preserve existing user watch status, episode progress (never decreasing), notes,
+    /// ratings, and genres. Incoming values fill only missing local fields.
     PreserveExistingProgress,
     /// Accept tracker status/progress updates while preserving local notes, air dates, and metadata.
     SyncFromTracker,
@@ -782,6 +785,7 @@ impl LibraryStore {
                 )
             };
 
+        let has_explicit_anilist_id = input.anilist_id.is_some();
         let resolved_anilist_id = input.anilist_id.or_else(|| {
             effective_external_id
                 .as_deref()
@@ -825,7 +829,13 @@ impl LibraryStore {
                     imdb_id: resolved_imdb_id.clone(),
                     anilist_id: resolved_anilist_id,
                     title: effective_title.clone(),
-                    season: input.season,
+                    // Only an explicit season-specific AniList ID uses per-season episode progress.
+                    // Stored series-root IDs carry cumulative episodes_watched.
+                    season: if has_explicit_anilist_id {
+                        input.season
+                    } else {
+                        None
+                    },
                     episode: input.episode,
                     episodes_watched: effective_episodes_watched,
                     status: effective_status,
@@ -919,11 +929,13 @@ impl LibraryStore {
         let mut queued = Vec::new();
 
         if settings.auto_scrobble_anilist && entry_looks_like_anime(updated) {
-            let sync_kind = if !status_changed && !progress_changed && rating_changed {
-                ScrobbleSyncKind::Rating
-            } else {
-                ScrobbleSyncKind::LibraryUpdate
-            };
+            let rating_cleared = prev.and_then(|p| p.rating).is_some() && updated.rating.is_none();
+            let sync_kind =
+                if rating_cleared || (!status_changed && !progress_changed && rating_changed) {
+                    ScrobbleSyncKind::Rating
+                } else {
+                    ScrobbleSyncKind::LibraryUpdate
+                };
             let dedup_key = if let Some(al_id) = anilist_id {
                 format!("anime:al:{al_id}")
             } else if let Some(tmdb) = updated.tmdb_id {
@@ -958,16 +970,14 @@ impl LibraryStore {
             let movie_newly_completed = updated.media_kind == MediaKind::Movie
                 && updated.status == LibraryStatus::Completed
                 && prev.is_none_or(|p| p.status != LibraryStatus::Completed);
-            let tv_status_changed = updated.media_kind == MediaKind::Tv
-                && prev.is_some_and(|p| p.status != updated.status);
-            let has_rating_update = rating_changed && updated.rating.is_some();
+            let has_rating_update = rating_changed
+                && (updated.rating.is_some() || prev.and_then(|p| p.rating).is_some());
 
             // LibraryEntry only stores cumulative TV progress, with no real season/episode
-            // coordinates. Never turn a manual episodes_watched change into a fabricated
-            // S1E{n} Trakt history push; keep TV rating/status updates flowing instead.
-            if movie_newly_completed || tv_status_changed || has_rating_update {
-                let sync_kind = if (movie_newly_completed || tv_status_changed) && has_rating_update
-                {
+            // coordinates. Never turn a manual episodes_watched or TV status change into a
+            // fabricated or no-op Trakt push; keep movie completion and rating changes flowing.
+            if movie_newly_completed || has_rating_update {
+                let sync_kind = if movie_newly_completed && has_rating_update {
                     ScrobbleSyncKind::LibraryUpdate
                 } else if movie_newly_completed {
                     ScrobbleSyncKind::Watch
@@ -1581,7 +1591,50 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         )?;
     }
 
+    let v5_applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        params![SCHEMA_VERSION_V5],
+        |row| row.get(0),
+    )?;
+    if !v5_applied {
+        migrate_manual_canonical_hashes(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![SCHEMA_VERSION_V5, Utc::now().timestamp()],
+        )?;
+    }
+
     tx.commit()?;
+    Ok(())
+}
+
+fn migrate_manual_canonical_hashes(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, media_kind, title FROM library_entries WHERE id LIKE 'custom:%'",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (old_id, media_kind, title) in rows {
+        let new_id = manual_canonical_id(&media_kind, &title);
+        if old_id != legacy_manual_canonical_id(&media_kind, &title)
+            || new_id == old_id
+            || entry_exists_in_tx(tx, &new_id)?
+        {
+            continue;
+        }
+        tx.execute(
+            "UPDATE library_entries SET id = ?1 WHERE id = ?2",
+            params![&new_id, &old_id],
+        )?;
+        tx.execute(
+            "UPDATE collection_items SET entry_id = ?1 WHERE entry_id = ?2",
+            params![&new_id, &old_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1789,10 +1842,10 @@ fn upsert_entry_in_tx(
             ImportMergePolicy::PreserveExistingProgress => {
                 status = prev.status;
                 episodes_watched = prev.episodes_watched.max(episodes_watched);
-                if rating.is_none() {
+                if prev.rating.is_some() {
                     rating = prev.rating;
                 }
-                if genres.is_empty() {
+                if !prev.genres.is_empty() {
                     genres = prev.genres.clone();
                 }
                 if next_air_date.is_none() {
@@ -1808,6 +1861,10 @@ fn upsert_entry_in_tx(
             ImportMergePolicy::SyncFromTracker => {
                 if episodes_watched == 0 && prev.episodes_watched > 0 {
                     episodes_watched = prev.episodes_watched;
+                    if prev.status == LibraryStatus::Completed && status != LibraryStatus::Completed
+                    {
+                        status = prev.status;
+                    }
                 }
                 if rating.is_none() {
                     rating = prev.rating;
@@ -2191,6 +2248,10 @@ fn upsert_scrobble_in_tx(
         ON CONFLICT(provider, dedup_key) DO UPDATE SET
             sync_kind = CASE
                 WHEN scrobble_queue.sync_kind = excluded.sync_kind THEN excluded.sync_kind
+                WHEN ?2 = 'anilist' AND (
+                    (scrobble_queue.sync_kind = 'rating' AND scrobble_queue.rating IS NULL)
+                    OR (excluded.sync_kind = 'rating' AND excluded.rating IS NULL)
+                ) THEN 'rating'
                 WHEN (scrobble_queue.sync_kind = 'watch' AND excluded.sync_kind = 'rating')
                   OR (scrobble_queue.sync_kind = 'rating' AND excluded.sync_kind = 'watch')
                   OR scrobble_queue.sync_kind = 'library_update'
@@ -2214,7 +2275,10 @@ fn upsert_scrobble_in_tx(
                 WHEN scrobble_queue.status = 'completed' AND excluded.sync_kind = 'watch' THEN 'completed'
                 ELSE excluded.status
             END,
-            rating = COALESCE(excluded.rating, scrobble_queue.rating),
+            rating = CASE
+                WHEN excluded.sync_kind = 'rating' AND excluded.rating IS NULL THEN NULL
+                ELSE COALESCE(excluded.rating, scrobble_queue.rating)
+            END,
             watched_at = MAX(scrobble_queue.watched_at, excluded.watched_at),
             updated_at = excluded.updated_at",
         params![

@@ -733,10 +733,14 @@ async fn fetch_anilist_entries(
         }
 
         let Some(collection) = val.pointer("/data/MediaListCollection") else {
-            break;
+            return Err(LibraryError::OAuth(
+                "AniList response missing MediaListCollection".to_owned(),
+            ));
         };
         let Some(lists) = collection.get("lists").and_then(|v| v.as_array()) else {
-            break;
+            return Err(LibraryError::OAuth(
+                "AniList MediaListCollection missing lists".to_owned(),
+            ));
         };
 
         for list in lists {
@@ -1011,7 +1015,7 @@ async fn fetch_trakt_entries(
     .await?;
     let watched_shows = fetch_trakt_array(
         http,
-        &format!("{base}/sync/watched/shows"),
+        &format!("{base}/sync/watched/shows?extended=progress"),
         client_id,
         access_token,
         true,

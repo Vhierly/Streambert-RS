@@ -599,7 +599,8 @@ export function DetailPage({ item, onBack, onSelectMedia, onDownloadQueued }: De
   const imdbId = externalIds.imdb_id ?? (active as { imdb_id?: string | null }).imdb_id ?? null;
   const pickerSeasonNum = sourcePickerTarget?.season ?? selectedSeason;
   const pickerAniListSeason =
-    anilistSeasons.find((s) => s.season_num === pickerSeasonNum) ?? anilistSeasons[0] ?? null;
+    anilistSeasons.find((s) => s.season_num === pickerSeasonNum) ??
+    (pickerSeasonNum === 1 ? anilistSeasons[0] ?? null : null);
   const activeMalId = pickerAniListSeason?.mal_id ?? null;
   const activeAnilistId = pickerAniListSeason?.id ?? null;
   const rawTotalEpisodes = (active as { number_of_episodes?: unknown }).number_of_episodes;

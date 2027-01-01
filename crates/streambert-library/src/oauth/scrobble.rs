@@ -760,6 +760,9 @@ async fn push_anilist_scrobble(
     variables.insert("progress".to_owned(), serde_json::json!(progress));
     if let Some(score) = item.rating {
         variables.insert("score".to_owned(), serde_json::json!(f64::from(score)));
+    } else if item.sync_kind == ScrobbleSyncKind::Rating {
+        // AniList treats score 0 as cleared; omitting score would keep the remote rating.
+        variables.insert("score".to_owned(), serde_json::json!(0.0));
     }
 
     let payload = serde_json::json!({
@@ -845,7 +848,7 @@ async fn push_trakt_scrobble(
     };
     let push_rating = match item.sync_kind {
         ScrobbleSyncKind::Watch => false,
-        ScrobbleSyncKind::Rating | ScrobbleSyncKind::LibraryUpdate => item.rating.is_some(),
+        ScrobbleSyncKind::Rating | ScrobbleSyncKind::LibraryUpdate => true,
     };
 
     // A TV watch without real season/episode coordinates cannot be represented in
@@ -932,6 +935,29 @@ async fn push_trakt_scrobble(
                 client_id,
                 access_token,
                 &ratings_payload,
+            )
+            .await?;
+            if !status.is_success() {
+                return Err(LibraryError::HttpStatus {
+                    status: status.as_u16(),
+                    body: sanitize_error_body(&text),
+                });
+            }
+        } else {
+            let remove_payload = match item.media_kind {
+                MediaKind::Movie => serde_json::json!({
+                    "movies": [{ "ids": ids_val }]
+                }),
+                MediaKind::Tv => serde_json::json!({
+                    "shows": [{ "ids": ids_val }]
+                }),
+            };
+            let (status, text) = send_trakt_post_with_retry(
+                http,
+                &format!("{base}/sync/ratings/remove"),
+                client_id,
+                access_token,
+                &remove_payload,
             )
             .await?;
             if !status.is_success() {
