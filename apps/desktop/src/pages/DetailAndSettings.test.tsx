@@ -8,6 +8,11 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+// Preload the lazy nav routes at module-eval time. First-time Vite transform
+// under parallel Vitest workers can outlast Testing Library's 1s findBy timeout.
+import "@/pages/ExplorePage";
+import "@/pages/LibraryPage";
+import "@/pages/DownloadsPage";
 import App from "../App";
 import { TokenSetupModal } from "../components/TokenSetupModal";
 import { DEMO_ANIME, DEMO_MOVIES, DEMO_PEOPLE } from "../lib/demoData";
