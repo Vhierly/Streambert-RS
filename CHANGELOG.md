@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **RUSTSEC-2026-0752 — Bump zbus 5/6 to patched releases and ignore the unbuilt zbus 4.4.0 advisory** (`Cargo.lock`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `CLAUDE.md`, `README.md`): Updated `zbus 5.19.2 -> 5.19.3` (with `zbus_macros 5.19.3`) and `zbus 6.10.0 -> 6.12.0` (with `zbus_macros 6.12.0`, `zbus_utils 6.3.0`, `zocket 0.3.0`, `zruntime 0.3.1`), covering the built `tauri-plugin-notification` paths. `keyring 3.6.3 -> secret-service 4.0.0` still pins `zbus 4.4.0` on an unbuilt optional Linux path with no zbus 4 fix, so CI/release `cargo-audit` now also ignores `RUSTSEC-2026-0752` with the same documented rationale; docs updated to match.
+
 ## [0.6.6] - 2026-12-31
 
 Hardening sweep across secret-store deletion/memory hygiene, DoH TTL and HLS quota accounting, download directory validation, backup/download integrity, IPC bounds and coordinated shutdown, updater/release parity, library sync/scrobble state, external player and playback fixes, and test/CI stability.

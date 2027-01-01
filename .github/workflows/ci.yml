@@ -115,4 +115,5 @@ jobs:
         # Remove once keyring/secret-service allow zbus >= 5.19.1; zbus 5/6 in Cargo.lock are already patched.
         # RUSTSEC-2026-0740 (zbus 4.4.0) / RUSTSEC-2026-0741 (zvariant 4.2.0 via zbus 4.4.0): same unbuilt optional
         # keyring 3.x -> secret-service 4 path; Linux uses sync-secret-service (dbus-secret-service 4.2.0), not zbus 4.
-        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741
+        # RUSTSEC-2026-0752 (zbus 4.4.0): same unbuilt optional path; no fix exists for zbus 4 (5.19.3/6.12.0 patched).
+        run: cargo-audit audit --ignore RUSTSEC-2026-0293 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752
