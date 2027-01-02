@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Bounded/paged stream picker rendering for large addon stream lists** (`apps/desktop/src/components/StreamSourceModal.tsx`, `apps/desktop/src/components/StreamSourceModal.test.tsx`): Large stream responses (e.g. 233 addon results) previously mounted every row at once (hundreds of buttons/nodes); results now render 25 rows initially with a sticky **Show more streams** control that reveals 25 more at a time and resets when the picker closes or reloads, keeping the DOM bounded for performance and automated QA robustness. Added pagination and close/reopen reset regression tests with 120 mock streams.
+
 ## [1.1.0] - 2027-01-01
 
 Minor release: fixes AniList OAuth connection end-to-end and resolves all CodeQL code-scanning alerts.

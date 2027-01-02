@@ -2,7 +2,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { api, resetDemoState } from "../lib/ipc";
+import type { ResolvedStream } from "../types/player";
 import { StreamSourceModal } from "./StreamSourceModal";
+
+function makeMockStreams(count: number): ResolvedStream[] {
+  return Array.from({ length: count }, (_, index) => {
+    const label = String(index + 1).padStart(3, "0");
+    return {
+      id: `org.example.addon:${label}`,
+      addon_id: "org.example.addon",
+      addon_name: "Example Addon",
+      title: `Mock Stream ${label}`,
+      description: `1080p stream ${label}`,
+      quality: "1080p",
+      url: `https://cdn.example.invalid/stream-${label}.m3u8`,
+      external_url: null,
+      info_hash: null,
+      magnet_uri: null,
+      file_idx: null,
+      headers: {},
+      is_hls: true,
+      seeds: 25,
+      score: 100,
+    };
+  });
+}
 
 describe("StreamSourceModal regression guards (#72)", () => {
   beforeEach(() => {
@@ -328,5 +352,116 @@ describe("StreamSourceModal regression guards (#72)", () => {
         }),
       );
     });
+  });
+
+  it("pages large stream lists in batches of 25 with a Show more control", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.example.addon",
+        name: "Example Addon",
+        version: "1.0.0",
+        description: "Large catalog",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["series"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue(makeMockStreams(120));
+
+    render(
+      <StreamSourceModal
+        open={true}
+        onOpenChange={vi.fn()}
+        title="Frieren"
+        subtitleLabel="S1 E1"
+        mediaKind="Tv"
+        tmdbId={209867}
+        season={1}
+        episode={1}
+        imdbId="tt22248376"
+        externalPlayers={[]}
+        onPlayStream={vi.fn()}
+      />,
+    );
+
+    const dialog = await screen.findByRole("dialog");
+    const downloadButtons = await within(dialog).findAllByRole("button", {
+      name: /^Download Mock Stream /,
+    });
+    expect(downloadButtons).toHaveLength(25);
+    expect(within(dialog).queryByText("Mock Stream 026")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("Mock Stream 025")).toBeInTheDocument();
+
+    const showMore = within(dialog).getByRole("button", { name: /Show more streams/i });
+    fireEvent.click(showMore);
+    expect(
+      within(dialog).getAllByRole("button", { name: /^Download Mock Stream / }),
+    ).toHaveLength(50);
+    expect(within(dialog).queryByText("Mock Stream 051")).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Show more streams/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Show more streams/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Show more streams/i }));
+
+    expect(
+      within(dialog).getAllByRole("button", { name: /^Download Mock Stream / }),
+    ).toHaveLength(120);
+    expect(within(dialog).getByText("Mock Stream 120")).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole("button", { name: /Show more streams/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("resets stream pagination when the stream picker closes and reopens", async () => {
+    vi.spyOn(api, "listStremioAddons").mockResolvedValue([
+      {
+        id: "org.example.addon",
+        name: "Example Addon",
+        version: "1.0.0",
+        description: "Large catalog",
+        logo: null,
+        manifest_url: "https://addon.example.invalid/manifest.json",
+        base_url: "https://addon.example.invalid",
+        types: ["series"],
+        enabled: true,
+      },
+    ]);
+    vi.spyOn(api, "fetchStremioStreams").mockResolvedValue(makeMockStreams(120));
+    const baseProps = {
+      onOpenChange: vi.fn(),
+      title: "Frieren",
+      subtitleLabel: "S1 E1",
+      mediaKind: "Tv" as const,
+      tmdbId: 209867,
+      season: 1,
+      episode: 1,
+      imdbId: "tt22248376",
+      externalPlayers: [],
+      onPlayStream: vi.fn(),
+    };
+
+    const { rerender } = render(<StreamSourceModal open={true} {...baseProps} />);
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findAllByRole("button", { name: /^Download Mock Stream / });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Show more streams/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Show more streams/i }));
+    expect(
+      within(dialog).getAllByRole("button", { name: /^Download Mock Stream / }),
+    ).toHaveLength(75);
+
+    rerender(<StreamSourceModal open={false} {...baseProps} />);
+    rerender(<StreamSourceModal open={true} {...baseProps} />);
+    const reopenedDialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(
+        within(reopenedDialog).getAllByRole("button", { name: /^Download Mock Stream / }),
+      ).toHaveLength(25);
+    });
+    expect(within(reopenedDialog).queryByText("Mock Stream 026")).not.toBeInTheDocument();
+    expect(
+      within(reopenedDialog).getByRole("button", { name: /Show more streams/i }),
+    ).toBeInTheDocument();
   });
 });
