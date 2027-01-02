@@ -13,6 +13,8 @@ import type {
   StremioAddon,
 } from "@/types/player";
 
+const STREAM_PAGE_SIZE = 25;
+
 interface StreamSourceModalProps {
   open: boolean;
   onOpenChange: (next: boolean) => void;
@@ -61,6 +63,7 @@ export function StreamSourceModal({
   const [tab, setTab] = useState("stremio");
   const [addons, setAddons] = useState<StremioAddon[]>([]);
   const [streams, setStreams] = useState<ResolvedStream[]>([]);
+  const [visibleStreamCount, setVisibleStreamCount] = useState(STREAM_PAGE_SIZE);
   const [loadingStreams, setLoadingStreams] = useState(false);
   const [addonUrlInput, setAddonUrlInput] = useState("");
   const [addonError, setAddonError] = useState<string | null>(null);
@@ -102,6 +105,7 @@ export function StreamSourceModal({
       setResolvingMagnetId(null);
       setBusyLocal(false);
       setAddingAddon(false);
+      setVisibleStreamCount(STREAM_PAGE_SIZE);
       return;
     }
     let active = true;
@@ -111,6 +115,7 @@ export function StreamSourceModal({
     setQueuedNotice(null);
     setLoadingStreams(false);
     setStreams([]);
+    setVisibleStreamCount(STREAM_PAGE_SIZE);
 
     async function load() {
       const list = await api.listStremioAddons().catch(() => []);
@@ -127,6 +132,7 @@ export function StreamSourceModal({
         const resolved = await api.fetchStremioStreams(mediaKind, imdbId, season, episode);
         if (active && reqId === reqIdRef.current) {
           setStreams(resolved);
+          setVisibleStreamCount(STREAM_PAGE_SIZE);
         }
       } catch (err) {
         if (active && reqId === reqIdRef.current) {
@@ -165,6 +171,7 @@ export function StreamSourceModal({
         const resolved = await api.fetchStremioStreams(mediaKind, imdbId, season, episode);
         if (openRef.current && reqId === reqIdRef.current) {
           setStreams(resolved);
+          setVisibleStreamCount(STREAM_PAGE_SIZE);
         }
       }
     } catch (err) {
@@ -603,7 +610,7 @@ export function StreamSourceModal({
               </p>
             ) : (
               <div className="cinema-scroll flex max-h-72 flex-col divide-y divide-white/[0.06] overflow-y-auto border-y border-white/[0.06]">
-                {streams.map((stream) => (
+                {streams.slice(0, visibleStreamCount).map((stream) => (
                   <div
                     key={stream.id}
                     className="flex flex-wrap items-center justify-between gap-3 py-3"
@@ -753,6 +760,19 @@ export function StreamSourceModal({
                     </div>
                   </div>
                 ))}
+                {streams.length > visibleStreamCount ? (
+                  <div className="sticky bottom-0 flex justify-center bg-surface/95 py-2 backdrop-blur-sm">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        setVisibleStreamCount((count) => count + STREAM_PAGE_SIZE)
+                      }
+                    >
+                      Show more streams ({streams.length - visibleStreamCount} remaining)
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             )}
           </TabsContent>
