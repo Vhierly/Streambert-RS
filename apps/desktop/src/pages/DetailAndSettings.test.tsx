@@ -91,14 +91,16 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
 
     // AniList season guide
     expect(screen.getByText("AniList Season Guide")).toBeInTheDocument();
-    expect(screen.getByText(/28 episodes/i)).toBeInTheDocument();
-    expect(screen.getByText(/12 episodes/i)).toBeInTheDocument();
+    const seasonGuide = screen.getByRole("region", { name: /AniList season guide/i });
+    expect(within(seasonGuide).getByText(/28 episodes/i)).toBeInTheDocument();
+    expect(within(seasonGuide).getByText(/12 episodes/i)).toBeInTheDocument();
 
     // Loads TV Season 1 episodes initially
     await waitFor(() => {
       expect(fetchSeasonSpy).toHaveBeenCalledWith(209867, 1);
     });
     expect(await screen.findByText(/The Journey's End/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Season 1\s*•\s*28 episodes/i)).toBeInTheDocument();
 
     // Switch to Season 2 via Netflix-style season dropdown
     const seasonSelect = screen.getByLabelText(/Select season/i);
@@ -108,6 +110,7 @@ describe("DetailPage, SettingsPage & Shell Polish", () => {
       expect(fetchSeasonSpy).toHaveBeenCalledWith(209867, 2);
     });
     expect(await screen.findByText(/Northern Plateau/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Season 2\s*•\s*12 episodes/i)).toBeInTheDocument();
 
     // Click a cast member to open Filmography drawer
     const castButton = screen.getByRole("button", {

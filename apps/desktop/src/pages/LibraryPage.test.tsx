@@ -115,7 +115,7 @@ describe("Library 2.0, Collections, Calendar, Stats, Import & Sync", () => {
     });
     expect(upsertSpy.mock.calls.map(([req]) => req.episodes_watched)).toEqual([13, 14]);
     await waitFor(() => {
-      expect(within(frierenRow).getByText("Episodes: 14 / 28")).toBeInTheDocument();
+      expect(within(frierenRow).getByText("Episodes: 14 / 40")).toBeInTheDocument();
       expect(within(frierenRow).getByLabelText(/Status for Frieren/i)).not.toBeDisabled();
     });
   });

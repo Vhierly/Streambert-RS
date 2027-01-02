@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { DEMO_ANIME } from "../demoData";
 import { demoApi, resetDemoRuntimeState } from "./runtime";
 
 async function shortSha256(text: string): Promise<string> {
@@ -68,5 +69,35 @@ describe("demo library canonical IDs (#262 parity)", () => {
 
     const hash = await shortSha256(`movie:${title.toLowerCase()}`);
     expect(entry.id).toBe(`custom:movie:am-lie-${hash}`);
+  });
+});
+
+describe("demo Frieren episode counts", () => {
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/?demo=1");
+    resetDemoRuntimeState(1);
+  });
+
+  it("matches across detail metadata, season episode lists, AniList guide, and library shelf", async () => {
+    const frieren = DEMO_ANIME.find((item) => item.id === 209867);
+    expect(frieren).toBeTruthy();
+
+    const seasons = frieren?.seasons ?? [];
+    const tmdbTotal = seasons.reduce((sum, season) => sum + (season.episode_count ?? 0), 0);
+    const anilistTotal = (frieren?.anilist_seasons ?? []).reduce(
+      (sum, season) => sum + (season.episodes ?? 0),
+      0,
+    );
+    expect(frieren?.number_of_episodes).toBe(tmdbTotal);
+    expect(frieren?.number_of_episodes).toBe(anilistTotal);
+
+    for (const season of seasons) {
+      const detail = await demoApi.fetchTvSeason(209867, season.season_number);
+      expect(detail.episodes).toHaveLength(season.episode_count ?? 0);
+    }
+
+    const entries = await demoApi.listLibraryEntries();
+    const frierenEntry = entries.find((entry) => entry.id === "tmdb:tv:209867");
+    expect(frierenEntry?.total_episodes).toBe(frieren?.number_of_episodes);
   });
 });

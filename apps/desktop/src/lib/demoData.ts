@@ -1,4 +1,4 @@
-import type { AniListSeason, MediaItem, TvSeasonDetail } from "../types/catalog";
+import type { AniListSeason, MediaItem, TvEpisode, TvSeasonDetail } from "../types/catalog";
 
 interface ArtSpec {
   accent: string;
@@ -557,7 +557,7 @@ export const DEMO_ANIME: DemoCatalogItem[] = [
     videos: {
       results: [{ key: "ZEkwCGJ3o7M", site: "YouTube", type: "Trailer", official: true }],
     },
-    number_of_episodes: 28,
+    number_of_episodes: 40,
     next_episode_to_air: { air_date: "2026-12-10" },
   },
   {
@@ -771,6 +771,32 @@ export const DEMO_ALL_MEDIA: DemoCatalogItem[] = [
   ...DEMO_ANIME,
 ];
 
+function padDemoEpisodes(
+  showTitle: string,
+  seasonNumber: number,
+  episodeCount: number,
+  airDate: string,
+  seeds: TvEpisode[],
+): TvEpisode[] {
+  const firstSeed = seeds[0];
+  const idBase = firstSeed.id - firstSeed.episode_number;
+  const episodes = [...seeds];
+  for (let episodeNumber = episodes.length + 1; episodeNumber <= episodeCount; episodeNumber += 1) {
+    episodes.push({
+      id: idBase + episodeNumber,
+      name: `Episode ${episodeNumber}`,
+      overview: `Episode ${episodeNumber} of ${showTitle} Season ${seasonNumber}.`,
+      episode_number: episodeNumber,
+      season_number: seasonNumber,
+      air_date: airDate,
+      runtime: 24,
+      vote_average: 8.5,
+      still_path: `/demo-art/still-frieren-${((episodeNumber - 1) % 2) + 1}.jpg`,
+    });
+  }
+  return episodes;
+}
+
 export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
   "209867:1": {
     id: 308011,
@@ -779,7 +805,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
     overview:
       "Frieren sets out on a journey to Aureole, the resting place of souls, accompanied by Fern and Stark.",
     air_date: "2023-09-29",
-    episodes: [
+    episodes: padDemoEpisodes("Frieren: Beyond Journey's End", 1, 28, "2023-09-29", [
       {
         id: 4001,
         name: "The Journey's End",
@@ -804,7 +830,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
         vote_average: 8.8,
         still_path: "/demo-art/still-frieren-2.jpg",
       },
-    ],
+    ]),
   },
   "209867:2": {
     id: 398122,
@@ -812,7 +838,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
     season_number: 2,
     overview: "Frieren's party continues northward into the perilous Northern Plateau.",
     air_date: "2026-01-16",
-    episodes: [
+    episodes: padDemoEpisodes("Frieren: Beyond Journey's End", 2, 12, "2026-01-16", [
       {
         id: 4101,
         name: "Northern Plateau",
@@ -824,7 +850,7 @@ export const DEMO_TV_SEASONS: Record<string, TvSeasonDetail> = {
         vote_average: 9.1,
         still_path: "/demo-art/still-frieren-3.jpg",
       },
-    ],
+    ]),
   },
   "95396:1": {
     id: 180901,

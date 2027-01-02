@@ -167,7 +167,7 @@ describe("Offline Download Manager UI & Batch Season Queue", () => {
     fireEvent.click(downloadSeasonBtn);
 
     const dialog = await screen.findByRole("dialog", { name: /Batch Download Season/i });
-    const ep1Url = within(dialog).getByLabelText(/URL for episode 1/i);
+    const ep1Url = within(dialog).getByLabelText("URL for episode 1");
     fireEvent.change(ep1Url, {
       target: { value: "https://cdn.example.invalid/frieren-s01e01.m3u8" },
     });
