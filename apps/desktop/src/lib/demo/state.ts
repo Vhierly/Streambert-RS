@@ -176,7 +176,7 @@ export function createInitialDemoState(): DemoRuntimeState {
             status: "watching",
             rating: 10,
             episodes_watched: 12,
-            total_episodes: 28,
+            total_episodes: 40,
             runtime_mins: 24,
             genres: ["Animation", "Adventure"],
             next_air_date: "2026-12-10",
